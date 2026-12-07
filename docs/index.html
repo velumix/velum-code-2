@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="one-dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VelumCode 2.0 — Native GPUI IDE &amp; AI Agent Workspace</title>
+  <meta
+    name="description"
+    content="Native Zed-style desktop IDE and multi-provider AI agent shell built on GPUI with 36 Tree-sitter languages, auto-installing LSP toolchains, Roblox Luau + Gojo sync, split WebView2 preview, and ~80 MB memory footprint."
+  />
+  <link rel="icon" type="image/svg+xml" href="assets/velum.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#overview">
+      <img src="assets/velum.svg" alt="VelumCode 2.0 logo" />
+      <span>VelumCode 2.0</span>
+      <span class="brand-pill">GPUI · v2.0</span>
+    </a>
+    <div class="topbar-right">
+      <div class="theme-switcher" role="group" aria-label="Switch documentation theme">
+        <button class="theme-btn active" data-theme="one-dark" type="button">One Dark</button>
+        <button class="theme-btn" data-theme="one-light" type="button">One Light</button>
+        <button class="theme-btn" data-theme="tokyo-night" type="button">Tokyo Night</button>
+        <button class="theme-btn" data-theme="catppuccin-mocha" type="button">Catppuccin</button>
+      </div>
+      <a class="nav-cta" href="https://github.com/velumix/velum-code-2" target="_blank" rel="noopener">
+        GitHub ↗
+      </a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-label">Getting Started</div>
+        <a href="#overview" class="active">Overview</a>
+        <a href="#install">Build &amp; Install</a>
+        <a href="#performance">Performance</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-label">IDE Features</div>
+        <a href="#editor">Code Editor &amp; Themes</a>
+        <a href="#toolchains">LSP, Toolchains &amp; Gojo</a>
+        <a href="#preview">Split Preview Pane</a>
+        <a href="#git">Git Source Control</a>
+        <a href="#terminal">Multi-Tab Terminal</a>
+        <a href="#agent">Docked AI Agent</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-label">Reference</div>
+        <a href="#shortcuts">Keyboard Shortcuts</a>
+        <a href="#architecture">Architecture</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-label">Repo Markdown Docs</div>
+        <a href="https://github.com/velumix/velum-code-2/blob/main/docs/shortcuts.md" target="_blank" rel="noopener">shortcuts.md ↗</a>
+        <a href="https://github.com/velumix/velum-code-2/blob/main/docs/toolchains.md" target="_blank" rel="noopener">toolchains.md ↗</a>
+        <a href="https://github.com/velumix/velum-code-2/blob/main/docs/architecture.md" target="_blank" rel="noopener">architecture.md ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section id="overview" class="hero">
+        <div class="hero-top">
+          <img class="hero-logo" src="assets/velum.svg" alt="VelumCode 2.0 folded ribbon logo" />
+          <div>
+            <h1><span class="spectrum-text">VelumCode 2.0</span></h1>
+            <div style="color: var(--text-muted); font-size: 14px;">
+              Native Zed-style desktop IDE + Headless Velum Multi-Provider Agent
+            </div>
+          </div>
+        </div>
+        <p class="hero-lead">
+          A GPU-accelerated 4-dock desktop IDE written in Rust on <strong>GPUI</strong> with
+          36 bundled Tree-sitter grammars, auto-installing LSP toolchains (including first-class
+          <strong>Roblox Luau + Gojo</strong> sync), Antigravity-style split preview, multi-tab
+          ConPTY terminal, and the full Velum agent backend running headless in a single process.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#install">Build &amp; Install</a>
+          <a class="btn" href="#shortcuts">Keyboard Shortcuts</a>
+          <a class="btn" href="https://github.com/velumix/velum-code-2" target="_blank" rel="noopener">View on GitHub ↗</a>
+        </div>
+
+        <div class="stats-row">
+          <div class="stat-card">
+            <div class="stat-value">~80 MB</div>
+            <div class="stat-label">Private memory (vs ~430 MB WebView2)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">0.0–0.1%</div>
+            <div class="stat-label">Idle CPU at 240 Hz (demand vsync)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">36 + Luau</div>
+            <div class="stat-label">Bundled Tree-sitter languages</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">8 LSPs</div>
+            <div class="stat-label">Auto-detected &amp; 1-click installable</div>
+          </div>
+        </div>
+
+        <!-- Interactive 4-Dock IDE Mockup -->
+        <div class="ide-mock" aria-label="Interactive VelumCode 2.0 workspace preview">
+          <div class="ide-titlebar">
+            <div class="ide-chips">
+              <span class="ide-chip accent">Velum Code</span>
+              <span style="color: var(--text-subtle)">/</span>
+              <span class="ide-chip">VelumCode 2.0 ▾</span>
+              <span class="ide-chip">main ▾</span>
+              <span class="ide-chip accent">↻ Gojo</span>
+            </div>
+            <div class="ide-chips">
+              <span class="ide-chip">Ctrl+P</span>
+              <span class="ide-chip">Ctrl+K</span>
+              <span class="ide-chip">Ctrl+Shift+V</span>
+            </div>
+          </div>
+          <div class="ide-body">
+            <div class="ide-left">
+              <div style="font-size:10.5px;font-weight:700;color:var(--text-subtle);letter-spacing:0.06em;">EXPLORER</div>
+              <div class="ide-tree-item active" data-mock-tab="rust">
+                <span class="dot" style="background: var(--red)"></span> watcher.rs
+              </div>
+              <div class="ide-tree-item" data-mock-tab="luau">
+                <span class="dot" style="background: var(--cyan)"></span> Economy.server.luau
+              </div>
+              <div class="ide-tree-item">
+                <span class="dot" style="background: var(--yellow)"></span> place.json
+              </div>
+              <div style="margin-top:auto;padding-top:8px;border-top:1px solid var(--border);">
+                <div style="font-size:10.5px;font-weight:700;color:var(--text-subtle);letter-spacing:0.06em;margin-bottom:4px;">OUTLINE</div>
+                <div style="font-size:11px;color:var(--accent);">fn <span style="color:var(--text-muted)">start</span></div>
+                <div style="font-size:11px;color:var(--accent);">fn <span style="color:var(--text-muted)">should_ignore</span></div>
+              </div>
+            </div>
+            <div class="ide-center">
+              <div class="ide-tabs">
+                <button class="ide-tab active" data-mock-tab="rust" type="button">
+                  <span class="dot" style="background: var(--red)"></span> watcher.rs
+                </button>
+                <button class="ide-tab" data-mock-tab="luau" type="button">
+                  <span class="dot" style="background: var(--cyan)"></span> Economy.server.luau
+                </button>
+              </div>
+              <div class="ide-breadcrumb">
+                <span id="mock-crumb">app › src › watcher.rs</span>
+                <span style="display:flex;align-items:center;gap:8px;">
+                  <span class="diff-pill">
+                    <span id="mock-add" style="color: var(--green)">+134</span>
+                    <span id="mock-del" style="color: var(--red)">-0</span>
+                  </span>
+                  <span>Blame</span>
+                  <span id="mock-lang" style="color: var(--text-muted)">Rust</span>
+                </span>
+              </div>
+              <div style="padding:3px 12px;font-size:11px;background:var(--surface);border-bottom:1px solid var(--border);color:var(--text-muted);" id="mock-blame">
+                Blame L24 · 4fd9049 · Neon — Debounced OS filesystem watcher
+              </div>
+              <pre class="ide-code" id="mock-code"></pre>
+            </div>
+            <div class="ide-right">
+              <div style="font-size:10.5px;font-weight:700;color:var(--accent);letter-spacing:0.06em;">VELUM AGENT DOCK</div>
+              <div class="agent-card">
+                <strong style="color:var(--text)">@watcher.rs:L20-L32</strong><br />
+                Filter <code>.git/objects</code> while keeping <code>.git/HEAD</code> live.
+              </div>
+              <div class="agent-card">
+                <span style="color:var(--green)">✓</span> Edited <code>watcher.rs</code>
+                <span style="float:right;color:var(--accent)">Diff · Open</span>
+              </div>
+              <div class="agent-card" style="margin-top:auto;">
+                Press <kbd>Ctrl+K</kbd> for Inline AI Edit or <kbd>Ctrl+L</kbd> to attach selection.
+              </div>
+            </div>
+          </div>
+          <div class="ide-terminal">
+            <span><strong>1: PowerShell</strong> · 2: Git Bash · 3: CMD &nbsp;|&nbsp; <span style="color:var(--green)">test result: ok. 37 passed; 0 failed</span></span>
+            <span>+PS · +Bash · +CMD</span>
+          </div>
+          <div class="ide-statusbar">
+            <span>✓ 0 Problems · Terminal</span>
+            <span>Ln 24, Col 9 · Wrap · LF · Theme synced live</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="editor">
+        <h2>Code Editor, Navigation &amp; Themes</h2>
+        <p class="section-intro">
+          Built on <code>gpui-component</code>'s native GPU text editor with incremental Tree-sitter
+          highlighting, full keyboard navigation, and instant theme switching across 4 curated palettes
+          (try the live switcher in the top right of this page).
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-badge">EditorPane</span>
+            <h3>Split Editing &amp; Safety</h3>
+            <p>
+              Side-by-side split editor groups (<kbd>Ctrl+\</kbd>) sharing one LSP manager, cross-pane
+              save sync, unsaved-changes close guard (Save / Discard / Cancel), <strong>Close Others</strong>,
+              <strong>Close Saved</strong>, and <strong>Copy Path</strong>.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Navigation</span>
+            <h3>Keyboard-First Overlays</h3>
+            <p>
+              Fuzzy Quick Open (<kbd>Ctrl+P</kbd>), Go-to-Line (<kbd>Ctrl+G</kbd>), Go-to-Symbol
+              (<kbd>Ctrl+Shift+O</kbd> / <kbd>Ctrl+T</kbd>), Recent Workspaces (<kbd>Ctrl+Alt+O</kbd>),
+              all with capture-phase <kbd>↑</kbd>/<kbd>↓</kbd>/<kbd>Esc</kbd>.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Live Sync</span>
+            <h3>OS File Watcher &amp; Restore</h3>
+            <p>
+              Persists open primary and split tabs in <code>settings.gpui</code> and watches the workspace
+              via OS-native <code>notify</code> (350 ms debounce, 0% idle CPU) to auto-reload unmodified tabs.
+            </p>
+          </div>
+        </div>
+
+        <div class="lang-chips" aria-label="Bundled languages">
+          <span class="lang-chip highlight">Rust</span>
+          <span class="lang-chip highlight">Luau (Roblox)</span>
+          <span class="lang-chip highlight">TypeScript / TSX</span>
+          <span class="lang-chip highlight">Python</span>
+          <span class="lang-chip highlight">Go</span>
+          <span class="lang-chip highlight">C / C++</span>
+          <span class="lang-chip highlight">Zig</span>
+          <span class="lang-chip highlight">C#</span>
+          <span class="lang-chip">JavaScript</span>
+          <span class="lang-chip">Java</span>
+          <span class="lang-chip">Kotlin</span>
+          <span class="lang-chip">Swift</span>
+          <span class="lang-chip">Lua</span>
+          <span class="lang-chip">Ruby</span>
+          <span class="lang-chip">PHP</span>
+          <span class="lang-chip">Elixir</span>
+          <span class="lang-chip">Scala</span>
+          <span class="lang-chip">HTML / SVG / XML</span>
+          <span class="lang-chip">CSS / SCSS</span>
+          <span class="lang-chip">Astro / Svelte</span>
+          <span class="lang-chip">JSON / TOML / YAML</span>
+          <span class="lang-chip">SQL / GraphQL / Proto</span>
+          <span class="lang-chip">Bash / CMake / Make</span>
+          <span class="lang-chip">Markdown / Diff</span>
+        </div>
+      </section>
+
+      <section id="toolchains">
+        <h2>LSP Intelligence, Auto-Toolchains &amp; Gojo Roblox Sync</h2>
+        <p class="section-intro">
+          VelumCode automatically detects project languages when you open a workspace or file, checks
+          both system <code>PATH</code> and its managed <code>%LOCALAPPDATA%\Velum Code GPUI\tools\</code>
+          directory, and offers one-click installation — activating LSP on open tabs immediately after install.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Language</th>
+                <th>Detected Markers</th>
+                <th>Language Server</th>
+                <th>Auto-Install Behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Roblox Luau</strong></td>
+                <td><code>place.json</code>, <code>.luaurc</code>, <code>*.luau</code>, <code>rokit.toml</code></td>
+                <td><code>luau-lsp</code></td>
+                <td>Downloads Windows x64 release + Roblox <code>globalTypes.d.luau</code></td>
+              </tr>
+              <tr>
+                <td><strong>Rust</strong></td>
+                <td><code>Cargo.toml</code>, <code>rust-toolchain.toml</code>, <code>*.rs</code></td>
+                <td><code>rust-analyzer</code></td>
+                <td><code>rustup component add rust-analyzer</code> or Windows release zip</td>
+              </tr>
+              <tr>
+                <td><strong>TypeScript / JS</strong></td>
+                <td><code>package.json</code>, <code>tsconfig.json</code>, <code>*.ts</code>/<code>*.tsx</code></td>
+                <td><code>typescript-language-server</code></td>
+                <td>Managed <code>npm install</code> inside <code>tools/npm</code></td>
+              </tr>
+              <tr>
+                <td><strong>Python</strong></td>
+                <td><code>pyproject.toml</code>, <code>requirements.txt</code>, <code>*.py</code></td>
+                <td><code>basedpyright</code> / <code>pyright</code></td>
+                <td><code>uv tool</code>, <code>pip --user</code>, or managed <code>npm</code></td>
+              </tr>
+              <tr>
+                <td><strong>Go</strong></td>
+                <td><code>go.mod</code>, <code>go.work</code>, <code>*.go</code></td>
+                <td><code>gopls</code></td>
+                <td><code>go install golang.org/x/tools/gopls@latest</code></td>
+              </tr>
+              <tr>
+                <td><strong>C / C++</strong></td>
+                <td><code>CMakeLists.txt</code>, <code>compile_commands.json</code></td>
+                <td><code>clangd</code></td>
+                <td>Downloads latest Windows <code>clangd</code> zip</td>
+              </tr>
+              <tr>
+                <td><strong>Zig</strong></td>
+                <td><code>build.zig</code>, <code>build.zig.zon</code>, <code>*.zig</code></td>
+                <td><code>zls</code></td>
+                <td>Downloads latest Windows x86_64 <code>zls</code> zip</td>
+              </tr>
+              <tr>
+                <td><strong>C#</strong></td>
+                <td><code>*.csproj</code>, <code>*.sln</code>, <code>*.cs</code></td>
+                <td><code>csharp-ls</code></td>
+                <td><code>dotnet tool install --global csharp-ls</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-2" style="margin-top: 16px;">
+          <div class="card">
+            <span class="card-badge">Gojo Integration</span>
+            <h3>Native Roblox Studio Sync</h3>
+            <p>
+              In Gojo projects (<code>place.json</code> + <code>.server.luau</code> / <code>.client.luau</code> / <code>.luau</code>),
+              a title-bar <strong>Gojo</strong> chip lets you run <code>gojo --pull</code>, <code>gojo --push</code>
+              (auto-saving dirty files first), <code>--dry-run</code>, and <code>--create</code> with automatic
+              post-pull Explorer and tab reload.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Full LSP Suite</span>
+            <h3>Diagnostics, Format &amp; Rename</h3>
+            <p>
+              Includes live <code>publishDiagnostics</code> + clickable Problems drawer, Hover, Completions,
+              Go-to-Definition, Code Actions, Document Formatting (<kbd>Shift+Alt+F</kbd> + Format-on-Save),
+              cross-file Symbol Rename (<kbd>F2</kbd>), and Document/Workspace Symbols.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="preview">
+        <h2>Antigravity-Style Split Preview (<kbd>Ctrl+Shift+V</kbd>)</h2>
+        <p class="section-intro">
+          Inspect visual assets, live documentation, and local dev servers side-by-side with your code without leaving the window.
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-badge">Images &amp; SVG</span>
+            <h3>Native GPU Viewer</h3>
+            <p>
+              Clicking <code>.png</code>, <code>.jpg</code>, <code>.webp</code>, <code>.gif</code>, <code>.ico</code>, or <code>.svg</code>
+              auto-opens the preview with zoom controls, dark/light checkerboard backdrop toggle, and file size readout.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Markdown</span>
+            <h3>Live Keystroke Sync</h3>
+            <p>
+              <code>.md</code> and <code>.mdx</code> files render via <code>TextView::markdown</code> with full
+              36-language syntax-highlighted code fences updated live as you type in <code>EditorPane</code>.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">WebView2</span>
+            <h3>Localhost &amp; Viewports</h3>
+            <p>
+              Embedded <code>wry</code> child WebView2 synced to GPUI bounds with URL bar (<code>localhost:3000</code>,
+              <code>https://</code>, local <code>.html</code>), Back/Forward/Reload, Full / Tablet (768px) / Mobile (390px)
+              presets, DevTools, and automatic overlay obscuring behind popovers.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="git">
+        <h2>Git Source Control &amp; Diff Viewer (<kbd>Ctrl+Shift+G</kbd>)</h2>
+        <div class="grid-2">
+          <div class="card">
+            <span class="card-badge">Source Control</span>
+            <h3>Stage, Commit, Sync &amp; Branches</h3>
+            <p>
+              Live <code>git status --porcelain</code> Staged vs Changes lists, per-file Stage/Unstage/Discard,
+              Stage All, Commit message input, non-blocking <strong>Fetch / Pull / Push</strong>, and a floating
+              title-bar <strong>Branch Switcher</strong> popover to switch or create branches.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Diff &amp; History</span>
+            <h3>Commit History, Diff Pill &amp; Blame</h3>
+            <p>
+              Syntax-highlighted Split &amp; Unified diffs, a <strong>History</strong> sidebar tab loading
+              <code>git show</code> diffs for any recent commit, plus a clickable <code>+add -del</code> diff pill
+              and on-demand <strong>Blame</strong> bar right inside the editor breadcrumbs.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="terminal">
+        <h2>Multi-Tab Embedded Terminal (<kbd>Ctrl+`</kbd>)</h2>
+        <div class="card">
+          <p>
+            Powered by <code>portable-pty</code> (Windows ConPTY) and <code>alacritty_terminal</code> inside a
+            persistent <code>TerminalDock</code>. Open multiple live tabs via <kbd>Ctrl+Shift+`</kbd> or the
+            <strong>+PS</strong> (PowerShell), <strong>+Bash</strong> (Git Bash), and <strong>+CMD</strong>
+            buttons. Inactive shells stay alive in the background, and <strong>Ctrl+clicking</strong> any
+            <code>file:line:col</code> compiler diagnostic jumps directly to that line in the code editor.
+          </p>
+        </div>
+      </section>
+
+      <section id="agent">
+        <h2>Docked Multi-Provider Velum Agent (<kbd>Ctrl+Shift+A</kbd>)</h2>
+        <div class="grid-2">
+          <div class="card">
+            <span class="card-badge">Inline Loop</span>
+            <h3>Ctrl+K Inline Edit &amp; Ctrl+L Context</h3>
+            <p>
+              Highlight code and hit <kbd>Ctrl+L</kbd> to attach <code>path:Lstart-Lend</code> to the composer, or
+              hit <kbd>Ctrl+K</kbd> to open the floating Inline AI Edit prompt. When the turn ends, unmodified open
+              tabs reload automatically and a green <strong>View Diff</strong> banner appears above the editor.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Full Velum Suite</span>
+            <h3>9 Providers, Kanban, Bots &amp; Vault</h3>
+            <p>
+              Shares the exact headless <code>velum_code_lib</code> backend with the WebView app: switch providers
+              and models, review interactive tool approvals, click <strong>Open</strong>/<strong>Diff</strong>
+              directly on tool cards, and manage Kanban boards, Bot profiles, and Memory Vault notes natively.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="performance">
+        <h2>Measured Performance (240 Hz Display)</h2>
+        <p class="section-intro">
+          Upstream <code>gpui-pre-windows</code> invalidates windows on every vblank (~6% CPU at 240 Hz).
+          VelumCode ships a targeted demand-vsync patch (<code>app/patches/gpui-pre-windows-demand-vsync.patch</code>)
+          so the vsync thread sleeps completely until GPUI schedules a frame.
+        </p>
+        <div class="card">
+          <div class="bench-row">
+            <div class="bench-head">
+              <strong>VelumCode 2.0 (GPUI + Headless Backend) — 1 process</strong>
+              <span style="color: var(--green)">~80 MB RAM · 0.0–0.1% idle CPU</span>
+            </div>
+            <div class="bench-track">
+              <div class="bench-fill" style="width: 19%; background: var(--green);"></div>
+            </div>
+          </div>
+          <div class="bench-row" style="margin-bottom: 0;">
+            <div class="bench-head">
+              <span>Previous WebView2 App — 7+ processes</span>
+              <span style="color: var(--text-subtle)">~430 MB RAM</span>
+            </div>
+            <div class="bench-track">
+              <div class="bench-fill" style="width: 100%; background: var(--red); opacity: 0.7;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="shortcuts">
+        <h2>Keyboard Shortcuts Reference</h2>
+        <p class="section-intro">
+          Filter shortcuts live below. All modals support <kbd>↑</kbd>/<kbd>↓</kbd> navigation, <kbd>Enter</kbd> to
+          run, and <kbd>Esc</kbd> to close.
+        </p>
+        <div class="filter-bar">
+          <input
+            id="shortcut-filter"
+            class="filter-input"
+            type="search"
+            placeholder="Filter shortcuts (e.g. git, luau, blame, split, symbol, terminal)…"
+            aria-label="Filter keyboard shortcuts"
+          />
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Shortcut</th>
+                <th>Action</th>
+                <th>Category</th>
+              </tr>
+            </thead>
+            <tbody id="shortcuts-body">
+              <tr><td><kbd>Ctrl+P</kbd></td><td>Fuzzy Quick Open file</td><td>Navigation</td></tr>
+              <tr><td><kbd>Ctrl+G</kbd></td><td>Go to <code>line</code> or <code>line:col</code></td><td>Navigation</td></tr>
+              <tr><td><kbd>Ctrl+Shift+O</kbd></td><td>Go to Symbol in active file (LSP)</td><td>Navigation</td></tr>
+              <tr><td><kbd>Ctrl+T</kbd></td><td>Go to Symbol across workspace (LSP)</td><td>Navigation</td></tr>
+              <tr><td><kbd>Ctrl+Shift+P</kbd></td><td>Command Palette (commands, themes, threads, history)</td><td>Navigation</td></tr>
+              <tr><td><kbd>Ctrl+Alt+O</kbd></td><td>Recent Workspaces Switcher popover</td><td>Workspace</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Dismiss any open modal, menu, or popover</td><td>Navigation</td></tr>
+              <tr><td><kbd>Ctrl+\</kbd></td><td>Toggle side-by-side Split Editor pane</td><td>Editor</td></tr>
+              <tr><td><kbd>Ctrl+Shift+V</kbd></td><td>Toggle Split Preview (Images/SVG, Markdown, WebView2)</td><td>Preview</td></tr>
+              <tr><td><kbd>Ctrl+S</kbd> / <kbd>Ctrl+Shift+S</kbd></td><td>Save active file (with optional Format-on-Save) / Save All</td><td>Editor</td></tr>
+              <tr><td><kbd>Ctrl+W</kbd></td><td>Close active tab (with Save/Discard/Cancel guard if dirty)</td><td>Editor</td></tr>
+              <tr><td><kbd>Ctrl+Tab</kbd> / <kbd>Ctrl+Shift+Tab</kbd></td><td>Next / Previous editor tab</td><td>Editor</td></tr>
+              <tr><td><kbd>Ctrl+F</kbd></td><td>Find / Replace inside active file</td><td>Editor</td></tr>
+              <tr><td><kbd>Alt+Z</kbd></td><td>Toggle Soft Wrap</td><td>Editor</td></tr>
+              <tr><td><kbd>Ctrl+=</kbd> / <kbd>Ctrl+-</kbd> / <kbd>Ctrl+0</kbd></td><td>Zoom editor font in / out / reset</td><td>Editor</td></tr>
+              <tr><td><kbd>Shift+Alt+F</kbd></td><td>Format Document via LSP</td><td>LSP</td></tr>
+              <tr><td><kbd>F2</kbd></td><td>Rename Symbol via LSP (or Rename item in Explorer)</td><td>LSP / Explorer</td></tr>
+              <tr><td><kbd>Ctrl+B</kbd></td><td>Toggle Left Sidebar (Files + Outline / Search / Threads)</td><td>Workspace</td></tr>
+              <tr><td><kbd>Ctrl+Shift+F</kbd></td><td>Workspace Search (literal / regex / case-sensitive)</td><td>Search</td></tr>
+              <tr><td><kbd>Ctrl+Shift+H</kbd></td><td>Workspace Search &amp; Replace</td><td>Search</td></tr>
+              <tr><td><kbd>Ctrl+Shift+G</kbd></td><td>Git Source Control, Split/Unified Diff &amp; Commit History</td><td>Git</td></tr>
+              <tr><td><kbd>Ctrl+`</kbd> / <kbd>Ctrl+Shift+`</kbd></td><td>Toggle Terminal Dock / New Terminal Tab</td><td>Terminal</td></tr>
+              <tr><td><kbd>Ctrl+Shift+A</kbd></td><td>Toggle Right Velum Agent Dock</td><td>Agent</td></tr>
+              <tr><td><kbd>Ctrl+L</kbd></td><td>Send highlighted lines (<code>file:L1-L2</code>) or file to Agent</td><td>Agent</td></tr>
+              <tr><td><kbd>Ctrl+K</kbd></td><td>Floating Inline AI Edit prompt + post-turn Quick Diff banner</td><td>Agent</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="install">
+        <h2>Build &amp; Install</h2>
+        <p class="section-intro">
+          Requires Windows 10/11 (x64) and Rust <code>1.100.1</code> (pinned in <code>app/rust-toolchain.toml</code>).
+        </p>
+
+        <h3>1. Clone, Test &amp; Build Release</h3>
+        <div class="code-block">
+          <button class="copy-btn" type="button">Copy</button>
+          <pre>git clone https://github.com/velumix/velum-code-2.git
+cd velum-code-2\app
+cargo test
+cargo build --release</pre>
+        </div>
+
+        <h3>2. Package Single-File Windows Installer</h3>
+        <p class="section-intro" style="margin-bottom: 8px;">
+          Compiles <code>installer/Setup.cs</code> using the .NET Framework <code>csc.exe</code> built into Windows
+          into a per-user installer (no admin required) at <code>app\dist\VelumCodeGPUI-Setup.exe</code>.
+        </p>
+        <div class="code-block">
+          <button class="copy-btn" type="button">Copy</button>
+          <pre>.\installer\build-installer.ps1</pre>
+        </div>
+
+        <h3>3. Side-by-Side Isolated Development Run</h3>
+        <div class="code-block">
+          <button class="copy-btn" type="button">Copy</button>
+          <pre>$env:VELUM_ISOLATED_TEST = "1"
+$env:VELUM_CODE_CONFIG_DIR = "$env:TEMP\velum-gpui\config"
+$env:VELUM_WORKSPACE = (Get-Location).Path
+cargo run --release</pre>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <h2>Architecture &amp; Modules</h2>
+        <p class="section-intro">
+          VelumCode 2.0 links the headless <code>src-tauri</code> (<code>velum_code_lib</code>) backend crate
+          directly inside <code>app/</code> (<code>velum-code-2</code>). Every I/O operation (Git, LSP, file
+          indexing, search/replace, filesystem watcher, toolchain downloads, and Gojo sync) runs off the UI
+          thread with <code>CREATE_NO_WINDOW</code>.
+        </p>
+        <div class="grid-2">
+          <div class="card">
+            <h3><code>app/src/</code> — Native GPUI Shell</h3>
+            <p>
+              <code>main.rs</code>, <code>editor.rs</code>, <code>languages.rs</code>, <code>lsp.rs</code>,
+              <code>toolchains.rs</code>, <code>explorer.rs</code>, <code>search.rs</code>,
+              <code>diff_view.rs</code>, <code>preview.rs</code>, <code>terminal.rs</code>,
+              <code>watcher.rs</code>, <code>panels.rs</code>, <code>palette.rs</code>,
+              <code>transcript.rs</code>, <code>backend.rs</code>, <code>tray.rs</code>.
+            </p>
+          </div>
+          <div class="card">
+            <h3><code>src-tauri/</code> — Headless Agent Backend</h3>
+            <p>
+              Provides <code>velum_code_lib::headless</code>: session runner, 9 CLI providers, per-turn MCP stdio
+              tool adapter (<code>--velum-tool-stdio</code>), interactive tool approvals, Kanban store,
+              bot profiles, and persistent memory vault.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span>VelumCode 2.0 · Apache-2.0 License</span>
+        <span>
+          <a href="https://github.com/velumix/velum-code-2" target="_blank" rel="noopener">Repository</a> ·
+          <a href="https://github.com/velumix/velum-code-2/blob/main/LICENSE" target="_blank" rel="noopener">License</a> ·
+          <a href="https://github.com/velumix/velum-code-2/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        </span>
+      </footer>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
