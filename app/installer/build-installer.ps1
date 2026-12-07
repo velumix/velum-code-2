@@ -6,7 +6,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$payload = Join-Path $root 'target\release\velum-gpui-spike.exe'
+$payload = Join-Path $root 'target\release\velum-code-2.exe'
 if (-not (Test-Path $payload)) { throw "Release build not found: $payload (run cargo build --release first)" }
 
 $obj = Join-Path $PSScriptRoot 'obj'
