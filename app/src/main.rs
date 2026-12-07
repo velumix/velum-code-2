@@ -11,21 +11,22 @@ mod tray;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use backend::{
+    AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, Event as BackendEvent,
+    KanbanBoard, MemoryView, Provider, ProviderInfo, Request, RunOptions, Snapshot, Summary,
+    Update,
+};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
     text::{TextView, TextViewStyle},
-    v_flex, ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, Theme, ThemeConfig,
-    ThemeMode, TitleBar,
+    v_flex, ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, Theme,
+    ThemeConfig, ThemeMode, TitleBar,
 };
 use gpui_kit_assets::IconName as KitIcon;
 use palette as c;
-use backend::{
-    AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, Event as BackendEvent, KanbanBoard,
-    MemoryView, Provider, ProviderInfo, Request, RunOptions, Snapshot, Summary, Update,
-};
 use sample::{Entry, Thread, ToolState};
 use terminal::{TerminalEvent, TerminalPanel};
 use transcript::Transcript;
@@ -128,7 +129,10 @@ struct Workspace {
 
 enum Backend {
     Starting,
-    Ready { app: backend::AppHandle, sessions: usize },
+    Ready {
+        app: backend::AppHandle,
+        sessions: usize,
+    },
     Failed(String),
 }
 
@@ -141,40 +145,65 @@ impl Workspace {
                 .placeholder("Message the Velum agent — @ to add context, / for commands")
         });
         // Enter sends, Shift+Enter keeps the newline.
-        let send_on_enter = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = event {
-                this.send(window, cx);
-            }
-        });
+        let send_on_enter = cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.send(window, cx);
+                }
+            },
+        );
 
         // Inputs owned by the Kanban/Memory panels and the command palette.
         let input = |placeholder: &str, max, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, max).placeholder(placeholder.to_owned()))
+            cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(1, max)
+                    .placeholder(placeholder.to_owned())
+            })
         };
         let card_title = input("New card title — Enter adds it to Backlog", 3, window, cx);
-        let card_on_enter = cx.subscribe_in(&card_title, window, |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = event {
-                this.kanban_add(window, cx);
-            }
-        });
+        let card_on_enter = cx.subscribe_in(
+            &card_title,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.kanban_add(window, cx);
+                }
+            },
+        );
         let memory_query = input("Search memory — Enter searches", 3, window, cx);
-        let memory_on_enter = cx.subscribe_in(&memory_query, window, |this, _, event: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = event {
-                this.load_memory(cx);
-            }
-        });
+        let memory_on_enter = cx.subscribe_in(
+            &memory_query,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.load_memory(cx);
+                }
+            },
+        );
         let memory_title = input("New note title", 3, window, cx);
         let memory_body = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(3, 8).placeholder("New note body (Markdown)")
+            TextareaState::new(window, cx)
+                .auto_grow(3, 8)
+                .placeholder("New note body (Markdown)")
         });
-        let palette_query = input("Type a command, thread or saved conversation…", 3, window, cx);
-        let palette_events = cx.subscribe_in(&palette_query, window, |this, _, event: &InputEvent, window, cx| {
-            match event {
+        let palette_query = input(
+            "Type a command, thread or saved conversation…",
+            3,
+            window,
+            cx,
+        );
+        let palette_events = cx.subscribe_in(
+            &palette_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { shift: false, .. } => this.palette_run_first(window, cx),
                 _ => {}
-            }
-        });
+            },
+        );
 
         // The tray icon runs a Win32 message loop on its own thread; its menu
         // clicks arrive here as commands.
@@ -222,12 +251,16 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let Ok(app) = ready.await else {
                 let _ = this.update(cx, |this, cx| {
-                    this.backend = Backend::Failed("The agent backend stopped during startup.".into());
+                    this.backend =
+                        Backend::Failed("The agent backend stopped during startup.".into());
                     cx.notify();
                 });
                 return;
             };
-            if this.update(cx, |this, cx| this.backend_ready(app, cx)).is_err() {
+            if this
+                .update(cx, |this, cx| this.backend_ready(app, cx))
+                .is_err()
+            {
                 return;
             }
             while let Some(event) = futures::StreamExt::next(&mut events).await {
@@ -285,7 +318,12 @@ impl Workspace {
             _terminal_events: None,
             window_handle: window.window_handle(),
             _tray: tray,
-            _subscriptions: vec![send_on_enter, card_on_enter, memory_on_enter, palette_events],
+            _subscriptions: vec![
+                send_on_enter,
+                card_on_enter,
+                memory_on_enter,
+                palette_events,
+            ],
         }
     }
 
@@ -318,7 +356,10 @@ impl Workspace {
         if let Some(yolo) = gpui.get("yolo").and_then(serde_json::Value::as_bool) {
             self.yolo = yolo;
         }
-        if let Some(open) = gpui.get("sidebar_open").and_then(serde_json::Value::as_bool) {
+        if let Some(open) = gpui
+            .get("sidebar_open")
+            .and_then(serde_json::Value::as_bool)
+        {
             self.sidebar_open = open;
         }
     }
@@ -364,7 +405,11 @@ impl Workspace {
 
     /// Shows a panel, or returns to the conversation if it is already open.
     fn open_view(&mut self, kind: ViewKind, cx: &mut Context<Self>) {
-        self.view = if self.view == kind { ViewKind::Chat } else { kind };
+        self.view = if self.view == kind {
+            ViewKind::Chat
+        } else {
+            kind
+        };
         self.panel_error = None;
         match self.view {
             ViewKind::Kanban => self.load_board(cx),
@@ -395,7 +440,10 @@ impl Workspace {
 
     /// The provider of the visible conversation (or the next one).
     fn active_provider(&self) -> Provider {
-        self.threads.get(self.active).map(|t| t.provider).unwrap_or(self.provider)
+        self.threads
+            .get(self.active)
+            .map(|t| t.provider)
+            .unwrap_or(self.provider)
     }
 
     /// Starts model discovery for a provider if its catalog isn't loaded.
@@ -450,7 +498,10 @@ impl Workspace {
             Err(error) => {
                 thread.session = None;
                 thread.tab = None;
-                thread.entries = vec![Entry::Notice { text: format!("Couldn't start a session: {error}").into(), error: true }];
+                thread.entries = vec![Entry::Notice {
+                    text: format!("Couldn't start a session: {error}").into(),
+                    error: true,
+                }];
             }
         }
         self.threads.insert(0, thread);
@@ -460,7 +511,11 @@ impl Workspace {
     /// Continues a saved conversation under its durable tab id.
     fn resume(&mut self, tab: String, cx: &mut Context<Self>) {
         // Already open in this window: just switch to it.
-        if let Some(ix) = self.threads.iter().position(|t| t.tab.as_deref() == Some(tab.as_str())) {
+        if let Some(ix) = self
+            .threads
+            .iter()
+            .position(|t| t.tab.as_deref() == Some(tab.as_str()))
+        {
             self.select(ix, cx);
             return;
         }
@@ -479,9 +534,21 @@ impl Workspace {
         } else {
             RunOptions::default()
         };
-        match backend::resume_session(app, &id, &summary.tab, summary.workspace.clone(), summary.provider, options.clone()) {
+        match backend::resume_session(
+            app,
+            &id,
+            &summary.tab,
+            summary.workspace.clone(),
+            summary.provider,
+            options.clone(),
+        ) {
             Ok(info) => {
-                let mut thread = sample::live_thread(info.id.clone(), summary.tab.clone(), summary.provider, options);
+                let mut thread = sample::live_thread(
+                    info.id.clone(),
+                    summary.tab.clone(),
+                    summary.provider,
+                    options,
+                );
                 thread.workspace = info.workspace.clone();
                 if let Some(bot) = &info.bot {
                     thread.bot = bot.name.clone().into();
@@ -500,7 +567,10 @@ impl Workspace {
                 self.select(0, cx);
             }
             Err(error) => {
-                let note = Entry::Notice { text: format!("Couldn't resume this conversation: {error}").into(), error: true };
+                let note = Entry::Notice {
+                    text: format!("Couldn't resume this conversation: {error}").into(),
+                    error: true,
+                };
                 self.push(self.active, note, cx);
             }
         }
@@ -512,7 +582,8 @@ impl Workspace {
             return;
         }
         let thread = &self.threads[self.active];
-        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone()) else {
+        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
+        else {
             let note = Entry::Notice {
                 text: "This conversation isn't connected to the agent. Start a new thread.".into(),
                 error: false,
@@ -530,11 +601,23 @@ impl Workspace {
                 .map(|path| format!("@{path}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            if text.is_empty() { refs } else { format!("{refs}\n\n{text}") }
+            if text.is_empty() {
+                refs
+            } else {
+                format!("{refs}\n\n{text}")
+            }
         };
-        self.composer.update(cx, |state, cx| state.set_value("", window, cx));
+        self.composer
+            .update(cx, |state, cx| state.set_value("", window, cx));
         if let Err(error) = backend::send(app, &session, &text, self.yolo) {
-            self.push(self.active, Entry::Notice { text: error.into(), error: true }, cx);
+            self.push(
+                self.active,
+                Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                },
+                cx,
+            );
         }
         // The user message arrives as the runner's turn_start event.
     }
@@ -584,16 +667,17 @@ impl Workspace {
                 None => {
                     let (workspace, app) = (self.workspace_path(), self.app_handle());
                     let terminal = cx.new(|cx| TerminalPanel::new(workspace, app, cx));
-                    self._terminal_events = Some(cx.subscribe(&terminal, |this, _, event: &TerminalEvent, cx| {
-                        match event {
+                    self._terminal_events = Some(cx.subscribe(
+                        &terminal,
+                        |this, _, event: &TerminalEvent, cx| match event {
                             TerminalEvent::Close => {
                                 this.terminal = None;
                                 this.terminal_open = false;
                                 this._terminal_events = None;
                                 cx.notify();
                             }
-                        }
-                    }));
+                        },
+                    ));
                     self.terminal = Some(terminal.clone());
                     terminal
                 }
@@ -610,7 +694,10 @@ impl Workspace {
         if let Some(app) = self.app_handle() {
             if let Err(error) = backend::open_path(&app, &workspace) {
                 if !self.threads.is_empty() {
-                    let note = Entry::Notice { text: error.into(), error: true };
+                    let note = Entry::Notice {
+                        text: error.into(),
+                        error: true,
+                    };
                     let active = self.active;
                     self.push(active, note, cx);
                 }
@@ -619,10 +706,20 @@ impl Workspace {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let session = self.threads.get(self.active).and_then(|t| t.session.clone());
+        let session = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone());
         if let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, session) {
             if let Err(error) = backend::stop(app, &session) {
-                self.push(self.active, Entry::Notice { text: error.into(), error: true }, cx);
+                self.push(
+                    self.active,
+                    Entry::Notice {
+                        text: error.into(),
+                        error: true,
+                    },
+                    cx,
+                );
             }
         }
     }
@@ -644,7 +741,11 @@ impl Workspace {
         let Some((session, update)) = backend::decode(payload) else {
             return;
         };
-        let Some(ix) = self.threads.iter().position(|t| t.session.as_deref() == Some(session.as_str())) else {
+        let Some(ix) = self
+            .threads
+            .iter()
+            .position(|t| t.session.as_deref() == Some(session.as_str()))
+        else {
             return;
         };
         match update {
@@ -668,7 +769,11 @@ impl Workspace {
                     self.push(ix, Entry::Thinking("Thinking".into()), cx);
                 }
             }
-            Update::ToolStart { task_id, name, detail } => {
+            Update::ToolStart {
+                task_id,
+                name,
+                detail,
+            } => {
                 let title = match detail {
                     Some(detail) if !detail.is_empty() => format!("{name}  {detail}"),
                     _ => name.clone(),
@@ -685,17 +790,45 @@ impl Workspace {
             }
             Update::ToolOutput { task_id, text } => {
                 if let Some(&row) = self.threads[ix].tools.get(&task_id) {
-                    if let Some(Entry::Tool { icon, title, state, .. }) = self.threads[ix].entries.get(row).cloned() {
-                        let entry = Entry::Tool { icon, title, detail: tail_lines(&text, 6).into(), state };
+                    if let Some(Entry::Tool {
+                        icon, title, state, ..
+                    }) = self.threads[ix].entries.get(row).cloned()
+                    {
+                        let entry = Entry::Tool {
+                            icon,
+                            title,
+                            detail: tail_lines(&text, 6).into(),
+                            state,
+                        };
                         self.replace(ix, row, entry, cx);
                     }
                 }
             }
             Update::ToolEnd { task_id, failed } => {
                 if let Some(row) = self.threads[ix].tools.remove(&task_id) {
-                    if let Some(Entry::Tool { icon, title, detail, .. }) = self.threads[ix].entries.get(row).cloned() {
-                        let state = if failed { ToolState::Failed } else { ToolState::Done };
-                        self.replace(ix, row, Entry::Tool { icon, title, detail, state }, cx);
+                    if let Some(Entry::Tool {
+                        icon,
+                        title,
+                        detail,
+                        ..
+                    }) = self.threads[ix].entries.get(row).cloned()
+                    {
+                        let state = if failed {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Done
+                        };
+                        self.replace(
+                            ix,
+                            row,
+                            Entry::Tool {
+                                icon,
+                                title,
+                                detail,
+                                state,
+                            },
+                            cx,
+                        );
                     }
                 }
             }
@@ -705,10 +838,24 @@ impl Workspace {
                 // Nothing can still be pending once the turn is over.
                 self.threads[ix].approvals = Snapshot::default();
                 if let Some(error) = error {
-                    self.push(ix, Entry::Notice { text: error.into(), error: true }, cx);
+                    self.push(
+                        ix,
+                        Entry::Notice {
+                            text: error.into(),
+                            error: true,
+                        },
+                        cx,
+                    );
                 }
             }
-            Update::Notice(text) => self.push(ix, Entry::Notice { text: text.into(), error: false }, cx),
+            Update::Notice(text) => self.push(
+                ix,
+                Entry::Notice {
+                    text: text.into(),
+                    error: false,
+                },
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -718,7 +865,11 @@ impl Workspace {
         let Some((session, snapshot)) = backend::decode_interactions(payload) else {
             return;
         };
-        let Some(ix) = self.threads.iter().position(|t| t.session.as_deref() == Some(session.as_str())) else {
+        let Some(ix) = self
+            .threads
+            .iter()
+            .position(|t| t.session.as_deref() == Some(session.as_str()))
+        else {
             return;
         };
         self.threads[ix].approvals = snapshot;
@@ -732,7 +883,11 @@ impl Workspace {
 
     /// Sends the selected options for every question of a request.
     fn respond_answers(&mut self, request_ix: usize, cx: &mut Context<Self>) {
-        let Some(request) = self.threads.get(self.active).and_then(|t| t.approvals.requests.get(request_ix)) else {
+        let Some(request) = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.approvals.requests.get(request_ix))
+        else {
             return;
         };
         let questions = request.questions.clone();
@@ -740,7 +895,11 @@ impl Workspace {
             .iter()
             .map(|question| Answer {
                 question_id: question.id.clone(),
-                selected: self.threads[self.active].selections.get(&question.id).cloned().unwrap_or_default(),
+                selected: self.threads[self.active]
+                    .selections
+                    .get(&question.id)
+                    .cloned()
+                    .unwrap_or_default(),
                 text: None,
             })
             .collect();
@@ -753,7 +912,14 @@ impl Workspace {
         }
     }
 
-    fn respond(&mut self, request: usize, choice: Option<String>, answers: Vec<Answer>, cancel: bool, cx: &mut Context<Self>) {
+    fn respond(
+        &mut self,
+        request: usize,
+        choice: Option<String>,
+        answers: Vec<Answer>,
+        cancel: bool,
+        cx: &mut Context<Self>,
+    ) {
         let thread = &self.threads[self.active];
         let Some(request) = thread.approvals.requests.get(request) else {
             return;
@@ -767,13 +933,17 @@ impl Workspace {
             answers,
             cancel,
         };
-        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone()) else {
+        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
+        else {
             return;
         };
         match backend::respond(app, &session, decision) {
             Ok(snapshot) => self.threads[self.active].approvals = snapshot,
             Err(error) => {
-                let note = Entry::Notice { text: error.into(), error: true };
+                let note = Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                };
                 self.push(self.active, note, cx);
             }
         }
@@ -781,8 +951,17 @@ impl Workspace {
     }
 
     /// Toggles one option of a multi-select question.
-    fn toggle_answer(&mut self, question: String, option: String, max: usize, cx: &mut Context<Self>) {
-        let selected = self.threads[self.active].selections.entry(question).or_default();
+    fn toggle_answer(
+        &mut self,
+        question: String,
+        option: String,
+        max: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.threads[self.active]
+            .selections
+            .entry(question)
+            .or_default();
         if let Some(ix) = selected.iter().position(|label| *label == option) {
             selected.remove(ix);
         } else if selected.len() < max {
@@ -800,13 +979,22 @@ impl Workspace {
         let Some(model) = catalog.models.get(index).cloned() else {
             return;
         };
-        let options = RunOptions { model: model.id.clone(), reasoning: model.default_effort.clone() };
+        let options = RunOptions {
+            model: model.id.clone(),
+            reasoning: model.default_effort.clone(),
+        };
         self.model_menu = false;
-        let tab = self.threads.get(self.active).and_then(|thread| thread.tab.clone());
+        let tab = self
+            .threads
+            .get(self.active)
+            .and_then(|thread| thread.tab.clone());
         if let (Backend::Ready { app, .. }, Some(tab)) = (&self.backend, tab) {
             // A running turn keeps its model; the notice explains why.
             if let Err(error) = backend::configure(app, &tab, options.clone()) {
-                let note = Entry::Notice { text: error.into(), error: true };
+                let note = Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                };
                 self.push(self.active, note, cx);
                 cx.notify();
                 return;
@@ -829,7 +1017,11 @@ impl Workspace {
         self.provider_menu = false;
         self.provider = provider;
         self.save_shell_preferences();
-        if self.threads.get(self.active).is_some_and(|t| t.provider == provider) {
+        if self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| t.provider == provider)
+        {
             cx.notify();
             return;
         }
@@ -851,26 +1043,41 @@ impl Workspace {
 
     /// Open-card count for the sidebar Kanban badge.
     fn board_badge(&self) -> Option<String> {
-        self.board
-            .as_ref()
-            .map(|board| board.cards.iter().filter(|card| card.column != "done").count().to_string())
+        self.board.as_ref().map(|board| {
+            board
+                .cards
+                .iter()
+                .filter(|card| card.column != "done")
+                .count()
+                .to_string()
+        })
     }
 
     /// Enabled-bot count for the sidebar Bots badge.
     fn bots_badge(&self) -> Option<String> {
-        self.bots_view
-            .as_ref()
-            .map(|view| view.profiles.iter().filter(|bot| bot.enabled).count().to_string())
+        self.bots_view.as_ref().map(|view| {
+            view.profiles
+                .iter()
+                .filter(|bot| bot.enabled)
+                .count()
+                .to_string()
+        })
     }
 
     /// Note count for the sidebar Memory badge.
     fn memory_badge(&self) -> Option<String> {
-        self.memory_view.as_ref().map(|view| view.notes.len().to_string())
+        self.memory_view
+            .as_ref()
+            .map(|view| view.notes.len().to_string())
     }
 
     /// The label of the active conversation's model, from the catalog.
     fn model_label(&self) -> String {
-        let options = self.threads.get(self.active).map(|t| &t.options).unwrap_or(&self.options);
+        let options = self
+            .threads
+            .get(self.active)
+            .map(|t| &t.options)
+            .unwrap_or(&self.options);
         if options.model.is_empty() {
             return "Default model".into();
         }
@@ -898,14 +1105,16 @@ impl Workspace {
         }
         self.threads[thread].entries.push(entry.clone());
         if thread == self.active {
-            self.transcript.update(cx, |t, cx| t.append(vec![entry], cx));
+            self.transcript
+                .update(cx, |t, cx| t.append(vec![entry], cx));
         }
     }
 
     fn replace(&mut self, thread: usize, row: usize, entry: Entry, cx: &mut Context<Self>) {
         self.threads[thread].entries[row] = entry.clone();
         if thread == self.active {
-            self.transcript.update(cx, |t, cx| t.replace(row, entry, cx));
+            self.transcript
+                .update(cx, |t, cx| t.replace(row, entry, cx));
         }
     }
 
@@ -913,7 +1122,8 @@ impl Workspace {
         self.active = ix;
         self.view = ViewKind::Chat;
         let entries = self.threads[ix].entries.clone();
-        self.transcript.update(cx, |t, cx| t.set_entries(entries, cx));
+        self.transcript
+            .update(cx, |t, cx| t.set_entries(entries, cx));
         let provider = self.active_provider();
         self.ensure_catalog(provider, cx);
         self.load_branch(cx);
@@ -926,8 +1136,14 @@ impl Workspace {
         let (branch_tx, branch_rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let mut cmd = std::process::Command::new("git");
-            cmd.args(["--no-optional-locks", "-C", &workspace, "branch", "--show-current"])
-                .stdin(std::process::Stdio::null());
+            cmd.args([
+                "--no-optional-locks",
+                "-C",
+                &workspace,
+                "branch",
+                "--show-current",
+            ])
+            .stdin(std::process::Stdio::null());
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -993,9 +1209,14 @@ impl Workspace {
                     .gap_1()
                     .text_sm()
                     .child(
-                        chip("velum-mark", IconName::Bot, "Velum Code".into(), c::accent())
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Chat, cx))),
+                        chip(
+                            "velum-mark",
+                            IconName::Bot,
+                            "Velum Code".into(),
+                            c::accent(),
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Chat, cx))),
                     )
                     .child(div().text_color(c::text_placeholder()).child("/"))
                     .child(
@@ -1005,9 +1226,14 @@ impl Workspace {
                     )
                     .when(!self.branch.is_empty(), |d| {
                         d.child(
-                            chip("branch", IconName::Github, self.branch.clone(), c::text_muted())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.load_branch(cx))),
+                            chip(
+                                "branch",
+                                IconName::Github,
+                                self.branch.clone(),
+                                c::text_muted(),
+                            )
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.load_branch(cx))),
                         )
                     })
                     .child(div().pl_3().text_color(c::text_placeholder()).child(title)),
@@ -1017,19 +1243,23 @@ impl Workspace {
                     .gap_1()
                     .pr_2()
                     .child(
-                        icon_button("search", IconName::Search, "Command palette").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        icon_button("search", IconName::Search, "Command palette").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.palette_open = !this.palette_open;
                                 this.notifications_open = false;
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
                         icon_button(
                             "bell",
                             IconName::Bell,
-                            if errors > 0 { "Notifications — errors waiting" } else { "Notifications" },
+                            if errors > 0 {
+                                "Notifications — errors waiting"
+                            } else {
+                                "Notifications"
+                            },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notifications_open = !this.notifications_open;
@@ -1050,7 +1280,11 @@ impl Workspace {
                             .font_semibold()
                             .text_color(c::bg())
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Settings, cx)))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_view(ViewKind::Settings, cx)
+                                }),
+                            )
                             .child("C"),
                     ),
             )
@@ -1071,8 +1305,17 @@ impl Workspace {
                     .justify_between()
                     .border_b_1()
                     .border_color(c::border())
-                    .child(div().text_xs().font_semibold().text_color(c::text_muted()).child("THREADS"))
-                    .child(icon_button("new-thread", IconName::Plus, "New thread").on_click(cx.listener(|this, _, _, cx| this.new_thread(cx)))),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child("THREADS"),
+                    )
+                    .child(
+                        icon_button("new-thread", IconName::Plus, "New thread")
+                            .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
+                    ),
             )
             .child(
                 v_flex()
@@ -1097,7 +1340,8 @@ impl Workspace {
                                 h_flex()
                                     .gap_2()
                                     .child(if t.running {
-                                        pulse_dot(("thread-dot", ix), c::accent()).into_any_element()
+                                        pulse_dot(("thread-dot", ix), c::accent())
+                                            .into_any_element()
                                     } else {
                                         dot(c::text_placeholder()).into_any_element()
                                     })
@@ -1106,7 +1350,11 @@ impl Workspace {
                                             .flex_1()
                                             .truncate()
                                             .text_sm()
-                                            .text_color(if active { c::text() } else { c::text_muted() })
+                                            .text_color(if active {
+                                                c::text()
+                                            } else {
+                                                c::text_muted()
+                                            })
                                             .child(t.title.clone()),
                                     ),
                             )
@@ -1130,28 +1378,61 @@ impl Workspace {
                     .border_t_1()
                     .border_color(c::border())
                     .child(
-                        nav_row("kanban", IconName::LayoutDashboard, "Kanban", self.board_badge(), self.view == ViewKind::Kanban)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Kanban, cx))),
+                        nav_row(
+                            "kanban",
+                            IconName::LayoutDashboard,
+                            "Kanban",
+                            self.board_badge(),
+                            self.view == ViewKind::Kanban,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Kanban, cx)),
+                        ),
                     )
                     .child(
-                        nav_row("bots", IconName::Bot, "Bots", self.bots_badge(), self.view == ViewKind::Bots)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
+                        nav_row(
+                            "bots",
+                            IconName::Bot,
+                            "Bots",
+                            self.bots_badge(),
+                            self.view == ViewKind::Bots,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
                     )
                     .child(
-                        nav_row("memory", IconName::BookOpen, "Memory", self.memory_badge(), self.view == ViewKind::Memory)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Memory, cx))),
+                        nav_row(
+                            "memory",
+                            IconName::BookOpen,
+                            "Memory",
+                            self.memory_badge(),
+                            self.view == ViewKind::Memory,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Memory, cx)),
+                        ),
                     )
                     .child(
-                        nav_row("settings", IconName::Settings, "Settings", None, self.view == ViewKind::Settings)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Settings, cx))),
+                        nav_row(
+                            "settings",
+                            IconName::Settings,
+                            "Settings",
+                            None,
+                            self.view == ViewKind::Settings,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Settings, cx)),
+                        ),
                     ),
             )
     }
 
     /// Saved conversations from earlier sessions, below the live threads.
     fn history_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let open: std::collections::HashSet<&str> =
-            self.threads.iter().filter_map(|t| t.tab.as_deref()).collect();
+        let open: std::collections::HashSet<&str> = self
+            .threads
+            .iter()
+            .filter_map(|t| t.tab.as_deref())
+            .collect();
         let rows: Vec<AnyElement> = self
             .history
             .iter()
@@ -1178,7 +1459,11 @@ impl Workspace {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(Icon::new(IconName::Inbox).xsmall().text_color(c::text_placeholder()))
+                            .child(
+                                Icon::new(IconName::Inbox)
+                                    .xsmall()
+                                    .text_color(c::text_placeholder()),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1204,21 +1489,27 @@ impl Workspace {
         if rows.is_empty() {
             return rows;
         }
-        let mut section = vec![
-            h_flex()
-                .pt_2()
-                .pb_1()
-                .px_2()
-                .child(div().text_xs().font_semibold().text_color(c::text_placeholder()).child("HISTORY"))
-                .into_any_element(),
-        ];
+        let mut section = vec![h_flex()
+            .pt_2()
+            .pb_1()
+            .px_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(c::text_placeholder())
+                    .child("HISTORY"),
+            )
+            .into_any_element()];
         section.extend(rows);
         section
     }
 
     fn agent_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let thread = self.threads.get(self.active);
-        let title = thread.map(|t| t.title.clone()).unwrap_or_else(|| "Velum Code".into());
+        let title = thread
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Velum Code".into());
         let running = thread.is_some_and(|t| t.running);
         h_flex()
             .h(px(34.))
@@ -1228,7 +1519,14 @@ impl Workspace {
             .bg(c::bg())
             .border_b_1()
             .border_color(c::border())
-            .child(div().flex_1().truncate().text_sm().font_medium().child(title))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_sm()
+                    .font_medium()
+                    .child(title),
+            )
             .when(running, |d| {
                 d.child(
                     h_flex()
@@ -1255,10 +1553,14 @@ impl Workspace {
                     },
                 )),
             )
-            .child(icon_button("more", IconName::Ellipsis, "More").on_click(cx.listener(|this, _, _, cx| {
-                this.more_menu = !this.more_menu;
-                cx.notify();
-            })))
+            .child(
+                icon_button("more", IconName::Ellipsis, "More").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.more_menu = !this.more_menu;
+                        cx.notify();
+                    },
+                )),
+            )
     }
 
     /// The provider list, shown above the composer while open.
@@ -1267,8 +1569,9 @@ impl Workspace {
             return div().into_any_element();
         }
         let current = self.active_provider();
-        let mut rows: Vec<AnyElement> =
-            vec![menu_note("Choosing a different provider starts a new conversation.".into())];
+        let mut rows: Vec<AnyElement> = vec![menu_note(
+            "Choosing a different provider starts a new conversation.".into(),
+        )];
         match &self.provider_list {
             None => rows.push(menu_note("Checking installed providers…".into())),
             Some(list) => rows.extend(list.iter().enumerate().map(|(ix, info)| {
@@ -1289,9 +1592,17 @@ impl Workspace {
                     .when(selected, |d| d.bg(c::element_selected()))
                     .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
                     .child(
-                        Icon::new(if selected { IconName::Check } else { IconName::Bot })
-                            .xsmall()
-                            .text_color(if selected { c::accent() } else { c::text_placeholder() }),
+                        Icon::new(if selected {
+                            IconName::Check
+                        } else {
+                            IconName::Bot
+                        })
+                        .xsmall()
+                        .text_color(if selected {
+                            c::accent()
+                        } else {
+                            c::text_placeholder()
+                        }),
                     )
                     .child(
                         v_flex()
@@ -1300,29 +1611,46 @@ impl Workspace {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(if info.installed { c::text() } else { c::text_muted() })
+                                    .text_color(if info.installed {
+                                        c::text()
+                                    } else {
+                                        c::text_muted()
+                                    })
                                     .child(provider.label()),
                             )
-                            .child(div().truncate().text_xs().text_color(c::text_placeholder()).child(subtitle)),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child(subtitle),
+                            ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.choose_provider(provider, cx)))
                     .into_any_element()
             })),
         }
-        div().flex_none().bg(c::bg()).px_6().pb_2().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .rounded_lg()
-                .border_1()
-                .border_color(c::border_strong())
-                .bg(c::surface())
-                .shadow_md()
-                .p_1()
-                .gap_0p5()
-                .children(rows),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     /// The model catalog, shown above the composer while open.
@@ -1330,12 +1658,18 @@ impl Workspace {
         if !self.model_menu {
             return div().into_any_element();
         }
-        let current = self.threads.get(self.active).map(|t| t.options.model.clone()).unwrap_or_default();
+        let current = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.model.clone())
+            .unwrap_or_default();
         let rows: Vec<AnyElement> = match self.catalogs.get(&self.active_provider()) {
             None => vec![menu_note("Loading models…".into())],
-            Some(catalog) if catalog.models.is_empty() => vec![menu_note(
-                catalog.notice.clone().unwrap_or_else(|| "The provider reported no models.".into()),
-            )],
+            Some(catalog) if catalog.models.is_empty() => {
+                vec![menu_note(catalog.notice.clone().unwrap_or_else(|| {
+                    "The provider reported no models.".into()
+                }))]
+            }
             Some(catalog) => catalog
                 .models
                 .iter()
@@ -1357,15 +1691,28 @@ impl Workspace {
                         .when(selected, |d| d.bg(c::element_selected()))
                         .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
                         .child(
-                            Icon::new(if selected { IconName::Check } else { IconName::Cpu })
-                                .xsmall()
-                                .text_color(if selected { c::accent() } else { c::text_placeholder() }),
+                            Icon::new(if selected {
+                                IconName::Check
+                            } else {
+                                IconName::Cpu
+                            })
+                            .xsmall()
+                            .text_color(if selected {
+                                c::accent()
+                            } else {
+                                c::text_placeholder()
+                            }),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_sm().text_color(c::text()).child(model.label.clone()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(c::text())
+                                        .child(model.label.clone()),
+                                )
                                 .child(
                                     div()
                                         .truncate()
@@ -1379,20 +1726,27 @@ impl Workspace {
                 })
                 .collect(),
         };
-        div().flex_none().bg(c::bg()).px_6().pb_2().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .rounded_lg()
-                .border_1()
-                .border_color(c::border_strong())
-                .bg(c::surface())
-                .shadow_md()
-                .p_1()
-                .gap_0p5()
-                .children(rows),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     /// Tool approvals and agent questions waiting on this conversation.
@@ -1411,14 +1765,21 @@ impl Workspace {
         if pending.is_empty() {
             return div().into_any_element();
         }
-        div().flex_none().bg(c::bg()).px_6().pb_2().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .gap_2()
-                .children(pending.into_iter().map(|(ix, request)| self.request_card(ix, request, cx))),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex().w_full().max_w(px(CONTENT_WIDTH)).gap_2().children(
+                    pending
+                        .into_iter()
+                        .map(|(ix, request)| self.request_card(ix, request, cx)),
+                ),
+            )
+            .into_any_element()
     }
 
     /// One approval or question card with its answer buttons.
@@ -1436,13 +1797,28 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .child(
-                        Icon::new(if request.kind == "question" { KitIcon::MessageCircle } else { KitIcon::Shield })
-                            .small()
-                            .text_color(c::yellow()),
+                        Icon::new(if request.kind == "question" {
+                            KitIcon::MessageCircle
+                        } else {
+                            KitIcon::Shield
+                        })
+                        .small()
+                        .text_color(c::yellow()),
                     )
-                    .child(div().flex_1().text_sm().font_semibold().child(request.title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .font_semibold()
+                            .child(request.title.clone()),
+                    )
                     .when(!request.tool.is_empty(), |d| {
-                        d.child(div().text_xs().text_color(c::text_muted()).child(request.tool.clone()))
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child(request.tool.clone()),
+                        )
                     }),
             )
             .when(!details.is_empty(), |d| {
@@ -1470,39 +1846,47 @@ impl Workspace {
                     .child("Waiting for confirmation…"),
             );
         } else if request.kind == "approval" {
-            card = card.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(request.choices.iter().enumerate().map(|(ci, choice)| {
-                        let id = choice.id.clone();
-                        let primary = choice.rule.is_none() && matches!(choice.scope.as_str(), "once" | "turn");
-                        request_button(("choice", ix * 100 + ci), choice.label.clone(), primary)
-                            .on_click(cx.listener(move |this, _, _, cx| this.respond_choice(ix, id.clone(), cx)))
-                    })),
-            );
+            card = card.child(h_flex().flex_wrap().gap_2().children(
+                request.choices.iter().enumerate().map(|(ci, choice)| {
+                    let id = choice.id.clone();
+                    let primary =
+                        choice.rule.is_none() && matches!(choice.scope.as_str(), "once" | "turn");
+                    request_button(("choice", ix * 100 + ci), choice.label.clone(), primary)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.respond_choice(ix, id.clone(), cx)
+                        }))
+                }),
+            ));
         } else {
             let selections = &self.threads[self.active].selections;
             for (qi, question) in request.questions.iter().enumerate() {
-                card = card.child(div().text_sm().text_color(c::text()).child(question.question.clone()));
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(c::text())
+                        .child(question.question.clone()),
+                );
                 if !question.options.is_empty() {
-                    card = card.child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(question.options.iter().enumerate().map(|(oi, option)| {
-                                let question_id = question.id.clone();
-                                let label = option.label.clone();
-                                let max = question.max;
-                                let selected = selections
-                                    .get(&question_id)
-                                    .is_some_and(|chosen| chosen.contains(&label));
-                                request_button(("option", ix * 1000 + qi * 100 + oi), option.label.clone(), selected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_answer(question_id.clone(), label.clone(), max, cx)
-                                    }))
-                            })),
-                    );
+                    card = card.child(h_flex().flex_wrap().gap_2().children(
+                        question.options.iter().enumerate().map(|(oi, option)| {
+                            let question_id = question.id.clone();
+                            let label = option.label.clone();
+                            let max = question.max;
+                            let selected = selections
+                                .get(&question_id)
+                                .is_some_and(|chosen| chosen.contains(&label));
+                            request_button(
+                                ("option", ix * 1000 + qi * 100 + oi),
+                                option.label.clone(),
+                                selected,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.toggle_answer(question_id.clone(), label.clone(), max, cx)
+                                },
+                            ))
+                        }),
+                    ));
                 } else if question.free_text {
                     card = card.child(div().text_xs().text_color(c::text_placeholder()).child(
                         "Free-text answers aren't available in this shell yet; decline and ask in the composer.",
@@ -1513,12 +1897,16 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .child(
-                        request_button(("decline", ix), "Decline".into(), false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.respond(ix, None, Vec::new(), true, cx))),
+                        request_button(("decline", ix), "Decline".into(), false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.respond(ix, None, Vec::new(), true, cx)
+                            }),
+                        ),
                     )
                     .child(
-                        request_button(("answers", ix), "Send answers".into(), true)
-                            .on_click(cx.listener(move |this, _, _, cx| this.respond_answers(ix, cx))),
+                        request_button(("answers", ix), "Send answers".into(), true).on_click(
+                            cx.listener(move |this, _, _, cx| this.respond_answers(ix, cx)),
+                        ),
                     ),
             );
         }
@@ -1526,24 +1914,32 @@ impl Workspace {
     }
 
     fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().flex_none().bg(c::bg()).px_6().pb_3().pt_1().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .rounded_lg()
-                .border_1()
-                .border_color(c::border_strong())
-                .bg(c::surface())
-                .shadow_md()
-                .child(div().px_1().pt_1().child(Textarea::new(&self.composer).appearance(false)))
-                .when(!self.pending_context.is_empty(), |d| {
-                    d.child(
-                        h_flex()
-                            .flex_wrap()
-                            .px_2()
-                            .pb_1()
-                            .gap_1()
-                            .children(self.pending_context.iter().enumerate().map(|(ix, path)| {
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_3()
+            .pt_1()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .child(
+                        div()
+                            .px_1()
+                            .pt_1()
+                            .child(Textarea::new(&self.composer).appearance(false)),
+                    )
+                    .when(!self.pending_context.is_empty(), |d| {
+                        d.child(h_flex().flex_wrap().px_2().pb_1().gap_1().children(
+                            self.pending_context.iter().enumerate().map(|(ix, path)| {
                                 let name = path
                                     .trim_end_matches(['\\', '/'])
                                     .rsplit(['\\', '/'])
@@ -1568,88 +1964,106 @@ impl Workspace {
                                         this.pending_context.remove(ix);
                                         cx.notify();
                                     }))
-                            })),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .px_2()
-                        .pb_2()
-                        .gap_1()
-                        .child(
-                            pill("context", IconName::Plus, "Add context")
-                                .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
-                        )
-                        .child(
-                            h_flex()
-                                .id("approval-mode")
-                                .gap_1()
-                                .px_2()
-                                .h(px(24.))
-                                .rounded_md()
-                                .text_xs()
-                                .cursor_pointer()
-                                .text_color(if self.yolo { c::yellow() } else { c::text_muted() })
-                                .hover(|s| s.bg(c::element_hover()))
-                                .child(Icon::new(IconName::Settings2).xsmall())
-                                .child(if self.yolo { "Auto-approve tools" } else { "Ask before tools" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.yolo = !this.yolo;
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            h_flex()
-                                .id("provider")
-                                .gap_1()
-                                .px_2()
-                                .h(px(24.))
-                                .rounded_md()
-                                .text_xs()
-                                .text_color(if self.provider_menu { c::text() } else { c::text_muted() })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c::element_hover()))
-                                .child(Icon::new(IconName::Bot).xsmall())
-                                .child(self.active_provider().label())
-                                .child(Icon::new(IconName::ChevronDown).xsmall())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.provider_menu = !this.provider_menu;
-                                    this.model_menu = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .id("model")
-                                .gap_1()
-                                .px_2()
-                                .h(px(24.))
-                                .rounded_md()
-                                .text_xs()
-                                .text_color(if self.model_menu { c::text() } else { c::text_muted() })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c::element_hover()))
-                                .child(Icon::new(IconName::Cpu).xsmall())
-                                .child(self.model_label())
-                                .child(Icon::new(IconName::ChevronDown).xsmall())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.model_menu = !this.model_menu;
-                                    this.provider_menu = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("send")
-                                .primary()
-                                .small()
-                                .icon(IconName::ArrowUp)
-                                .tooltip("Send")
-                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-                        ),
-                ),
-        )
+                            }),
+                        ))
+                    })
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .pb_2()
+                            .gap_1()
+                            .child(
+                                pill("context", IconName::Plus, "Add context")
+                                    .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("approval-mode")
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(if self.yolo {
+                                        c::yellow()
+                                    } else {
+                                        c::text_muted()
+                                    })
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .child(Icon::new(IconName::Settings2).xsmall())
+                                    .child(if self.yolo {
+                                        "Auto-approve tools"
+                                    } else {
+                                        "Ask before tools"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.yolo = !this.yolo;
+                                        this.save_shell_preferences();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                h_flex()
+                                    .id("provider")
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .text_color(if self.provider_menu {
+                                        c::text()
+                                    } else {
+                                        c::text_muted()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .child(Icon::new(IconName::Bot).xsmall())
+                                    .child(self.active_provider().label())
+                                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.provider_menu = !this.provider_menu;
+                                        this.model_menu = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("model")
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .text_color(if self.model_menu {
+                                        c::text()
+                                    } else {
+                                        c::text_muted()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .child(Icon::new(IconName::Cpu).xsmall())
+                                    .child(self.model_label())
+                                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model_menu = !this.model_menu;
+                                        this.provider_menu = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("send")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ArrowUp)
+                                    .tooltip("Send")
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1664,28 +2078,41 @@ impl Workspace {
             .text_xs()
             .text_color(c::text_muted())
             .child(
-                icon_button("toggle-sidebar", IconName::PanelLeft, "Toggle sidebar").on_click(cx.listener(
-                    |this, _, _, cx| {
+                icon_button("toggle-sidebar", IconName::PanelLeft, "Toggle sidebar").on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.sidebar_open = !this.sidebar_open;
                         this.save_shell_preferences();
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                icon_button("terminal", IconName::SquareTerminal, "Toggle terminal (Ctrl+`)")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
+                icon_button(
+                    "terminal",
+                    IconName::SquareTerminal,
+                    "Toggle terminal (Ctrl+`)",
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
             )
             .child({
                 let problems = self
                     .threads
                     .get(self.active)
-                    .map(|t| t.entries.iter().filter(|e| matches!(e, Entry::Notice { error: true, .. })).count())
+                    .map(|t| {
+                        t.entries
+                            .iter()
+                            .filter(|e| matches!(e, Entry::Notice { error: true, .. }))
+                            .count()
+                    })
                     .unwrap_or(0);
                 let (icon, color, label) = if problems == 0 {
                     (IconName::CircleCheck, c::green(), "No problems".to_string())
                 } else {
-                    (IconName::CircleX, c::red(), format!("{problems} problem{}", if problems == 1 { "" } else { "s" }))
+                    (
+                        IconName::CircleX,
+                        c::red(),
+                        format!("{problems} problem{}", if problems == 1 { "" } else { "s" }),
+                    )
                 };
                 h_flex()
                     .id("problems")
@@ -1710,15 +2137,21 @@ impl Workspace {
                     .gap_1p5()
                     .child(dot(c::green()))
                     .child(format!("Velum runner · {}", self.active_provider().label())),
-                Backend::Failed(error) => h_flex().gap_1p5().text_color(c::red()).child(dot(c::red())).child(error.clone()),
+                Backend::Failed(error) => h_flex()
+                    .gap_1p5()
+                    .text_color(c::red())
+                    .child(dot(c::red()))
+                    .child(error.clone()),
             })
-            .child(icon_button("status-bell", IconName::Bell, "Notifications").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.notifications_open = !this.notifications_open;
-                    this.palette_open = false;
-                    cx.notify();
-                },
-            )))
+            .child(
+                icon_button("status-bell", IconName::Bell, "Notifications").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.notifications_open = !this.notifications_open;
+                        this.palette_open = false;
+                        cx.notify();
+                    },
+                )),
+            )
     }
 }
 
@@ -1731,7 +2164,11 @@ impl Render for Workspace {
                 .h_full()
                 .child(self.agent_toolbar(cx))
                 .child(self.more_menu_panel(cx))
-                .child(self.transcript.clone().cached(StyleRefinement::default().flex_1().min_h_0().w_full()))
+                .child(
+                    self.transcript
+                        .clone()
+                        .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+                )
                 .child(self.approval_panel(cx))
                 .child(self.palette_panel(cx))
                 .child(self.notifications_panel(cx))
@@ -1739,19 +2176,41 @@ impl Render for Workspace {
                 .child(self.model_menu(cx))
                 .child(self.composer(cx))
                 .into_any_element(),
-            ViewKind::Kanban => v_flex().flex_1().min_w_0().h_full().child(self.kanban_panel(cx)).into_any_element(),
-            ViewKind::Bots => v_flex().flex_1().min_w_0().h_full().child(self.bots_panel(cx)).into_any_element(),
-            ViewKind::Memory => v_flex().flex_1().min_w_0().h_full().child(self.memory_panel(cx)).into_any_element(),
-            ViewKind::Settings => {
-                v_flex().flex_1().min_w_0().h_full().child(self.settings_panel(cx)).into_any_element()
-            }
+            ViewKind::Kanban => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.kanban_panel(cx))
+                .into_any_element(),
+            ViewKind::Bots => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.bots_panel(cx))
+                .into_any_element(),
+            ViewKind::Memory => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.memory_panel(cx))
+                .into_any_element(),
+            ViewKind::Settings => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.settings_panel(cx))
+                .into_any_element(),
         };
         let terminal = self.terminal.clone().filter(|_| self.terminal_open);
         v_flex()
             .size_full()
             .bg(c::bg())
             .text_color(c::text())
-            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| this.toggle_terminal(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                    this.toggle_terminal(window, cx)
+                }),
+            )
             .child(self.title_bar(cx))
             .child(
                 h_flex()
@@ -1761,7 +2220,14 @@ impl Render for Workspace {
                     .child(center),
             )
             .when_some(terminal, |d, terminal| {
-                d.child(div().h(px(320.)).flex_none().border_t_1().border_color(c::border()).child(terminal))
+                d.child(
+                    div()
+                        .h(px(320.))
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(c::border())
+                        .child(terminal),
+                )
             })
             .child(self.status_bar(cx))
     }
@@ -1795,11 +2261,27 @@ pub(crate) fn render_entry(ix: usize, entry: &Entry, md_style: &TextViewStyle) -
             .pt_3()
             .gap_1p5()
             .text_xs()
-            .text_color(if *error { c::red() } else { c::text_placeholder() })
-            .child(Icon::new(if *error { IconName::CircleX } else { IconName::Info }).xsmall())
+            .text_color(if *error {
+                c::red()
+            } else {
+                c::text_placeholder()
+            })
+            .child(
+                Icon::new(if *error {
+                    IconName::CircleX
+                } else {
+                    IconName::Info
+                })
+                .xsmall(),
+            )
             .child(text.clone())
             .into_any_element(),
-        Entry::Tool { icon, title, detail, state } => div()
+        Entry::Tool {
+            icon,
+            title,
+            detail,
+            state,
+        } => div()
             .pt_2()
             .child(
                 v_flex()
@@ -1815,15 +2297,25 @@ pub(crate) fn render_entry(ix: usize, entry: &Entry, md_style: &TextViewStyle) -
                             .bg(c::surface())
                             .text_xs()
                             .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
-                            .child(div().flex_1().truncate().text_color(c::text_muted()).child(title.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(c::text_muted())
+                                    .child(title.clone()),
+                            )
                             .child(match state {
-                                ToolState::Done => {
-                                    Icon::new(IconName::Check).xsmall().text_color(c::green()).into_any_element()
+                                ToolState::Done => Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(c::green())
+                                    .into_any_element(),
+                                ToolState::Failed => Icon::new(IconName::CircleX)
+                                    .xsmall()
+                                    .text_color(c::red())
+                                    .into_any_element(),
+                                ToolState::Running => {
+                                    spinner(("tool-spin", ix), c::accent()).into_any_element()
                                 }
-                                ToolState::Failed => {
-                                    Icon::new(IconName::CircleX).xsmall().text_color(c::red()).into_any_element()
-                                }
-                                ToolState::Running => spinner(("tool-spin", ix), c::accent()).into_any_element(),
                             }),
                     )
                     .when(!detail.is_empty(), |d| {
@@ -1845,7 +2337,11 @@ pub(crate) fn render_entry(ix: usize, entry: &Entry, md_style: &TextViewStyle) -
         Entry::Assistant(md) => div()
             .pt_3()
             .text_sm()
-            .child(TextView::markdown(("assistant", ix), md.clone()).style(md_style.clone()).selectable(true))
+            .child(
+                TextView::markdown(("assistant", ix), md.clone())
+                    .style(md_style.clone())
+                    .selectable(true),
+            )
             .into_any_element(),
     }
 }
@@ -1871,7 +2367,10 @@ pub(crate) fn markdown_style(cx: &App) -> TextViewStyle {
         code_block,
         table,
         table_head,
-        inline_code: HighlightStyle { background_color: Some(c::element()), ..Default::default() },
+        inline_code: HighlightStyle {
+            background_color: Some(c::element()),
+            ..Default::default()
+        },
         ..TextViewStyle::default()
     }
 }
@@ -1892,7 +2391,13 @@ fn request_button(id: (&'static str, usize), label: String, primary: bool) -> Bu
 
 /// A muted line inside the model menu.
 fn menu_note(text: String) -> AnyElement {
-    div().px_2().py_2().text_xs().text_color(c::text_muted()).child(text).into_any_element()
+    div()
+        .px_2()
+        .py_2()
+        .text_xs()
+        .text_color(c::text_muted())
+        .child(text)
+        .into_any_element()
 }
 
 /// "now", "5m", "3h", "2d" from a unix timestamp in seconds.
@@ -1919,7 +2424,9 @@ fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
     let mut tools: std::collections::HashMap<String, usize> = Default::default();
     for event in events {
         match event {
-            AgentEvent::TurnStart { prompt, .. } => entries.push(Entry::User(prompt.clone().into())),
+            AgentEvent::TurnStart { prompt, .. } => {
+                entries.push(Entry::User(prompt.clone().into()))
+            }
             AgentEvent::UserMessage { text } => entries.push(Entry::User(text.clone().into())),
             AgentEvent::AssistantDelta { text } => match entries.last_mut() {
                 Some(Entry::Assistant(previous)) => {
@@ -1932,7 +2439,11 @@ fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                     entries.push(Entry::Thinking("Thinking".into()));
                 }
             }
-            AgentEvent::ToolStart { task_id, name, detail } => {
+            AgentEvent::ToolStart {
+                task_id,
+                name,
+                detail,
+            } => {
                 let title = match detail {
                     Some(detail) if !detail.is_empty() => format!("{name}  {detail}"),
                     _ => name.clone(),
@@ -1946,9 +2457,16 @@ fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                 });
             }
             AgentEvent::ToolDelta { task_id, text }
-            | AgentEvent::ToolResult { task_id: Some(task_id), text, .. } => {
+            | AgentEvent::ToolResult {
+                task_id: Some(task_id),
+                text,
+                ..
+            } => {
                 if let Some(&row) = tools.get(task_id) {
-                    if let Some(Entry::Tool { icon, title, state, .. }) = entries.get(row).cloned() {
+                    if let Some(Entry::Tool {
+                        icon, title, state, ..
+                    }) = entries.get(row).cloned()
+                    {
                         entries[row] = Entry::Tool {
                             icon,
                             title,
@@ -1958,19 +2476,36 @@ fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                     }
                 }
             }
-            AgentEvent::ToolEnd { task_id, status, .. } => {
+            AgentEvent::ToolEnd {
+                task_id, status, ..
+            } => {
                 if let Some(row) = tools.remove(task_id) {
-                    if let Some(Entry::Tool { icon, title, detail, .. }) = entries.get(row).cloned() {
-                        let state = if matches!(status.as_str(), "failed" | "blocked" | "cancelled") {
+                    if let Some(Entry::Tool {
+                        icon,
+                        title,
+                        detail,
+                        ..
+                    }) = entries.get(row).cloned()
+                    {
+                        let state = if matches!(status.as_str(), "failed" | "blocked" | "cancelled")
+                        {
                             ToolState::Failed
                         } else {
                             ToolState::Done
                         };
-                        entries[row] = Entry::Tool { icon, title, detail, state };
+                        entries[row] = Entry::Tool {
+                            icon,
+                            title,
+                            detail,
+                            state,
+                        };
                     }
                 }
             }
-            AgentEvent::Notice { text } => entries.push(Entry::Notice { text: text.clone().into(), error: false }),
+            AgentEvent::Notice { text } => entries.push(Entry::Notice {
+                text: text.clone().into(),
+                error: false,
+            }),
             _ => {}
         }
     }
@@ -2014,10 +2549,20 @@ fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
         .font_medium()
         .hover(|s| s.bg(c::element_hover()))
         .child(label)
-        .child(Icon::new(IconName::ChevronDown).xsmall().text_color(c::text_muted()))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .xsmall()
+                .text_color(c::text_muted()),
+        )
 }
 
-fn nav_row(id: &'static str, icon: IconName, label: &'static str, badge: Option<String>, active: bool) -> Stateful<Div> {
+fn nav_row(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    badge: Option<String>,
+    active: bool,
+) -> Stateful<Div> {
     h_flex()
         .id(id)
         .gap_2()
@@ -2028,11 +2573,20 @@ fn nav_row(id: &'static str, icon: IconName, label: &'static str, badge: Option<
         .text_color(if active { c::text() } else { c::text_muted() })
         .cursor_pointer()
         .when(active, |d| d.bg(c::element_selected()))
-        .when(!active, |d| d.hover(|s| s.bg(c::element_hover()).text_color(c::text())))
+        .when(!active, |d| {
+            d.hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+        })
         .child(Icon::new(icon).small())
         .child(div().flex_1().child(label))
         .when_some(badge, |d, b| {
-            d.child(div().px_1p5().rounded_full().bg(c::element()).text_xs().child(b))
+            d.child(
+                div()
+                    .px_1p5()
+                    .rounded_full()
+                    .bg(c::element())
+                    .text_xs()
+                    .child(b),
+            )
         })
 }
 
@@ -2057,11 +2611,16 @@ fn pulse_dot(id: impl Into<ElementId>, color: Hsla) -> AnimationElement<Div> {
 /// A spinning loader for in-flight work (gpui-component's `Spinner` can't
 /// cap its frame rate).
 fn spinner(id: impl Into<ElementId>, color: Hsla) -> AnimationElement<Icon> {
-    Icon::new(IconName::LoaderCircle).xsmall().text_color(color).with_animation(
-        id,
-        Animation::new(std::time::Duration::from_millis(900)).repeat_synced().with_max_fps(60.),
-        |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-    )
+    Icon::new(IconName::LoaderCircle)
+        .xsmall()
+        .text_color(color)
+        .with_animation(
+            id,
+            Animation::new(std::time::Duration::from_millis(900))
+                .repeat_synced()
+                .with_max_fps(60.),
+            |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
+        )
 }
 
 /// Side-by-side installs drop a `side-by-side.txt` next to the executable:
@@ -2071,7 +2630,9 @@ fn spinner(id: impl Into<ElementId>, color: Hsla) -> AnimationElement<Icon> {
 /// line may name the config directory; otherwise it defaults to
 /// `%LOCALAPPDATA%\Velum Code GPUI\config`. Explicit environment wins.
 fn apply_sidecar_env() {
-    if std::env::var_os("VELUM_ISOLATED_TEST").is_some() || std::env::var_os("VELUM_CODE_CONFIG_DIR").is_some() {
+    if std::env::var_os("VELUM_ISOLATED_TEST").is_some()
+        || std::env::var_os("VELUM_CODE_CONFIG_DIR").is_some()
+    {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -2089,8 +2650,11 @@ fn apply_sidecar_env() {
         .find(|line| !line.is_empty() && !line.starts_with('#'))
         .map(std::path::PathBuf::from);
     let config = named.or_else(|| {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| std::path::PathBuf::from(base).join("Velum Code GPUI").join("config"))
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            std::path::PathBuf::from(base)
+                .join("Velum Code GPUI")
+                .join("config")
+        })
     });
     if let Some(config) = config {
         std::env::set_var("VELUM_ISOLATED_TEST", "1");

@@ -7,9 +7,17 @@ use velum_code_lib::headless::{Provider, RunOptions, Snapshot};
 pub enum Entry {
     User(SharedString),
     Thinking(SharedString),
-    Tool { icon: IconName, title: SharedString, detail: SharedString, state: ToolState },
+    Tool {
+        icon: IconName,
+        title: SharedString,
+        detail: SharedString,
+        state: ToolState,
+    },
     Assistant(SharedString),
-    Notice { text: SharedString, error: bool },
+    Notice {
+        text: SharedString,
+        error: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,7 +54,12 @@ pub struct Thread {
 }
 
 /// A thread bound to a live backend session.
-pub fn live_thread(session: String, tab: String, provider: Provider, options: RunOptions) -> Thread {
+pub fn live_thread(
+    session: String,
+    tab: String,
+    provider: Provider,
+    options: RunOptions,
+) -> Thread {
     Thread {
         title: "New conversation".into(),
         bot: provider.label().into(),
@@ -75,13 +88,25 @@ pub fn live_thread(session: String, tab: String, provider: Provider, options: Ru
 /// Icon for a tool name as the runner reports it.
 pub fn tool_icon(name: &str) -> IconName {
     let name = name.to_ascii_lowercase();
-    if name.contains("bash") || name.contains("shell") || name.contains("command") || name.contains("powershell") {
+    if name.contains("bash")
+        || name.contains("shell")
+        || name.contains("command")
+        || name.contains("powershell")
+    {
         IconName::SquareTerminal
-    } else if name.contains("search") || name.contains("grep") || name.contains("glob") || name.contains("find") {
+    } else if name.contains("search")
+        || name.contains("grep")
+        || name.contains("glob")
+        || name.contains("find")
+    {
         IconName::Search
     } else if name.contains("web") || name.contains("fetch") || name.contains("browser") {
         IconName::Globe
-    } else if name.contains("edit") || name.contains("write") || name.contains("read") || name.contains("file") {
+    } else if name.contains("edit")
+        || name.contains("write")
+        || name.contains("read")
+        || name.contains("file")
+    {
         IconName::FileText
     } else {
         IconName::Settings2

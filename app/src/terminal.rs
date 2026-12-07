@@ -177,7 +177,12 @@ impl TerminalPanel {
         self.label = label;
         let (cols, rows) = self.size;
         let pair = native_pty_system()
-            .openpty(PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize {
+                rows: rows as u16,
+                cols: cols as u16,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| format!("Couldn't open a terminal: {e}"))?;
         let mut cmd = CommandBuilder::new(&program);
         cmd.args(&args);
@@ -187,17 +192,31 @@ impl TerminalPanel {
         cmd.env("VELUM_SHELL", "1");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Velum");
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Couldn't start {program}: {e}"))?;
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("Couldn't start {program}: {e}"))?;
         drop(pair.slave);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+            pair.master.take_writer().map_err(|e| e.to_string())?,
+        ));
 
         let (tx, mut rx) = mpsc::unbounded();
-        let listener = Listener { writer: writer.clone(), tx: tx.clone() };
-        let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
-        let term = Arc::new(Mutex::new(Term::new(config, &TermSize::new(cols, rows), listener)));
+        let listener = Listener {
+            writer: writer.clone(),
+            tx: tx.clone(),
+        };
+        let config = Config {
+            scrolling_history: SCROLLBACK,
+            ..Config::default()
+        };
+        let term = Arc::new(Mutex::new(Term::new(
+            config,
+            &TermSize::new(cols, rows),
+            listener,
+        )));
 
         let parsed = term.clone();
         let output = tx.clone();
@@ -253,7 +272,12 @@ impl TerminalPanel {
                 }
             }
         }));
-        self.session = Some(Session { term, writer, master: pair.master, killer });
+        self.session = Some(Session {
+            term,
+            writer,
+            master: pair.master,
+            killer,
+        });
         Ok(())
     }
 
@@ -273,7 +297,12 @@ impl TerminalPanel {
         }
         self.size = (cols, rows);
         if let Some(session) = &self.session {
-            let _ = session.master.resize(PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 });
+            let _ = session.master.resize(PtySize {
+                rows: rows as u16,
+                cols: cols as u16,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
             if let Ok(mut term) = session.term.lock() {
                 term.resize(TermSize::new(cols, rows));
             }
@@ -324,13 +353,19 @@ impl TerminalPanel {
             return;
         }
         if m.shift && !m.control && (key == "pageup" || key == "pagedown") {
-            let scroll = if key == "pageup" { Scroll::PageUp } else { Scroll::PageDown };
+            let scroll = if key == "pageup" {
+                Scroll::PageUp
+            } else {
+                Scroll::PageDown
+            };
             self.with_term(|term| term.scroll_display(scroll));
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        let app_cursor = self.with_term(|term| term.mode().contains(TermMode::APP_CURSOR)).unwrap_or(false);
+        let app_cursor = self
+            .with_term(|term| term.mode().contains(TermMode::APP_CURSOR))
+            .unwrap_or(false);
         if let Some(bytes) = key_bytes(keystroke, app_cursor) {
             self.with_term(|term| {
                 term.selection = None;
@@ -347,7 +382,9 @@ impl TerminalPanel {
             return;
         };
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let bracketed = self.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE)).unwrap_or(false);
+        let bracketed = self
+            .with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE))
+            .unwrap_or(false);
         if bracketed {
             self.write(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).as_bytes());
         } else {
@@ -363,14 +400,25 @@ impl TerminalPanel {
         let y = f32::from(position.y - layout.origin.y).max(0.) / f32::from(layout.cell.height);
         let col = (x as usize).min(cols.saturating_sub(1));
         let row = (y as usize).min(rows.saturating_sub(1));
-        let side = if x.fract() < 0.5 { Side::Left } else { Side::Right };
-        let offset = self.with_term(|term| term.grid().display_offset()).unwrap_or(0);
-        Some((GridPoint::new(Line(row as i32 - offset as i32), Column(col)), side))
+        let side = if x.fract() < 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        let offset = self
+            .with_term(|term| term.grid().display_offset())
+            .unwrap_or(0);
+        Some((
+            GridPoint::new(Line(row as i32 - offset as i32), Column(col)),
+            side,
+        ))
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        let Some((point, side)) = self.grid_point(event.position) else { return };
+        let Some((point, side)) = self.grid_point(event.position) else {
+            return;
+        };
         if event.modifiers.control {
             if let Some(link) = self.link_at(point) {
                 self.open_link(&link);
@@ -388,7 +436,9 @@ impl TerminalPanel {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((point, side)) = self.grid_point(event.position) else { return };
+        let Some((point, side)) = self.grid_point(event.position) else {
+            return;
+        };
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
             self.with_term(|term| {
                 if let Some(selection) = term.selection.as_mut() {
@@ -397,7 +447,11 @@ impl TerminalPanel {
             });
             cx.notify();
         }
-        let link = if event.modifiers.control { self.link_at(point) } else { None };
+        let link = if event.modifiers.control {
+            self.link_at(point)
+        } else {
+            None
+        };
         if link != self.link {
             self.link = link;
             cx.notify();
@@ -415,15 +469,23 @@ impl TerminalPanel {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let line_height = self.layout.borrow().map(|l| l.cell.height).unwrap_or(px(FONT_SIZE * LINE_HEIGHT));
-        self.scroll_lines += f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height);
+        let line_height = self
+            .layout
+            .borrow()
+            .map(|l| l.cell.height)
+            .unwrap_or(px(FONT_SIZE * LINE_HEIGHT));
+        self.scroll_lines +=
+            f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height);
         let lines = self.scroll_lines.trunc() as i32;
         if lines == 0 {
             return;
         }
         self.scroll_lines -= lines as f32;
         let alternate = self
-            .with_term(|term| term.mode().contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL))
+            .with_term(|term| {
+                term.mode()
+                    .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            })
             .unwrap_or(false);
         if alternate {
             // Full-screen apps (less, vim) scroll with arrow keys.
@@ -451,7 +513,9 @@ impl TerminalPanel {
         let candidate = find_path_candidates(&text)
             .into_iter()
             .find(|c| (c.start..c.end).contains(&point.column.0))?;
-        let base = base.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&self.workspace));
+        let base = base
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&self.workspace));
         let path = backend::resolve_terminal_path(Some(&base), &candidate.path)?;
         Some(Link {
             line: point.line.0,
@@ -470,7 +534,11 @@ impl TerminalPanel {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if self.title.is_empty() { self.label.clone() } else { self.title.clone() };
+        let title = if self.title.is_empty() {
+            self.label.clone()
+        } else {
+            self.title.clone()
+        };
         h_flex()
             .h(px(30.))
             .flex_none()
@@ -480,10 +548,25 @@ impl TerminalPanel {
             .border_b_1()
             .border_color(c::border())
             .text_xs()
-            .child(Icon::new(IconName::SquareTerminal).xsmall().text_color(c::accent()))
+            .child(
+                Icon::new(IconName::SquareTerminal)
+                    .xsmall()
+                    .text_color(c::accent()),
+            )
             .child(div().text_color(c::text()).child(title))
-            .child(div().text_color(c::text_placeholder()).truncate().child(self.workspace.clone()))
-            .when(self.exited, |d| d.child(div().text_color(c::yellow()).child("· exited — Enter restarts")))
+            .child(
+                div()
+                    .text_color(c::text_placeholder())
+                    .truncate()
+                    .child(self.workspace.clone()),
+            )
+            .when(self.exited, |d| {
+                d.child(
+                    div()
+                        .text_color(c::yellow())
+                        .child("· exited — Enter restarts"),
+                )
+            })
             .child(div().flex_1())
             .child(
                 Button::new("terminal-restart")
@@ -521,15 +604,35 @@ impl Render for TerminalPanel {
                 let font_size = px(FONT_SIZE);
                 let text_system = window.text_system().clone();
                 let font_id = text_system.resolve_font(&font(MONO));
-                let cell_width = text_system.advance(font_id, font_size, 'm').map(|s| s.width).unwrap_or(px(8.));
+                let cell_width = text_system
+                    .advance(font_id, font_size, 'm')
+                    .map(|s| s.width)
+                    .unwrap_or(px(8.));
                 let line_height = px((FONT_SIZE * LINE_HEIGHT).round());
                 let cols = ((f32::from(bounds.size.width) / f32::from(cell_width)) as usize).max(2);
-                let rows = ((f32::from(bounds.size.height) / f32::from(line_height)) as usize).max(1);
-                *layout.borrow_mut() = Some(Layout { origin: bounds.origin, cell: size(cell_width, line_height) });
+                let rows =
+                    ((f32::from(bounds.size.height) / f32::from(line_height)) as usize).max(1);
+                *layout.borrow_mut() = Some(Layout {
+                    origin: bounds.origin,
+                    cell: size(cell_width, line_height),
+                });
                 entity.update(cx, |this, _| this.resize(cols, rows));
-                let Some(term) = term else { return Frame::default() };
-                let Ok(term) = term.lock() else { return Frame::default() };
-                build_frame(&term, cols, rows, cell_width, line_height, focused, link.as_ref(), window)
+                let Some(term) = term else {
+                    return Frame::default();
+                };
+                let Ok(term) = term.lock() else {
+                    return Frame::default();
+                };
+                build_frame(
+                    &term,
+                    cols,
+                    rows,
+                    cell_width,
+                    line_height,
+                    focused,
+                    link.as_ref(),
+                    window,
+                )
             },
             move |bounds, frame, window, cx| {
                 let line_height = px((FONT_SIZE * LINE_HEIGHT).round());
@@ -627,32 +730,48 @@ fn build_frame(
         if flags.contains(Flags::HIDDEN) {
             fg = bg;
         }
-        let is_cursor = show_cursor && focused && indexed.point == cursor_point && content.cursor.shape == CursorShape::Block;
+        let is_cursor = show_cursor
+            && focused
+            && indexed.point == cursor_point
+            && content.cursor.shape == CursorShape::Block;
         if is_cursor {
             fg = rgb(BACKGROUND).into();
         }
         let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
-        let linked = link.is_some_and(|l| l.line == indexed.point.line.0 && (l.start..l.end).contains(&col));
+        let linked =
+            link.is_some_and(|l| l.line == indexed.point.line.0 && (l.start..l.end).contains(&col));
         if linked {
             fg = c::accent();
         }
         let x = cell_width * col as f32;
         let y = line_height * row as f32;
-        let background = if selected { Some(selection_bg) } else if bg != Hsla::from(rgb(BACKGROUND)) { Some(bg) } else { None };
+        let background = if selected {
+            Some(selection_bg)
+        } else if bg != Hsla::from(rgb(BACKGROUND)) {
+            Some(bg)
+        } else {
+            None
+        };
         if let Some(color) = background {
             let origin = point(x, y);
             match frame.backgrounds.last_mut() {
                 // Extend the previous run of the same color on this row.
-                Some((bounds, last)) if *last == color && bounds.origin.y == y && bounds.right() == x => {
+                Some((bounds, last))
+                    if *last == color && bounds.origin.y == y && bounds.right() == x =>
+                {
                     bounds.size.width += cell_width;
                 }
-                _ => frame.backgrounds.push((Bounds::new(origin, size(cell_width, line_height)), color)),
+                _ => frame
+                    .backgrounds
+                    .push((Bounds::new(origin, size(cell_width, line_height)), color)),
             }
         }
 
         // One character per column keeps `force_width` aligned to the grid;
         // wide characters' spacer cells become spaces.
-        let ch = if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) || cell.c == '\0' {
+        let ch = if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            || cell.c == '\0'
+        {
             ' '
         } else {
             cell.c
@@ -671,15 +790,25 @@ fn build_frame(
         if flags.contains(Flags::ITALIC) {
             run_font.style = FontStyle::Italic;
         }
-        let underline = (linked || flags.intersects(Flags::ALL_UNDERLINES))
-            .then(|| UnderlineStyle { thickness: px(1.), color: Some(fg), wavy: false });
+        let underline =
+            (linked || flags.intersects(Flags::ALL_UNDERLINES)).then(|| UnderlineStyle {
+                thickness: px(1.),
+                color: Some(fg),
+                wavy: false,
+            });
         let strikethrough = flags
             .contains(Flags::STRIKEOUT)
-            .then(|| StrikethroughStyle { thickness: px(1.), color: Some(fg) });
+            .then(|| StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(fg),
+            });
         let row_runs = &mut runs[row];
         match row_runs.last_mut() {
             Some(last)
-                if last.color == fg && last.font == run_font && last.underline == underline && last.strikethrough == strikethrough =>
+                if last.color == fg
+                    && last.font == run_font
+                    && last.underline == underline
+                    && last.strikethrough == strikethrough =>
             {
                 last.len += len;
             }
@@ -701,15 +830,18 @@ fn build_frame(
             let origin = point(cell_width * col as f32, line_height * row as f32);
             let accent = c::accent();
             if !focused {
-                frame.hollow_cursor = Some((Bounds::new(origin, size(cell_width, line_height)), accent));
+                frame.hollow_cursor =
+                    Some((Bounds::new(origin, size(cell_width, line_height)), accent));
             } else {
                 let bounds = match content.cursor.shape {
                     CursorShape::Beam => Bounds::new(origin, size(px(2.), line_height)),
-                    CursorShape::Underline => {
-                        Bounds::new(point(origin.x, origin.y + line_height - px(2.)), size(cell_width, px(2.)))
-                    }
+                    CursorShape::Underline => Bounds::new(
+                        point(origin.x, origin.y + line_height - px(2.)),
+                        size(cell_width, px(2.)),
+                    ),
                     CursorShape::HollowBlock => {
-                        frame.hollow_cursor = Some((Bounds::new(origin, size(cell_width, line_height)), accent));
+                        frame.hollow_cursor =
+                            Some((Bounds::new(origin, size(cell_width, line_height)), accent));
                         Bounds::default()
                     }
                     _ => Bounds::new(origin, size(cell_width, line_height)),
@@ -732,7 +864,8 @@ fn build_frame(
 
 /// A cell color in the One Dark palette, honoring colors the program set.
 fn resolve(color: AnsiColor, colors: &Colors) -> Hsla {
-    let rgb_of = |c: Rgb| -> Hsla { rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into() };
+    let rgb_of =
+        |c: Rgb| -> Hsla { rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into() };
     match color {
         AnsiColor::Spec(c) => rgb_of(c),
         AnsiColor::Indexed(i) => colors[i as usize].map(rgb_of).unwrap_or_else(|| indexed(i)),
@@ -748,7 +881,9 @@ fn resolve(color: AnsiColor, colors: &Colors) -> Hsla {
                 n if (n as usize) < 16 => rgb(ANSI[n as usize]).into(),
                 // Dim variants of the 8 base colors.
                 n => {
-                    let base = (n as usize).saturating_sub(NamedColor::DimBlack as usize).min(7);
+                    let base = (n as usize)
+                        .saturating_sub(NamedColor::DimBlack as usize)
+                        .min(7);
                     Hsla::from(rgb(ANSI[base])).opacity(0.7)
                 }
             }
@@ -782,7 +917,11 @@ fn row_text(term: &Term<Listener>, line: Line) -> String {
     (0..grid.columns())
         .map(|col| {
             let cell = &row[Column(col)];
-            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) || cell.c == '\0' {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                || cell.c == '\0'
+            {
                 ' '
             } else {
                 cell.c
@@ -797,7 +936,13 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let code = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.control as u8;
     let named = |s: String| Some(s.into_bytes());
     match keystroke.key.as_str() {
-        "enter" => return Some(if m.alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }),
+        "enter" => {
+            return Some(if m.alt {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            })
+        }
         "backspace" => {
             return Some(match (m.control, m.alt) {
                 (true, _) => b"\x08".to_vec(),
@@ -805,7 +950,13 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
                 _ => b"\x7f".to_vec(),
             })
         }
-        "tab" => return Some(if m.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() }),
+        "tab" => {
+            return Some(if m.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            })
+        }
         "escape" => return Some(b"\x1b".to_vec()),
         "space" if m.control => return Some(vec![0]),
         key @ ("up" | "down" | "right" | "left" | "home" | "end") => {
@@ -832,18 +983,30 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
                 "pageup" => 5,
                 _ => 6,
             };
-            return if code > 1 { named(format!("\x1b[{n};{code}~")) } else { named(format!("\x1b[{n}~")) };
+            return if code > 1 {
+                named(format!("\x1b[{n};{code}~"))
+            } else {
+                named(format!("\x1b[{n}~"))
+            };
         }
         key if key.len() >= 2 && key.starts_with('f') && key[1..].parse::<u8>().is_ok() => {
             let n: u8 = key[1..].parse().ok()?;
             return match n {
                 1..=4 => {
                     let f = b"PQRS"[n as usize - 1] as char;
-                    if code > 1 { named(format!("\x1b[1;{code}{f}")) } else { named(format!("\x1bO{f}")) }
+                    if code > 1 {
+                        named(format!("\x1b[1;{code}{f}"))
+                    } else {
+                        named(format!("\x1bO{f}"))
+                    }
                 }
                 5..=12 => {
                     let v = [15, 17, 18, 19, 20, 21, 23, 24][n as usize - 5];
-                    if code > 1 { named(format!("\x1b[{v};{code}~")) } else { named(format!("\x1b[{v}~")) }
+                    if code > 1 {
+                        named(format!("\x1b[{v};{code}~"))
+                    } else {
+                        named(format!("\x1b[{v}~"))
+                    }
                 }
                 _ => None,
             };
@@ -868,7 +1031,10 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         }
         return None;
     }
-    let text = keystroke.key_char.clone().or_else(|| (keystroke.key == "space").then(|| " ".into()))?;
+    let text = keystroke
+        .key_char
+        .clone()
+        .or_else(|| (keystroke.key == "space").then(|| " ".into()))?;
     let mut bytes = Vec::new();
     if m.alt && !m.control {
         bytes.push(0x1b);
@@ -904,14 +1070,20 @@ pub(crate) fn find_path_candidates(text: &str) -> Vec<PathCandidate> {
         .filter_map(|caps| {
             let whole = caps.get(0)?;
             // Part of a URL or a longer token (`https://x.com/a.js`, `a:b.c`).
-            if text[..whole.start()].chars().next_back().is_some_and(|c| c.is_alphanumeric() || "_:/\\".contains(c)) {
+            if text[..whole.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || "_:/\\".contains(c))
+            {
                 return None;
             }
             let num = |i: usize| caps.get(i).and_then(|m| m.as_str().parse().ok());
             // The first `:N` or `(N` after the drive letter starts the suffix.
             let s = whole.as_str();
             let suffix = s.char_indices().find(|&(i, c)| {
-                i > 1 && (c == ':' || c == '(') && s[i + 1..].starts_with(|d: char| d.is_ascii_digit())
+                i > 1
+                    && (c == ':' || c == '(')
+                    && s[i + 1..].starts_with(|d: char| d.is_ascii_digit())
             });
             let path = suffix.map_or(s, |(i, _)| &s[..i]);
             Some(PathCandidate {
@@ -940,10 +1112,17 @@ mod tests {
     fn finds_paths_with_positions() {
         let text = r"error at src/app.ts:12:4 and C:\work\lib.rs(7,2) see README.md";
         let found = find_path_candidates(text);
-        let summary: Vec<_> = found.iter().map(|c| (c.path.as_str(), c.line, c.column)).collect();
+        let summary: Vec<_> = found
+            .iter()
+            .map(|c| (c.path.as_str(), c.line, c.column))
+            .collect();
         assert_eq!(
             summary,
-            [("src/app.ts", Some(12), Some(4)), (r"C:\work\lib.rs", Some(7), Some(2)), ("README.md", None, None)]
+            [
+                ("src/app.ts", Some(12), Some(4)),
+                (r"C:\work\lib.rs", Some(7), Some(2)),
+                ("README.md", None, None)
+            ]
         );
         assert_eq!(&text[found[0].start..found[0].end], "src/app.ts:12:4");
     }
@@ -953,19 +1132,33 @@ mod tests {
         assert!(find_path_candidates("v0.7.65 and 1.2.3").is_empty());
         assert!(find_path_candidates("https://example.com/a.js").is_empty());
         let found = find_path_candidates("open ./main.rs.");
-        assert_eq!(found.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["./main.rs"]);
+        assert_eq!(
+            found.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["./main.rs"]
+        );
     }
 
     #[test]
     fn reads_prompt_directories() {
-        assert_eq!(prompt_directory(r"PS C:\Users\me\proj> cargo build").as_deref(), Some(r"C:\Users\me\proj"));
-        assert_eq!(prompt_directory(r"C:\Windows>dir").as_deref(), Some(r"C:\Windows"));
+        assert_eq!(
+            prompt_directory(r"PS C:\Users\me\proj> cargo build").as_deref(),
+            Some(r"C:\Users\me\proj")
+        );
+        assert_eq!(
+            prompt_directory(r"C:\Windows>dir").as_deref(),
+            Some(r"C:\Windows")
+        );
         assert_eq!(prompt_directory("   Compiling foo v0.1.0"), None);
     }
 
     fn key(key: &str, control: bool, alt: bool, shift: bool, ch: Option<&str>) -> Keystroke {
         Keystroke {
-            modifiers: Modifiers { control, alt, shift, ..Default::default() },
+            modifiers: Modifiers {
+                control,
+                alt,
+                shift,
+                ..Default::default()
+            },
             key: key.into(),
             key_char: ch.map(Into::into),
         }
@@ -973,11 +1166,29 @@ mod tests {
 
     #[test]
     fn encodes_keys_like_xterm() {
-        assert_eq!(key_bytes(&key("c", true, false, false, None), false), Some(vec![3]));
-        assert_eq!(key_bytes(&key("left", true, false, false, None), false), Some(b"\x1b[1;5D".to_vec()));
-        assert_eq!(key_bytes(&key("up", false, false, false, None), true), Some(b"\x1bOA".to_vec()));
-        assert_eq!(key_bytes(&key("a", false, false, false, Some("a")), false), Some(b"a".to_vec()));
-        assert_eq!(key_bytes(&key("b", false, true, false, Some("b")), false), Some(b"\x1bb".to_vec()));
-        assert_eq!(key_bytes(&key("enter", false, false, false, None), false), Some(b"\r".to_vec()));
+        assert_eq!(
+            key_bytes(&key("c", true, false, false, None), false),
+            Some(vec![3])
+        );
+        assert_eq!(
+            key_bytes(&key("left", true, false, false, None), false),
+            Some(b"\x1b[1;5D".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&key("up", false, false, false, None), true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&key("a", false, false, false, Some("a")), false),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&key("b", false, true, false, Some("b")), false),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&key("enter", false, false, false, None), false),
+            Some(b"\r".to_vec())
+        );
     }
 }

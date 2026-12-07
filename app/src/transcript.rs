@@ -68,12 +68,11 @@ impl Render for Transcript {
                     .justify_center()
                     .px_6()
                     .when(ix + 1 == entries.len(), |d| d.pb_4())
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(CONTENT_WIDTH))
-                            .child(render_entry(ix, &entries[ix], &md_style)),
-                    )
+                    .child(div().w_full().max_w(px(CONTENT_WIDTH)).child(render_entry(
+                        ix,
+                        &entries[ix],
+                        &md_style,
+                    )))
             })
             .with_row_style(rows)
             .with_bottom_fade(c::bg()),

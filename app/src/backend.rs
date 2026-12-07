@@ -10,8 +10,8 @@ use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
     AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, KanbanBoard, KanbanCard,
-    KanbanRequest, MemoryRequest, MemoryView, NewInfo, Provider, ProviderInfo, Request,
-    RunOptions, Snapshot, Summary,
+    KanbanRequest, MemoryRequest, MemoryView, NewInfo, Provider, ProviderInfo, Request, RunOptions,
+    Snapshot, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -105,7 +105,11 @@ pub fn respond(app: &AppHandle, id: &str, decision: Decision) -> Result<Snapshot
 }
 
 /// One kanban board request; blocking file IO, so call it from a worker.
-pub fn kanban(app: &AppHandle, workspace: &str, request: KanbanRequest) -> Result<KanbanBoard, String> {
+pub fn kanban(
+    app: &AppHandle,
+    workspace: &str,
+    request: KanbanRequest,
+) -> Result<KanbanBoard, String> {
     headless::kanban(app, workspace, request)
 }
 
@@ -125,7 +129,11 @@ pub fn bots_open(app: &AppHandle, id: &str, memory: bool) -> Result<(), String> 
 }
 
 /// One memory-vault request; blocking file IO, so call it from a worker.
-pub fn memory(app: &AppHandle, workspace: &str, request: MemoryRequest) -> Result<MemoryView, String> {
+pub fn memory(
+    app: &AppHandle,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
     headless::memory(app, workspace, request)
 }
 
@@ -151,13 +159,27 @@ pub fn save_shell_preferences(app: &AppHandle, gpui: Value) -> Result<(), String
 
 /// What the transcript needs from one agent event.
 pub enum Update {
-    TurnStart { prompt: String },
+    TurnStart {
+        prompt: String,
+    },
     AssistantDelta(String),
     Reasoning,
-    ToolStart { task_id: String, name: String, detail: Option<String> },
-    ToolOutput { task_id: String, text: String },
-    ToolEnd { task_id: String, failed: bool },
-    TurnEnd { error: Option<String> },
+    ToolStart {
+        task_id: String,
+        name: String,
+        detail: Option<String>,
+    },
+    ToolOutput {
+        task_id: String,
+        text: String,
+    },
+    ToolEnd {
+        task_id: String,
+        failed: bool,
+    },
+    TurnEnd {
+        error: Option<String>,
+    },
     Notice(String),
 }
 
@@ -169,7 +191,9 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
     let event = value.get("event")?;
     let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
     let update = match event.get("kind")?.as_str()? {
-        "turn_start" => Update::TurnStart { prompt: text("prompt")? },
+        "turn_start" => Update::TurnStart {
+            prompt: text("prompt")?,
+        },
         "assistant_delta" => Update::AssistantDelta(text("text")?),
         "reasoning" => Update::Reasoning,
         "tool_start" => Update::ToolStart {
@@ -183,14 +207,19 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
         },
         "tool_end" => Update::ToolEnd {
             task_id: text("task_id")?,
-            failed: matches!(text("status").as_deref(), Some("failed" | "blocked" | "cancelled")),
+            failed: matches!(
+                text("status").as_deref(),
+                Some("failed" | "blocked" | "cancelled")
+            ),
         },
         "turn_end" => {
             // completed | cancelled | failed; a stop is not an error.
             let failed = text("status").as_deref() == Some("failed");
             Update::TurnEnd {
                 error: failed.then(|| {
-                    text("reason").or_else(|| text("text")).unwrap_or_else(|| "The turn failed.".into())
+                    text("reason")
+                        .or_else(|| text("text"))
+                        .unwrap_or_else(|| "The turn failed.".into())
                 }),
             }
         }

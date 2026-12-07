@@ -58,7 +58,9 @@ fn folder_name(path: &str) -> String {
 /// Parses a bot profile's `#rrggbb` color, falling back to the accent.
 fn bot_color(color: &str) -> Hsla {
     let hex = color.trim_start_matches('#');
-    u32::from_str_radix(hex, 16).map(|value| rgb(value).into()).unwrap_or_else(|_| c::accent())
+    u32::from_str_radix(hex, 16)
+        .map(|value| rgb(value).into())
+        .unwrap_or_else(|_| c::accent())
 }
 
 impl Workspace {
@@ -100,7 +102,8 @@ impl Workspace {
         if title.is_empty() {
             return;
         }
-        self.card_title.update(cx, |state, cx| state.set_value("", window, cx));
+        self.card_title
+            .update(cx, |state, cx| state.set_value("", window, cx));
         let Some(app) = self.app_handle() else {
             return;
         };
@@ -158,7 +161,13 @@ impl Workspace {
         let Some(board) = &self.board else {
             return;
         };
-        self.kanban_apply(KanbanRequest::Delete { revision: board.revision, id: card_id }, cx);
+        self.kanban_apply(
+            KanbanRequest::Delete {
+                revision: board.revision,
+                id: card_id,
+            },
+            cx,
+        );
     }
 
     pub(crate) fn load_bots(&mut self, cx: &mut Context<Self>) {
@@ -197,7 +206,10 @@ impl Workspace {
             return;
         };
         if !profile.enabled {
-            self.panel_error = Some(format!("{} is disabled. Enable it in the WebView Bots panel first.", profile.name));
+            self.panel_error = Some(format!(
+                "{} is disabled. Enable it in the WebView Bots panel first.",
+                profile.name
+            ));
             cx.notify();
             return;
         }
@@ -257,8 +269,10 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.memory_title.update(cx, |state, cx| state.set_value("", window, cx));
-        self.memory_body.update(cx, |state, cx| state.set_value("", window, cx));
+        self.memory_title
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.memory_body
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.memory_apply(
             MemoryRequest::Save {
                 id: None,
@@ -286,7 +300,10 @@ impl Workspace {
         else {
             return;
         };
-        let request = MemoryRequest::Delete { id: note.meta.id.clone(), revision: note.revision.clone() };
+        let request = MemoryRequest::Delete {
+            id: note.meta.id.clone(),
+            revision: note.revision.clone(),
+        };
         self.selected_note = None;
         self.memory_apply(request, cx);
     }
@@ -308,7 +325,12 @@ impl Workspace {
 
     /// Palette rows matching the query, best categories first.
     fn palette_items(&self, cx: &App) -> Vec<(String, String, PaletteItem)> {
-        let query = self.palette_query.read(cx).value().trim().to_ascii_lowercase();
+        let query = self
+            .palette_query
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let mut items: Vec<(String, String, PaletteItem)> = Vec::new();
         let mut push = |label: String, hint: &str, item: PaletteItem| {
             if query.is_empty() || label.to_ascii_lowercase().contains(&query) {
@@ -316,26 +338,78 @@ impl Workspace {
             }
         };
         push("New thread".into(), "Command", PaletteItem::NewThread);
-        push("Open Kanban board".into(), "Command", PaletteItem::Show(ViewKind::Kanban));
-        push("Open Bots".into(), "Command", PaletteItem::Show(ViewKind::Bots));
-        push("Open Memory".into(), "Command", PaletteItem::Show(ViewKind::Memory));
-        push("Open Settings".into(), "Command", PaletteItem::Show(ViewKind::Settings));
-        push("Back to conversation".into(), "Command", PaletteItem::Show(ViewKind::Chat));
-        push("Toggle sidebar".into(), "Command", PaletteItem::ToggleSidebar);
-        push("Add context files…".into(), "Command", PaletteItem::AddContext);
-        push("Open terminal here".into(), "Command", PaletteItem::OpenTerminal);
+        push(
+            "Open Kanban board".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Kanban),
+        );
+        push(
+            "Open Bots".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Bots),
+        );
+        push(
+            "Open Memory".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Memory),
+        );
+        push(
+            "Open Settings".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Settings),
+        );
+        push(
+            "Back to conversation".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Chat),
+        );
+        push(
+            "Toggle sidebar".into(),
+            "Command",
+            PaletteItem::ToggleSidebar,
+        );
+        push(
+            "Add context files…".into(),
+            "Command",
+            PaletteItem::AddContext,
+        );
+        push(
+            "Open terminal here".into(),
+            "Command",
+            PaletteItem::OpenTerminal,
+        );
         push("Stop current turn".into(), "Command", PaletteItem::Stop);
-        push("Close current thread".into(), "Command", PaletteItem::CloseThread);
+        push(
+            "Close current thread".into(),
+            "Command",
+            PaletteItem::CloseThread,
+        );
         for provider in Provider::ALL {
-            push(format!("New thread on {}", provider.label()), "Provider", PaletteItem::Provider(provider));
+            push(
+                format!("New thread on {}", provider.label()),
+                "Provider",
+                PaletteItem::Provider(provider),
+            );
         }
         for (ix, thread) in self.threads.iter().enumerate() {
             push(thread.title.to_string(), "Thread", PaletteItem::Thread(ix));
         }
-        let open: std::collections::HashSet<&str> =
-            self.threads.iter().filter_map(|t| t.tab.as_deref()).collect();
-        for saved in self.history.iter().filter(|saved| !open.contains(saved.tab.as_str())).take(20) {
-            push(saved.title.clone(), "History", PaletteItem::History(saved.tab.clone()));
+        let open: std::collections::HashSet<&str> = self
+            .threads
+            .iter()
+            .filter_map(|t| t.tab.as_deref())
+            .collect();
+        for saved in self
+            .history
+            .iter()
+            .filter(|saved| !open.contains(saved.tab.as_str()))
+            .take(20)
+        {
+            push(
+                saved.title.clone(),
+                "History",
+                PaletteItem::History(saved.tab.clone()),
+            );
         }
         items
     }
@@ -352,7 +426,8 @@ impl Workspace {
 
     fn palette_run(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
-        self.palette_query.update(cx, |state, cx| state.set_value("", window, cx));
+        self.palette_query
+            .update(cx, |state, cx| state.set_value("", window, cx));
         match item {
             PaletteItem::NewThread => self.new_thread(cx),
             PaletteItem::Show(kind) => self.show_view(kind, cx),
@@ -372,7 +447,12 @@ impl Workspace {
     }
 
     /// Panel chrome: header with title, folder context and a way back.
-    fn panel_frame(&self, title: &'static str, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    fn panel_frame(
+        &self,
+        title: &'static str,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         v_flex()
             .flex_1()
             .min_h_0()
@@ -385,18 +465,36 @@ impl Workspace {
                     .border_b_1()
                     .border_color(c::border())
                     .child(div().text_sm().font_semibold().child(title))
-                    .child(div().flex_1().truncate().text_xs().text_color(c::text_placeholder()).child(folder_name(&self.workspace_path())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(folder_name(&self.workspace_path())),
+                    )
                     .child(
                         Button::new("panel-back")
                             .ghost()
                             .xsmall()
                             .icon(KitIcon::X)
                             .label("Back to chat")
-                            .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Chat, cx))),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Chat, cx)),
+                            ),
                     ),
             )
             .when_some(self.panel_error.clone(), |d, error| {
-                d.child(div().px_3().py_1p5().text_xs().text_color(c::red()).border_b_1().border_color(c::border()).child(error))
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(c::red())
+                        .border_b_1()
+                        .border_color(c::border())
+                        .child(error),
+                )
             })
             .child(content)
             .into_any_element()
@@ -405,12 +503,24 @@ impl Workspace {
     /// The workspace's kanban board with move/delete/add.
     pub(crate) fn kanban_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let columns: AnyElement = match &self.board {
-            None => div().p_4().text_sm().text_color(c::text_muted()).child("Loading board…").into_any_element(),
+            None => div()
+                .p_4()
+                .text_sm()
+                .text_color(c::text_muted())
+                .child("Loading board…")
+                .into_any_element(),
             Some(board) => {
-                let titles: std::collections::HashMap<&str, &str> =
-                    board.cards.iter().map(|card| (card.id.as_str(), card.title.as_str())).collect();
-                let done: std::collections::HashSet<&str> =
-                    board.cards.iter().filter(|card| card.column == "done").map(|card| card.id.as_str()).collect();
+                let titles: std::collections::HashMap<&str, &str> = board
+                    .cards
+                    .iter()
+                    .map(|card| (card.id.as_str(), card.title.as_str()))
+                    .collect();
+                let done: std::collections::HashSet<&str> = board
+                    .cards
+                    .iter()
+                    .filter(|card| card.column == "done")
+                    .map(|card| card.id.as_str())
+                    .collect();
                 h_flex()
                     .flex_1()
                     .min_h_0()
@@ -443,7 +553,13 @@ impl Workspace {
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child(div().flex_1().child(*label))
-                                    .child(div().px_1p5().rounded_full().bg(c::element()).child(count.to_string())),
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded_full()
+                                            .bg(c::element())
+                                            .child(count.to_string()),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -487,7 +603,9 @@ impl Workspace {
                             .small()
                             .icon(IconName::Plus)
                             .label("Add card")
-                            .on_click(cx.listener(|this, _, window, cx| this.kanban_add(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.kanban_add(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("kanban-refresh")
@@ -515,7 +633,12 @@ impl Workspace {
             .dependencies
             .iter()
             .filter(|id| !done.contains(id.as_str()))
-            .map(|id| titles.get(id.as_str()).unwrap_or(&"Deleted prerequisite").to_string())
+            .map(|id| {
+                titles
+                    .get(id.as_str())
+                    .unwrap_or(&"Deleted prerequisite")
+                    .to_string()
+            })
             .collect();
         let priority_color = match card.priority.as_str() {
             "high" => c::red(),
@@ -532,9 +655,19 @@ impl Workspace {
             .bg(c::bg())
             .p_2()
             .gap_1()
-            .child(div().text_xs().text_color(c::text()).child(card.title.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c::text())
+                    .child(card.title.clone()),
+            )
             .when(!card.description.trim().is_empty(), |d| {
-                d.child(div().text_xs().text_color(c::text_muted()).child(excerpt(&card.description, 140)))
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_muted())
+                        .child(excerpt(&card.description, 140)),
+                )
             })
             .when(!blockers.is_empty(), |d| {
                 d.child(
@@ -548,9 +681,17 @@ impl Workspace {
                 h_flex()
                     .gap_1()
                     .text_xs()
-                    .child(div().text_color(priority_color).child(card.priority.clone()))
+                    .child(
+                        div()
+                            .text_color(priority_color)
+                            .child(card.priority.clone()),
+                    )
                     .when_some(card.due_date.clone(), |d, due| {
-                        d.child(div().text_color(c::text_placeholder()).child(format!("due {due}")))
+                        d.child(
+                            div()
+                                .text_color(c::text_placeholder())
+                                .child(format!("due {due}")),
+                        )
                     })
                     .child(div().flex_1())
                     .when(col_ix > 0, |d| {
@@ -560,7 +701,9 @@ impl Workspace {
                                 .xsmall()
                                 .icon(IconName::ChevronLeft)
                                 .tooltip("Move left")
-                                .on_click(cx.listener(move |this, _, _, cx| this.kanban_move(id_left.clone(), -1, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.kanban_move(id_left.clone(), -1, cx)
+                                })),
                         )
                     })
                     .when(col_ix + 1 < COLUMNS.len(), |d| {
@@ -570,7 +713,9 @@ impl Workspace {
                                 .xsmall()
                                 .icon(IconName::ChevronRight)
                                 .tooltip("Move right")
-                                .on_click(cx.listener(move |this, _, _, cx| this.kanban_move(id_right.clone(), 1, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.kanban_move(id_right.clone(), 1, cx)
+                                })),
                         )
                     })
                     .child(
@@ -578,7 +723,9 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .label("Delete")
-                            .on_click(cx.listener(move |this, _, _, cx| this.kanban_delete(id_delete.clone(), cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.kanban_delete(id_delete.clone(), cx)
+                            })),
                     ),
             )
             .into_any_element()
@@ -587,7 +734,12 @@ impl Workspace {
     /// Bot profiles with "New chat" and folder shortcuts.
     pub(crate) fn bots_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let list: AnyElement = match &self.bots_view {
-            None => div().p_4().text_sm().text_color(c::text_muted()).child("Loading bots…").into_any_element(),
+            None => div()
+                .p_4()
+                .text_sm()
+                .text_color(c::text_muted())
+                .child("Loading bots…")
+                .into_any_element(),
             Some(view) if view.profiles.is_empty() => div()
                 .p_4()
                 .text_sm()
@@ -605,7 +757,11 @@ impl Workspace {
                     let chat_id = bot.id.clone();
                     let files_id = bot.id.clone();
                     let vault_id = bot.id.clone();
-                    let model = if bot.options.model.is_empty() { "Default model".into() } else { bot.options.model.clone() };
+                    let model = if bot.options.model.is_empty() {
+                        "Default model".into()
+                    } else {
+                        bot.options.model.clone()
+                    };
                     let meta = format!(
                         "{} · {} · {}",
                         bot.provider.label(),
@@ -637,28 +793,45 @@ impl Workspace {
                                 .gap_0p5()
                                 .child(div().text_sm().font_semibold().child(bot.name.clone()))
                                 .when(!bot.role.is_empty(), |d| {
-                                    d.child(div().truncate().text_xs().text_color(c::text_muted()).child(bot.role.clone()))
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(c::text_muted())
+                                            .child(bot.role.clone()),
+                                    )
                                 })
-                                .child(div().text_xs().text_color(c::text_placeholder()).child(meta)),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(meta),
+                                ),
                         )
                         .child(
                             Button::new(("bot-chat", ix))
                                 .primary()
                                 .small()
                                 .label("New chat")
-                                .on_click(cx.listener(move |this, _, _, cx| this.bot_chat(chat_id.clone(), cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bot_chat(chat_id.clone(), cx)
+                                })),
                         )
                         .child(
                             Button::new(("bot-files", ix))
                                 .small()
                                 .label("Files")
-                                .on_click(cx.listener(move |this, _, _, cx| this.bot_open(files_id.clone(), false, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bot_open(files_id.clone(), false, cx)
+                                })),
                         )
                         .child(
                             Button::new(("bot-vault", ix))
                                 .small()
                                 .label("Memory")
-                                .on_click(cx.listener(move |this, _, _, cx| this.bot_open(vault_id.clone(), true, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bot_open(vault_id.clone(), true, cx)
+                                })),
                         )
                         .into_any_element()
                 }))
@@ -690,7 +863,12 @@ impl Workspace {
     pub(crate) fn memory_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let md_style = markdown_style(cx);
         let list: AnyElement = match &self.memory_view {
-            None => div().p_4().text_sm().text_color(c::text_muted()).child("Loading memory…").into_any_element(),
+            None => div()
+                .p_4()
+                .text_sm()
+                .text_color(c::text_muted())
+                .child("Loading memory…")
+                .into_any_element(),
             Some(view) if view.notes.is_empty() => div()
                 .p_4()
                 .text_sm()
@@ -712,44 +890,72 @@ impl Workspace {
                         note.meta.scope,
                         note.meta.status,
                         if note.meta.pinned { " · pinned" } else { "" },
-                        if note.meta.tags.is_empty() { String::new() } else { format!(" · {}", note.meta.tags.join(", ")) }
+                        if note.meta.tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", note.meta.tags.join(", "))
+                        }
                     );
                     let mut row = v_flex()
                         .id(("note", ix))
                         .rounded_lg()
                         .border_1()
-                        .border_color(if expanded { c::border_strong() } else { c::border() })
+                        .border_color(if expanded {
+                            c::border_strong()
+                        } else {
+                            c::border()
+                        })
                         .bg(c::surface())
                         .p_3()
                         .gap_1()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_note = if this.selected_note.as_deref() == Some(note_id.as_str()) {
-                                None
-                            } else {
-                                Some(note_id.clone())
-                            };
+                            this.selected_note =
+                                if this.selected_note.as_deref() == Some(note_id.as_str()) {
+                                    None
+                                } else {
+                                    Some(note_id.clone())
+                                };
                             cx.notify();
                         }))
-                        .child(div().text_sm().font_semibold().child(note.meta.title.clone()))
-                        .child(div().text_xs().text_color(c::text_placeholder()).child(meta));
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .child(note.meta.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child(meta),
+                        );
                     if expanded {
                         row = row
                             .child(
-                                div()
-                                    .text_sm()
-                                    .child(TextView::markdown(("note-body", ix), note.body.clone()).style(md_style.clone()).selectable(true)),
+                                div().text_sm().child(
+                                    TextView::markdown(("note-body", ix), note.body.clone())
+                                        .style(md_style.clone())
+                                        .selectable(true),
+                                ),
                             )
                             .child(
                                 h_flex().child(div().flex_1()).child(
                                     Button::new("note-delete")
                                         .small()
                                         .label("Delete note")
-                                        .on_click(cx.listener(|this, _, _, cx| this.memory_delete(cx))),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.memory_delete(cx)),
+                                        ),
                                 ),
                             );
                     } else if !note.body.trim().is_empty() {
-                        row = row.child(div().text_xs().text_color(c::text_muted()).child(excerpt(&note.body, 180)));
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child(excerpt(&note.body, 180)),
+                        );
                     }
                     row.into_any_element()
                 }))
@@ -806,7 +1012,13 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(div().px_3().text_xs().text_color(c::text_placeholder()).child(settings_line))
+            .child(
+                div()
+                    .px_3()
+                    .text_xs()
+                    .text_color(c::text_placeholder())
+                    .child(settings_line),
+            )
             .child(list)
             .child(
                 v_flex()
@@ -815,7 +1027,13 @@ impl Workspace {
                     .border_color(c::border())
                     .p_3()
                     .gap_2()
-                    .child(div().text_xs().font_semibold().text_color(c::text_muted()).child("NEW NOTE"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child("NEW NOTE"),
+                    )
                     .child(
                         div()
                             .rounded_md()
@@ -840,7 +1058,9 @@ impl Workspace {
                                 .primary()
                                 .small()
                                 .label("Save note")
-                                .on_click(cx.listener(|this, _, window, cx| this.memory_save(window, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.memory_save(window, cx)),
+                                ),
                         ),
                     ),
             )
@@ -858,7 +1078,9 @@ impl Workspace {
         };
         let backend_line = match &self.backend {
             crate::Backend::Starting => "Agent backend starting…".into(),
-            crate::Backend::Ready { .. } => format!("Agent backend ready · {}", self.active_provider().label()),
+            crate::Backend::Ready { .. } => {
+                format!("Agent backend ready · {}", self.active_provider().label())
+            }
             crate::Backend::Failed(error) => format!("Agent backend failed: {error}"),
         };
         let provider_rows: Vec<AnyElement> = Provider::ALL
@@ -881,18 +1103,40 @@ impl Workspace {
                     .when(selected, |d| d.bg(c::element_selected()))
                     .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
                     .child(
-                        Icon::new(if selected { IconName::Check } else { IconName::Bot })
-                            .xsmall()
-                            .text_color(if selected { c::accent() } else { c::text_placeholder() }),
+                        Icon::new(if selected {
+                            IconName::Check
+                        } else {
+                            IconName::Bot
+                        })
+                        .xsmall()
+                        .text_color(if selected {
+                            c::accent()
+                        } else {
+                            c::text_placeholder()
+                        }),
                     )
                     .child(div().w(px(110.)).text_sm().child(provider.label()))
-                    .child(div().flex_1().truncate().text_xs().text_color(c::text_placeholder()).child(presence))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_default_provider(provider, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(presence),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_default_provider(provider, cx)),
+                    )
                     .into_any_element()
             })
             .collect();
         let section = |title: &'static str| {
-            div().pt_3().text_xs().font_semibold().text_color(c::text_muted()).child(title)
+            div()
+                .pt_3()
+                .text_xs()
+                .font_semibold()
+                .text_color(c::text_muted())
+                .child(title)
         };
         let content = v_flex()
             .id("settings-scroll")
@@ -995,42 +1239,68 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .child(div().flex_1().truncate().text_sm().child(label))
-                    .child(div().text_xs().text_color(c::text_placeholder()).child(hint))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(hint),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.palette_run(item.clone(), window, cx);
                     }))
                     .into_any_element()
             })
             .collect();
-        div().flex_none().bg(c::bg()).px_6().pb_2().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .rounded_lg()
-                .border_1()
-                .border_color(c::border_strong())
-                .bg(c::surface())
-                .shadow_md()
-                .p_1()
-                .gap_0p5()
-                .child(
-                    div()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c::border_strong())
-                        .bg(c::bg())
-                        .px_1()
-                        .child(Textarea::new(&self.palette_query).appearance(false)),
-                )
-                .when(rows.is_empty(), |d| {
-                    d.child(div().px_2().py_2().text_xs().text_color(c::text_muted()).child("Nothing matches."))
-                })
-                .children(rows)
-                .when(total > 14, |d| {
-                    d.child(div().px_2().py_1().text_xs().text_color(c::text_placeholder()).child(format!("…and {} more — keep typing", total - 14)))
-                }),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .px_1()
+                            .child(Textarea::new(&self.palette_query).appearance(false)),
+                    )
+                    .when(rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("Nothing matches."),
+                        )
+                    })
+                    .children(rows)
+                    .when(total > 14, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child(format!("…and {} more — keep typing", total - 14)),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Notices seen this session, newest first; click one to jump to it.
@@ -1055,14 +1325,32 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .child(
-                        Icon::new(if note.error { IconName::CircleX } else { IconName::Info })
-                            .xsmall()
-                            .text_color(if note.error { c::red() } else { c::text_placeholder() }),
+                        Icon::new(if note.error {
+                            IconName::CircleX
+                        } else {
+                            IconName::Info
+                        })
+                        .xsmall()
+                        .text_color(if note.error {
+                            c::red()
+                        } else {
+                            c::text_placeholder()
+                        }),
                     )
-                    .child(div().flex_1().text_xs().text_color(c::text_muted()).child(note.text.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(c::text_muted())
+                            .child(note.text.clone()),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tab) = &tab {
-                            if let Some(pos) = this.threads.iter().position(|t| t.tab.as_deref() == Some(tab.as_str())) {
+                            if let Some(pos) = this
+                                .threads
+                                .iter()
+                                .position(|t| t.tab.as_deref() == Some(tab.as_str()))
+                            {
                                 this.notifications_open = false;
                                 this.select(pos, cx);
                             }
@@ -1071,39 +1359,60 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
-        div().flex_none().bg(c::bg()).px_6().pb_2().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .rounded_lg()
-                .border_1()
-                .border_color(c::border_strong())
-                .bg(c::surface())
-                .shadow_md()
-                .p_1()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .px_2()
-                        .py_1()
-                        .child(div().flex_1().text_xs().font_semibold().text_color(c::text_muted()).child("NOTIFICATIONS"))
-                        .child(
-                            Button::new("notifications-clear")
-                                .ghost()
-                                .xsmall()
-                                .label("Clear")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.notifications.clear();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .when(rows.is_empty(), |d| {
-                    d.child(div().px_2().py_2().text_xs().text_color(c::text_muted()).child("No notifications yet."))
-                })
-                .children(rows),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("NOTIFICATIONS"),
+                            )
+                            .child(
+                                Button::new("notifications-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.notifications.clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("No notifications yet."),
+                        )
+                    })
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     /// The agent toolbar's "More" menu.
@@ -1122,34 +1431,42 @@ impl Workspace {
                 .hover(|s| s.bg(c::element_hover()))
                 .child(label)
         };
-        div().flex_none().bg(c::bg()).px_6().pt_2().flex().justify_center().child(
-            v_flex()
-                .w_full()
-                .max_w(px(CONTENT_WIDTH))
-                .rounded_lg()
-                .border_1()
-                .border_color(c::border_strong())
-                .bg(c::surface())
-                .shadow_md()
-                .p_1()
-                .gap_0p5()
-                .child(row("more-new", "New thread").on_click(cx.listener(|this, _, _, cx| {
-                    this.more_menu = false;
-                    this.new_thread(cx);
-                })))
-                .child(row("more-stop", "Stop current turn").on_click(cx.listener(|this, _, _, cx| {
-                    this.more_menu = false;
-                    this.stop(cx);
-                })))
-                .child(row("more-close", "Close this thread").on_click(cx.listener(|this, _, _, cx| {
-                    this.close_thread(cx);
-                }))),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pt_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .child(
+                        row("more-new", "New thread").on_click(cx.listener(|this, _, _, cx| {
+                            this.more_menu = false;
+                            this.new_thread(cx);
+                        })),
+                    )
+                    .child(row("more-stop", "Stop current turn").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.more_menu = false;
+                            this.stop(cx);
+                        },
+                    )))
+                    .child(row("more-close", "Close this thread").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.close_thread(cx);
+                        },
+                    ))),
+            )
+            .into_any_element()
     }
 }
-
-
-
-
-

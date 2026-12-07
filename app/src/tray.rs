@@ -118,10 +118,7 @@ fn main_window() -> Option<windows::Win32::Foundation::HWND> {
         found: None,
     };
     unsafe {
-        let _ = EnumWindows(
-            Some(callback),
-            LPARAM(&mut finder as *mut Finder as isize),
-        );
+        let _ = EnumWindows(Some(callback), LPARAM(&mut finder as *mut Finder as isize));
     }
     let hwnd = finder.found?;
     MAIN_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -155,9 +152,7 @@ impl Logger {
 #[cfg(windows)]
 fn run(sender: UnboundedSender<Command>, ready: std::sync::mpsc::Sender<u32>) {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{
-        Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
-    };
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, TranslateMessage, MSG,
