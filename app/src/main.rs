@@ -15,6 +15,7 @@ mod terminal;
 mod toolchains;
 mod transcript;
 mod tray;
+mod updater;
 mod watcher;
 
 use std::collections::{HashMap, HashSet};
@@ -222,6 +223,9 @@ struct Workspace {
     fs_tx: futures::channel::mpsc::UnboundedSender<()>,
     fs_watcher: Option<watcher::WorkspaceWatcher>,
     _fs_watcher_pump: Task<()>,
+    /// GitHub Releases auto-updater state and startup preference.
+    auto_check_updates: bool,
+    update_state: updater::UpdateState,
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
@@ -752,6 +756,8 @@ impl Workspace {
             fs_tx,
             fs_watcher,
             _fs_watcher_pump: fs_watcher_pump,
+            auto_check_updates: true,
+            update_state: updater::UpdateState::Idle,
             transcript,
             composer,
             backend: Backend::Starting,
@@ -831,6 +837,9 @@ impl Workspace {
         // Sidebar badges come from the real board and bot list.
         self.load_board(cx);
         self.load_bots(cx);
+        if self.auto_check_updates {
+            self.check_for_updates(false, cx);
+        }
     }
 
     /// Applies `settings.gpui` from the shared preferences profile.
@@ -896,6 +905,12 @@ impl Workspace {
         if let Some(theme_id) = gpui.get("theme").and_then(serde_json::Value::as_str) {
             self.theme = palette::AppTheme::from_id(theme_id);
         }
+        if let Some(auto) = gpui
+            .get("auto_check_updates")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.auto_check_updates = auto;
+        }
         if let Some(tabs) = gpui.get("open_tabs").and_then(serde_json::Value::as_array) {
             self.saved_primary_tabs = tabs
                 .iter()
@@ -951,6 +966,7 @@ impl Workspace {
             "soft_wrap": self.soft_wrap,
             "editor_font_size": self.editor_font_size,
             "theme": self.theme.id(),
+            "auto_check_updates": self.auto_check_updates,
             "open_tabs": self.saved_primary_tabs,
             "split_tabs": self.saved_split_tabs,
             "recent_workspaces": self.recent_workspaces,
@@ -1381,6 +1397,121 @@ impl Workspace {
                 this.toolchains = list;
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub(crate) fn check_for_updates(&mut self, interactive: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            updater::UpdateState::Checking
+                | updater::UpdateState::Downloading { .. }
+                | updater::UpdateState::Installing { .. }
+        ) {
+            return;
+        }
+        self.update_state = updater::UpdateState::Checking;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check_for_updates());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    updater::UpdateCheckResult::Available(info) => {
+                        let msg = format!(
+                            "VelumCode v{} is available on GitHub (current v{}).",
+                            info.version,
+                            updater::CURRENT_VERSION
+                        );
+                        this.update_state = updater::UpdateState::Available(info);
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: msg,
+                            error: false,
+                        });
+                    }
+                    updater::UpdateCheckResult::UpToDate { latest, .. } => {
+                        this.update_state = updater::UpdateState::UpToDate { latest };
+                    }
+                    updater::UpdateCheckResult::Failed(err) => {
+                        if interactive {
+                            this.update_state = updater::UpdateState::Error(err.clone());
+                            this.notifications.push(Notification {
+                                tab: None,
+                                text: format!("Update check failed: {err}"),
+                                error: true,
+                            });
+                        } else {
+                            this.update_state = updater::UpdateState::Idle;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_state {
+            updater::UpdateState::Available(info) => info.clone(),
+            _ => return,
+        };
+        let version = info.version.clone();
+        self.update_state = updater::UpdateState::Downloading {
+            version: version.clone(),
+        };
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::download_and_launch_installer(&info));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let should_quit = this
+                .update(cx, |this, cx| match result {
+                    Ok(_) => {
+                        this.update_state = updater::UpdateState::Installing {
+                            version: version.clone(),
+                        };
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!(
+                                "Installing VelumCode v{version} — app will restart automatically…"
+                            ),
+                            error: false,
+                        });
+                        cx.notify();
+                        true
+                    }
+                    Err(err) => {
+                        let msg = format!("Update install failed: {err}");
+                        this.update_state = updater::UpdateState::Error(msg.clone());
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: msg,
+                            error: true,
+                        });
+                        cx.notify();
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_quit {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(350))
+                    .await;
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
     }
@@ -3241,6 +3372,29 @@ impl Workspace {
                             })),
                         )
                     })
+                    .when_some(
+                        match &self.update_state {
+                            updater::UpdateState::Available(info) => {
+                                Some((format!("Update v{}", info.version), c::green()))
+                            }
+                            updater::UpdateState::Downloading { version } => {
+                                Some((format!("Downloading v{version}…"), c::accent()))
+                            }
+                            updater::UpdateState::Installing { version } => {
+                                Some((format!("Installing v{version}…"), c::accent()))
+                            }
+                            _ => None,
+                        },
+                        |d, (label, color)| {
+                            d.child(
+                                chip("update-chip", IconName::ArrowDown, label, color)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_view(ViewKind::Settings, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child(div().pl_3().text_color(c::text_placeholder()).child(title)),
             )
             .child(

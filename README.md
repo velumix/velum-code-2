@@ -11,8 +11,9 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-a1c181)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%20x64-b477cf)](#build--install)
 [![Docs: GitHub Pages](https://img.shields.io/badge/Docs-GitHub%20Pages-00c2ff)](https://velumix.github.io/velum-code-2/)
+[![Releases](https://img.shields.io/github/v/release/velumix/velum-code-2?label=Release&color=a1c181)](https://github.com/velumix/velum-code-2/releases/latest)
 
-[Documentation Site](https://velumix.github.io/velum-code-2/) · [Keyboard Shortcuts](docs/shortcuts.md) · [Languages & Toolchains](docs/toolchains.md) · [Architecture](docs/architecture.md) · [GPUI Shell Notes](app/README.md)
+[Documentation Site](https://velumix.github.io/velum-code-2/) · [Latest Release](https://github.com/velumix/velum-code-2/releases/latest) · [Keyboard Shortcuts](docs/shortcuts.md) · [Languages & Toolchains](docs/toolchains.md) · [Architecture](docs/architecture.md) · [GPUI Shell Notes](app/README.md)
 
 </div>
 
@@ -33,6 +34,7 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 | **Multi-Tab Terminal (`Ctrl+\``)** | Persistent ConPTY + `alacritty_terminal` tabs (`Ctrl+Shift+\``) supporting **PowerShell (`+PS`)**, **Git Bash (`+Bash`)**, and **CMD (`+CMD`)**, with `Ctrl+click` jumping straight from compiler errors to `path:line:col` in the editor. |
 | **Docked Velum Agent (`Ctrl+Shift+A`)** | Code and AI side-by-side: `Ctrl+L` attaches highlighted lines (`file:L12-L34`), `Ctrl+K` opens a floating **Inline AI Edit** prompt with a post-turn **View Diff** banner, clickable `Open`/`Diff` chips on tool cards, plus full **Kanban**, **Bots**, **Memory Vault**, and **Settings** views. |
 | **4 Built-In Themes** | Instant live switching across **One Dark**, **One Light**, **Tokyo Night**, and **Catppuccin Mocha** (full 41-token Tree-sitter syntax maps), persisted in `settings.gpui`. |
+| **Auto-Updates & CI Releases** | Built-in GitHub Releases auto-updater (`app/src/updater.rs`) checks `latest.json` on startup, verifies SHA-256 digests, and silently upgrades + relaunches via `VelumCodeGPUI-Setup.exe /quiet /relaunch`. Every push to `main` automatically bumps semver and publishes a new Windows x64 release via `.github/workflows/release.yml`. |
 
 ## Measured Footprint (240 Hz Windows Display)
 
@@ -54,7 +56,7 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 
 ```powershell
 cd app
-cargo test                           # 37 unit tests
+cargo test                           # 42 unit tests
 cargo build --release                # -> app\target\release\velum-code-2.exe
 .\installer\build-installer.ps1      # -> app\dist\VelumCodeGPUI-Setup.exe
 ```

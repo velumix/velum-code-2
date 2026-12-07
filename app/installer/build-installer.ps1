@@ -2,6 +2,9 @@
    one-file per-user installer (Setup.cs), compiled with the .NET Framework
    csc that ships with Windows. Run `cargo build --release` first.
 
+   Version is read automatically from app\Cargo.toml and stamped into the
+   installer assembly metadata, Windows manifest, and Add/Remove Programs.
+
    .\installer\build-installer.ps1
 #>
 $ErrorActionPreference = 'Stop'
@@ -9,10 +12,37 @@ $root = Split-Path $PSScriptRoot -Parent
 $payload = Join-Path $root 'target\release\velum-code-2.exe'
 if (-not (Test-Path $payload)) { throw "Release build not found: $payload (run cargo build --release first)" }
 
+# Read package version from app\Cargo.toml so installer version never drifts.
+$cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw
+$verMatch = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) { throw "Could not find package version in Cargo.toml" }
+$version = $verMatch.Groups[1].Value.Trim()
+$coreVer = ($version -split '[-+]')[0]
+$verParts = @($coreVer -split '\.')
+while ($verParts.Count -lt 4) { $verParts += '0' }
+$winVer = ($verParts[0..3] -join '.')
+
 $obj = Join-Path $PSScriptRoot 'obj'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $obj, $dist | Out-Null
 Copy-Item $payload (Join-Path $obj 'payload.exe') -Force
+
+# Stamp assembly metadata and manifest with the Cargo.toml version.
+$versionInfoCs = Join-Path $obj 'VersionInfo.cs'
+@"
+using System.Reflection;
+[assembly: AssemblyTitle("Velum Code (GPUI) Setup")]
+[assembly: AssemblyProduct("Velum Code (GPUI)")]
+[assembly: AssemblyCompany("Velumix")]
+[assembly: AssemblyVersion("$winVer")]
+[assembly: AssemblyFileVersion("$winVer")]
+[assembly: AssemblyInformationalVersion("$version")]
+"@ | Set-Content -Path $versionInfoCs -Encoding UTF8
+
+$manifestOut = Join-Path $obj 'setup.manifest'
+$manifestRaw = Get-Content (Join-Path $PSScriptRoot 'setup.manifest') -Raw
+$manifestRaw = [regex]::Replace($manifestRaw, 'version="[0-9\.]+"', "version=`"$winVer`"")
+Set-Content -Path $manifestOut -Value $manifestRaw -Encoding UTF8
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
@@ -20,7 +50,7 @@ if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
 $common = @(
     '/nologo', '/target:winexe', '/platform:x64', '/optimize',
     "/win32icon:$(Join-Path $root 'assets\velum.ico')",
-    "/win32manifest:$(Join-Path $PSScriptRoot 'setup.manifest')",
+    "/win32manifest:$manifestOut",
     '/reference:System.Windows.Forms.dll',
     '/reference:System.Drawing.dll',
     '/reference:Microsoft.CSharp.dll'
@@ -29,7 +59,7 @@ $common = @(
 # Slim uninstaller first: the same program without embedded payload/logo,
 # so the installed uninstall.exe is kilobytes, not a second copy of the app.
 $slim = Join-Path $obj 'uninstall.exe'
-& $csc @common "/out:$slim" (Join-Path $PSScriptRoot 'Setup.cs')
+& $csc @common "/out:$slim" (Join-Path $PSScriptRoot 'Setup.cs') $versionInfoCs
 if ($LASTEXITCODE -ne 0) { throw "csc (uninstaller) failed with exit code $LASTEXITCODE" }
 
 $out = Join-Path $dist 'VelumCodeGPUI-Setup.exe'
@@ -38,6 +68,11 @@ $out = Join-Path $dist 'VelumCodeGPUI-Setup.exe'
     "/resource:$(Join-Path $root 'assets\velum.png'),logo.png" `
     "/resource:$slim,uninstall.exe" `
     "/out:$out" `
-    (Join-Path $PSScriptRoot 'Setup.cs')
+    (Join-Path $PSScriptRoot 'Setup.cs') $versionInfoCs
 if ($LASTEXITCODE -ne 0) { throw "csc (setup) failed with exit code $LASTEXITCODE" }
-"Built $out ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB)"
+
+$sha = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaFile = "$out.sha256"
+"$sha  VelumCodeGPUI-Setup.exe" | Set-Content -Path $shaFile -Encoding Ascii
+
+"Built $out v$version ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB) sha256=$sha"

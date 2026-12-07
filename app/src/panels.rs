@@ -58,6 +58,8 @@ enum PaletteItem {
     OpenTerminal,
     NewTerminalTab,
     InstallDetectedToolchains,
+    CheckForUpdates,
+    InstallUpdate,
     Theme(c::AppTheme),
     Thread(usize),
     History(String),
@@ -563,6 +565,18 @@ impl Workspace {
             "Toolchains",
             PaletteItem::Show(ViewKind::Settings),
         );
+        push(
+            "Check for Updates (GitHub Releases)".into(),
+            "Updates",
+            PaletteItem::CheckForUpdates,
+        );
+        if let crate::updater::UpdateState::Available(info) = &self.update_state {
+            push(
+                format!("Install Update v{} & Restart", info.version),
+                "Updates",
+                PaletteItem::InstallUpdate,
+            );
+        }
         for &theme in c::AppTheme::ALL {
             push(
                 format!("Theme: {}", theme.label()),
@@ -677,6 +691,8 @@ impl Workspace {
             PaletteItem::OpenTerminal => self.open_terminal(window, cx),
             PaletteItem::NewTerminalTab => self.new_terminal_tab(window, cx),
             PaletteItem::InstallDetectedToolchains => self.install_all_detected_toolchains(cx),
+            PaletteItem::CheckForUpdates => self.check_for_updates(true, cx),
+            PaletteItem::InstallUpdate => self.install_available_update(cx),
             PaletteItem::Theme(theme) => self.set_theme(theme, cx),
             PaletteItem::Thread(ix) => self.select(ix, cx),
             PaletteItem::History(tab) => self.resume(tab, cx),
@@ -1679,6 +1695,155 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.open_terminal(window, cx))),
                     ),
             )
+            .child(section("UPDATES & VERSION"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c::text_muted())
+                    .child(format!(
+                        "VelumCode 2.0 · v{} · github.com/{}",
+                        crate::updater::CURRENT_VERSION,
+                        crate::updater::REPO_SLUG
+                    )),
+            )
+            .child({
+                let (status_line, status_color) = match &self.update_state {
+                    crate::updater::UpdateState::Idle => (
+                        "Automatic GitHub Release checks run on startup.".to_owned(),
+                        c::text_placeholder(),
+                    ),
+                    crate::updater::UpdateState::Checking => (
+                        "Checking GitHub Releases for updates…".to_owned(),
+                        c::accent(),
+                    ),
+                    crate::updater::UpdateState::UpToDate { latest: Some(v) } => (
+                        format!("You're up to date (latest release: v{v})."),
+                        c::green(),
+                    ),
+                    crate::updater::UpdateState::UpToDate { latest: None } => (
+                        format!(
+                            "You're on v{} (no newer GitHub release published yet).",
+                            crate::updater::CURRENT_VERSION
+                        ),
+                        c::green(),
+                    ),
+                    crate::updater::UpdateState::Available(info) => {
+                        let size = info
+                            .size_bytes
+                            .map(|b| format!(" · {}", crate::updater::format_size(b)))
+                            .unwrap_or_default();
+                        let verified = if info.sha256.is_some() {
+                            " · SHA-256 verified"
+                        } else {
+                            ""
+                        };
+                        (
+                            format!("Update v{} available{size}{verified}", info.version),
+                            c::green(),
+                        )
+                    }
+                    crate::updater::UpdateState::Downloading { version } => (
+                        format!("Downloading VelumCode v{version} installer & verifying SHA-256…"),
+                        c::accent(),
+                    ),
+                    crate::updater::UpdateState::Installing { version } => (
+                        format!("Launching silent upgrade to v{version} — restarting…"),
+                        c::accent(),
+                    ),
+                    crate::updater::UpdateState::Error(err) => (err.clone(), c::red()),
+                };
+                let release_notes = match &self.update_state {
+                    crate::updater::UpdateState::Available(info) if !info.notes.is_empty() => {
+                        Some(excerpt(&info.notes, 280))
+                    }
+                    _ => None,
+                };
+                let available_version = match &self.update_state {
+                    crate::updater::UpdateState::Available(info) => Some(info.version.clone()),
+                    _ => None,
+                };
+                let release_url = match &self.update_state {
+                    crate::updater::UpdateState::Available(info) => info.release_url.clone(),
+                    _ => crate::updater::RELEASES_PAGE_URL.to_owned(),
+                };
+                let busy = matches!(
+                    self.update_state,
+                    crate::updater::UpdateState::Checking
+                        | crate::updater::UpdateState::Downloading { .. }
+                        | crate::updater::UpdateState::Installing { .. }
+                );
+                v_flex()
+                    .gap_2()
+                    .child(div().text_xs().text_color(status_color).child(status_line))
+                    .when_some(release_notes, |d, notes| {
+                        d.child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::border())
+                                .bg(c::surface())
+                                .px_2p5()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child(notes),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-auto-updates")
+                                    .small()
+                                    .label(if self.auto_check_updates {
+                                        "Auto-check on startup: On"
+                                    } else {
+                                        "Auto-check on startup: Off"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.auto_check_updates = !this.auto_check_updates;
+                                        this.save_shell_preferences();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-check-updates")
+                                    .small()
+                                    .disabled(busy)
+                                    .label(if matches!(
+                                        self.update_state,
+                                        crate::updater::UpdateState::Checking
+                                    ) {
+                                        "Checking…"
+                                    } else {
+                                        "Check for Updates"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_for_updates(true, cx);
+                                    })),
+                            )
+                            .when_some(available_version, |d, ver| {
+                                d.child(
+                                    Button::new("settings-install-update")
+                                        .small()
+                                        .primary()
+                                        .label(format!("Download & Install v{ver}"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_available_update(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("settings-open-releases")
+                                    .small()
+                                    .label("GitHub Releases")
+                                    .on_click(move |_, _, _| {
+                                        crate::updater::open_releases_page(&release_url);
+                                    }),
+                            ),
+                    )
+            })
             .child(section("BACKEND"))
             .child(div().text_xs().text_color(c::text_muted()).child(backend_line))
             .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."))

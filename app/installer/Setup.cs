@@ -7,9 +7,11 @@
 // under %LOCALAPPDATA%\Velum Code GPUI\config.
 //
 // Modes:
-//   (no args)    interactive install form
-//   /quiet       install silently (also used for upgrades)
-//   /uninstall   remove the app (this exe is copied in as uninstall.exe)
+//   (no args)         interactive install form
+//   /quiet            install silently (also used for upgrades)
+//   /relaunch         relaunch the app after /quiet install
+//   /waitpid <pid>    wait briefly for the calling app process to exit first
+//   /uninstall        remove the app (this exe is copied in as uninstall.exe)
 //
 // Build: see build-installer.ps1 (Framework csc, no SDK needed).
 using System;
@@ -25,9 +27,24 @@ internal static class Program
 {
     private const string AppName = "Velum Code (GPUI)";
     private const string ExeName = "VelumCodeGPUI.exe";
-    private const string Version = "0.1.0";
+    private const string DefaultVersion = "2.0.0";
     private const string Publisher = "Velumix";
     private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\VelumCodeGPUI";
+
+    internal static string Version
+    {
+        get
+        {
+            var attrs = Assembly.GetExecutingAssembly()
+                .GetCustomAttributes(typeof(AssemblyInformationalVersionAttribute), false);
+            if (attrs.Length > 0)
+            {
+                var info = ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
+                if (!string.IsNullOrWhiteSpace(info)) return info.Trim();
+            }
+            return DefaultVersion;
+        }
+    }
 
     private static string InstallDir
     {
@@ -43,9 +60,15 @@ internal static class Program
     private static int Main(string[] args)
     {
         bool quiet = HasArg(args, "/quiet") || HasArg(args, "-quiet");
+        bool relaunch = HasArg(args, "/relaunch") || HasArg(args, "-relaunch");
         bool uninstall = HasArg(args, "/uninstall") || HasArg(args, "-uninstall");
+        int waitPid = ParseIntArg(args, "/waitpid", "-waitpid");
         try
         {
+            if (waitPid > 0)
+            {
+                WaitForProcessExit(waitPid, 6000);
+            }
             if (uninstall)
             {
                 if (!quiet && MessageBox.Show("Uninstall " + AppName + "?\n\nYour GPUI chats and settings in\n" + DataDir + "\nwill be kept.",
@@ -59,6 +82,7 @@ internal static class Program
             if (quiet)
             {
                 Install(null);
+                if (relaunch) Launch();
                 return 0;
             }
             Application.EnableVisualStyles();
@@ -81,6 +105,31 @@ internal static class Program
         return false;
     }
 
+    private static int ParseIntArg(string[] args, string flagA, string flagB)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], flagA, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(args[i], flagB, StringComparison.OrdinalIgnoreCase))
+            {
+                int val;
+                if (int.TryParse(args[i + 1], out val)) return val;
+            }
+        }
+        return 0;
+    }
+
+    private static void WaitForProcessExit(int pid, int timeoutMs)
+    {
+        try
+        {
+            Process p = Process.GetProcessById(pid);
+            if (p != null && !p.HasExited)
+                p.WaitForExit(timeoutMs);
+        }
+        catch { /* already exited */ }
+    }
+
     // ----- install -------------------------------------------------------
 
     internal static void Install(Action<string> report)
@@ -93,12 +142,32 @@ internal static class Program
         StopRunningFrom(exePath);
 
         Report(report, "Copying " + AppName + "…");
-        using (Stream src = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.exe"))
+        Exception lastCopyErr = null;
+        for (int attempt = 0; attempt < 6; attempt++)
         {
-            if (src == null) throw new InvalidOperationException("Embedded payload is missing from this setup file.");
-            using (var dst = new FileStream(exePath, FileMode.Create, FileAccess.Write))
-                src.CopyTo(dst);
+            try
+            {
+                using (Stream src = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.exe"))
+                {
+                    if (src == null) throw new InvalidOperationException("Embedded payload is missing from this setup file.");
+                    using (var dst = new FileStream(exePath, FileMode.Create, FileAccess.Write))
+                        src.CopyTo(dst);
+                }
+                lastCopyErr = null;
+                break;
+            }
+            catch (IOException ex)
+            {
+                lastCopyErr = ex;
+                Thread.Sleep(300);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastCopyErr = ex;
+                Thread.Sleep(300);
+            }
         }
+        if (lastCopyErr != null) throw lastCopyErr;
         File.WriteAllText(Path.Combine(dir, "side-by-side.txt"),
             "# Velum Code (GPUI) side-by-side install.\n" +
             "# The shell reads this marker and runs with its own identity and\n" +
@@ -255,11 +324,11 @@ internal sealed class SetupForm : Form
 
         var title = new Label
         {
-            Text = "Velum Code (GPUI)",
-            Font = new Font("Segoe UI", 17f, FontStyle.Bold),
+            Text = "Velum Code (GPUI) v" + Program.Version,
+            Font = new Font("Segoe UI", 16f, FontStyle.Bold),
             ForeColor = Color.FromArgb(220, 223, 228),
             Location = new Point(205, 44),
-            Size = new Size(330, 34),
+            Size = new Size(340, 34),
         };
         Controls.Add(title);
 

@@ -1,0 +1,251 @@
+name: Build & Release VelumCode 2.0 (GPUI)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "app/**"
+      - "src-tauri/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump level (auto inspects conventional commits since last tag)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - none
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-main"
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Windows x64 Release & Auto-Bump
+    runs-on: windows-latest
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (!startsWith(github.event.head_commit.message, 'chore(release):') &&
+       !contains(github.event.head_commit.message, '[skip ci]'))
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semver version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoPath = "app/Cargo.toml"
+          $cargoRaw = Get-Content $cargoPath -Raw
+          $m = [regex]::Match($cargoRaw, '(?m)^\s*version\s*=\s*"(\d+)\.(\d+)\.(\d+)"')
+          if (-not $m.Success) { throw "Could not parse semver version in app/Cargo.toml" }
+
+          $maj = [int]$m.Groups[1].Value
+          $min = [int]$m.Groups[2].Value
+          $pat = [int]$m.Groups[3].Value
+          $current = "$maj.$min.$pat"
+
+          $lastTag = (git tag --list "v*" --sort=-v:refname | Select-Object -First 1)
+          $requestedBump = "${{ inputs.bump }}"
+          if ([string]::IsNullOrWhiteSpace($requestedBump)) { $requestedBump = "auto" }
+
+          if ($lastTag) {
+            $commitLines = @(git log "$lastTag..HEAD" --no-merges --pretty=format:"%s")
+          } else {
+            $commitLines = @(git log -n 15 --no-merges --pretty=format:"%s")
+          }
+
+          $bump = $requestedBump
+          if ($bump -eq "auto") {
+            if (-not $lastTag) {
+              # Initial release uses the current Cargo.toml version (e.g. 2.0.0).
+              $bump = "none"
+            } else {
+              $hasBreaking = $false
+              $hasFeat = $false
+              foreach ($line in $commitLines) {
+                if ($line -match '^[a-z]+(\([^)]+\))?!:' -or $line -match 'BREAKING CHANGE') {
+                  $hasBreaking = $true
+                } elseif ($line -match '^feat(\([^)]+\))?:') {
+                  $hasFeat = $true
+                }
+              }
+              if ($hasBreaking) { $bump = "major" }
+              elseif ($hasFeat) { $bump = "minor" }
+              else { $bump = "patch" }
+            }
+          }
+
+          switch ($bump) {
+            "major" { $maj++; $min = 0; $pat = 0 }
+            "minor" { $min++; $pat = 0 }
+            "patch" { $pat++ }
+            "none"  { }
+            default { throw "Unknown bump mode: $bump" }
+          }
+
+          $next = "$maj.$min.$pat"
+          $tag = "v$next"
+          $bumped = ($next -ne $current)
+
+          if ($bumped) {
+            $updatedCargo = [regex]::Replace(
+              $cargoRaw,
+              '(?m)^(\s*version\s*=\s*")[^"]+(")',
+              "`${1}$next`${2}",
+              1
+            )
+            Set-Content -Path $cargoPath -Value $updatedCargo -Encoding UTF8 -NoNewline
+
+            $manifestPath = "app/installer/setup.manifest"
+            $manifestRaw = Get-Content $manifestPath -Raw
+            $updatedManifest = [regex]::Replace(
+              $manifestRaw,
+              'version="[0-9\.]+"',
+              "version=`"$next.0`""
+            )
+            Set-Content -Path $manifestPath -Value $updatedManifest -Encoding UTF8 -NoNewline
+          }
+
+          # Build concise release notes from commits since the last tag.
+          $notesLines = @()
+          foreach ($line in $commitLines) {
+            if ($line -and -not ($line -like "chore(release):*")) {
+              $notesLines += "- $line"
+            }
+          }
+          if ($notesLines.Count -eq 0) {
+            $notesLines += "- Automated release build of VelumCode 2.0 (GPUI) $tag."
+          }
+          $notesBody = ($notesLines -join "`n")
+          New-Item -ItemType Directory -Force "app/dist" | Out-Null
+          Set-Content -Path "app/dist/release-notes.md" -Value $notesBody -Encoding UTF8
+
+          "version=$next" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "bumped=$($bumped.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release target: $tag (current=$current, lastTag=$lastTag, bump=$bump, bumped=$bumped)"
+
+      - name: Install Rust toolchain from app/rust-toolchain.toml
+        shell: pwsh
+        working-directory: app
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app -> target"
+
+      - name: Sync Cargo.lock version if bumped
+        if: steps.version.outputs.bumped == 'true'
+        shell: pwsh
+        working-directory: app
+        run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo check --tests }
+
+      - name: Prepare frontendDist placeholder for headless velum-code backend build
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/index.html")) {
+            New-Item -ItemType Directory -Force "dist" | Out-Null
+            Set-Content -Path "dist/index.html" -Value "<!doctype html><title>VelumCode 2.0</title>" -Encoding UTF8
+          }
+
+      - name: Run GPUI unit tests
+        shell: pwsh
+        working-directory: app
+        run: cargo test
+
+      - name: Build release binary & Windows installer
+        shell: pwsh
+        working-directory: app
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release
+          .\installer\build-installer.ps1
+
+      - name: Generate latest.json auto-updater manifest
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.version.outputs.version }}
+          REL_TAG: ${{ steps.version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-Item "app/dist/VelumCodeGPUI-Setup.exe"
+          $sha = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $notes = (Get-Content "app/dist/release-notes.md" -Raw).Trim()
+          $manifest = [ordered]@{
+            version      = $env:REL_VERSION
+            tag          = $env:REL_TAG
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes        = $notes
+            release_url  = "https://github.com/$($env:REPO)/releases/tag/$($env:REL_TAG)"
+            windows_x64  = [ordered]@{
+              installer_url = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
+              sha256        = $sha
+              size_bytes    = [int64]$installer.Length
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "app/dist/latest.json" -Encoding UTF8
+          Get-Content "app/dist/latest.json"
+
+      - name: Commit bumped version back to main
+        if: steps.version.outputs.bumped == 'true'
+        shell: pwsh
+        env:
+          REL_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/Cargo.toml app/Cargo.lock app/installer/setup.manifest
+          $staged = git diff --cached --name-only
+          if ($staged) {
+            git commit -m "chore(release): bump version to $env:REL_TAG [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.version.outputs.tag }}
+          REL_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = @(
+            "app/dist/VelumCodeGPUI-Setup.exe",
+            "app/dist/VelumCodeGPUI-Setup.exe.sha256",
+            "app/dist/latest.json"
+          )
+
+          $exists = $false
+          gh release view $env:REL_TAG *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload $env:REL_TAG @assets --clobber
+            gh release edit $env:REL_TAG --notes-file "app/dist/release-notes.md" --latest
+          } else {
+            gh release create $env:REL_TAG @assets `
+              --title "VelumCode $env:REL_TAG (GPUI)" `
+              --notes-file "app/dist/release-notes.md" `
+              --latest
+          }
