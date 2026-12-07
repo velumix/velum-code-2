@@ -1,0 +1,23 @@
+{
+  "status": "draft",
+  "product": "Velum Code",
+  "reviewedAppVersion": "0.7.65",
+  "documentVersion": "draft-2026-10-01",
+  "effectiveDate": "",
+  "publisherLegalName": "",
+  "publisherCountryAndState": "",
+  "legalContactEmail": "",
+  "privacyContactEmail": "",
+  "securityContactEmail": "",
+  "distributionModel": "undecided",
+  "projectLicense": "Apache-2.0",
+  "sdkLicense": "Apache-2.0",
+  "liabilityCapAndCurrency": "",
+  "governingLawAndVenue": "",
+  "supportRetentionPolicy": "",
+  "ownerApproved": false,
+  "legalReviewCompleted": false,
+  "acceptanceImplemented": false,
+  "androidDependenciesReviewed": false,
+  "installerComponentsReviewed": false
+}

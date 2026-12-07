@@ -1,0 +1,167 @@
+diff -ru --label upstream/src --label patched/src upstream/src patched/src
+--- upstream/src
++++ patched/src
+@@ -1384,6 +1384,12 @@
+             // `begin_vsync_thread`), so the deferred frame still gets drawn,
+             // at most one vsync late.
+             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
++            // VELUM PATCH: vsync no longer invalidates idle windows, so ask
++            // for the deferred frame explicitly.
++            self.state
++                .frame_wanted
++                .store(true, std::sync::atomic::Ordering::Release);
++            crate::vsync::FRAME_DEMAND.wake();
+             return Some(0);
+         };
+         let mut request_frame = self.state.callbacks.request_frame.take()?;
+diff -ru --label upstream/src --label patched/src upstream/src patched/src
+--- upstream/src
++++ patched/src
+@@ -45,6 +45,8 @@
+     /// Whether the window was presentable at the last vsync. Only the vsync
+     /// thread uses it.
+     presentable: AtomicBool,
++    /// VELUM PATCH: shared with the window; set when GPUI wants a frame.
++    frame_wanted: Arc<AtomicBool>,
+ }
+ 
+ impl TrackedWindow {
+@@ -446,7 +448,15 @@
+             .spawn(move || {
+                 let vsync_provider = VSyncProvider::new();
+                 loop {
+-                    let signal_source = vsync_provider.wait_for_vsync();
++                    // VELUM PATCH: sleep until a window wants a frame. The
++                    // timeout keeps presentability and device-loss checks
++                    // running at a low rate while idle.
++                    let demanded = crate::vsync::FRAME_DEMAND.wait(IDLE_VSYNC_POLL);
++                    let signal_source = if demanded {
++                        vsync_provider.wait_for_vsync()
++                    } else {
++                        FrameRequestSource::LocalSchedule
++                    };
+                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                     if stop.load(Ordering::Acquire) {
+                         break;
+@@ -488,10 +498,12 @@
+                                 hwnd.frame_signal.take();
+                             }
+                         }
+-                        unsafe {
+-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+-                                .ok()
+-                                .log_err();
++                        if hwnd.frame_wanted.swap(false, Ordering::AcqRel) {
++                            unsafe {
++                                RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
++                                    .ok()
++                                    .log_err();
++                            }
+                         }
+                     }
+                 }
+@@ -500,6 +512,10 @@
+     }
+ }
+ 
++
++/// VELUM PATCH: how often the idle vsync thread re-checks window state.
++const IDLE_VSYNC_POLL: std::time::Duration = std::time::Duration::from_millis(250);
++
+ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
+     // `Start-Process` accepts a single native command line, so quote each argument according to
+     // the Windows argv parsing rules before passing the complete string through the environment.
+@@ -767,6 +783,7 @@
+             handle: handle.into(),
+             frame_signal: window.state.frame_signal.clone(),
+             presentable: AtomicBool::new(false),
++            frame_wanted: window.state.frame_wanted.clone(),
+         });
+ 
+         Ok(Box::new(window))
+diff -ru --label upstream/src --label patched/src upstream/src patched/src
+--- upstream/src
++++ patched/src
+@@ -117,3 +117,40 @@
+         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+     }
+ }
++
++/// Wakes the vsync thread only when some window wants a frame.
++///
++/// VELUM PATCH: upstream invalidates every window on every vblank, so an idle
++/// window still wakes the main thread at the display rate (~6% of a core at
++/// 240 Hz). GPUI core already reports frame demand through `frame_waker` and
++/// `schedule_frame`; this lets the vsync thread sleep between them.
++pub(crate) struct FrameDemand {
++    pending: std::sync::Mutex<bool>,
++    ready: std::sync::Condvar,
++}
++
++pub(crate) static FRAME_DEMAND: FrameDemand = FrameDemand {
++    pending: std::sync::Mutex::new(true),
++    ready: std::sync::Condvar::new(),
++};
++
++impl FrameDemand {
++    pub(crate) fn wake(&self) {
++        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
++        self.ready.notify_one();
++    }
++
++    /// Blocks until a frame is wanted or `timeout` passes, then clears the
++    /// request. Returns whether a frame was wanted.
++    pub(crate) fn wait(&self, timeout: Duration) -> bool {
++        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
++        if !*pending {
++            pending = self
++                .ready
++                .wait_timeout(pending, timeout)
++                .unwrap_or_else(|e| e.into_inner())
++                .0;
++        }
++        std::mem::replace(&mut *pending, false)
++    }
++}
+diff -ru --label upstream/src --label patched/src upstream/src patched/src
+--- upstream/src
++++ patched/src
+@@ -55,6 +55,8 @@
+ 
+     pub callbacks: Callbacks,
+     pub frame_signal: Arc<PlatformFrameSignal>,
++    /// VELUM PATCH: set when GPUI wants this window drawn on the next vsync.
++    pub frame_wanted: Arc<std::sync::atomic::AtomicBool>,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
+     pub pending_surrogate: Cell<Option<u16>>,
+@@ -171,6 +173,7 @@
+             min_size,
+             callbacks,
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
++            frame_wanted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
+             pending_surrogate: Cell::new(pending_surrogate),
+@@ -1033,6 +1036,21 @@
+             .set(Some(callback));
+     }
+ 
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let wanted = self.state.frame_wanted.clone();
++        Some(Rc::new(move || {
++            wanted.store(true, std::sync::atomic::Ordering::Release);
++            crate::vsync::FRAME_DEMAND.wake();
++        }))
++    }
++
++    fn schedule_frame(&self) {
++        self.state
++            .frame_wanted
++            .store(true, std::sync::atomic::Ordering::Release);
++        crate::vsync::FRAME_DEMAND.wake();
++    }
++
+     fn draw(&self, scene: &Scene) {
+         self.state
+             .renderer

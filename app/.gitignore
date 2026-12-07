@@ -1,0 +1,5 @@
+/target
+/dist
+/installer/obj
+*.png
+!assets/velum.png

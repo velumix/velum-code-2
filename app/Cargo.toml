@@ -1,0 +1,45 @@
+[package]
+name = "velum-gpui-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+# GPUI shell prototype for Velum's desktop UI (Zed-style).
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit"] }
+gpui-component = { version = "0.12", features = ["tree-sitter-rust", "tree-sitter-bash", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-toml", "tree-sitter-python"] }
+gpui-kit-assets = "0.12"
+serde_json = "1"
+futures = "0.3"
+tauri = "2"
+# The agent backend (runner, providers, tools, memory, bots), run headless.
+velum-code = { path = "../src-tauri" }
+# Embedded terminal: the same VT parser and grid Zed builds on, fed by a
+# ConPTY session from portable-pty (as the backend's own terminals use).
+alacritty_terminal = "0.26.0"
+portable-pty = "0.8"
+regex = "1"
+
+# The tray icon lives beside the window; its Win32 message loop needs the
+# same tray-icon/muda versions the Tauri app already links.
+[target.'cfg(windows)'.dependencies]
+tray-icon = "=0.24.2"
+muda = "=0.19.3"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "=3.0.11"
+
+[profile.release]
+debug = false
+
+# VELUM PATCH: demand-driven vsync on Windows (see vendor/gpui-pre-windows,
+# grep "VELUM PATCH"). Idle windows no longer wake at the display refresh rate.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
