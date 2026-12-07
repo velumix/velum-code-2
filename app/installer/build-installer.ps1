@@ -41,8 +41,21 @@ using System.Reflection;
 
 $manifestOut = Join-Path $obj 'setup.manifest'
 $manifestRaw = Get-Content (Join-Path $PSScriptRoot 'setup.manifest') -Raw
+$manifestRaw = [regex]::Replace($manifestRaw, '(<\?xml\s+version=")[^"]+(")', '${1}1.0${2}')
 $manifestRaw = [regex]::Replace($manifestRaw, '(<assemblyIdentity\s+version=")[0-9\.]+(")', "`${1}$winVer`${2}")
 [System.IO.File]::WriteAllText($manifestOut, $manifestRaw, [System.Text.UTF8Encoding]::new($false))
+
+# Hard-validate manifest XML before compiling so a malformed manifest can never ship.
+$manifestXml = New-Object System.Xml.XmlDocument
+$manifestXml.Load($manifestOut)
+$xmlDecl = $manifestXml.FirstChild -as [System.Xml.XmlDeclaration]
+if (-not $xmlDecl -or $xmlDecl.Version -ne '1.0') {
+    throw "Invalid XML declaration in $manifestOut (expected version='1.0')"
+}
+$asmId = $manifestXml.DocumentElement.GetElementsByTagName('assemblyIdentity')[0]
+if (-not $asmId -or $asmId.GetAttribute('version') -ne $winVer) {
+    throw "Expected assemblyIdentity version='$winVer' in $manifestOut"
+}
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
@@ -70,6 +83,54 @@ $out = Join-Path $dist 'VelumCodeGPUI-Setup.exe'
     "/out:$out" `
     (Join-Path $PSScriptRoot 'Setup.cs') $versionInfoCs
 if ($LASTEXITCODE -ne 0) { throw "csc (setup) failed with exit code $LASTEXITCODE" }
+
+# Verify embedded Windows SxS activation context on both binaries using kernel32!CreateActCtxW.
+if (-not ('VelumSxsCheck' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class VelumSxsCheck {
+    private const uint ACTCTX_FLAG_RESOURCE_NAME_VALID = 0x00000008;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ACTCTX {
+        public uint cbSize;
+        public uint dwFlags;
+        public string lpSource;
+        public ushort wProcessorArchitecture;
+        public ushort wLangId;
+        public string lpAssemblyDirectory;
+        public IntPtr lpResourceName;
+        public string lpApplicationName;
+        public IntPtr hModule;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateActCtxW(ref ACTCTX pActCtx);
+
+    [DllImport("kernel32.dll")]
+    private static extern void ReleaseActCtx(IntPtr hActCtx);
+
+    public static void VerifyExeManifest(string exePath) {
+        var ctx = new ACTCTX {
+            cbSize = (uint)Marshal.SizeOf(typeof(ACTCTX)),
+            dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID,
+            lpSource = exePath,
+            lpResourceName = (IntPtr)1
+        };
+        IntPtr h = CreateActCtxW(ref ctx);
+        if (h == new IntPtr(-1)) {
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException("Windows SxS manifest validation failed for " + exePath + " (Win32 error " + err + ")");
+        }
+        ReleaseActCtx(h);
+    }
+}
+"@
+}
+[VelumSxsCheck]::VerifyExeManifest($slim)
+[VelumSxsCheck]::VerifyExeManifest($out)
 
 $sha = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLowerInvariant()
 $shaFile = "$out.sha256"
