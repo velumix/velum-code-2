@@ -3645,6 +3645,9 @@ impl Workspace {
                 h_flex()
                     .gap_1()
                     .pr_2()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
                     .child(
                         icon_button(
                             "quick-open-btn",
@@ -3657,10 +3660,14 @@ impl Workspace {
                     )
                     .child(
                         icon_button("search", IconName::Search, "Command palette (Ctrl+Shift+P)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.palette_open = !this.palette_open;
-                                this.quick_open_open = false;
-                                this.notifications_open = false;
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let opening = !this.palette_open;
+                                this.close_all_overlays(window, cx);
+                                this.palette_open = opening;
+                                this.modal_selected_index = 0;
+                                if this.palette_open {
+                                    this.palette_query.update(cx, |s, cx| s.focus(window, cx));
+                                }
                                 cx.notify();
                             })),
                     )
@@ -3721,6 +3728,9 @@ impl Workspace {
                             .font_semibold()
                             .text_color(c::bg())
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default();
+                            })
                             .on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.open_view(ViewKind::Settings, cx)
@@ -3803,8 +3813,15 @@ impl Workspace {
                         })),
                     )
                     .child(
-                        icon_button("new-thread", IconName::Plus, "New agent thread")
-                            .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
+                        icon_button("new-thread", IconName::Plus, "New agent thread").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                if this.view != ViewKind::Chat {
+                                    this.agent_dock_open = true;
+                                }
+                                this.new_thread(cx);
+                                this.composer.update(cx, |s, cx| s.focus(window, cx));
+                            }),
+                        ),
                     ),
             )
             .child(match mode {
@@ -4815,6 +4832,7 @@ impl Render for Workspace {
             || self.gojo_menu_open
             || self.inline_edit_open
             || self.goto_line_open
+            || self.quick_fix_open
             || self.workspace_menu_open
             || self.notifications_open;
         self.preview
@@ -5471,6 +5489,9 @@ fn chip(id: &'static str, icon: IconName, label: String, color: Hsla) -> Statefu
         .h(px(22.))
         .rounded_md()
         .hover(|s| s.bg(c::element_hover()))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
         .child(Icon::new(icon).xsmall().text_color(color))
         .child(label)
 }
@@ -5484,6 +5505,9 @@ fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
         .rounded_md()
         .font_medium()
         .hover(|s| s.bg(c::element_hover()))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
         .child(label)
         .child(
             Icon::new(IconName::ChevronDown)

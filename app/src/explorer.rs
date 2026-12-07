@@ -1093,6 +1093,7 @@ impl Render for FileExplorer {
                         .border_color(c::border_strong())
                         .bg(c::surface())
                         .shadow_lg()
+                        .occlude()
                         .p_1()
                         .child(
                             v_flex()
