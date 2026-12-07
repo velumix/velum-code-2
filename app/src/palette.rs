@@ -1,52 +1,260 @@
-//! Zed One Dark colors. Chrome uses these directly so the shell matches Zed
-//! regardless of component-library defaults.
+//! Dynamic workspace color palette + built-in themes (One Dark, One Light,
+//! Tokyo Night, Catppuccin Mocha). Chrome reads these directly so live theme
+//! switching updates every dock, toolbar, modal, and editor highlight together.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use gpui::{rgb, Hsla};
+use gpui_component::ThemeMode;
+
+const ONE_DARK_JSON: &str = include_str!("../assets/one-dark.json");
+const ONE_LIGHT_JSON: &str = include_str!("../assets/one-light.json");
+const TOKYO_NIGHT_JSON: &str = include_str!("../assets/tokyo-night.json");
+const CATPPUCCIN_MOCHA_JSON: &str = include_str!("../assets/catppuccin-mocha.json");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppTheme {
+    OneDark = 0,
+    OneLight = 1,
+    TokyoNight = 2,
+    CatppuccinMocha = 3,
+}
+
+impl AppTheme {
+    pub const ALL: &'static [AppTheme] = &[
+        AppTheme::OneDark,
+        AppTheme::OneLight,
+        AppTheme::TokyoNight,
+        AppTheme::CatppuccinMocha,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OneDark => "one-dark",
+            Self::OneLight => "one-light",
+            Self::TokyoNight => "tokyo-night",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "one-light" => Self::OneLight,
+            "tokyo-night" => Self::TokyoNight,
+            "catppuccin-mocha" => Self::CatppuccinMocha,
+            _ => Self::OneDark,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneDark => "One Dark",
+            Self::OneLight => "One Light",
+            Self::TokyoNight => "Tokyo Night",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+        }
+    }
+
+    pub fn mode(self) -> ThemeMode {
+        match self {
+            Self::OneLight => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        }
+    }
+
+    pub fn json(self) -> &'static str {
+        match self {
+            Self::OneDark => ONE_DARK_JSON,
+            Self::OneLight => ONE_LIGHT_JSON,
+            Self::TokyoNight => TOKYO_NIGHT_JSON,
+            Self::CatppuccinMocha => CATPPUCCIN_MOCHA_JSON,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    surface: u32,
+    editor_dark: u32,
+    element: u32,
+    element_hover: u32,
+    element_selected: u32,
+    border: u32,
+    border_strong: u32,
+    text: u32,
+    text_muted: u32,
+    text_placeholder: u32,
+    accent: u32,
+    green: u32,
+    purple: u32,
+    red: u32,
+    yellow: u32,
+}
+
+const PALETTES: [Palette; 4] = [
+    // One Dark
+    Palette {
+        bg: 0x282c33,
+        surface: 0x2f343e,
+        editor_dark: 0x23272e,
+        element: 0x3b414d,
+        element_hover: 0x363c46,
+        element_selected: 0x454a56,
+        border: 0x363c46,
+        border_strong: 0x464b57,
+        text: 0xdce0e5,
+        text_muted: 0xa9afbc,
+        text_placeholder: 0x878a98,
+        accent: 0x74ade8,
+        green: 0xa1c181,
+        purple: 0xb477cf,
+        red: 0xd07277,
+        yellow: 0xdec184,
+    },
+    // One Light
+    Palette {
+        bg: 0xfafafa,
+        surface: 0xf0f0f1,
+        editor_dark: 0xffffff,
+        element: 0xe2e2e4,
+        element_hover: 0xe5e5e6,
+        element_selected: 0xd6e2fb,
+        border: 0xdbdbdc,
+        border_strong: 0xc5c5c7,
+        text: 0x383a42,
+        text_muted: 0x696c77,
+        text_placeholder: 0x8e9099,
+        accent: 0x4078f2,
+        green: 0x50a14f,
+        purple: 0xa626a4,
+        red: 0xe45649,
+        yellow: 0xc18401,
+    },
+    // Tokyo Night
+    Palette {
+        bg: 0x1a1b26,
+        surface: 0x1f2335,
+        editor_dark: 0x16161e,
+        element: 0x292e42,
+        element_hover: 0x262a3d,
+        element_selected: 0x364a82,
+        border: 0x292e42,
+        border_strong: 0x3b4261,
+        text: 0xc0caf5,
+        text_muted: 0x9aa5ce,
+        text_placeholder: 0x565f89,
+        accent: 0x7aa2f7,
+        green: 0x9ece6a,
+        purple: 0xbb9af7,
+        red: 0xf7768e,
+        yellow: 0xe0af68,
+    },
+    // Catppuccin Mocha
+    Palette {
+        bg: 0x1e1e2e,
+        surface: 0x181825,
+        editor_dark: 0x11111b,
+        element: 0x313244,
+        element_hover: 0x2a2b3d,
+        element_selected: 0x45475a,
+        border: 0x313244,
+        border_strong: 0x45475a,
+        text: 0xcdd6f4,
+        text_muted: 0xa6adc8,
+        text_placeholder: 0x6c7086,
+        accent: 0x89b4fa,
+        green: 0xa6e3a1,
+        purple: 0xcba6f7,
+        red: 0xf38ba8,
+        yellow: 0xf9e2af,
+    },
+];
+
+static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(AppTheme::OneDark as usize);
+
+pub fn set_active(theme: AppTheme) {
+    ACTIVE_THEME.store(theme as usize, Ordering::Relaxed);
+}
+
+pub fn active() -> AppTheme {
+    match ACTIVE_THEME.load(Ordering::Relaxed) {
+        1 => AppTheme::OneLight,
+        2 => AppTheme::TokyoNight,
+        3 => AppTheme::CatppuccinMocha,
+        _ => AppTheme::OneDark,
+    }
+}
+
+fn current() -> &'static Palette {
+    &PALETTES[active() as usize]
+}
 
 pub fn bg() -> Hsla {
-    rgb(0x282c33).into()
+    rgb(current().bg).into()
 }
 pub fn surface() -> Hsla {
-    rgb(0x2f343e).into()
+    rgb(current().surface).into()
 }
 pub fn editor_dark() -> Hsla {
-    rgb(0x23272e).into()
+    rgb(current().editor_dark).into()
 }
 pub fn element() -> Hsla {
-    rgb(0x3b414d).into()
+    rgb(current().element).into()
 }
 pub fn element_hover() -> Hsla {
-    rgb(0x363c46).into()
+    rgb(current().element_hover).into()
 }
 pub fn element_selected() -> Hsla {
-    rgb(0x454a56).into()
+    rgb(current().element_selected).into()
 }
 pub fn border() -> Hsla {
-    rgb(0x363c46).into()
+    rgb(current().border).into()
 }
 pub fn border_strong() -> Hsla {
-    rgb(0x464b57).into()
+    rgb(current().border_strong).into()
 }
 pub fn text() -> Hsla {
-    rgb(0xdce0e5).into()
+    rgb(current().text).into()
 }
 pub fn text_muted() -> Hsla {
-    rgb(0xa9afbc).into()
+    rgb(current().text_muted).into()
 }
 pub fn text_placeholder() -> Hsla {
-    rgb(0x878a98).into()
+    rgb(current().text_placeholder).into()
 }
 pub fn accent() -> Hsla {
-    rgb(0x74ade8).into()
+    rgb(current().accent).into()
 }
 pub fn green() -> Hsla {
-    rgb(0xa1c181).into()
+    rgb(current().green).into()
 }
 pub fn purple() -> Hsla {
-    rgb(0xb477cf).into()
+    rgb(current().purple).into()
 }
 pub fn red() -> Hsla {
-    rgb(0xd07277).into()
+    rgb(current().red).into()
 }
 pub fn yellow() -> Hsla {
-    rgb(0xdec184).into()
+    rgb(current().yellow).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_component::ThemeConfig;
+
+    use super::AppTheme;
+
+    #[test]
+    fn all_builtin_theme_jsons_deserialize() {
+        for theme in AppTheme::ALL {
+            let cfg: ThemeConfig = serde_json::from_str(theme.json())
+                .unwrap_or_else(|e| panic!("failed to parse theme {}: {e}", theme.id()));
+            assert_eq!(AppTheme::from_id(theme.id()), *theme);
+            assert!(
+                cfg.highlight.is_some(),
+                "theme {} missing highlight table",
+                theme.id()
+            );
+        }
+    }
 }

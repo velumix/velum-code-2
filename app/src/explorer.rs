@@ -1,0 +1,1297 @@
+//! Zed-style workspace Project Explorer tree and fuzzy file index for Quick Open (Ctrl+P).
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{InputEvent, Textarea, TextareaState},
+    v_flex, Icon, IconName, Sizable as _, StyledExt as _,
+};
+
+use crate::languages;
+use crate::palette as c;
+
+/// Cap for Quick Open indexing so massive monorepos stay instant.
+const MAX_INDEXED_FILES: usize = 8_000;
+
+/// Directories skipped by default in the explorer (unless "Show hidden" is toggled)
+/// and skipped during Ctrl+P indexing.
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "obj",
+];
+
+#[derive(Clone, Debug)]
+struct DirEntry {
+    name: SharedString,
+    path: PathBuf,
+    is_dir: bool,
+    ignored: bool,
+}
+
+#[derive(Clone)]
+struct FlatRow {
+    entry: DirEntry,
+    depth: usize,
+    expanded: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    File,
+    Folder,
+}
+
+pub enum ExplorerEvent {
+    OpenFile(PathBuf),
+    AttachToAgent(PathBuf),
+    OpenQuickFile,
+    FilesChanged,
+    /// An outline symbol was clicked: open `path` at 1-based `(line, column)`.
+    JumpTo {
+        path: PathBuf,
+        line: u32,
+        column: u32,
+    },
+    /// A file or directory was renamed on disk.
+    PathRenamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// A file or directory was moved to the Recycle Bin.
+    PathDeleted(PathBuf),
+}
+
+impl EventEmitter<ExplorerEvent> for FileExplorer {}
+
+/// One live LSP symbol shown in the docked Outline panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineSymbol {
+    pub name: SharedString,
+    pub kind: SharedString,
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column.
+    pub column: u32,
+}
+
+pub struct FileExplorer {
+    root: PathBuf,
+    expanded: HashSet<PathBuf>,
+    cache: HashMap<PathBuf, Vec<DirEntry>>,
+    loading: HashSet<PathBuf>,
+    active_file: Option<PathBuf>,
+    selected: Option<PathBuf>,
+    focus_handle: FocusHandle,
+    show_hidden: bool,
+    creating: Option<CreateKind>,
+    create_input: Entity<TextareaState>,
+    renaming: Option<PathBuf>,
+    rename_input: Entity<TextareaState>,
+    deleting: Option<PathBuf>,
+    outline_path: Option<PathBuf>,
+    outline: Vec<OutlineSymbol>,
+    outline_open: bool,
+    error: Option<String>,
+    _sub: Subscription,
+    _rename_sub: Subscription,
+}
+
+impl FileExplorer {
+    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let create_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Relative path (e.g. src/foo.rs) — Enter")
+        });
+        let sub = cx.subscribe_in(
+            &create_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.commit_create(window, cx);
+                }
+            },
+        );
+        let rename_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("New name — Enter to rename")
+        });
+        let rename_sub = cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.commit_rename(window, cx);
+                }
+            },
+        );
+        let mut this = Self {
+            root: root.clone(),
+            expanded: HashSet::new(),
+            cache: HashMap::new(),
+            loading: HashSet::new(),
+            active_file: None,
+            selected: None,
+            focus_handle: cx.focus_handle(),
+            show_hidden: false,
+            creating: None,
+            create_input,
+            renaming: None,
+            rename_input,
+            deleting: None,
+            outline_path: None,
+            outline: Vec::new(),
+            outline_open: true,
+            error: None,
+            _sub: sub,
+            _rename_sub: rename_sub,
+        };
+        this.load_dir(root, cx);
+        this
+    }
+
+    fn begin_create(&mut self, kind: CreateKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.creating = Some(kind);
+        self.error = None;
+        self.create_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.creating = None;
+        self.create_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn commit_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.creating else {
+            return;
+        };
+        let raw = self.create_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.cancel_create(window, cx);
+            return;
+        }
+        let target = self.root.join(&raw);
+        let res = match kind {
+            CreateKind::Folder => std::fs::create_dir_all(&target),
+            CreateKind::File => {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if target.exists() {
+                    Ok(())
+                } else {
+                    std::fs::write(&target, b"")
+                }
+            }
+        };
+        match res {
+            Ok(()) => {
+                self.creating = None;
+                self.create_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.error = None;
+                // Expand ancestors of the newly created item so it appears in the tree.
+                let mut ancestor = target.parent();
+                while let Some(dir) = ancestor {
+                    if dir == self.root {
+                        break;
+                    }
+                    self.expanded.insert(dir.to_path_buf());
+                    ancestor = dir.parent();
+                }
+                self.refresh(cx);
+                cx.emit(ExplorerEvent::FilesChanged);
+                if kind == CreateKind::File {
+                    cx.emit(ExplorerEvent::OpenFile(target));
+                }
+            }
+            Err(err) => {
+                self.error = Some(format!("Couldn't create {raw}: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.renaming = Some(path);
+        self.deleting = None;
+        self.error = None;
+        self.rename_input.update(cx, |s, cx| {
+            s.set_value(name, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.rename_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.renaming.clone() else {
+            return;
+        };
+        let current = from
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let raw = self.rename_input.read(cx).value().to_owned();
+        let new_name = match validate_rename_name(&raw, &current) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                self.cancel_rename(window, cx);
+                return;
+            }
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(parent) = from.parent() else {
+            return;
+        };
+        let to = parent.join(&new_name);
+        if to.exists() {
+            self.error = Some(format!("{new_name} already exists."));
+            cx.notify();
+            return;
+        }
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {
+                self.renaming = None;
+                self.rename_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.error = None;
+                self.selected = Some(to.clone());
+                if self
+                    .active_file
+                    .as_ref()
+                    .is_some_and(|active| *active == normalize_path(&from))
+                {
+                    self.active_file = Some(normalize_path(&to));
+                }
+                // Drop cached state under the old path; refresh reloads it.
+                self.expanded.retain(|p| !p.starts_with(&from));
+                self.cache.retain(|p, _| !p.starts_with(&from));
+                self.refresh(cx);
+                cx.emit(ExplorerEvent::FilesChanged);
+                cx.emit(ExplorerEvent::PathRenamed { from, to });
+            }
+            Err(err) => {
+                self.error = Some(format!("Couldn't rename: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn begin_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        self.deleting = Some(path);
+        self.renaming = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.deleting = None;
+        cx.notify();
+    }
+
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.deleting.clone() else {
+            return;
+        };
+        match move_to_recycle_bin(&path) {
+            Ok(()) => {
+                self.deleting = None;
+                if self.selected.as_ref() == Some(&path) {
+                    self.selected = None;
+                }
+                if self
+                    .active_file
+                    .as_ref()
+                    .is_some_and(|active| *active == normalize_path(&path))
+                {
+                    self.active_file = None;
+                }
+                self.expanded.retain(|p| !p.starts_with(&path));
+                self.cache.retain(|p, _| !p.starts_with(&path));
+                self.refresh(cx);
+                cx.emit(ExplorerEvent::FilesChanged);
+                cx.emit(ExplorerEvent::PathDeleted(path));
+            }
+            Err(err) => {
+                self.deleting = None;
+                self.error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Replaces the docked Outline with live LSP symbols for `path`.
+    pub fn set_outline(
+        &mut self,
+        path: Option<PathBuf>,
+        symbols: Vec<OutlineSymbol>,
+        cx: &mut Context<Self>,
+    ) {
+        self.outline_path = path.map(|p| normalize_path(&p));
+        self.outline = symbols;
+        cx.notify();
+    }
+
+    fn jump_to_symbol(&self, sym: &OutlineSymbol, cx: &mut Context<Self>) {
+        let Some(path) = self.outline_path.clone() else {
+            return;
+        };
+        cx.emit(ExplorerEvent::JumpTo {
+            path,
+            line: sym.line,
+            column: sym.column,
+        });
+    }
+
+    /// `F2` renames and `Delete` trashes the selected row while the tree has
+    /// focus; the inline editors keep their own keys.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating.is_some() || self.renaming.is_some() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "f2" => {
+                self.begin_rename(window, cx);
+                cx.stop_propagation();
+            }
+            "delete" => {
+                self.begin_delete(cx);
+                cx.stop_propagation();
+            }
+            "escape" if self.deleting.is_some() => {
+                self.cancel_delete(cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.root == root && self.cache.contains_key(&root) {
+            return;
+        }
+        self.root = root.clone();
+        self.expanded.clear();
+        self.cache.clear();
+        self.loading.clear();
+        self.error = None;
+        self.load_dir(root, cx);
+        cx.notify();
+    }
+
+    pub fn set_active_file(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.active_file = path.map(|p| normalize_path(&p));
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        dirs.push(self.root.clone());
+        self.cache.clear();
+        self.loading.clear();
+        for dir in dirs {
+            self.load_dir(dir, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_dir(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&path) {
+            self.expanded.insert(path.clone());
+            if !self.cache.contains_key(&path) {
+                self.load_dir(path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.loading.insert(dir.clone()) {
+            return;
+        }
+        let target = dir.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_dir_sorted(&target));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.loading.remove(&dir);
+                match result {
+                    Ok(entries) => {
+                        this.cache.insert(dir, entries);
+                        this.error = None;
+                    }
+                    Err(err) => {
+                        if dir == this.root {
+                            this.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn flatten_rows(&self) -> Vec<FlatRow> {
+        let mut out = Vec::new();
+        self.collect_rows(&self.root, 0, &mut out);
+        out
+    }
+
+    fn collect_rows(&self, dir: &Path, depth: usize, out: &mut Vec<FlatRow>) {
+        let Some(entries) = self.cache.get(dir) else {
+            return;
+        };
+        for entry in entries {
+            if !self.show_hidden && entry.ignored {
+                continue;
+            }
+            let expanded = entry.is_dir && self.expanded.contains(&entry.path);
+            out.push(FlatRow {
+                entry: entry.clone(),
+                depth,
+                expanded,
+            });
+            if expanded {
+                self.collect_rows(&entry.path, depth + 1, out);
+            }
+        }
+    }
+}
+
+impl Render for FileExplorer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.flatten_rows();
+        let root_name = self
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("WORKSPACE")
+            .to_ascii_uppercase();
+
+        v_flex()
+            .size_full()
+            .bg(c::surface())
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .flex_none()
+                    .px_2p5()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child(root_name),
+                    )
+                    .child(
+                        Button::new("explorer-new-file")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::File)
+                            .tooltip("New file")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_create(CreateKind::File, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("explorer-new-folder")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Folder)
+                            .tooltip("New folder")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_create(CreateKind::Folder, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("explorer-quick-open")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Search)
+                            .tooltip("Quick Open File (Ctrl+P)")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(ExplorerEvent::OpenQuickFile);
+                            })),
+                    )
+                    .child(
+                        Button::new("explorer-toggle-hidden")
+                            .ghost()
+                            .xsmall()
+                            .icon(if self.show_hidden {
+                                IconName::Eye
+                            } else {
+                                IconName::EyeOff
+                            })
+                            .tooltip(if self.show_hidden {
+                                "Hide ignored & build directories"
+                            } else {
+                                "Show ignored & build directories"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_hidden = !this.show_hidden;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("explorer-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh files")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    ),
+            )
+            .when_some(self.creating, |d, kind| {
+                d.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .bg(c::editor_dark())
+                        .border_b_1()
+                        .border_color(c::accent())
+                        .child(
+                            Icon::new(match kind {
+                                CreateKind::File => IconName::File,
+                                CreateKind::Folder => IconName::Folder,
+                            })
+                            .xsmall()
+                            .text_color(c::accent()),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                Textarea::new(&self.create_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                        )
+                        .child(
+                            Button::new("explorer-create-cancel")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_create(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.renaming.clone(), |d, _| {
+                d.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .bg(c::editor_dark())
+                        .border_b_1()
+                        .border_color(c::accent())
+                        .child(
+                            Icon::new(IconName::Replace)
+                                .xsmall()
+                                .text_color(c::accent()),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                Textarea::new(&self.rename_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                        )
+                        .child(
+                            Button::new("explorer-rename-cancel")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Cancel rename")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_rename(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.deleting.clone(), |d, path| {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("item")
+                    .to_owned();
+                d.child(
+                    v_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .bg(c::editor_dark())
+                        .border_b_1()
+                        .border_color(c::red())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text())
+                                .child(format!("Delete \"{name}\"?")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("It will be moved to the Recycle Bin."),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("explorer-delete-confirm")
+                                        .danger()
+                                        .xsmall()
+                                        .icon(IconName::Delete)
+                                        .label("Delete")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("explorer-delete-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_delete(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(c::red())
+                        .child(err),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("explorer-tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .gap_0p5()
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(Self::key_down))
+                    .children(rows.into_iter().enumerate().map(|(ix, row)| {
+                        let path = row.entry.path.clone();
+                        let attach_path = path.clone();
+                        let rename_path = path.clone();
+                        let delete_path = path.clone();
+                        let rel_copy = path
+                            .strip_prefix(&self.root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let is_dir = row.entry.is_dir;
+                        let is_active = !is_dir
+                            && self
+                                .active_file
+                                .as_ref()
+                                .is_some_and(|active| *active == normalize_path(&path));
+                        let is_selected = self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|selected| *selected == path);
+                        let indent = px(6. + (row.depth as f32) * 14.);
+                        let lang_color = if is_dir {
+                            c::accent()
+                        } else {
+                            languages::detect_for_path(&path, None).hsla()
+                        };
+                        let name_color = if is_active {
+                            c::text()
+                        } else if row.entry.ignored {
+                            c::text_placeholder()
+                        } else {
+                            c::text_muted()
+                        };
+
+                        h_flex()
+                            .id(("tree-row", ix))
+                            .h(px(24.))
+                            .pl(indent)
+                            .pr_1()
+                            .gap_1p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(is_active || is_selected, |d| d.bg(c::element_selected()))
+                            .when(!is_active && !is_selected, |d| {
+                                d.hover(|s| s.bg(c::element_hover()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected = Some(path.clone());
+                                this.focus_handle.focus(window, cx);
+                                if is_dir {
+                                    this.toggle_dir(path.clone(), cx);
+                                } else {
+                                    cx.emit(ExplorerEvent::OpenFile(path.clone()));
+                                }
+                            }))
+                            .child(if is_dir {
+                                Icon::new(if row.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(c::text_placeholder())
+                                .into_any_element()
+                            } else {
+                                div().w(px(12.)).flex_none().into_any_element()
+                            })
+                            .child(if is_dir {
+                                Icon::new(if row.expanded {
+                                    IconName::FolderOpen
+                                } else {
+                                    IconName::Folder
+                                })
+                                .xsmall()
+                                .text_color(c::accent())
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(lang_color)
+                                    .flex_none()
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(name_color)
+                                    .child(row.entry.name),
+                            )
+                            .child(
+                                div()
+                                    .id(("tree-copy", ix))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            rel_copy.clone(),
+                                        ));
+                                    }))
+                                    .child(Icon::new(IconName::Copy).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .id(("tree-rename", ix))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.selected = Some(rename_path.clone());
+                                        this.begin_rename(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Replace).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .id(("tree-delete", ix))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.bg(c::element()).text_color(c::red()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.selected = Some(delete_path.clone());
+                                        this.begin_delete(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Delete).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .id(("tree-attach", ix))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.bg(c::element()).text_color(c::accent()))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(ExplorerEvent::AttachToAgent(attach_path.clone()));
+                                    }))
+                                    .child("@"),
+                            )
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .id("outline-header")
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.outline_open = !this.outline_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if self.outline_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(c::text_placeholder()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("OUTLINE"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child(self.outline.len().to_string()),
+                            ),
+                    )
+                    .when(self.outline_open, |d| {
+                        d.child(
+                            v_flex()
+                                .id("outline-list")
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .gap_0p5()
+                                .when(self.outline.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(c::text_placeholder())
+                                            .child(if self.outline_path.is_some() {
+                                                "No symbols in this file"
+                                            } else {
+                                                "Open a file to see its symbols"
+                                            }),
+                                    )
+                                })
+                                .children(self.outline.iter().enumerate().map(|(ix, sym)| {
+                                    let name = sym.name.clone();
+                                    let kind = sym.kind.clone();
+                                    let click_name = name.clone();
+                                    let click_kind = kind.clone();
+                                    let line = sym.line;
+                                    let column = sym.column;
+                                    h_flex()
+                                        .id(("outline-row", ix))
+                                        .h(px(22.))
+                                        .px_2()
+                                        .gap_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .hover(|s| s.bg(c::element_hover()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let sym = OutlineSymbol {
+                                                name: click_name.clone(),
+                                                kind: click_kind.clone(),
+                                                line,
+                                                column,
+                                            };
+                                            this.jump_to_symbol(&sym, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(32.))
+                                                .flex_none()
+                                                .text_color(c::accent())
+                                                .child(kind),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(c::text_muted())
+                                                .child(name),
+                                        )
+                                })),
+                        )
+                    }),
+            )
+    }
+}
+
+/// Validates an inline rename field: `Ok(None)` means "unchanged", `Ok(Some)`
+/// is the new file name, and `Err` explains why it can't be used.
+fn validate_rename_name(raw: &str, current: &str) -> Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == current {
+        return Ok(None);
+    }
+    if raw.contains(['/', '\\']) {
+        return Err("Enter a name only, not a path.".into());
+    }
+    if raw == "." || raw == ".." {
+        return Err("That name is reserved.".into());
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+/// Moves `path` to the OS Recycle Bin on Windows; elsewhere it moves it into
+/// a local trash folder instead of deleting it outright.
+fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("{} no longer exists.", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows::Win32::UI::Shell::{SHFileOperationW, FO_DELETE, SHFILEOPSTRUCTW};
+
+        // SHFileOperationW wants a double-null-terminated UTF-16 path.
+        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+        from.extend([0, 0]);
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: windows::core::PCWSTR(from.as_ptr()),
+            // FOF_ALLOWUNDO (Recycle Bin) | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI.
+            fFlags: 0x40 | 0x10 | 0x4 | 0x400,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Couldn't move {} to the Recycle Bin (code {code}).",
+                path.display()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let trash = std::env::temp_dir().join("velum-trash");
+        std::fs::create_dir_all(&trash).map_err(|e| format!("Couldn't open trash: {e}"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".into());
+        let target = trash.join(format!("{stamp}-{name}"));
+        std::fs::rename(path, &target).map_err(|e| format!("Couldn't move to trash: {e}"))
+    }
+}
+
+fn is_ignored_entry(name: &str, is_dir: bool) -> bool {
+    is_dir && IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+fn read_dir_sorted(dir: &Path) -> Result<Vec<DirEntry>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("Couldn't list {}: {e}", dir.display()))?;
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let path = item.path();
+        let name = item.file_name().to_string_lossy().into_owned();
+        let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let ignored = is_ignored_entry(&name, is_dir);
+        entries.push(DirEntry {
+            name: name.into(),
+            path,
+            is_dir,
+            ignored,
+        });
+    }
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+fn sort_entries(entries: &mut [DirEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// One workspace file indexed for Quick Open (`Ctrl+P`).
+#[derive(Clone, Debug)]
+pub struct IndexedFile {
+    pub rel: String,
+    pub path: PathBuf,
+}
+
+/// Recursively collects workspace source files off the UI thread, skipping
+/// `.git`, `target`, `node_modules`, and other build directories.
+pub fn index_workspace_files(root: &Path) -> Vec<IndexedFile> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= MAX_INDEXED_FILES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let path = item.path();
+            let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if !is_ignored_entry(&name, true) {
+                    subdirs.push(path);
+                }
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(IndexedFile { rel, path });
+                if out.len() >= MAX_INDEXED_FILES {
+                    break;
+                }
+            }
+        }
+        stack.extend(subdirs);
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out
+}
+
+/// Fuzzy-ranks workspace files against `query`, returning up to `limit` best matches.
+pub fn filter_files<'a>(
+    files: &'a [IndexedFile],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a IndexedFile> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return files.iter().take(limit).collect();
+    }
+    let mut scored: Vec<(i32, &'a IndexedFile)> = files
+        .iter()
+        .filter_map(|file| fuzzy_score(&q, &file.rel).map(|score| (score, file)))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.rel.len().cmp(&b.1.rel.len()))
+    });
+    scored.into_iter().take(limit).map(|(_, f)| f).collect()
+}
+
+fn fuzzy_score(query: &str, rel_path: &str) -> Option<i32> {
+    let lower = rel_path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if file_name == query {
+        return Some(10_000);
+    }
+    if file_name.starts_with(query) {
+        return Some(8_000 - file_name.len() as i32);
+    }
+    if let Some(pos) = file_name.find(query) {
+        return Some(6_000 - (pos as i32) * 10 - file_name.len() as i32);
+    }
+    if let Some(pos) = lower.find(query) {
+        return Some(4_000 - (pos as i32) * 5 - lower.len() as i32);
+    }
+    // Subsequence match across the full relative path.
+    let mut score = 2_000i32;
+    let mut last_match: Option<usize> = None;
+    let mut chars = lower.char_indices();
+    for qc in query.chars() {
+        let mut found = None;
+        for (idx, hc) in chars.by_ref() {
+            if hc == qc {
+                found = Some(idx);
+                break;
+            }
+        }
+        let idx = found?;
+        if let Some(prev) = last_match {
+            if idx == prev + 1 {
+                score += 25;
+            } else {
+                score -= (idx - prev).min(40) as i32;
+            }
+        }
+        last_match = Some(idx);
+    }
+    Some(score - lower.len() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{
+        filter_files, is_ignored_entry, sort_entries, validate_rename_name, DirEntry, IndexedFile,
+    };
+
+    #[test]
+    fn sorts_directories_before_files_case_insensitively() {
+        let mut items = vec![
+            DirEntry {
+                name: "zeta.rs".into(),
+                path: PathBuf::from("zeta.rs"),
+                is_dir: false,
+                ignored: false,
+            },
+            DirEntry {
+                name: "src".into(),
+                path: PathBuf::from("src"),
+                is_dir: true,
+                ignored: false,
+            },
+            DirEntry {
+                name: "Alpha.rs".into(),
+                path: PathBuf::from("Alpha.rs"),
+                is_dir: false,
+                ignored: false,
+            },
+            DirEntry {
+                name: "App".into(),
+                path: PathBuf::from("App"),
+                is_dir: true,
+                ignored: false,
+            },
+        ];
+        sort_entries(&mut items);
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_ref()).collect();
+        assert_eq!(names, vec!["App", "src", "Alpha.rs", "zeta.rs"]);
+    }
+
+    #[test]
+    fn ranks_filename_matches_above_path_subsequence() {
+        let files = vec![
+            IndexedFile {
+                rel: "src-tauri/src/main.rs".into(),
+                path: PathBuf::from("src-tauri/src/main.rs"),
+            },
+            IndexedFile {
+                rel: "app/src/editor.rs".into(),
+                path: PathBuf::from("app/src/editor.rs"),
+            },
+            IndexedFile {
+                rel: "app/src/explorer.rs".into(),
+                path: PathBuf::from("app/src/explorer.rs"),
+            },
+        ];
+        let hits = filter_files(&files, "editor", 5);
+        assert_eq!(hits[0].rel, "app/src/editor.rs");
+        let fuzzy = filter_files(&files, "aped", 5);
+        assert_eq!(fuzzy[0].rel, "app/src/editor.rs");
+    }
+
+    #[test]
+    fn ignores_build_and_vcs_directories() {
+        assert!(is_ignored_entry(".git", true));
+        assert!(is_ignored_entry("target", true));
+        assert!(is_ignored_entry("node_modules", true));
+        assert!(!is_ignored_entry("src", true));
+        assert!(!is_ignored_entry("target.rs", false));
+    }
+
+    #[test]
+    fn validates_rename_names() {
+        assert_eq!(validate_rename_name("  ", "a.rs"), Ok(None));
+        assert_eq!(validate_rename_name("a.rs", "a.rs"), Ok(None));
+        assert_eq!(
+            validate_rename_name(" b.rs ", "a.rs"),
+            Ok(Some("b.rs".to_owned()))
+        );
+        assert!(validate_rename_name("src/b.rs", "a.rs").is_err());
+        assert!(validate_rename_name("..", "a.rs").is_err());
+    }
+}

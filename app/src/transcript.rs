@@ -8,6 +8,14 @@ use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 
 use crate::{markdown_style, palette as c, render_entry, sample::Entry, CONTENT_WIDTH};
 
+/// Emitted when the user clicks a file-open or diff action on an agent tool card.
+pub enum TranscriptEvent {
+    OpenFile(String),
+    OpenDiff,
+}
+
+impl EventEmitter<TranscriptEvent> for Transcript {}
+
 pub struct Transcript {
     entries: Rc<Vec<Entry>>,
     scroller: Entity<MessageScrollerState>,
@@ -49,12 +57,46 @@ impl Transcript {
         });
         cx.notify();
     }
+
+    pub(crate) fn emit_open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.emit(TranscriptEvent::OpenFile(path));
+    }
+
+    pub(crate) fn emit_open_diff(&mut self, cx: &mut Context<Self>) {
+        cx.emit(TranscriptEvent::OpenDiff);
+    }
+}
+
+/// Extracts `(file_path, is_edit_tool)` from a tool card title like
+/// `"edit_file  app/src/main.rs"` or `"read_file  README.md"`.
+pub(crate) fn extract_tool_target(title: &str) -> Option<(String, bool)> {
+    let (name, detail) = title.split_once("  ")?;
+    let lower = name.trim().to_ascii_lowercase();
+    let is_edit = lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("replace")
+        || lower.contains("create");
+    let is_read = lower.contains("read") || lower.contains("inspect") || lower.contains("view");
+    if !is_edit && !is_read {
+        return None;
+    }
+    let token = detail
+        .split_whitespace()
+        .next()?
+        .trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | ',' | ';'));
+    if token.is_empty() || token.starts_with('-') || token.contains("://") {
+        return None;
+    }
+    let looks_like_path = token.contains('/') || token.contains('\\') || token.contains('.');
+    looks_like_path.then(|| (token.to_owned(), is_edit))
 }
 
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let md_style = Rc::new(markdown_style(cx));
         let entries = self.entries.clone();
+        let entity = cx.entity().downgrade();
         // The scroller pads every row (px_3, 32px below); entries own their spacing.
         let mut rows = StyleRefinement::default();
         rows.padding.left = Some(px(0.).into());
@@ -72,10 +114,29 @@ impl Render for Transcript {
                         ix,
                         &entries[ix],
                         &md_style,
+                        entity.clone(),
                     )))
             })
             .with_row_style(rows)
             .with_bottom_fade(c::bg()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_tool_target;
+
+    #[test]
+    fn parses_file_targets_from_tool_titles() {
+        assert_eq!(
+            extract_tool_target("edit_file  app/src/main.rs"),
+            Some(("app/src/main.rs".into(), true))
+        );
+        assert_eq!(
+            extract_tool_target("read_file  Cargo.toml"),
+            Some(("Cargo.toml".into(), false))
+        );
+        assert_eq!(extract_tool_target("run_command  cargo test"), None);
     }
 }

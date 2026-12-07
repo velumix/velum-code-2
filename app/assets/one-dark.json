@@ -113,6 +113,10 @@
       "operator": {
         "color": "#6eb4bf"
       },
+      "predictive": {
+        "color": "#878e98",
+        "font_style": "italic"
+      },
       "preproc": {
         "color": "#dce0e5"
       },

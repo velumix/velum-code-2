@@ -110,9 +110,14 @@ struct Link {
     column: Option<u32>,
 }
 
-/// Raised when the user closes the terminal from its header.
+/// Raised when the user closes the terminal or Ctrl+clicks a file reference.
 pub enum TerminalEvent {
     Close,
+    OpenLocation {
+        path: PathBuf,
+        row: Option<u32>,
+        column: Option<u32>,
+    },
 }
 
 impl EventEmitter<TerminalEvent> for TerminalPanel {}
@@ -121,7 +126,10 @@ pub struct TerminalPanel {
     focus: FocusHandle,
     session: Option<Session>,
     workspace: String,
+    #[allow(dead_code)]
     app: Option<AppHandle>,
+    shell_profile: String,
+    show_header: bool,
     label: String,
     title: String,
     exited: bool,
@@ -135,12 +143,20 @@ pub struct TerminalPanel {
 }
 
 impl TerminalPanel {
-    pub fn new(workspace: String, app: Option<AppHandle>, cx: &mut Context<Self>) -> Self {
+    pub fn with_profile(
+        workspace: String,
+        app: Option<AppHandle>,
+        profile: &str,
+        show_header: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             focus: cx.focus_handle(),
             session: None,
             workspace,
             app,
+            shell_profile: profile.to_owned(),
+            show_header,
             label: String::new(),
             title: String::new(),
             exited: false,
@@ -154,6 +170,24 @@ impl TerminalPanel {
         };
         this.start(cx);
         this
+    }
+
+    pub fn tab_label(&self) -> String {
+        if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.label.is_empty() {
+            self.label.clone()
+        } else {
+            "Terminal".into()
+        }
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        self.start(cx);
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -173,7 +207,7 @@ impl TerminalPanel {
     }
 
     fn spawn(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let (program, args, label) = backend::user_shell("auto", true);
+        let (program, args, label) = resolve_profile_shell(&self.shell_profile);
         self.label = label;
         let (cols, rows) = self.size;
         let pair = native_pty_system()
@@ -421,7 +455,7 @@ impl TerminalPanel {
         };
         if event.modifiers.control {
             if let Some(link) = self.link_at(point) {
-                self.open_link(&link);
+                self.open_link(&link, cx);
                 return;
             }
         }
@@ -527,10 +561,12 @@ impl TerminalPanel {
         })
     }
 
-    fn open_link(&self, link: &Link) {
-        if let Some(app) = &self.app {
-            let _ = backend::open_terminal_path(app, &link.path, link.row, link.column);
-        }
+    fn open_link(&self, link: &Link, cx: &mut Context<Self>) {
+        cx.emit(TerminalEvent::OpenLocation {
+            path: link.path.clone(),
+            row: link.row,
+            column: link.column,
+        });
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -656,7 +692,7 @@ impl Render for TerminalPanel {
         v_flex()
             .size_full()
             .bg(rgb(BACKGROUND))
-            .child(self.header(cx))
+            .when(self.show_header, |d| d.child(self.header(cx)))
             .child(
                 div()
                     .id("terminal-grid")
@@ -1100,6 +1136,263 @@ pub(crate) fn find_path_candidates(text: &str) -> Vec<PathCandidate> {
 /// The working directory shown by a PowerShell (`PS C:\x>`) or cmd prompt.
 pub(crate) fn prompt_directory(text: &str) -> Option<String> {
     PROMPT.captures(text).map(|caps| caps[1].to_owned())
+}
+
+fn resolve_profile_shell(profile: &str) -> (String, Vec<String>, String) {
+    if profile == "bash" {
+        let git_bash = [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file());
+        if let Some(p) = git_bash {
+            return (
+                p.to_owned(),
+                vec!["--login".into(), "-i".into()],
+                "Git Bash".into(),
+            );
+        }
+        return (
+            "bash.exe".into(),
+            vec!["--login".into(), "-i".into()],
+            "Bash".into(),
+        );
+    }
+    backend::user_shell(profile, true)
+}
+
+struct TerminalTab {
+    id: u64,
+    panel: Entity<TerminalPanel>,
+    _sub: Subscription,
+}
+
+/// Multi-tab bottom terminal dock hosting one or more persistent `TerminalPanel`
+/// sessions (PowerShell, Git Bash, CMD) while bubbling up Ctrl+click links.
+pub struct TerminalDock {
+    workspace: String,
+    app: Option<AppHandle>,
+    tabs: Vec<TerminalTab>,
+    active: usize,
+    next_id: u64,
+}
+
+impl EventEmitter<TerminalEvent> for TerminalDock {}
+
+impl TerminalDock {
+    pub fn new(workspace: String, app: Option<AppHandle>, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            workspace,
+            app,
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+        };
+        this.add_tab("auto", None, cx);
+        this
+    }
+
+    pub fn add_tab(&mut self, profile: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let workspace = self.workspace.clone();
+        let app = self.app.clone();
+        let prof = profile.to_owned();
+        let panel = cx.new(|cx| TerminalPanel::with_profile(workspace, app, &prof, false, cx));
+        let sub = cx.subscribe(
+            &panel,
+            move |this, _, event: &TerminalEvent, cx| match event {
+                TerminalEvent::Close => {
+                    if let Some(ix) = this.tabs.iter().position(|t| t.id == id) {
+                        this.close_tab(ix, cx);
+                    }
+                }
+                TerminalEvent::OpenLocation { path, row, column } => {
+                    cx.emit(TerminalEvent::OpenLocation {
+                        path: path.clone(),
+                        row: *row,
+                        column: *column,
+                    });
+                }
+            },
+        );
+        self.tabs.push(TerminalTab {
+            id,
+            panel: panel.clone(),
+            _sub: sub,
+        });
+        self.active = self.tabs.len() - 1;
+        if let Some(window) = window {
+            panel.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.panel.read(cx).focus_handle().focus(window, cx);
+        }
+    }
+
+    fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active = ix;
+            self.tabs[ix]
+                .panel
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(ix);
+        if self.tabs.is_empty() {
+            cx.emit(TerminalEvent::Close);
+            return;
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        cx.notify();
+    }
+
+    fn restart_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.panel.update(cx, |p, cx| p.restart(cx));
+            tab.panel.read(cx).focus_handle().focus(window, cx);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for TerminalDock {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_panel = self.tabs.get(self.active).map(|t| t.panel.clone());
+        let profile_btn = |id: &'static str, label: &'static str| {
+            h_flex()
+                .id(id)
+                .px_1p5()
+                .h(px(20.))
+                .rounded_sm()
+                .text_xs()
+                .text_color(c::text_muted())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                .child(label)
+        };
+
+        v_flex()
+            .size_full()
+            .bg(c::editor_dark())
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .flex_none()
+                    .px_2()
+                    .gap_1()
+                    .bg(c::surface())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .text_xs()
+                    .child(
+                        Icon::new(IconName::SquareTerminal)
+                            .xsmall()
+                            .text_color(c::accent()),
+                    )
+                    .child(
+                        h_flex()
+                            .id("terminal-tab-strip")
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .overflow_x_scroll()
+                            .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
+                                let is_active = ix == self.active;
+                                let panel = tab.panel.read(cx);
+                                let label = format!("{}: {}", ix + 1, panel.tab_label());
+                                let exited = panel.is_exited();
+                                h_flex()
+                                    .id(("term-tab", tab.id))
+                                    .h(px(22.))
+                                    .px_2()
+                                    .gap_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .when(is_active, |d| {
+                                        d.bg(c::element_selected()).text_color(c::text())
+                                    })
+                                    .when(!is_active, |d| {
+                                        d.text_color(c::text_muted()).hover(|s| {
+                                            s.bg(c::element_hover()).text_color(c::text())
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_tab(ix, window, cx);
+                                    }))
+                                    .child(label)
+                                    .when(exited, |d| {
+                                        d.child(div().text_color(c::yellow()).child("· exited"))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("term-tab-close", tab.id))
+                                            .p_0p5()
+                                            .rounded_sm()
+                                            .text_color(c::text_placeholder())
+                                            .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_tab(ix, cx);
+                                            }))
+                                            .child(Icon::new(IconName::Close).xsmall()),
+                                    )
+                            })),
+                    )
+                    .child(profile_btn("term-add-ps", "+PS").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.add_tab("auto", Some(window), cx);
+                        },
+                    )))
+                    .child(profile_btn("term-add-bash", "+Bash").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.add_tab("bash", Some(window), cx);
+                        },
+                    )))
+                    .child(profile_btn("term-add-cmd", "+CMD").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.add_tab("cmd", Some(window), cx);
+                        },
+                    )))
+                    .child(
+                        Button::new("terminal-restart")
+                            .ghost()
+                            .xsmall()
+                            .icon(KitIcon::RotateCcw)
+                            .tooltip("Restart active shell")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restart_active(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("terminal-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(KitIcon::X)
+                            .tooltip("Close terminal dock")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Close))),
+                    ),
+            )
+            .when_some(active_panel, |d, panel| {
+                d.child(div().flex_1().min_h_0().w_full().child(panel))
+            })
+    }
 }
 
 #[cfg(test)]

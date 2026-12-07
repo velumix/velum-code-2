@@ -1,0 +1,1624 @@
+//! Syntax-highlighted Git Source Control & Diff Viewer powered by
+//! `gpui-component`'s `Diff` and `DiffState`.
+//!
+//! Supports:
+//! - Live `git status --porcelain=v1` listing Staged vs Unstaged/Untracked files
+//! - Stage (`git add`), Stage All (`git add -A`), Unstage (`git restore --staged`),
+//!   Discard (`git restore`), and Commit (`git commit -m`)
+//! - Working Tree, Staged, and All (HEAD) diff scopes in Split or Unified layouts
+//! - Click-to-open any changed file directly in the built-in editor.
+use std::path::{Path, PathBuf};
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    diff::{Diff, DiffFile, DiffMode, DiffParseOptions, DiffState},
+    h_flex,
+    input::{Textarea, TextareaState},
+    v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+};
+
+use crate::languages;
+use crate::palette as c;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiffScope {
+    WorkingTree,
+    Staged,
+    AllHead,
+}
+
+impl DiffScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WorkingTree => "Working Tree",
+            Self::Staged => "Staged",
+            Self::AllHead => "All (HEAD)",
+        }
+    }
+
+    fn git_args(self) -> &'static [&'static str] {
+        match self {
+            Self::WorkingTree => &["diff", "--no-color", "--unified=3"],
+            Self::Staged => &["diff", "--cached", "--no-color", "--unified=3"],
+            Self::AllHead => &["diff", "HEAD", "--no-color", "--unified=3"],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitStatusEntry {
+    pub path: String,
+    pub index: char,
+    pub worktree: char,
+}
+
+impl GitStatusEntry {
+    pub fn is_untracked(&self) -> bool {
+        self.index == '?' && self.worktree == '?'
+    }
+
+    pub fn is_staged(&self) -> bool {
+        self.index != ' ' && self.index != '?'
+    }
+
+    pub fn is_unstaged(&self) -> bool {
+        self.worktree != ' '
+    }
+}
+
+pub enum DiffPanelEvent {
+    OpenFile(PathBuf),
+    Committed,
+}
+
+impl EventEmitter<DiffPanelEvent> for DiffPanel {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftTab {
+    Changes,
+    History,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub relative_time: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBranch {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: Option<String>,
+}
+
+struct LoadedGitState {
+    files: Vec<DiffFile>,
+    status: Vec<GitStatusEntry>,
+    commits: Vec<CommitEntry>,
+}
+
+pub struct DiffPanel {
+    workspace: String,
+    scope: DiffScope,
+    mode: DiffMode,
+    left_tab: LeftTab,
+    state: Entity<DiffState>,
+    commit_input: Entity<TextareaState>,
+    all_files: Vec<DiffFile>,
+    status_entries: Vec<GitStatusEntry>,
+    commits: Vec<CommitEntry>,
+    selected_file: Option<SharedString>,
+    selected_commit: Option<String>,
+    loading: bool,
+    busy: bool,
+    notice: Option<(String, bool)>,
+    error: Option<String>,
+}
+
+impl DiffPanel {
+    pub fn new(workspace: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = cx.new(|cx| DiffState::new(Vec::new(), cx));
+        let commit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .placeholder("Commit message…")
+        });
+        let mut this = Self {
+            workspace,
+            scope: DiffScope::AllHead,
+            mode: DiffMode::Split,
+            left_tab: LeftTab::Changes,
+            state,
+            commit_input,
+            all_files: Vec::new(),
+            status_entries: Vec::new(),
+            commits: Vec::new(),
+            selected_file: None,
+            selected_commit: None,
+            loading: false,
+            busy: false,
+            notice: None,
+            error: None,
+        };
+        this.state
+            .update(cx, |s, cx| s.set_mode(DiffMode::Split, cx));
+        this.refresh(cx);
+        this
+    }
+
+    pub fn set_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
+        if self.workspace == workspace {
+            return;
+        }
+        self.workspace = workspace;
+        self.selected_file = None;
+        self.selected_commit = None;
+        self.left_tab = LeftTab::Changes;
+        self.notice = None;
+        self.refresh(cx);
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let scope = self.scope;
+        self.loading = true;
+        self.error = None;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_git_state(&workspace, scope));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(loaded) => {
+                        this.status_entries = loaded.status;
+                        this.all_files = loaded.files;
+                        this.commits = loaded.commits;
+                        if let Some(selected) = &this.selected_file {
+                            if !this.all_files.iter().any(|f| f.path() == selected) {
+                                this.selected_file = None;
+                            }
+                        }
+                        this.error = None;
+                        if this.left_tab == LeftTab::Changes {
+                            this.apply_filter(cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.all_files.clear();
+                        this.status_entries.clear();
+                        this.commits.clear();
+                        this.selected_file = None;
+                        this.selected_commit = None;
+                        this.state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                        this.error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_git_action(
+        &mut self,
+        args: Vec<String>,
+        success_msg: Option<String>,
+        emit_committed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.notice = None;
+        cx.notify();
+
+        let workspace = self.workspace.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(exec_git(&workspace, &args));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => {
+                        if let Some(msg) = success_msg {
+                            this.notice = Some((msg, false));
+                        }
+                        if emit_committed {
+                            cx.emit(DiffPanelEvent::Committed);
+                        }
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn stage_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.run_git_action(vec!["add".into(), "--".into(), path], None, false, cx);
+    }
+
+    fn stage_all(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["add".into(), "-A".into()],
+            Some("Staged all changes.".into()),
+            false,
+            cx,
+        );
+    }
+
+    fn unstage_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["restore".into(), "--staged".into(), "--".into(), path],
+            None,
+            false,
+            cx,
+        );
+    }
+
+    fn discard_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["restore".into(), "--".into(), path.clone()],
+            Some(format!("Discarded changes in {path}.")),
+            false,
+            cx,
+        );
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.commit_input.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            self.notice = Some(("Enter a commit message first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let staged_count = self.status_entries.iter().filter(|e| e.is_staged()).count();
+        if staged_count == 0 {
+            self.notice = Some((
+                "No staged changes to commit. Stage files first.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.commit_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.run_git_action(
+            vec!["commit".into(), "-m".into(), message],
+            Some("Committed staged changes.".into()),
+            true,
+            cx,
+        );
+    }
+
+    fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+        self.left_tab = LeftTab::Changes;
+        self.selected_commit = None;
+        if self.scope == scope {
+            self.apply_filter(cx);
+            cx.notify();
+            return;
+        }
+        self.scope = scope;
+        self.selected_file = None;
+        self.refresh(cx);
+    }
+
+    fn git_fetch(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["fetch".into(), "--all".into(), "--prune".into()],
+            Some("Fetched remotes.".into()),
+            true,
+            cx,
+        );
+    }
+
+    fn git_pull(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["pull".into(), "--ff-only".into()],
+            Some("Pulled latest changes.".into()),
+            true,
+            cx,
+        );
+    }
+
+    fn git_push(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["push".into()],
+            Some("Pushed branch to remote.".into()),
+            true,
+            cx,
+        );
+    }
+
+    fn switch_left_tab(&mut self, tab: LeftTab, cx: &mut Context<Self>) {
+        if self.left_tab == tab {
+            return;
+        }
+        self.left_tab = tab;
+        if tab == LeftTab::Changes {
+            self.selected_commit = None;
+            self.apply_filter(cx);
+        } else if let Some(first) = self.commits.first().map(|c| c.hash.clone()) {
+            self.inspect_commit(first, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    fn inspect_commit(&mut self, hash: String, cx: &mut Context<Self>) {
+        self.left_tab = LeftTab::History;
+        self.selected_commit = Some(hash.clone());
+        self.loading = true;
+        self.error = None;
+        cx.notify();
+
+        let workspace = self.workspace.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = exec_git(
+                &workspace,
+                &[
+                    "show".into(),
+                    "--format=".into(),
+                    "--unified=3".into(),
+                    "--no-color".into(),
+                    hash,
+                ],
+            )
+            .and_then(|patch| {
+                if patch.trim().is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
+                        .map_err(|e| format!("Couldn't parse commit diff: {e}"))
+                }
+            });
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(files) => {
+                        this.state.update(cx, |s, cx| s.set_files(files, cx));
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.state.update(cx, |s, cx| s.set_mode(mode, cx));
+        cx.notify();
+    }
+
+    fn select_file(
+        &mut self,
+        scope: DiffScope,
+        path: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.selected_file = path;
+            self.refresh(cx);
+            return;
+        }
+        self.selected_file = path;
+        self.apply_filter(cx);
+        cx.notify();
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let filtered: Vec<DiffFile> = match &self.selected_file {
+            Some(target) => self
+                .all_files
+                .iter()
+                .filter(|f| f.path() == target)
+                .cloned()
+                .collect(),
+            None => self.all_files.clone(),
+        };
+        self.state.update(cx, |s, cx| s.set_files(filtered, cx));
+    }
+
+    fn badge_for_char(ch: char) -> (&'static str, Hsla) {
+        match ch {
+            'A' | '?' => ("A", c::green()),
+            'D' => ("D", c::red()),
+            'R' => ("R", c::purple()),
+            'C' => ("C", c::accent()),
+            _ => ("M", c::yellow()),
+        }
+    }
+}
+
+impl Render for DiffPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let total_add: usize = self.all_files.iter().map(|f| f.additions()).sum();
+        let total_del: usize = self.all_files.iter().map(|f| f.deletions()).sum();
+        let file_count = self.all_files.len();
+
+        let staged: Vec<GitStatusEntry> = self
+            .status_entries
+            .iter()
+            .filter(|e| e.is_staged())
+            .cloned()
+            .collect();
+        let unstaged: Vec<GitStatusEntry> = self
+            .status_entries
+            .iter()
+            .filter(|e| e.is_unstaged())
+            .cloned()
+            .collect();
+        let workspace = PathBuf::from(&self.workspace);
+
+        let scope_btn = |id: &'static str, scope: DiffScope, active: bool| {
+            h_flex()
+                .id(id)
+                .px_2()
+                .h(px(22.))
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(c::element_selected())
+                        .text_color(c::text())
+                        .font_medium()
+                })
+                .when(!active, |d| {
+                    d.text_color(c::text_muted())
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                })
+                .child(scope.label())
+        };
+
+        v_flex()
+            .size_full()
+            .bg(c::editor_dark())
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .bg(c::surface())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child("SOURCE CONTROL"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                scope_btn(
+                                    "diff-scope-head",
+                                    DiffScope::AllHead,
+                                    self.scope == DiffScope::AllHead,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.set_scope(DiffScope::AllHead, cx),
+                                )),
+                            )
+                            .child(
+                                scope_btn(
+                                    "diff-scope-work",
+                                    DiffScope::WorkingTree,
+                                    self.scope == DiffScope::WorkingTree,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.set_scope(DiffScope::WorkingTree, cx),
+                                )),
+                            )
+                            .child(
+                                scope_btn(
+                                    "diff-scope-staged",
+                                    DiffScope::Staged,
+                                    self.scope == DiffScope::Staged,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.set_scope(DiffScope::Staged, cx),
+                                )),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .when(file_count > 0, |d| {
+                        d.child(
+                            h_flex()
+                                .gap_1p5()
+                                .text_xs()
+                                .child(div().text_color(c::text_muted()).child(format!(
+                                    "{file_count} diff{}",
+                                    if file_count == 1 { "" } else { "s" }
+                                )))
+                                .child(div().text_color(c::green()).child(format!("+{total_add}")))
+                                .child(div().text_color(c::red()).child(format!("-{total_del}"))),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new("diff-mode-split")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Split")
+                                    .when(self.mode == DiffMode::Split, |b| b.primary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_mode(DiffMode::Split, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("diff-mode-unified")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Unified")
+                                    .when(self.mode == DiffMode::Unified, |b| b.primary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_mode(DiffMode::Unified, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new("git-fetch")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Fetch")
+                                    .disabled(self.busy)
+                                    .tooltip("git fetch --all --prune")
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_fetch(cx))),
+                            )
+                            .child(
+                                Button::new("git-pull")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ArrowDown)
+                                    .label("Pull")
+                                    .disabled(self.busy)
+                                    .tooltip("git pull --ff-only")
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_pull(cx))),
+                            )
+                            .child(
+                                Button::new("git-push")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ArrowUp)
+                                    .label("Push")
+                                    .disabled(self.busy)
+                                    .tooltip("git push")
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_push(cx))),
+                            ),
+                    )
+                    .child(
+                        Button::new("diff-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh git status & diff")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    ),
+            )
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .bg(c::surface())
+                        .border_b_1()
+                        .border_color(c::red())
+                        .text_xs()
+                        .text_color(c::red())
+                        .child(err),
+                )
+            })
+            .when_some(self.notice.clone(), |d, (msg, is_error)| {
+                d.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .bg(c::surface())
+                        .border_b_1()
+                        .border_color(if is_error { c::red() } else { c::green() })
+                        .text_xs()
+                        .text_color(if is_error { c::red() } else { c::green() })
+                        .child(div().flex_1().child(msg))
+                        .child(
+                            div()
+                                .id("dismiss-git-notice")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .w(px(268.))
+                            .h_full()
+                            .flex_none()
+                            .bg(c::surface())
+                            .border_r_1()
+                            .border_color(c::border())
+                            .child(
+                                h_flex()
+                                    .h(px(28.))
+                                    .flex_none()
+                                    .px_1p5()
+                                    .gap_1()
+                                    .border_b_1()
+                                    .border_color(c::border())
+                                    .child(
+                                        h_flex()
+                                            .id("git-tab-changes")
+                                            .flex_1()
+                                            .h(px(22.))
+                                            .justify_center()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(self.left_tab == LeftTab::Changes, |d| {
+                                                d.bg(c::element_selected())
+                                                    .text_color(c::text())
+                                                    .font_medium()
+                                            })
+                                            .when(self.left_tab != LeftTab::Changes, |d| {
+                                                d.text_color(c::text_muted()).hover(|s| {
+                                                    s.bg(c::element_hover()).text_color(c::text())
+                                                })
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.switch_left_tab(LeftTab::Changes, cx);
+                                            }))
+                                            .child(format!(
+                                                "Changes ({})",
+                                                self.status_entries.len()
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("git-tab-history")
+                                            .flex_1()
+                                            .h(px(22.))
+                                            .justify_center()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(self.left_tab == LeftTab::History, |d| {
+                                                d.bg(c::element_selected())
+                                                    .text_color(c::text())
+                                                    .font_medium()
+                                            })
+                                            .when(self.left_tab != LeftTab::History, |d| {
+                                                d.text_color(c::text_muted()).hover(|s| {
+                                                    s.bg(c::element_hover()).text_color(c::text())
+                                                })
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.switch_left_tab(LeftTab::History, cx);
+                                            }))
+                                            .child(format!("History ({})", self.commits.len())),
+                                    ),
+                            )
+                            .when(self.left_tab == LeftTab::Changes, |sidebar| {
+                                sidebar
+                                    .child(
+                                        v_flex()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .flex_none()
+                                            .border_b_1()
+                                            .border_color(c::border())
+                                            .child(
+                                                div()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(c::border_strong())
+                                                    .bg(c::editor_dark())
+                                                    .px_2()
+                                                    .py_1()
+                                                    .child(
+                                                        Textarea::new(&self.commit_input)
+                                                            .appearance(false)
+                                                            .bordered(false),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new("git-commit-btn")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .icon(IconName::Check)
+                                                            .label(format!(
+                                                                "Commit ({})",
+                                                                staged.len()
+                                                            ))
+                                                            .disabled(self.busy)
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.commit(window, cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("git-stage-all")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Plus)
+                                                            .label("Stage All")
+                                                            .disabled(
+                                                                self.busy || unstaged.is_empty(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.stage_all(cx);
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .id("git-status-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p_1p5()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .id("diff-all-files")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_sm()
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .when(self.selected_file.is_none(), |d| {
+                                                        d.bg(c::element_selected())
+                                                            .text_color(c::text())
+                                                            .font_medium()
+                                                    })
+                                                    .when(self.selected_file.is_some(), |d| {
+                                                        d.text_color(c::text_muted())
+                                                            .hover(|s| s.bg(c::element_hover()))
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let scope = this.scope;
+                                                        this.select_file(scope, None, cx);
+                                                    }))
+                                                    .child(format!("All Diffs ({file_count})")),
+                                            )
+                                            .when(!staged.is_empty(), |d| {
+                                                let ws = workspace.clone();
+                                                d.child(
+                                                    div()
+                                                        .px_2()
+                                                        .pt_1p5()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(c::text_placeholder())
+                                                        .child(format!(
+                                                            "STAGED ({})",
+                                                            staged.len()
+                                                        )),
+                                                )
+                                                .children(staged.into_iter().enumerate().map(
+                                                    |(ix, entry)| {
+                                                        let rel: SharedString =
+                                                            entry.path.clone().into();
+                                                        let is_selected =
+                                                            self.selected_file.as_ref()
+                                                                == Some(&rel)
+                                                                && self.scope == DiffScope::Staged;
+                                                        let (badge, badge_color) =
+                                                            Self::badge_for_char(entry.index);
+                                                        let lang_color =
+                                                            languages::detect_for_path(
+                                                                Path::new(&entry.path),
+                                                                None,
+                                                            )
+                                                            .hsla();
+                                                        let file_name = entry
+                                                            .path
+                                                            .rsplit('/')
+                                                            .next()
+                                                            .unwrap_or(&entry.path)
+                                                            .to_owned();
+                                                        let unstage_path = entry.path.clone();
+                                                        let open_path = ws.join(&entry.path);
+                                                        h_flex()
+                                                            .id(("staged-row", ix))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .gap_1()
+                                                            .rounded_sm()
+                                                            .text_xs()
+                                                            .cursor_pointer()
+                                                            .when(is_selected, |d| {
+                                                                d.bg(c::element_selected())
+                                                                    .text_color(c::text())
+                                                            })
+                                                            .when(!is_selected, |d| {
+                                                                d.text_color(c::text_muted()).hover(
+                                                                    |s| s.bg(c::element_hover()),
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.select_file(
+                                                                        DiffScope::Staged,
+                                                                        Some(rel.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(lang_color)
+                                                                    .flex_none(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .child(file_name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_semibold()
+                                                                    .text_color(badge_color)
+                                                                    .child(badge),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("unstage-btn", ix))
+                                                                    .p_0p5()
+                                                                    .rounded_sm()
+                                                                    .text_color(
+                                                                        c::text_placeholder(),
+                                                                    )
+                                                                    .hover(|s| {
+                                                                        s.bg(c::element())
+                                                                            .text_color(c::text())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.unstage_file(
+                                                                                unstage_path
+                                                                                    .clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(IconName::Minus)
+                                                                            .xsmall(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("staged-open", ix))
+                                                                    .p_0p5()
+                                                                    .rounded_sm()
+                                                                    .text_color(
+                                                                        c::text_placeholder(),
+                                                                    )
+                                                                    .hover(|s| {
+                                                                        s.bg(c::element())
+                                                                            .text_color(c::accent())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            cx.emit(
+                                                                        DiffPanelEvent::OpenFile(
+                                                                            open_path.clone(),
+                                                                        ),
+                                                                    );
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(
+                                                                            IconName::FileText,
+                                                                        )
+                                                                        .xsmall(),
+                                                                    ),
+                                                            )
+                                                    },
+                                                ))
+                                            })
+                                            .when(!unstaged.is_empty(), |d| {
+                                                let ws = workspace.clone();
+                                                d.child(
+                                                    div()
+                                                        .px_2()
+                                                        .pt_1p5()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(c::text_placeholder())
+                                                        .child(format!(
+                                                            "CHANGES ({})",
+                                                            unstaged.len()
+                                                        )),
+                                                )
+                                                .children(unstaged.into_iter().enumerate().map(
+                                                    |(ix, entry)| {
+                                                        let rel: SharedString =
+                                                            entry.path.clone().into();
+                                                        let is_selected = self
+                                                            .selected_file
+                                                            .as_ref()
+                                                            == Some(&rel)
+                                                            && self.scope == DiffScope::WorkingTree;
+                                                        let untracked = entry.is_untracked();
+                                                        let (badge, badge_color) = if untracked {
+                                                            ("U", c::green())
+                                                        } else {
+                                                            Self::badge_for_char(entry.worktree)
+                                                        };
+                                                        let lang_color =
+                                                            languages::detect_for_path(
+                                                                Path::new(&entry.path),
+                                                                None,
+                                                            )
+                                                            .hsla();
+                                                        let file_name = entry
+                                                            .path
+                                                            .rsplit('/')
+                                                            .next()
+                                                            .unwrap_or(&entry.path)
+                                                            .to_owned();
+                                                        let stage_path = entry.path.clone();
+                                                        let discard_path = entry.path.clone();
+                                                        let open_path = ws.join(&entry.path);
+                                                        h_flex()
+                                                            .id(("unstaged-row", ix))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .gap_1()
+                                                            .rounded_sm()
+                                                            .text_xs()
+                                                            .cursor_pointer()
+                                                            .when(is_selected, |d| {
+                                                                d.bg(c::element_selected())
+                                                                    .text_color(c::text())
+                                                            })
+                                                            .when(!is_selected, |d| {
+                                                                d.text_color(c::text_muted()).hover(
+                                                                    |s| s.bg(c::element_hover()),
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.select_file(
+                                                                        DiffScope::WorkingTree,
+                                                                        Some(rel.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(lang_color)
+                                                                    .flex_none(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .child(file_name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_semibold()
+                                                                    .text_color(badge_color)
+                                                                    .child(badge),
+                                                            )
+                                                            .when(!untracked, |row| {
+                                                                row.child(
+                                                            div()
+                                                                .id(("discard-btn", ix))
+                                                                .p_0p5()
+                                                                .rounded_sm()
+                                                                .text_color(c::text_placeholder())
+                                                                .hover(|s| {
+                                                                    s.bg(c::element())
+                                                                        .text_color(c::red())
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.discard_file(
+                                                                            discard_path.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    Icon::new(IconName::Undo)
+                                                                        .xsmall(),
+                                                                ),
+                                                        )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .id(("stage-btn", ix))
+                                                                    .p_0p5()
+                                                                    .rounded_sm()
+                                                                    .text_color(
+                                                                        c::text_placeholder(),
+                                                                    )
+                                                                    .hover(|s| {
+                                                                        s.bg(c::element())
+                                                                            .text_color(c::green())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.stage_file(
+                                                                                stage_path.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(IconName::Plus)
+                                                                            .xsmall(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("unstaged-open", ix))
+                                                                    .p_0p5()
+                                                                    .rounded_sm()
+                                                                    .text_color(
+                                                                        c::text_placeholder(),
+                                                                    )
+                                                                    .hover(|s| {
+                                                                        s.bg(c::element())
+                                                                            .text_color(c::accent())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            cx.emit(
+                                                                        DiffPanelEvent::OpenFile(
+                                                                            open_path.clone(),
+                                                                        ),
+                                                                    );
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(
+                                                                            IconName::FileText,
+                                                                        )
+                                                                        .xsmall(),
+                                                                    ),
+                                                            )
+                                                    },
+                                                ))
+                                            }),
+                                    )
+                            })
+                            .when(self.left_tab == LeftTab::History, |sidebar| {
+                                let commits = self.commits.clone();
+                                let selected_hash = self.selected_commit.clone();
+                                sidebar.child(
+                                    v_flex()
+                                        .id("git-history-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .p_1p5()
+                                        .gap_1()
+                                        .when(commits.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_3()
+                                                    .text_xs()
+                                                    .text_color(c::text_placeholder())
+                                                    .child("No commits yet."),
+                                            )
+                                        })
+                                        .children(commits.into_iter().enumerate().map(
+                                            |(ix, commit)| {
+                                                let active = selected_hash.as_deref()
+                                                    == Some(commit.hash.as_str());
+                                                let hash = commit.hash.clone();
+                                                v_flex()
+                                                    .id(("commit-row", ix))
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .gap_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .when(active, |d| {
+                                                        d.bg(c::element_selected())
+                                                            .text_color(c::text())
+                                                    })
+                                                    .when(!active, |d| {
+                                                        d.text_color(c::text_muted())
+                                                            .hover(|s| s.bg(c::element_hover()))
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.inspect_commit(hash.clone(), cx);
+                                                    }))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .font_semibold()
+                                                                    .text_color(c::accent())
+                                                                    .child(commit.short_hash),
+                                                            )
+                                                            .child(div().flex_1())
+                                                            .child(
+                                                                div()
+                                                                    .text_color(
+                                                                        c::text_placeholder(),
+                                                                    )
+                                                                    .child(commit.relative_time),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(c::text())
+                                                            .truncate()
+                                                            .child(commit.subject),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(c::text_placeholder())
+                                                            .truncate()
+                                                            .child(commit.author),
+                                                    )
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        if self.loading
+                            && self.all_files.is_empty()
+                            && self.selected_commit.is_none()
+                        {
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(c::text_muted())
+                                .child("Loading git diff…")
+                                .into_any_element()
+                        } else if self.left_tab == LeftTab::Changes && self.all_files.is_empty() {
+                            v_flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::CircleCheck)
+                                        .large()
+                                        .text_color(c::green()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(c::text_muted())
+                                        .child(format!("No diff in {}.", self.scope.label())),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .bg(c::editor_dark())
+                                .child(Diff::new(&self.state).line_number(true))
+                                .into_any_element()
+                        },
+                    ),
+            )
+    }
+}
+
+fn exec_git(workspace: &str, args: &[String]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["--no-optional-locks", "-C", workspace])
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "Git command failed.".into()
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, String> {
+    let status_out = exec_git(
+        workspace,
+        &["status".into(), "--porcelain=v1".into(), "-uall".into()],
+    )?;
+    let status = parse_porcelain_status(&status_out);
+
+    let diff_args: Vec<String> = scope.git_args().iter().map(|s| (*s).to_owned()).collect();
+    let patch = exec_git(workspace, &diff_args).unwrap_or_default();
+    let files = if patch.trim().is_empty() {
+        Vec::new()
+    } else {
+        DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
+            .map_err(|e| format!("Couldn't parse diff patch: {e}"))?
+    };
+
+    let commits = exec_git(
+        workspace,
+        &[
+            "log".into(),
+            "-n".into(),
+            "40".into(),
+            "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s".into(),
+        ],
+    )
+    .map(|out| parse_git_log(&out))
+    .unwrap_or_default();
+
+    Ok(LoadedGitState {
+        files,
+        status,
+        commits,
+    })
+}
+
+pub fn list_branches(workspace: &str) -> Result<Vec<GitBranch>, String> {
+    let out = exec_git(
+        workspace,
+        &[
+            "for-each-ref".into(),
+            "--sort=-committerdate".into(),
+            "--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)".into(),
+            "refs/heads".into(),
+        ],
+    )?;
+    Ok(parse_git_branches(&out))
+}
+
+pub fn checkout_branch(workspace: &str, branch: &str) -> Result<String, String> {
+    exec_git(workspace, &["checkout".into(), branch.to_owned()])
+}
+
+pub fn create_branch(workspace: &str, branch: &str) -> Result<String, String> {
+    exec_git(
+        workspace,
+        &["checkout".into(), "-b".into(), branch.to_owned()],
+    )
+}
+
+/// Returns `(additions, deletions)` for a single workspace file against `HEAD`
+/// (falling back to working-tree diff if `HEAD` is unborn).
+pub fn file_diff_numstat(workspace: &str, path: &Path) -> Option<(usize, usize)> {
+    let rel = path
+        .strip_prefix(Path::new(workspace))
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let out = exec_git(
+        workspace,
+        &[
+            "diff".into(),
+            "HEAD".into(),
+            "--numstat".into(),
+            "--".into(),
+            rel.clone(),
+        ],
+    )
+    .or_else(|_| {
+        exec_git(
+            workspace,
+            &["diff".into(), "--numstat".into(), "--".into(), rel],
+        )
+    })
+    .ok()?;
+    out.lines().find_map(parse_numstat_line)
+}
+
+pub fn parse_numstat_line(line: &str) -> Option<(usize, usize)> {
+    let mut parts = line.split('\t');
+    let add = parts.next()?.trim().parse::<usize>().ok()?;
+    let del = parts.next()?.trim().parse::<usize>().ok()?;
+    Some((add, del))
+}
+
+/// Returns a concise single-line `git blame` summary for 1-based `line`.
+pub fn line_blame_summary(workspace: &str, path: &Path, line: u32) -> Result<String, String> {
+    let rel = path
+        .strip_prefix(Path::new(workspace))
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let range = format!("{line},{line}");
+    let out = exec_git(
+        workspace,
+        &[
+            "blame".into(),
+            "-L".into(),
+            range,
+            "--porcelain".into(),
+            "--".into(),
+            rel,
+        ],
+    )?;
+    parse_blame_porcelain(&out).ok_or_else(|| "No git blame info for this line.".to_owned())
+}
+
+pub fn parse_blame_porcelain(stdout: &str) -> Option<String> {
+    let mut lines = stdout.lines();
+    let header = lines.next()?;
+    let hash = header.split_whitespace().next()?;
+    if hash.chars().all(|c| c == '0') {
+        return Some("Not committed yet".to_owned());
+    }
+    let short = &hash[..hash.len().min(7)];
+    let mut author = String::new();
+    let mut summary = String::new();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("author ") {
+            author = rest.trim().to_owned();
+        } else if let Some(rest) = line.strip_prefix("summary ") {
+            summary = rest.trim().to_owned();
+        }
+    }
+    let mut out = short.to_owned();
+    if !author.is_empty() {
+        out.push_str(" · ");
+        out.push_str(&author);
+    }
+    if !summary.is_empty() {
+        out.push_str(" — ");
+        out.push_str(&summary);
+    }
+    Some(out)
+}
+
+pub fn parse_git_log(stdout: &str) -> Vec<CommitEntry> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f');
+            let hash = parts.next()?.trim().to_owned();
+            let short_hash = parts.next()?.trim().to_owned();
+            let author = parts.next()?.trim().to_owned();
+            let relative_time = parts.next()?.trim().to_owned();
+            let subject = parts.next()?.trim().to_owned();
+            if hash.is_empty() {
+                return None;
+            }
+            Some(CommitEntry {
+                hash,
+                short_hash,
+                author,
+                relative_time,
+                subject,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_git_branches(stdout: &str) -> Vec<GitBranch> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f');
+            let head = parts.next()?.trim();
+            let name = parts.next()?.trim().to_owned();
+            let upstream = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if name.is_empty() {
+                return None;
+            }
+            Some(GitBranch {
+                name,
+                is_current: head == "*",
+                upstream,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_porcelain_status(stdout: &str) -> Vec<GitStatusEntry> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let mut chars = line.chars();
+        let Some(index) = chars.next() else {
+            continue;
+        };
+        let Some(worktree) = chars.next() else {
+            continue;
+        };
+        let raw_path = line[3..].trim();
+        let path = raw_path
+            .rsplit_once(" -> ")
+            .map(|(_, new)| new)
+            .unwrap_or(raw_path)
+            .trim_matches('"')
+            .to_owned();
+        if !path.is_empty() {
+            out.push(GitStatusEntry {
+                path,
+                index,
+                worktree,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_component::diff::{DiffFile, DiffParseOptions};
+
+    use super::{
+        parse_blame_porcelain, parse_git_branches, parse_git_log, parse_numstat_line,
+        parse_porcelain_status,
+    };
+
+    #[test]
+    fn parses_standard_unified_patch() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,4 @@\n",
+            " pub fn hello() {\n",
+            "-    println!(\"old\");\n",
+            "+    println!(\"new\");\n",
+            "+    println!(\"more\");\n",
+            " }\n",
+        );
+        let files =
+            DiffFile::parse_with(patch, DiffParseOptions::new().truncated_hunks(true)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "src/lib.rs");
+        assert_eq!(files[0].additions(), 2);
+        assert_eq!(files[0].deletions(), 1);
+    }
+
+    #[test]
+    fn parses_git_porcelain_status_lines() {
+        let raw = concat!(
+            "M  app/Cargo.toml\n",
+            " M app/src/main.rs\n",
+            "MM app/src/editor.rs\n",
+            "?? app/src/preview.rs\n",
+            "R  old.rs -> new.rs\n",
+        );
+        let entries = parse_porcelain_status(raw);
+        assert_eq!(entries.len(), 5);
+        assert!(entries[0].is_staged() && !entries[0].is_unstaged());
+        assert!(!entries[1].is_staged() && entries[1].is_unstaged());
+        assert!(entries[2].is_staged() && entries[2].is_unstaged());
+        assert!(entries[3].is_untracked() && entries[3].is_unstaged() && !entries[3].is_staged());
+        assert_eq!(entries[4].path, "new.rs");
+    }
+
+    #[test]
+    fn parses_git_log_and_branches() {
+        let log_raw = "abcdef123456\x1fabcdef1\x1fNeon\x1f2 hours ago\x1fAdd Wave 3 IDE features\n";
+        let commits = parse_git_log(log_raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].short_hash, "abcdef1");
+        assert_eq!(commits[0].subject, "Add Wave 3 IDE features");
+
+        let branch_raw = "*\x1fmain\x1forigin/main\n \x1ffeat/symbols\x1f\n";
+        let branches = parse_git_branches(branch_raw);
+        assert_eq!(branches.len(), 2);
+        assert!(branches[0].is_current);
+        assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert!(!branches[1].is_current);
+        assert_eq!(branches[1].name, "feat/symbols");
+    }
+
+    #[test]
+    fn parses_numstat_and_blame_porcelain() {
+        assert_eq!(parse_numstat_line("14\t3\tapp/src/main.rs"), Some((14, 3)));
+        assert_eq!(parse_numstat_line("-\t-\tbinary.png"), None);
+
+        let committed = concat!(
+            "4fd90491234567890abcdef1234567890abcdef1 10 10 1\n",
+            "author Neon\n",
+            "author-time 1796600000\n",
+            "summary Add editor blame bar\n",
+            "\tfn main() {}\n",
+        );
+        assert_eq!(
+            parse_blame_porcelain(committed).as_deref(),
+            Some("4fd9049 · Neon — Add editor blame bar")
+        );
+
+        let uncommitted =
+            "0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n";
+        assert_eq!(
+            parse_blame_porcelain(uncommitted).as_deref(),
+            Some("Not committed yet")
+        );
+    }
+}

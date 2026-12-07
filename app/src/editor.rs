@@ -1,0 +1,2201 @@
+//! Multi-tab syntax-highlighted code editor built on `gpui-component`'s
+//! `Editor` and `EditorState`, styled to match Zed One Dark.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    highlighter::{Diagnostic, DiagnosticSeverity},
+    input::{
+        Editor, EditorState, GutterStyle, InputEvent, Position, RopeExt as _, Textarea,
+        TextareaState,
+    },
+    v_flex, Icon, IconName, Sizable as _, StyledExt as _,
+};
+
+use crate::languages::{self, LanguageSpec, ALL_LANGUAGES};
+use crate::lsp::{self, LspEditorProvider, LspManager};
+use crate::palette as c;
+use crate::MONO;
+
+/// Guardrail against opening multi-megabyte generated dumps or binary blobs.
+const MAX_EDITOR_BYTES: u64 = 5 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+        }
+    }
+
+    fn detect(raw: &str) -> Self {
+        if raw.contains("\r\n") {
+            Self::Crlf
+        } else {
+            Self::Lf
+        }
+    }
+
+    fn apply(self, lf_text: &str) -> String {
+        match self {
+            Self::Lf => lf_text.to_owned(),
+            Self::Crlf => lf_text.replace('\n', "\r\n"),
+        }
+    }
+}
+
+/// One live LSP diagnostic item for the Problems drawer.
+#[derive(Clone)]
+pub struct ProblemItem {
+    pub path: PathBuf,
+    pub rel: String,
+    pub line: u32,
+    pub column: u32,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
+/// Target file and optional highlighted selection captured when opening the
+/// `Ctrl+K` Inline AI Edit floating prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineEditTarget {
+    pub path: PathBuf,
+    pub display_ref: String,
+    pub language_id: &'static str,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub selected_code: Option<String>,
+}
+
+/// Formats a focused, scoped inline-edit prompt for the Velum Agent.
+pub fn build_inline_edit_prompt(target: &InlineEditTarget, instruction: &str) -> String {
+    let instruction = instruction.trim();
+    let ref_path = match (target.start_line, target.end_line) {
+        (Some(start), Some(end)) => format_selection_ref(&target.path, start, end),
+        _ => target.path.display().to_string(),
+    };
+    let mut out = format!(
+        "@{ref_path}\n\nInline AI Edit request for `{}`",
+        target.display_ref
+    );
+    if let (Some(start), Some(end)) = (target.start_line, target.end_line) {
+        if start == end {
+            out.push_str(&format!(" (line {start})"));
+        } else {
+            out.push_str(&format!(" (lines {start}-{end})"));
+        }
+    }
+    out.push_str(":\n");
+    out.push_str(instruction);
+    if let Some(code) = &target.selected_code {
+        if !code.trim().is_empty() {
+            out.push_str(&format!(
+                "\n\nSelected code:\n```{}\n{}\n```",
+                target.language_id, code
+            ));
+        }
+    }
+    out.push_str("\n\nApply the edit directly to the file and keep unrelated lines untouched.");
+    out
+}
+
+/// Parses a Go-to-Line input (`"42"`, `":42"`, `"42:15"`, `"42,15"`) into
+/// 1-based `(line, Option<column>)`.
+pub fn parse_goto_line(raw: &str) -> Option<(u32, Option<u32>)> {
+    let trimmed = raw.trim().trim_start_matches(':');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split([':', ',']);
+    let line = parts.next()?.trim().parse::<u32>().ok()?.max(1);
+    let col = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|c| c.max(1));
+    Some((line, col))
+}
+
+/// Snapshot of the active buffer for the workspace status bar.
+#[derive(Clone)]
+pub struct EditorStatus {
+    pub path: PathBuf,
+    pub language: LanguageSpec,
+    pub line: u32,
+    pub column: u32,
+    pub line_ending: &'static str,
+    pub dirty: bool,
+}
+
+/// Events emitted from the editor pane up to the workspace shell.
+pub enum EditorEvent {
+    Focused,
+    ActiveFileChanged(Option<PathBuf>),
+    AttachToAgent(String),
+    OpenToSide(PathBuf),
+    SavedFile(PathBuf),
+    OpenPreview { path: PathBuf, content: String },
+    TextChanged { path: PathBuf, content: String },
+    DiagnosticsChanged { errors: usize, warnings: usize },
+    OpenQuickFile,
+    OpenFilePicker,
+    OpenDiff,
+    FocusAgent,
+    Notice { text: String, error: bool },
+}
+
+impl EventEmitter<EditorEvent> for EditorPane {}
+
+struct EditorTab {
+    id: u64,
+    path: PathBuf,
+    title: SharedString,
+    language: LanguageSpec,
+    line_ending: LineEnding,
+    state: Entity<EditorState>,
+    saved_text: String,
+    dirty: bool,
+    banner: Option<(String, bool)>,
+    _sub: Subscription,
+}
+
+struct LoadedFile {
+    path: PathBuf,
+    text: String,
+    line_ending: LineEnding,
+    language: LanguageSpec,
+}
+
+pub struct EditorPane {
+    workspace: String,
+    is_secondary: bool,
+    is_focused_group: bool,
+    font_size: f32,
+    soft_wrap: bool,
+    tabs: Vec<EditorTab>,
+    active: Option<usize>,
+    next_id: u64,
+    language_picker_open: bool,
+    global_banner: Option<(String, bool)>,
+    lsp: Arc<LspManager>,
+    diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    rename_open: bool,
+    rename_input: Entity<TextareaState>,
+    rename_origin: Option<(u64, PathBuf, String, Position)>,
+    _rename_sub: Subscription,
+    /// Tab ID awaiting Save / Discard / Cancel confirmation before closing.
+    pending_close_tab: Option<u64>,
+    /// Per-file live git diff `(+add, -del)` stat for the breadcrumb pill.
+    active_git_stat: Option<(PathBuf, usize, usize)>,
+    /// On-demand git blame summary for the active cursor line.
+    active_blame: Option<(PathBuf, u32, String)>,
+    blame_loading: bool,
+}
+
+impl EditorPane {
+    pub fn new(
+        workspace: String,
+        lsp: Arc<LspManager>,
+        is_secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let rename_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("New symbol name — Enter to rename")
+        });
+        let rename_sub = cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.commit_rename(window, cx);
+                }
+            },
+        );
+        Self {
+            workspace,
+            is_secondary,
+            is_focused_group: !is_secondary,
+            font_size: 13.,
+            soft_wrap: false,
+            tabs: Vec::new(),
+            active: None,
+            next_id: 1,
+            language_picker_open: false,
+            global_banner: None,
+            lsp,
+            diagnostics: HashMap::new(),
+            rename_open: false,
+            rename_input,
+            rename_origin: None,
+            _rename_sub: rename_sub,
+            pending_close_tab: None,
+            active_git_stat: None,
+            active_blame: None,
+            blame_loading: false,
+        }
+    }
+
+    pub fn set_focused_group(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.is_focused_group != focused {
+            self.is_focused_group = focused;
+            cx.notify();
+        }
+    }
+
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = size.clamp(9., 28.);
+        if (self.font_size - clamped).abs() > 0.01 {
+            self.font_size = clamped;
+            cx.notify();
+        }
+    }
+
+    pub fn set_soft_wrap(&mut self, wrap: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.soft_wrap == wrap {
+            return;
+        }
+        self.soft_wrap = wrap;
+        for tab in &self.tabs {
+            tab.state
+                .update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn set_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
+        if self.workspace == workspace {
+            return;
+        }
+        self.workspace = workspace;
+        self.diagnostics.clear();
+        cx.notify();
+    }
+
+    /// Re-announces all open tabs to the LSP manager (called right after a
+    /// language server finishes installing so diagnostics & completions start
+    /// immediately without reopening files).
+    pub fn reannounce_open_tabs(&self, cx: &App) {
+        for tab in &self.tabs {
+            let text = tab.state.read(cx).value().to_string();
+            self.lsp
+                .did_open(tab.path.clone(), tab.language.id.to_owned(), text);
+        }
+    }
+
+    /// Returns the paths of currently open tabs in display order (for session restore).
+    pub fn open_tab_paths(&self) -> Vec<PathBuf> {
+        self.tabs.iter().map(|t| t.path.clone()).collect()
+    }
+
+    /// Checks every open tab against disk off the UI thread: unmodified tabs
+    /// reload silently when external tools or the AI agent edit them; dirty
+    /// tabs receive a non-destructive reload banner instead of losing edits.
+    pub fn reload_changed_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<(u64, PathBuf, String, bool)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.path.clone(), t.saved_text.clone(), t.dirty))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut updates = Vec::new();
+            for (id, path, saved_text, dirty) in targets {
+                if let Ok(loaded) = read_text_file(path) {
+                    if loaded.text != saved_text {
+                        updates.push((id, loaded, dirty));
+                    }
+                }
+            }
+            let _ = tx.send(updates);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(updates) = rx.await else {
+                return;
+            };
+            if updates.is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut changed = false;
+                for (tab_id, loaded, _) in updates {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if !tab.dirty {
+                            tab.line_ending = loaded.line_ending;
+                            tab.saved_text = loaded.text.clone();
+                            tab.state
+                                .update(cx, |s, cx| s.set_value(loaded.text.clone(), window, cx));
+                            this.lsp.did_change(
+                                tab.path.clone(),
+                                tab.language.id.to_owned(),
+                                loaded.text,
+                            );
+                            changed = true;
+                        } else {
+                            tab.banner = Some((
+                                "File changed on disk — click Reload to pull external edits."
+                                    .into(),
+                                false,
+                            ));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_diagnostics(
+        &mut self,
+        path: PathBuf,
+        diagnostics: Vec<Diagnostic>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_path(&path);
+        if diagnostics.is_empty() {
+            self.diagnostics.remove(&key);
+        } else {
+            self.diagnostics.insert(key.clone(), diagnostics.clone());
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| normalize_path(&t.path) == key) {
+            tab.state.update(cx, |state, cx| {
+                let rope = state.text().clone();
+                if let Some(set) = state.diagnostics_mut() {
+                    set.reset(&rope);
+                    set.extend(diagnostics);
+                }
+                cx.notify();
+            });
+        }
+        if !self.is_secondary {
+            let mut errors = 0usize;
+            let mut warnings = 0usize;
+            for list in self.diagnostics.values() {
+                for diag in list {
+                    match diag.severity {
+                        DiagnosticSeverity::Error => errors += 1,
+                        DiagnosticSeverity::Warning => warnings += 1,
+                        _ => {}
+                    }
+                }
+            }
+            cx.emit(EditorEvent::DiagnosticsChanged { errors, warnings });
+        }
+        cx.notify();
+    }
+
+    /// Syncs an open tab when the same file was saved in the sibling split pane.
+    pub fn sync_external_save(
+        &mut self,
+        saved_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_path(saved_path);
+        let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| normalize_path(&t.path) == key)
+        else {
+            return;
+        };
+        if self.tabs[ix].dirty {
+            self.tabs[ix].banner = Some((
+                "Updated in the other split pane — click Reload to pull disk changes.".into(),
+                false,
+            ));
+            cx.notify();
+        } else {
+            let tab_id = self.tabs[ix].id;
+            let path = self.tabs[ix].path.clone();
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_text_file(path));
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(loaded)) = rx.await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if !tab.dirty {
+                            tab.line_ending = loaded.line_ending;
+                            tab.saved_text = loaded.text.clone();
+                            tab.state
+                                .update(cx, |s, cx| s.set_value(loaded.text, window, cx));
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn problems(&self) -> Vec<ProblemItem> {
+        let base = Path::new(&self.workspace);
+        let mut out = Vec::new();
+        for (path, list) in &self.diagnostics {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for diag in list {
+                out.push(ProblemItem {
+                    path: path.clone(),
+                    rel: rel.clone(),
+                    line: diag.range.start.line.saturating_add(1),
+                    column: diag.range.start.character.saturating_add(1),
+                    severity: diag.severity,
+                    message: diag.message.to_string(),
+                });
+            }
+        }
+        out.sort_by_key(|p| {
+            let rank = match p.severity {
+                DiagnosticSeverity::Error => 0u8,
+                DiagnosticSeverity::Warning => 1,
+                DiagnosticSeverity::Info => 2,
+                DiagnosticSeverity::Hint => 3,
+            };
+            (rank, p.rel.clone(), p.line, p.column)
+        });
+        out
+    }
+
+    pub fn active_file_snapshot(&self, cx: &App) -> Option<(PathBuf, String)> {
+        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
+        Some((tab.path.clone(), tab.state.read(cx).value().to_string()))
+    }
+
+    pub fn active_status(&self, cx: &App) -> Option<EditorStatus> {
+        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
+        let pos = tab.state.read(cx).cursor_position();
+        Some(EditorStatus {
+            path: tab.path.clone(),
+            language: tab.language,
+            line: pos.line.saturating_add(1),
+            column: pos.character.saturating_add(1),
+            line_ending: tab.line_ending.label(),
+            dirty: tab.dirty,
+        })
+    }
+
+    pub fn toggle_language_picker(&mut self, cx: &mut Context<Self>) {
+        if self.active.is_some() {
+            self.language_picker_open = !self.language_picker_open;
+            cx.notify();
+        }
+    }
+
+    pub fn close_language_picker(&mut self, cx: &mut Context<Self>) {
+        if self.language_picker_open {
+            self.language_picker_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_language(&mut self, spec: LanguageSpec, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(ix) {
+            tab.language = spec;
+            tab.state.update(cx, |state, cx| {
+                state.set_highlighter(spec.id, cx);
+            });
+        }
+        self.language_picker_open = false;
+        cx.notify();
+    }
+
+    /// Opens `path` in a tab (or focuses the existing tab) and optionally
+    /// jumps the cursor to 1-based `(row, col)`.
+    pub fn open_file(
+        &mut self,
+        path: PathBuf,
+        row: Option<u32>,
+        col: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_path(&path);
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|tab| normalize_path(&tab.path) == normalized)
+        {
+            self.select_tab(ix, window, cx);
+            if let Some(row) = row {
+                self.jump_active(row, col, window, cx);
+            }
+            return;
+        }
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let target = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text_file(target));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(loaded) => {
+                    this.install_loaded_tab(loaded, row, col, window, cx);
+                }
+                Err(error) => {
+                    this.global_banner = Some((error.clone(), true));
+                    cx.emit(EditorEvent::Notice {
+                        text: error,
+                        error: true,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn install_loaded_tab(
+        &mut self,
+        loaded: LoadedFile,
+        row: Option<u32>,
+        col: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_path(&loaded.path);
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|tab| normalize_path(&tab.path) == normalized)
+        {
+            self.select_tab(ix, window, cx);
+            if let Some(row) = row {
+                self.jump_active(row, col, window, cx);
+            }
+            return;
+        }
+
+        let tab_id = self.next_id;
+        self.next_id += 1;
+        let title: SharedString = loaded
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_owned()
+            .into();
+        let lang = loaded.language;
+        let saved_text = loaded.text.clone();
+        let lsp_manager = self.lsp.clone();
+        let tab_path = loaded.path.clone();
+        let pane_weak = cx.entity().downgrade();
+        let existing_diags = self
+            .diagnostics
+            .get(&normalized)
+            .cloned()
+            .unwrap_or_default();
+        let soft_wrap = self.soft_wrap;
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language(lang.id)
+                .default_value(loaded.text)
+                .line_number(true)
+                .searchable(true)
+                .folding(true)
+                .auto_close(true)
+                .smart_indent(true)
+                .indent_guides(true)
+                .soft_wrap(soft_wrap);
+            let provider = Rc::new(LspEditorProvider::new(
+                lsp_manager.clone(),
+                tab_path.clone(),
+                lang.id.to_owned(),
+            ));
+            let lsp = state.lsp_mut();
+            lsp.hover_provider = Some(provider.clone());
+            lsp.completion_provider = Some(provider.clone());
+            lsp.definition_provider = Some(provider.clone());
+            lsp.code_action_providers.push(provider);
+            lsp.show_document = Some(Rc::new(move |params, window, cx| {
+                let Some(target) = lsp::uri_to_path(&params.uri) else {
+                    return false;
+                };
+                let (row, col) = params
+                    .selection
+                    .map(|r| (Some(r.start.line + 1), Some(r.start.character + 1)))
+                    .unwrap_or((None, None));
+                if let Some(pane) = pane_weak.upgrade() {
+                    pane.update(cx, |pane, cx| {
+                        pane.open_file(target, row, col, window, cx);
+                    });
+                    return true;
+                }
+                false
+            }));
+            if !existing_diags.is_empty() {
+                let rope = state.text().clone();
+                if let Some(set) = state.diagnostics_mut() {
+                    set.reset(&rope);
+                    set.extend(existing_diags);
+                }
+            }
+            state
+        });
+        self.lsp
+            .did_open(loaded.path.clone(), lang.id.to_owned(), saved_text.clone());
+        let sub = cx.subscribe(&state, move |this, state, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                let current = state.read(cx).value();
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    let dirty = current.as_ref() != tab.saved_text.as_str();
+                    if tab.dirty != dirty {
+                        tab.dirty = dirty;
+                    }
+                    tab.banner = None;
+                    let path = tab.path.clone();
+                    let lang_id = tab.language.id.to_owned();
+                    let text = current.to_string();
+                    this.lsp.did_change(path.clone(), lang_id, text.clone());
+                    if crate::preview::is_markdown_path(&path) {
+                        cx.emit(EditorEvent::TextChanged {
+                            path,
+                            content: text,
+                        });
+                    }
+                    cx.notify();
+                }
+            }
+        });
+
+        self.tabs.push(EditorTab {
+            id: tab_id,
+            path: loaded.path.clone(),
+            title,
+            language: lang,
+            line_ending: loaded.line_ending,
+            state,
+            saved_text,
+            dirty: false,
+            banner: None,
+            _sub: sub,
+        });
+        self.global_banner = None;
+        let ix = self.tabs.len() - 1;
+        self.select_tab(ix, window, cx);
+        if let Some(row) = row {
+            self.jump_active(row, col, window, cx);
+        }
+    }
+
+    pub fn jump_active(
+        &mut self,
+        row_1based: u32,
+        col_1based: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let pos = Position::new(
+            row_1based.saturating_sub(1),
+            col_1based.unwrap_or(1).saturating_sub(1),
+        );
+        tab.state.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn active_line_count(&self, cx: &App) -> Option<usize> {
+        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
+        Some(tab.state.read(cx).value().lines().count().max(1))
+    }
+
+    pub fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.active = Some(ix);
+        self.language_picker_open = false;
+        let path = self.tabs[ix].path.clone();
+        self.tabs[ix]
+            .state
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.emit(EditorEvent::Focused);
+        cx.emit(EditorEvent::ActiveFileChanged(Some(path.clone())));
+        self.active_blame = None;
+        self.refresh_active_git_stat(path, cx);
+        cx.notify();
+    }
+
+    pub fn refresh_active_git_stat(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let target = path.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::diff_view::file_diff_numstat(&workspace, &target));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(stat) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.active_git_stat = stat.map(|(a, d)| (path, a, d));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs `git blame` for the active cursor line off the UI thread.
+    pub fn blame_active_line(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let line = tab.state.read(cx).cursor_position().line + 1;
+        let path = tab.path.clone();
+        let workspace = self.workspace.clone();
+        self.blame_loading = true;
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::diff_view::line_blame_summary(
+                &workspace, &path, line,
+            ));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.blame_loading = false;
+                if let Some(active_path) = this
+                    .active
+                    .and_then(|ix| this.tabs.get(ix))
+                    .map(|t| t.path.clone())
+                {
+                    match result {
+                        Ok(summary) => {
+                            this.active_blame = Some((active_path, line, summary));
+                        }
+                        Err(err) => {
+                            this.active_blame = Some((active_path, line, err));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let next = self
+            .active
+            .map(|ix| (ix + 1) % self.tabs.len())
+            .unwrap_or(0);
+        self.select_tab(next, window, cx);
+    }
+
+    pub fn prev_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let prev = self
+            .active
+            .map(|ix| (ix + self.tabs.len() - 1) % self.tabs.len())
+            .unwrap_or(0);
+        self.select_tab(prev, window, cx);
+    }
+
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active {
+            self.request_close_tab(ix, window, cx);
+        }
+    }
+
+    /// Closes a tab immediately when clean, or surfaces a Save / Discard / Cancel
+    /// guard bar when the buffer has unsaved edits.
+    pub fn request_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        if tab.dirty {
+            let id = tab.id;
+            self.select_tab(ix, window, cx);
+            self.pending_close_tab = Some(id);
+            cx.notify();
+        } else {
+            self.close_tab(ix, window, cx);
+        }
+    }
+
+    /// Closes all non-dirty tabs other than the active tab.
+    pub fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_id) = self.active.and_then(|ix| self.tabs.get(ix)).map(|t| t.id) else {
+            return;
+        };
+        let mut skipped_dirty = 0usize;
+        let mut ix = 0;
+        while ix < self.tabs.len() {
+            if self.tabs[ix].id == active_id {
+                ix += 1;
+            } else if self.tabs[ix].dirty {
+                skipped_dirty += 1;
+                ix += 1;
+            } else {
+                self.close_tab(ix, window, cx);
+            }
+        }
+        if skipped_dirty > 0 {
+            self.global_banner =
+                Some((format!("Kept {skipped_dirty} unsaved tab(s) open."), false));
+            cx.notify();
+        }
+    }
+
+    /// Closes all saved (non-dirty) tabs in this editor pane.
+    pub fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut ix = 0;
+        while ix < self.tabs.len() {
+            if self.tabs[ix].dirty {
+                ix += 1;
+            } else {
+                self.close_tab(ix, window, cx);
+            }
+        }
+    }
+
+    /// Copies the active tab's workspace-relative path to the system clipboard.
+    pub fn copy_active_relative_path(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let rel = tab
+            .path
+            .strip_prefix(Path::new(&self.workspace))
+            .unwrap_or(&tab.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
+        cx.emit(EditorEvent::Notice {
+            text: format!("Copied path: {rel}"),
+            error: false,
+        });
+    }
+
+    pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(ix);
+        if self.pending_close_tab == Some(removed.id) {
+            self.pending_close_tab = None;
+        }
+        self.lsp
+            .did_close(removed.path, removed.language.id.to_owned());
+        self.language_picker_open = false;
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.active_git_stat = None;
+            self.active_blame = None;
+            cx.emit(EditorEvent::ActiveFileChanged(None));
+        } else {
+            let next = match self.active {
+                Some(active) if active == ix => ix.min(self.tabs.len() - 1),
+                Some(active) if active > ix => active - 1,
+                Some(active) => active.min(self.tabs.len() - 1),
+                None => 0,
+            };
+            self.active = Some(next);
+            let path = self.tabs[next].path.clone();
+            self.tabs[next]
+                .state
+                .update(cx, |state, cx| state.focus(window, cx));
+            cx.emit(EditorEvent::ActiveFileChanged(Some(path.clone())));
+            self.refresh_active_git_stat(path, cx);
+        }
+        cx.notify();
+    }
+
+    /// Writes the active tab back to disk, optionally running LSP formatting first.
+    pub fn save_active_with_format(
+        &mut self,
+        format_on_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        if !format_on_save {
+            self.save_tab(ix, cx);
+            return;
+        }
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+        let lang_id = tab.language.id.to_owned();
+        let Some(rx) = self.lsp.request_formatting(&path, &lang_id, 4, true) else {
+            self.save_tab(ix, cx);
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let edits = rx.await.ok().and_then(Result::ok).unwrap_or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(ix) = this.tabs.iter().position(|t| t.id == tab_id) {
+                    if !edits.is_empty() {
+                        let tab = &this.tabs[ix];
+                        tab.state.update(cx, |s, cx| {
+                            let cur = s.value().to_string();
+                            let updated = lsp::apply_text_edits(&cur, &edits);
+                            if updated != cur {
+                                let pos = s.cursor_position();
+                                s.set_value(updated, window, cx);
+                                s.set_cursor_position(pos, window, cx);
+                            }
+                        });
+                    }
+                    this.save_tab(ix, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Formats the active tab via LSP `textDocument/formatting` (`Shift+Alt+F`).
+    pub fn format_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+        let lang_id = tab.language.id.to_owned();
+        let Some(rx) = self.lsp.request_formatting(&path, &lang_id, 4, true) else {
+            self.global_banner = Some((
+                format!(
+                    "No active language server available to format {}.",
+                    tab.language.label
+                ),
+                false,
+            ));
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(edits) if !edits.is_empty() => {
+                        tab.state.update(cx, |s, cx| {
+                            let cur = s.value().to_string();
+                            let updated = lsp::apply_text_edits(&cur, &edits);
+                            if updated != cur {
+                                let pos = s.cursor_position();
+                                s.set_value(updated, window, cx);
+                                s.set_cursor_position(pos, window, cx);
+                            }
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tab.banner = Some((format!("Format failed: {err}"), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the inline Rename Symbol bar (`F2`) pre-filled with the word at cursor.
+    pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let state = tab.state.read(cx);
+        let pos = state.cursor_position();
+        let text = state.value().to_string();
+        let current_word = word_at_position(&text, pos);
+        self.rename_origin = Some((tab.id, tab.path.clone(), tab.language.id.to_owned(), pos));
+        self.rename_open = true;
+        self.rename_input.update(cx, |s, cx| {
+            s.set_value(current_word, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename_open = false;
+        self.rename_origin = None;
+        self.rename_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) {
+            tab.state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.rename_input.read(cx).value().trim().to_owned();
+        let origin = self.rename_origin.take();
+        self.rename_open = false;
+        self.rename_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some((_tab_id, path, lang_id, pos)) = origin else {
+            cx.notify();
+            return;
+        };
+        let Some(rx) = self.lsp.request_rename(&path, &lang_id, pos, new_name) else {
+            self.global_banner = Some((
+                "No running language server available for Rename Symbol (F2).".into(),
+                false,
+            ));
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(ws_edit) => {
+                    let file_edits = lsp::extract_workspace_edits(&ws_edit);
+                    let mut touched = 0usize;
+                    for (edit_path, edits) in file_edits {
+                        if edits.is_empty() {
+                            continue;
+                        }
+                        let norm = normalize_path(&edit_path);
+                        if let Some(tab) =
+                            this.tabs.iter().find(|t| normalize_path(&t.path) == norm)
+                        {
+                            tab.state.update(cx, |s, cx| {
+                                let cur = s.value().to_string();
+                                let updated = lsp::apply_text_edits(&cur, &edits);
+                                if updated != cur {
+                                    let pos = s.cursor_position();
+                                    s.set_value(updated, window, cx);
+                                    s.set_cursor_position(pos, window, cx);
+                                }
+                            });
+                            touched += 1;
+                        } else if let Ok(raw) = std::fs::read_to_string(&edit_path) {
+                            let has_crlf = raw.contains("\r\n");
+                            let lf = if has_crlf {
+                                raw.replace("\r\n", "\n")
+                            } else {
+                                raw
+                            };
+                            let updated = lsp::apply_text_edits(&lf, &edits);
+                            if updated != lf {
+                                let disk = if has_crlf {
+                                    updated.replace('\n', "\r\n")
+                                } else {
+                                    updated
+                                };
+                                if std::fs::write(&edit_path, disk).is_ok() {
+                                    touched += 1;
+                                    cx.emit(EditorEvent::SavedFile(edit_path));
+                                }
+                            }
+                        }
+                    }
+                    this.global_banner = Some((
+                        format!(
+                            "Renamed symbol across {touched} file{}.",
+                            if touched == 1 { "" } else { "s" }
+                        ),
+                        false,
+                    ));
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.global_banner = Some((format!("Rename failed: {err}"), true));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_active(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        self.save_tab(ix, cx);
+    }
+
+    pub fn save_all(&mut self, cx: &mut Context<Self>) {
+        let dirty_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, t)| t.dirty.then_some(ix))
+            .collect();
+        for ix in dirty_indices {
+            self.save_tab(ix, cx);
+        }
+    }
+
+    fn save_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+        let lang_id = tab.language.id.to_owned();
+        let line_ending = tab.line_ending;
+        let lf_text = tab.state.read(cx).value().to_string();
+        let disk_text = line_ending.apply(&lf_text);
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let save_path = path.clone();
+        std::thread::spawn(move || {
+            let res = std::fs::write(&save_path, disk_text.as_bytes())
+                .map_err(|e| format!("Couldn't save {}: {e}", save_path.display()));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        tab.saved_text = lf_text.clone();
+                        let current = tab.state.read(cx).value();
+                        tab.dirty = current.as_ref() != tab.saved_text.as_str();
+                        tab.banner = None;
+                        this.lsp.did_save(path.clone(), lang_id, lf_text);
+                        cx.emit(EditorEvent::SavedFile(path.clone()));
+                        if this
+                            .active
+                            .and_then(|active_ix| this.tabs.get(active_ix))
+                            .is_some_and(|t| t.id == tab_id)
+                        {
+                            this.refresh_active_git_stat(path, cx);
+                        }
+                    }
+                    Err(error) => {
+                        tab.banner = Some((error.clone(), true));
+                        cx.emit(EditorEvent::Notice {
+                            text: error,
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text_file(path));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(loaded) => {
+                        tab.line_ending = loaded.line_ending;
+                        tab.saved_text = loaded.text.clone();
+                        tab.dirty = false;
+                        tab.banner = None;
+                        tab.state.update(cx, |state, cx| {
+                            state.set_value(loaded.text, window, cx);
+                        });
+                    }
+                    Err(error) => {
+                        tab.banner = Some((error.clone(), true));
+                        cx.emit(EditorEvent::Notice {
+                            text: error,
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Attaches either the highlighted selection (`path:L10-L24`) or the active
+    /// file path to the Velum Agent composer (`Ctrl+L`).
+    pub fn attach_active_to_agent(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let state = tab.state.read(cx);
+        let range = state.selected_range();
+        let reference = if range.start < range.end {
+            let rope = state.text();
+            let start_line = rope.offset_to_position(range.start).line + 1;
+            let end_line = rope.offset_to_position(range.end).line + 1;
+            format_selection_ref(&tab.path, start_line, end_line)
+        } else {
+            tab.path.display().to_string()
+        };
+        cx.emit(EditorEvent::AttachToAgent(reference));
+    }
+
+    /// Captures the active file and optional highlighted code snippet for `Ctrl+K`.
+    pub fn active_edit_target(&self, cx: &App) -> Option<InlineEditTarget> {
+        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
+        let state = tab.state.read(cx);
+        let range = state.selected_range();
+        let rel = tab
+            .path
+            .strip_prefix(Path::new(&self.workspace))
+            .unwrap_or(&tab.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if range.start < range.end {
+            let rope = state.text();
+            let start_line = rope.offset_to_position(range.start).line + 1;
+            let end_line = rope.offset_to_position(range.end).line + 1;
+            let full = state.value();
+            let snippet = full
+                .get(range.start..range.end)
+                .map(|s| {
+                    if s.len() > 6000 {
+                        let cut = s
+                            .char_indices()
+                            .take_while(|(i, _)| *i <= 6000)
+                            .last()
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        format!("{}…", &s[..cut])
+                    } else {
+                        s.to_owned()
+                    }
+                })
+                .filter(|s| !s.is_empty());
+            Some(InlineEditTarget {
+                path: tab.path.clone(),
+                display_ref: format_selection_ref(Path::new(&rel), start_line, end_line),
+                language_id: tab.language.id,
+                start_line: Some(start_line),
+                end_line: Some(end_line),
+                selected_code: snippet,
+            })
+        } else {
+            Some(InlineEditTarget {
+                path: tab.path.clone(),
+                display_ref: rel,
+                language_id: tab.language.id,
+                start_line: None,
+                end_line: None,
+                selected_code: None,
+            })
+        }
+    }
+
+    fn preview_active(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        cx.emit(EditorEvent::OpenPreview {
+            path: tab.path.clone(),
+            content: tab.state.read(cx).value().to_string(),
+        });
+    }
+
+    fn relative_segments(&self, path: &Path) -> Vec<String> {
+        let base = Path::new(&self.workspace);
+        let rel = path.strip_prefix(base).unwrap_or(path);
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn open_active_to_side(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        cx.emit(EditorEvent::OpenToSide(tab.path.clone()));
+    }
+
+    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_dirty = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .is_some_and(|t| t.dirty);
+        h_flex()
+            .h(px(34.))
+            .flex_none()
+            .bg(c::surface())
+            .border_b_1()
+            .border_color(c::border())
+            .child(
+                h_flex()
+                    .id("editor-tab-strip")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
+                        let is_active = self.active == Some(ix);
+                        let lang_color = tab.language.hsla();
+                        let dirty = tab.dirty;
+                        h_flex()
+                            .id(("editor-tab", tab.id))
+                            .h_full()
+                            .px_2p5()
+                            .gap_1p5()
+                            .flex_none()
+                            .border_r_1()
+                            .border_color(c::border())
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(is_active, |d| {
+                                d.bg(c::editor_dark())
+                                    .text_color(c::text())
+                                    .border_t_2()
+                                    .border_color(c::accent())
+                            })
+                            .when(!is_active, |d| {
+                                d.bg(c::surface())
+                                    .text_color(c::text_muted())
+                                    .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_tab(ix, window, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.request_close_tab(ix, window, cx);
+                                }),
+                            )
+                            .child(div().size(px(7.)).rounded_full().bg(lang_color).flex_none())
+                            .child(tab.title.clone())
+                            .when(dirty, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(c::yellow())
+                                        .flex_none(),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("editor-tab-close", tab.id))
+                                    .ml_1()
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.request_close_tab(ix, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
+                            )
+                    })),
+            )
+            .when(self.active.is_some(), |d| {
+                d.child(
+                    h_flex()
+                        .flex_none()
+                        .px_1p5()
+                        .gap_1()
+                        .border_l_1()
+                        .border_color(c::border())
+                        .child(
+                            Button::new("editor-split-side")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Frame)
+                                .tooltip("Open to the Side / Toggle Split Editor (Ctrl+\\)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_active_to_side(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-format")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ALargeSmall)
+                                .tooltip("Format Document via LSP (Shift+Alt+F)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.format_active(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-preview")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Eye)
+                                .tooltip("Open Split Preview (Ctrl+Shift+V)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_active(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-attach")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Bot)
+                                .tooltip("Attach active file to Agent (@file)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.attach_active_to_agent(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-copy-path")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip("Copy relative path")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_active_relative_path(cx);
+                                })),
+                        )
+                        .when(self.tabs.len() > 1, |row| {
+                            row.child(
+                                Button::new("editor-close-others")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close Others")
+                                    .tooltip("Close other saved tabs")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_other_tabs(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("editor-reload")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Reload from disk")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload_active(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-save")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Check)
+                                .tooltip(if active_dirty {
+                                    "Save file (Ctrl+S) — unsaved changes"
+                                } else {
+                                    "Save file (Ctrl+S)"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_active(cx);
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn breadcrumb_bar(&self, tab: &EditorTab, cx: &mut Context<Self>) -> impl IntoElement {
+        let segments = self.relative_segments(&tab.path);
+        let seg_len = segments.len();
+        let diff_stat = self
+            .active_git_stat
+            .as_ref()
+            .filter(|(p, a, d)| p == &tab.path && (*a > 0 || *d > 0))
+            .map(|(_, a, d)| (*a, *d));
+        h_flex()
+            .h(px(24.))
+            .flex_none()
+            .px_3()
+            .gap_1()
+            .bg(c::editor_dark())
+            .border_b_1()
+            .border_color(c::border())
+            .text_xs()
+            .text_color(c::text_placeholder())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(segments.into_iter().enumerate().flat_map(|(i, seg)| {
+                        let is_last = i + 1 == seg_len;
+                        let mut out: Vec<AnyElement> = Vec::new();
+                        if i > 0 {
+                            out.push(
+                                Icon::new(IconName::ChevronRight)
+                                    .xsmall()
+                                    .text_color(c::text_placeholder())
+                                    .into_any_element(),
+                            );
+                        }
+                        out.push(
+                            div()
+                                .when(is_last, |d| d.text_color(c::text_muted()).font_medium())
+                                .child(seg)
+                                .into_any_element(),
+                        );
+                        out
+                    })),
+            )
+            .when_some(diff_stat, |row, (add, del)| {
+                row.child(
+                    h_flex()
+                        .id("editor-breadcrumb-diff")
+                        .gap_1()
+                        .px_1p5()
+                        .rounded_sm()
+                        .bg(c::element())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::OpenDiff)))
+                        .when(add > 0, |d| {
+                            d.child(div().text_color(c::green()).child(format!("+{add}")))
+                        })
+                        .when(del > 0, |d| {
+                            d.child(div().text_color(c::red()).child(format!("-{del}")))
+                        }),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("editor-breadcrumb-blame")
+                    .px_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(c::text_placeholder())
+                    .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                    .on_click(cx.listener(|this, _, _, cx| this.blame_active_line(cx)))
+                    .child(if self.blame_loading {
+                        "Blame…"
+                    } else {
+                        "Blame"
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("editor-breadcrumb-lang")
+                    .gap_1()
+                    .px_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_language_picker(cx)))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(tab.language.hsla())
+                            .flex_none(),
+                    )
+                    .child(tab.language.label),
+            )
+    }
+
+    fn language_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.language_picker_open {
+            return div().into_any_element();
+        }
+        let current = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .map(|t| t.language.id)
+            .unwrap_or("text");
+        div()
+            .absolute()
+            .right_3()
+            .top(px(62.))
+            .w(px(220.))
+            .max_h(px(340.))
+            .rounded_md()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::surface())
+            .shadow_lg()
+            .p_1()
+            .child(
+                v_flex()
+                    .id("language-picker-list")
+                    .max_h(px(328.))
+                    .overflow_y_scroll()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .justify_between()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child("Select Language Mode")
+                            .child(
+                                div()
+                                    .id("close-lang-picker")
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(c::text()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_language_picker(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
+                            ),
+                    )
+                    .children(ALL_LANGUAGES.iter().copied().enumerate().map(|(ix, spec)| {
+                        let selected = spec.id == current;
+                        h_flex()
+                            .id(("lang-opt", ix))
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(selected, |d| {
+                                d.bg(c::element_selected()).text_color(c::text())
+                            })
+                            .when(!selected, |d| {
+                                d.text_color(c::text_muted())
+                                    .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_active_language(spec, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(spec.hsla())
+                                    .flex_none(),
+                            )
+                            .child(div().flex_1().child(spec.label))
+                            .child(div().text_color(c::text_placeholder()).child(spec.id))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .size_full()
+            .bg(c::editor_dark())
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .p_6()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child("Velum Code 2.0"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child("Tree-sitter syntax highlighting across 36 languages · Zed One Dark"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("empty-quick-open")
+                            .primary()
+                            .small()
+                            .icon(IconName::Search)
+                            .label("Quick Open (Ctrl+P)")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(EditorEvent::OpenQuickFile);
+                            })),
+                    )
+                    .child(
+                        Button::new("empty-open-file")
+                            .small()
+                            .icon(IconName::FileText)
+                            .label("Open File…")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(EditorEvent::OpenFilePicker);
+                            })),
+                    )
+                    .child(
+                        Button::new("empty-focus-agent")
+                            .small()
+                            .icon(IconName::Bot)
+                            .label("Focus Agent")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(EditorEvent::FocusAgent);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(c::text_placeholder())
+                    .items_center()
+                    .child("Ctrl+P  Quick Open File   ·   Ctrl+S  Save   ·   Ctrl+F  Find in File")
+                    .child("Ctrl+B  Toggle Explorer   ·   Ctrl+Shift+A  Toggle Agent   ·   Ctrl+`  Terminal"),
+            )
+    }
+}
+
+impl Render for EditorPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let banner = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(|t| t.banner.clone())
+            .or_else(|| self.global_banner.clone());
+
+        let gutter = GutterStyle::default()
+            .with_line_number_color(c::text_placeholder())
+            .with_active_line_number_color(c::text());
+
+        let pending_close = self.pending_close_tab.and_then(|id| {
+            self.tabs
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.id == id)
+                .map(|(ix, t)| (ix, t.title.clone()))
+        });
+        let blame_bar = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(|tab| {
+                self.active_blame
+                    .as_ref()
+                    .filter(|(p, _, _)| p == &tab.path)
+                    .map(|(_, line, text)| (*line, text.clone()))
+            });
+
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(c::editor_dark())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Focused)),
+            )
+            .when(self.is_focused_group, |d| {
+                d.border_t_1().border_color(c::accent())
+            })
+            .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
+            .when_some(pending_close, |d, (ix, title)| {
+                d.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .bg(c::surface())
+                        .border_b_1()
+                        .border_color(c::yellow())
+                        .text_xs()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(c::yellow()),
+                        )
+                        .child(
+                            div().flex_1().text_color(c::text()).child(format!(
+                                "Unsaved changes in {title} — save before closing?"
+                            )),
+                        )
+                        .child(
+                            Button::new("close-guard-save")
+                                .primary()
+                                .xsmall()
+                                .label("Save & Close")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_tab(ix, cx);
+                                    this.close_tab(ix, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("close-guard-discard")
+                                .ghost()
+                                .xsmall()
+                                .label("Discard")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_tab(ix, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("close-guard-cancel")
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_close_tab = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(self.rename_open, |d| {
+                d.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .bg(c::surface())
+                        .border_b_1()
+                        .border_color(c::accent())
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(c::accent())
+                                .child("Rename Symbol (F2):"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_w(px(320.))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::editor_dark())
+                                .child(
+                                    Textarea::new(&self.rename_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                        )
+                        .child(
+                            Button::new("rename-apply")
+                                .primary()
+                                .xsmall()
+                                .label("Rename")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_rename(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("rename-cancel")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_rename(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(banner, |d, (text, is_error)| {
+                d.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .bg(c::surface())
+                        .border_b_1()
+                        .border_color(if is_error { c::red() } else { c::border() })
+                        .text_xs()
+                        .text_color(if is_error { c::red() } else { c::text_muted() })
+                        .child(div().flex_1().child(text))
+                        .child(
+                            div()
+                                .id("dismiss-editor-banner")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_banner = None;
+                                    if let Some(tab) =
+                                        this.active.and_then(|ix| this.tabs.get_mut(ix))
+                                    {
+                                        tab.banner = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+            })
+            .child(match self.active.and_then(|ix| self.tabs.get(ix)) {
+                Some(tab) => v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.breadcrumb_bar(tab, cx))
+                    .when_some(blame_bar, |d, (line, text)| {
+                        d.child(
+                            h_flex()
+                                .px_3()
+                                .py_0p5()
+                                .gap_2()
+                                .bg(c::surface())
+                                .border_b_1()
+                                .border_color(c::border())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(c::accent())
+                                        .child(format!("Blame L{line}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(c::text_muted())
+                                        .child(text),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-blame-bar")
+                                        .cursor_pointer()
+                                        .text_color(c::text_placeholder())
+                                        .hover(|s| s.text_color(c::text()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_blame = None;
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::Close).xsmall()),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .bg(c::editor_dark())
+                            .child(
+                                Editor::new(&tab.state)
+                                    .bordered(false)
+                                    .appearance(true)
+                                    .gutter_style(gutter)
+                                    .font_family(MONO)
+                                    .text_size(px(self.font_size))
+                                    .h_full()
+                                    .w_full()
+                                    .bg(c::editor_dark()),
+                            ),
+                    )
+                    .into_any_element(),
+                None => self.empty_state(cx).into_any_element(),
+            })
+            .child(self.language_picker(cx))
+    }
+}
+
+fn format_selection_ref(path: &Path, start_line: u32, end_line: u32) -> String {
+    if start_line == end_line {
+        format!("{}:L{start_line}", path.display())
+    } else {
+        format!("{}:L{start_line}-L{end_line}", path.display())
+    }
+}
+
+fn word_at_position(text: &str, pos: Position) -> String {
+    let Some(line) = text.lines().nth(pos.line as usize) else {
+        return String::new();
+    };
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let idx = (pos.character as usize).min(chars.len().saturating_sub(1));
+    let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    if !is_ident(chars[idx]) {
+        return String::new();
+    }
+    let mut start = idx;
+    while start > 0 && is_ident(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_ident(chars[end]) {
+        end += 1;
+    }
+    chars[start..end].iter().collect()
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn read_text_file(path: PathBuf) -> Result<LoadedFile, String> {
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file.", path.display()));
+    }
+    if meta.len() > MAX_EDITOR_BYTES {
+        let mb = meta.len() as f64 / (1024. * 1024.);
+        return Err(format!(
+            "{} is too large to open in the editor ({mb:.1} MB; limit 5 MB).",
+            path.display()
+        ));
+    }
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    let probe = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
+    if probe.contains(&0) {
+        return Err(format!(
+            "{} appears to be a binary file and cannot be edited as text.",
+            path.display()
+        ));
+    }
+    let raw = String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{} is not valid UTF-8 and cannot be opened in the text editor.",
+            path.display()
+        )
+    })?;
+    let line_ending = LineEnding::detect(&raw);
+    let text = if line_ending == LineEnding::Crlf {
+        raw.replace("\r\n", "\n")
+    } else {
+        raw
+    };
+    let first_line = text.lines().next();
+    let language = languages::detect_for_path(&path, first_line);
+    Ok(LoadedFile {
+        path,
+        text,
+        line_ending,
+        language,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        build_inline_edit_prompt, format_selection_ref, parse_goto_line, InlineEditTarget,
+        LineEnding,
+    };
+
+    #[test]
+    fn line_ending_round_trip() {
+        assert_eq!(LineEnding::detect("a\nb\n"), LineEnding::Lf);
+        assert_eq!(LineEnding::detect("a\r\nb\r\n"), LineEnding::Crlf);
+        assert_eq!(LineEnding::Crlf.apply("a\nb\n"), "a\r\nb\r\n");
+        assert_eq!(LineEnding::Lf.apply("a\nb\n"), "a\nb\n");
+    }
+
+    #[test]
+    fn formats_selection_line_references() {
+        assert_eq!(
+            format_selection_ref(Path::new("src/main.rs"), 12, 12),
+            "src/main.rs:L12"
+        );
+        assert_eq!(
+            format_selection_ref(Path::new("src/main.rs"), 12, 34),
+            "src/main.rs:L12-L34"
+        );
+    }
+
+    #[test]
+    fn formats_inline_edit_prompt_with_selection_and_whole_file() {
+        let sel = InlineEditTarget {
+            path: PathBuf::from("src/lib.rs"),
+            display_ref: "src/lib.rs:L10-L12".into(),
+            language_id: "rust",
+            start_line: Some(10),
+            end_line: Some(12),
+            selected_code: Some("let x = 1;".into()),
+        };
+        let prompt = build_inline_edit_prompt(&sel, "Make x mutable");
+        assert!(prompt.starts_with("@src/lib.rs:L10-L12"));
+        assert!(prompt.contains("lines 10-12"));
+        assert!(prompt.contains("```rust\nlet x = 1;\n```"));
+        assert!(prompt.contains("Make x mutable"));
+
+        let whole = InlineEditTarget {
+            path: PathBuf::from("src/init.server.luau"),
+            display_ref: "src/init.server.luau".into(),
+            language_id: "luau",
+            start_line: None,
+            end_line: None,
+            selected_code: None,
+        };
+        let whole_prompt = build_inline_edit_prompt(&whole, "Add type annotations");
+        assert!(whole_prompt.starts_with("@src/init.server.luau"));
+        assert!(!whole_prompt.contains("Selected code:"));
+    }
+
+    #[test]
+    fn parses_goto_line_and_column() {
+        assert_eq!(parse_goto_line("42"), Some((42, None)));
+        assert_eq!(parse_goto_line(":18:5"), Some((18, Some(5))));
+        assert_eq!(parse_goto_line("10, 3"), Some((10, Some(3))));
+        assert_eq!(parse_goto_line("0"), Some((1, None)));
+        assert_eq!(parse_goto_line("   "), None);
+        assert_eq!(parse_goto_line("abc"), None);
+    }
+}

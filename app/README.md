@@ -1,11 +1,6 @@
-# Velum GPUI shell (prototype)
+# Velum GPUI IDE & Shell
 
-A native replacement for the WebView2 desktop UI, built on GPUI (Zed's UI
-framework) with `gpui-component`, styled after Zed's One Dark. Threads talk to
-the real Velum agent runner, tool approvals are answered in the transcript, the
-sidebar lists saved conversations from earlier sessions, the composer's
-provider and model pickers select who runs each conversation, and the sidebar
-footer opens working Kanban, Bots, Memory and Settings panels.
+A native Zed-style desktop IDE and replacement for the WebView2 UI, built on GPUI (Zed's UI framework) with `gpui-component` and Zed's One Dark theme. Combines a multi-tab Tree-sitter code editor (36 languages + LSP), Project Explorer, workspace search, syntax-highlighted Git Diff viewer, embedded ConPTY terminal, and a docked Velum Agent panel talking to the headless agent backend.
 
 ```powershell
 cargo run --release    # uses Rust 1.100.1 from rust-toolchain.toml
@@ -80,18 +75,24 @@ and `src/backend.rs` decodes them into transcript rows.
 
 ## Layout
 
-- `src/main.rs`: window, title bar, sidebar and history, approval cards,
-  provider and model menus, composer, status bar, event handling
-- `src/panels.rs`: Kanban, Bots, Memory and Settings panels, the command
-  palette, notifications and the toolbar More menu
+- `src/main.rs`: Zed-style resizable 4-dock workspace (Left Files/Search/Threads sidebar, Center Editor/Diff/Panels, Right Agent Dock, Bottom Terminal), title bar, status bar, shortcuts, event handling
+- `src/languages.rs`: 36-language Tree-sitter catalog, file-extension/filename/shebang detection, and `LanguageRegistry` alias registration
+- `src/editor.rs`: multi-tab syntax-highlighted `EditorPane` with side-by-side split editing (`Ctrl+\`), unsaved-changes close guard (`Save & Close` / `Discard` / `Cancel`), `Close Others` / `Close Saved` / `Copy Path`, per-file Git diff pill + on-demand `Blame` bar, line numbers, folding, auto-close, smart indent, `Ctrl+F`, breadcrumbs, `LF`/`CRLF`-preserving save, language mode switcher, Format Document (`Shift+Alt+F`), Format-on-Save, inline Symbol Rename (`F2`), and live LSP diagnostics
+- `src/preview.rs`: Antigravity-style split `PreviewPane` (`Ctrl+Shift+V`) for native images/SVGs (zoom + light/dark backdrop), live side-by-side Markdown preview, and embedded WebView2 live web/localhost preview (URL bar, Back/Forward/Reload, Full/Tablet/Mobile viewport presets, DevTools)
+- `src/explorer.rs`: lazy workspace `FileExplorer` (new file/folder, inline `F2` rename, confirmed Recycle-Bin delete, copy relative path, `@file` attach, ignore toggle, collapsible live LSP Symbol Outline) and background fuzzy file index for `Ctrl+P`
+- `src/search.rs`: workspace-wide literal/regex/case-sensitive search & replace (`Ctrl+Shift+F` / `Ctrl+Shift+H`) with per-file and Replace All actions plus live editor sync
+- `src/diff_view.rs`: Git Source Control & syntax-highlighted Diff viewer (`Ctrl+Shift+G`, Split/Unified, Stage/Stage All/Unstage/Discard/Commit, Fetch/Pull/Push, Commit History browser, and local branch listing/checkout/creation)
+- `src/lsp.rs`: async stdio JSON-RPC LSP client (`luau-lsp`, `rust-analyzer`, `typescript-language-server`, `basedpyright`/`pyright`/`pylsp`, `gopls`, `clangd`, `zls`, `csharp-ls`) wiring hover, completions, go-to-definition, document & workspace symbols (`Ctrl+Shift+O` / `Ctrl+T`), code actions, formatting, cross-file rename, and `publishDiagnostics`
+- `src/toolchains.rs`: automatic workspace/file language detection, one-click LSP & toolchain installer (Roblox `luau-lsp` + `globalTypes.d.luau`, `rust-analyzer`, `typescript-language-server`, `basedpyright`, `gopls`, `clangd`, `zls`, `csharp-ls`) into `%LOCALAPPDATA%\Velum Code GPUI\tools\`, and native Gojo Roblox Studio Sync (`gojo --pull` / `--push` / `--dry-run` / `--create`)
+- `src/panels.rs`: Kanban, Bots, Memory and Settings panels (incl. Theme Switcher & Languages/LSP Toolchain Manager), Quick Open (`Ctrl+P`), Go-to-Line (`Ctrl+G`), Go-to-Symbol (`Ctrl+Shift+O` / `Ctrl+T`), Inline AI Edit (`Ctrl+K`), Recent Workspaces (`Ctrl+Alt+O`), Branch Switcher & Gojo Sync popovers, command palette (`Ctrl+Shift+P`), live Problems & notifications, and the toolbar More menu
+- `src/watcher.rs`: debounced OS-native (`notify`) filesystem watcher that auto-reloads unmodified tabs, Explorer, and Git status on external disk edits with 0% idle CPU
+- `src/terminal.rs`: multi-tab embedded ConPTY + `alacritty_terminal` dock (`Ctrl+\``, new tab `Ctrl+Shift+\``) with PowerShell / Git Bash / CMD tabs and Ctrl+click jump directly into `EditorPane`
 - `src/backend.rs`: headless backend bridge and event decoding
-- `src/transcript.rs`: the transcript entity, embedded as a cached view so
-  caret blinks and hovers don't re-render markdown rows
+- `src/transcript.rs`: the transcript entity, embedded as a cached view so caret blinks and hovers don't re-render markdown rows
 - `src/sample.rs`: transcript model for threads
 - `src/tray.rs`: notification-area icon, tray menu, and window show/hide
-- `src/palette.rs`, `assets/one-dark.json`: One Dark colors, theme, syntax palette
-- `app.rc`, `assets/velum.ico`, `build.rs`: the icon embedded in the executable
-  (source: `assets/velum.svg` / `assets/velum.png`)
+- `src/palette.rs`, `assets/{one-dark,one-light,tokyo-night,catppuccin-mocha}.json`: dynamic chrome palette and 4 built-in themes with full 41-token Tree-sitter syntax maps
+- `app.rc`, `assets/velum.ico`, `build.rs`: the icon embedded in the executable (source: `assets/velum.svg` / `assets/velum.png`)
 - `installer/`: the one-file setup program (`Setup.cs`, `build-installer.ps1`)
 
 ## Patched GPUI Windows backend

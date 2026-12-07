@@ -7,12 +7,12 @@ use gpui_component::{
     h_flex,
     input::Textarea,
     text::TextView,
-    v_flex, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit_assets::IconName as KitIcon;
 
 use crate::backend::{self, KanbanRequest, MemoryRequest, Provider};
-use crate::{markdown_style, palette as c, ViewKind, Workspace, CONTENT_WIDTH};
+use crate::{markdown_style, palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH};
 
 /// Board columns in display order, with the WebView board's labels.
 const COLUMNS: [(&str, &str); 4] = [
@@ -25,13 +25,40 @@ const COLUMNS: [(&str, &str); 4] = [
 /// One runnable command-palette row.
 #[derive(Clone)]
 enum PaletteItem {
+    QuickOpen,
+    GoToLine,
+    GoToDocumentSymbol,
+    GoToWorkspaceSymbol,
+    WorkspaceSearch,
+    WorkspaceReplace,
+    SyncDiskChanges,
+    GojoSync(crate::toolchains::GojoAction),
+    TogglePreview,
+    ToggleSplitEditor,
+    ToggleSoftWrap,
+    SendSelectionToAgent,
+    OpenInlineEdit,
+    FormatDocument,
+    RenameSymbol,
+    SaveFile,
+    CloseOtherTabs,
+    CloseSavedTabs,
+    CopyActivePath,
+    BlameActiveLine,
+    OpenFolder,
+    SwitchRecentWorkspace,
+    ToggleAgentDock,
     NewThread,
     Show(ViewKind),
+    SwitchBranch,
     ToggleSidebar,
     Stop,
     CloseThread,
     AddContext,
     OpenTerminal,
+    NewTerminalTab,
+    InstallDetectedToolchains,
+    Theme(c::AppTheme),
     Thread(usize),
     History(String),
     Provider(Provider),
@@ -314,10 +341,11 @@ impl Workspace {
             self.view = kind;
             self.panel_error = None;
             match kind {
+                ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
                 ViewKind::Kanban => self.load_board(cx),
                 ViewKind::Bots => self.load_bots(cx),
                 ViewKind::Memory => self.load_memory(cx),
-                ViewKind::Chat | ViewKind::Settings => {}
+                ViewKind::Chat | ViewKind::Editor | ViewKind::Settings => {}
             }
         }
         cx.notify();
@@ -337,6 +365,148 @@ impl Workspace {
                 items.push((label, hint.into(), item));
             }
         };
+        push(
+            "Quick Open File… (Ctrl+P)".into(),
+            "Editor",
+            PaletteItem::QuickOpen,
+        );
+        push(
+            "Go to Line:Column… (Ctrl+G)".into(),
+            "Editor",
+            PaletteItem::GoToLine,
+        );
+        push(
+            "Go to Symbol in File… (Ctrl+Shift+O)".into(),
+            "Symbols",
+            PaletteItem::GoToDocumentSymbol,
+        );
+        push(
+            "Go to Symbol in Workspace… (Ctrl+T)".into(),
+            "Symbols",
+            PaletteItem::GoToWorkspaceSymbol,
+        );
+        push(
+            "Search in Workspace (Ctrl+Shift+F)".into(),
+            "Search",
+            PaletteItem::WorkspaceSearch,
+        );
+        push(
+            "Search and Replace in Workspace (Ctrl+Shift+H)".into(),
+            "Search",
+            PaletteItem::WorkspaceReplace,
+        );
+        push(
+            "Reload Unmodified Tabs & Refresh Explorer from Disk".into(),
+            "Workspace",
+            PaletteItem::SyncDiskChanges,
+        );
+        if self.has_gojo_support() {
+            push(
+                "Gojo: Pull Roblox Scripts from Studio (gojo --pull)".into(),
+                "Gojo",
+                PaletteItem::GojoSync(crate::toolchains::GojoAction::Pull),
+            );
+            push(
+                "Gojo: Push Local Scripts to Studio (gojo --push)".into(),
+                "Gojo",
+                PaletteItem::GojoSync(crate::toolchains::GojoAction::Push),
+            );
+            push(
+                "Gojo: Dry-Run Push to Studio (gojo --push --dry-run)".into(),
+                "Gojo",
+                PaletteItem::GojoSync(crate::toolchains::GojoAction::PushDryRun),
+            );
+        }
+        push(
+            "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)".into(),
+            "Preview",
+            PaletteItem::TogglePreview,
+        );
+        push(
+            "Toggle Split Editor Pane (Ctrl+\\)".into(),
+            "Editor",
+            PaletteItem::ToggleSplitEditor,
+        );
+        push(
+            "Toggle Soft Wrap (Alt+Z)".into(),
+            "Editor",
+            PaletteItem::ToggleSoftWrap,
+        );
+        push(
+            "Add Selection / Active File to Agent (Ctrl+L)".into(),
+            "Agent",
+            PaletteItem::SendSelectionToAgent,
+        );
+        push(
+            "Inline AI Edit on Selection / File (Ctrl+K)".into(),
+            "Agent",
+            PaletteItem::OpenInlineEdit,
+        );
+        push(
+            "Format Document via LSP (Shift+Alt+F)".into(),
+            "LSP",
+            PaletteItem::FormatDocument,
+        );
+        push(
+            "Rename Symbol via LSP (F2)".into(),
+            "LSP",
+            PaletteItem::RenameSymbol,
+        );
+        push(
+            "Open Git Diff & Commit History (Ctrl+Shift+G)".into(),
+            "Git",
+            PaletteItem::Show(ViewKind::Diff),
+        );
+        push(
+            "Switch / Create Git Branch…".into(),
+            "Git",
+            PaletteItem::SwitchBranch,
+        );
+        push(
+            "Open Code Editor".into(),
+            "View",
+            PaletteItem::Show(ViewKind::Editor),
+        );
+        push(
+            "Save Active File (Ctrl+S)".into(),
+            "Editor",
+            PaletteItem::SaveFile,
+        );
+        push(
+            "Close Other Saved Tabs".into(),
+            "Editor",
+            PaletteItem::CloseOtherTabs,
+        );
+        push(
+            "Close All Saved Tabs".into(),
+            "Editor",
+            PaletteItem::CloseSavedTabs,
+        );
+        push(
+            "Copy Active File Relative Path".into(),
+            "Editor",
+            PaletteItem::CopyActivePath,
+        );
+        push(
+            "Git Blame Current Line".into(),
+            "Git",
+            PaletteItem::BlameActiveLine,
+        );
+        push(
+            "Open Project Folder…".into(),
+            "Workspace",
+            PaletteItem::OpenFolder,
+        );
+        push(
+            "Switch Recent Workspace… (Ctrl+Alt+O)".into(),
+            "Workspace",
+            PaletteItem::SwitchRecentWorkspace,
+        );
+        push(
+            "Toggle Agent Panel (Ctrl+Shift+A)".into(),
+            "View",
+            PaletteItem::ToggleAgentDock,
+        );
         push("New thread".into(), "Command", PaletteItem::NewThread);
         push(
             "Open Kanban board".into(),
@@ -378,6 +548,28 @@ impl Workspace {
             "Command",
             PaletteItem::OpenTerminal,
         );
+        push(
+            "New terminal tab (Ctrl+Shift+`)".into(),
+            "Terminal",
+            PaletteItem::NewTerminalTab,
+        );
+        push(
+            "Install Missing Workspace Language Servers (LSPs)".into(),
+            "Toolchains",
+            PaletteItem::InstallDetectedToolchains,
+        );
+        push(
+            "Manage Languages & LSP Toolchains".into(),
+            "Toolchains",
+            PaletteItem::Show(ViewKind::Settings),
+        );
+        for &theme in c::AppTheme::ALL {
+            push(
+                format!("Theme: {}", theme.label()),
+                "Theme",
+                PaletteItem::Theme(theme),
+            );
+        }
         push("Stop current turn".into(), "Command", PaletteItem::Stop);
         push(
             "Close current thread".into(),
@@ -414,23 +606,66 @@ impl Workspace {
         items
     }
 
-    /// Runs the first matching palette row (Enter in the palette input).
-    pub(crate) fn palette_run_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs the selected palette row (Enter in the palette input).
+    pub(crate) fn palette_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut items = self.palette_items(cx);
         if items.is_empty() {
             return;
         }
-        let (_, _, item) = items.remove(0);
+        let max_visible = items.len().min(14);
+        let ix = self.modal_selected_index.min(max_visible - 1);
+        let (_, _, item) = items.remove(ix);
         self.palette_run(item, window, cx);
+    }
+
+    pub(crate) fn palette_visible_count(&self, cx: &App) -> usize {
+        self.palette_items(cx).len().min(14)
     }
 
     fn palette_run(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
+        self.modal_selected_index = 0;
         self.palette_query
             .update(cx, |state, cx| state.set_value("", window, cx));
         match item {
+            PaletteItem::QuickOpen => self.open_quick_file(window, cx),
+            PaletteItem::GoToLine => self.open_goto_line(window, cx),
+            PaletteItem::GoToDocumentSymbol => {
+                self.open_symbol_picker(SymbolMode::Document, window, cx)
+            }
+            PaletteItem::GoToWorkspaceSymbol => {
+                self.open_symbol_picker(SymbolMode::Workspace, window, cx)
+            }
+            PaletteItem::WorkspaceSearch => self.open_workspace_search(window, cx),
+            PaletteItem::WorkspaceReplace => self.open_workspace_replace(window, cx),
+            PaletteItem::SyncDiskChanges => self.sync_disk_changes(Some(window), cx),
+            PaletteItem::GojoSync(action) => self.run_gojo_action(action, cx),
+            PaletteItem::TogglePreview => self.toggle_preview(window, cx),
+            PaletteItem::ToggleSplitEditor => self.toggle_split_editor(window, cx),
+            PaletteItem::ToggleSoftWrap => self.toggle_soft_wrap(window, cx),
+            PaletteItem::SendSelectionToAgent => self.send_selection_to_agent(window, cx),
+            PaletteItem::OpenInlineEdit => self.open_inline_edit(window, cx),
+            PaletteItem::FormatDocument => self.format_active_file(window, cx),
+            PaletteItem::RenameSymbol => self.rename_symbol(window, cx),
+            PaletteItem::SaveFile => self.save_active_file(window, cx),
+            PaletteItem::CloseOtherTabs => self
+                .active_editor()
+                .update(cx, |e, cx| e.close_other_tabs(window, cx)),
+            PaletteItem::CloseSavedTabs => self
+                .active_editor()
+                .update(cx, |e, cx| e.close_saved_tabs(window, cx)),
+            PaletteItem::CopyActivePath => self
+                .active_editor()
+                .update(cx, |e, cx| e.copy_active_relative_path(cx)),
+            PaletteItem::BlameActiveLine => self
+                .active_editor()
+                .update(cx, |e, cx| e.blame_active_line(cx)),
+            PaletteItem::OpenFolder => self.choose_workspace_folder(cx),
+            PaletteItem::SwitchRecentWorkspace => self.toggle_workspace_menu(cx),
+            PaletteItem::ToggleAgentDock => self.toggle_agent_dock(cx),
             PaletteItem::NewThread => self.new_thread(cx),
             PaletteItem::Show(kind) => self.show_view(kind, cx),
+            PaletteItem::SwitchBranch => self.toggle_branch_menu(window, cx),
             PaletteItem::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
                 self.save_shell_preferences();
@@ -440,6 +675,9 @@ impl Workspace {
             PaletteItem::CloseThread => self.close_thread(cx),
             PaletteItem::AddContext => self.add_context(cx),
             PaletteItem::OpenTerminal => self.open_terminal(window, cx),
+            PaletteItem::NewTerminalTab => self.new_terminal_tab(window, cx),
+            PaletteItem::InstallDetectedToolchains => self.install_all_detected_toolchains(cx),
+            PaletteItem::Theme(theme) => self.set_theme(theme, cx),
             PaletteItem::Thread(ix) => self.select(ix, cx),
             PaletteItem::History(tab) => self.resume(tab, cx),
             PaletteItem::Provider(provider) => self.choose_provider(provider, cx),
@@ -478,9 +716,9 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(KitIcon::X)
-                            .label("Back to chat")
+                            .label("Back to editor")
                             .on_click(
-                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Chat, cx)),
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
                             ),
                     ),
             )
@@ -1145,6 +1383,21 @@ impl Workspace {
             .overflow_y_scroll()
             .p_3()
             .gap_1p5()
+            .child(section("THEME"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
+                        let active = self.theme == theme;
+                        let btn = Button::new(("settings-theme", ix))
+                            .small()
+                            .label(theme.label());
+                        let btn = if active { btn.primary() } else { btn };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_theme(theme, cx);
+                        }))
+                    })),
+            )
             .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
             .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
             .children(provider_rows)
@@ -1170,6 +1423,221 @@ impl Workspace {
                             cx.notify();
                         }))
                     }),
+            )
+            .child(section("LANGUAGES & LSP TOOLCHAINS"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(
+                                "Auto-detects project languages (Roblox Luau, Rust, TS/JS, Python, Go, C/C++, Zig, C#) and installs LSP servers + Roblox type definitions into Velum's managed tools folder.",
+                            ),
+                    )
+                    .child(
+                        Button::new("toolchains-rescan")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label("Rescan")
+                            .on_click(cx.listener(|this, _, _, cx| this.scan_toolchains(cx))),
+                    )
+                    .when(
+                        self.toolchains
+                            .iter()
+                            .any(|t| t.detected_in_workspace && !t.is_installed()),
+                        |row| {
+                            row.child(
+                                Button::new("toolchains-install-all")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Install Detected")
+                                    .disabled(!self.toolchain_installing.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_all_detected_toolchains(cx);
+                                    })),
+                            )
+                        },
+                    ),
+            )
+            .when_some(self.toolchain_notice.clone(), |d, (msg, is_err)| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(if is_err { c::red() } else { c::green() })
+                        .text_xs()
+                        .text_color(if is_err { c::red() } else { c::green() })
+                        .child(msg),
+                )
+            })
+            .children(self.toolchains.iter().enumerate().map(|(ix, tc)| {
+                let key = tc.spec.key.to_owned();
+                let installing = self.toolchain_installing.contains(tc.spec.key);
+                let installed = tc.is_installed();
+                let (icon, color) = if installed {
+                    (IconName::CircleCheck, c::green())
+                } else if tc.detected_in_workspace {
+                    (IconName::TriangleAlert, c::yellow())
+                } else {
+                    (IconName::Info, c::text_placeholder())
+                };
+                h_flex()
+                    .id(("toolchain-row", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(if tc.detected_in_workspace && !installed {
+                        c::yellow()
+                    } else {
+                        c::border()
+                    })
+                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(c::text())
+                                            .child(tc.spec.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c::text_placeholder())
+                                            .child(tc.spec.server_name),
+                                    )
+                                    .when(tc.detected_in_workspace, |r| {
+                                        r.child(
+                                            div()
+                                                .px_1p5()
+                                                .rounded_full()
+                                                .bg(c::element_selected())
+                                                .text_xs()
+                                                .text_color(c::accent())
+                                                .child("Detected"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .truncate()
+                                    .child(tc.detail.clone()),
+                            ),
+                    )
+                    .child({
+                        let label = if installing {
+                            "Installing…"
+                        } else if installed {
+                            "Reinstall"
+                        } else {
+                            "Install"
+                        };
+                        let btn = Button::new(("toolchain-install", ix))
+                            .xsmall()
+                            .label(label)
+                            .disabled(installing);
+                        let btn = if !installed && tc.detected_in_workspace {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.install_toolchain(key.clone(), cx);
+                        }))
+                    })
+                    .into_any_element()
+            }))
+            .child(section("EDITOR & LSP"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child({
+                        let btn = Button::new("settings-format-on-save").small().label(
+                            if self.format_on_save {
+                                "Format on Save: On"
+                            } else {
+                                "Format on Save: Off"
+                            },
+                        );
+                        let btn = if self.format_on_save {
+                            btn.primary()
+                        } else {
+                            btn
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.format_on_save = !this.format_on_save;
+                            this.save_shell_preferences();
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        Button::new("settings-split-editor")
+                            .small()
+                            .label(if self.editor_split_open {
+                                "Split Editor: Open"
+                            } else {
+                                "Split Editor: Closed"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_split_editor(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-soft-wrap")
+                            .small()
+                            .label(if self.soft_wrap {
+                                "Soft Wrap: On"
+                            } else {
+                                "Soft Wrap: Off"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_soft_wrap(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-font-dec")
+                            .small()
+                            .label("A-")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_editor_font(-1., false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-font-reset")
+                            .small()
+                            .label(format!("{}px", self.editor_font_size.round() as i32))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_editor_font(0., true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-font-inc")
+                            .small()
+                            .label("A+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_editor_font(1., false, cx);
+                            })),
+                    ),
             )
             .child(section("LAYOUT"))
             .child(
@@ -1225,6 +1693,12 @@ impl Workspace {
         }
         let items = self.palette_items(cx);
         let total = items.len();
+        let visible_len = total.min(14);
+        let selected = if visible_len == 0 {
+            0
+        } else {
+            self.modal_selected_index.min(visible_len - 1)
+        };
         let rows: Vec<AnyElement> = items
             .into_iter()
             .take(14)
@@ -1237,7 +1711,8 @@ impl Workspace {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(c::element_hover()))
+                    .when(ix == selected, |d| d.bg(c::element_selected()))
+                    .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
                     .child(div().flex_1().truncate().text_sm().child(label))
                     .child(
                         div()
@@ -1303,11 +1778,60 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Notices seen this session, newest first; click one to jump to it.
+    /// Live LSP problems and session notices; click any row to jump to it.
     pub(crate) fn notifications_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.notifications_open {
             return div().into_any_element();
         }
+        let problems = self.editor.read(cx).problems();
+        let problem_rows: Vec<AnyElement> = problems
+            .into_iter()
+            .take(25)
+            .enumerate()
+            .map(|(ix, prob)| {
+                let path = prob.path.clone();
+                let line = prob.line;
+                let col = prob.column;
+                let (icon, color) = match prob.severity {
+                    gpui_component::highlighter::DiagnosticSeverity::Error => {
+                        (IconName::CircleX, c::red())
+                    }
+                    gpui_component::highlighter::DiagnosticSeverity::Warning => {
+                        (IconName::TriangleAlert, c::yellow())
+                    }
+                    _ => (IconName::Info, c::accent()),
+                };
+                h_flex()
+                    .id(("lsp-problem", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.notifications_open = false;
+                        this.open_in_editor(path.clone(), Some(line), Some(col), window, cx);
+                    }))
+                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c::text())
+                            .child(prob.message),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(format!("{}:{}:{}", prob.rel, line, col)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
         let rows: Vec<AnyElement> = self
             .notifications
             .iter()
@@ -1359,6 +1883,7 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
+        let has_problems = !problem_rows.is_empty();
         div()
             .flex_none()
             .bg(c::bg())
@@ -1368,8 +1893,11 @@ impl Workspace {
             .justify_center()
             .child(
                 v_flex()
+                    .id("problems-and-notifications")
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
                     .rounded_lg()
                     .border_1()
                     .border_color(c::border_strong())
@@ -1377,6 +1905,19 @@ impl Workspace {
                     .shadow_md()
                     .p_1()
                     .gap_0p5()
+                    .when(has_problems, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(c::text_muted())
+                                .child(format!("PROBLEMS ({})", problem_rows.len())),
+                        )
+                        .children(problem_rows)
+                        .child(div().my_1().h(px(1.)).bg(c::border()))
+                    })
                     .child(
                         h_flex()
                             .px_2()
@@ -1466,6 +2007,1003 @@ impl Workspace {
                             this.close_thread(cx);
                         },
                     ))),
+            )
+            .into_any_element()
+    }
+
+    /// Fuzzy Quick File Opener (`Ctrl+P`), floating above the workspace.
+    pub(crate) fn quick_open_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.quick_open_open {
+            return div().into_any_element();
+        }
+        let query = self.quick_open_query.read(cx).value().to_string();
+        let matches = crate::explorer::filter_files(&self.workspace_files, &query, 18);
+        let selected = if matches.is_empty() {
+            0
+        } else {
+            self.modal_selected_index.min(matches.len() - 1)
+        };
+        let rows: Vec<AnyElement> = matches
+            .into_iter()
+            .enumerate()
+            .map(|(ix, file)| {
+                let path = file.path.clone();
+                let rel = file.rel.clone();
+                let lang = crate::languages::detect_for_path(&path, None);
+                h_flex()
+                    .id(("quick-open-row", ix))
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()))
+                    .when(ix == selected, |d| d.bg(c::element_selected()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.quick_open_open = false;
+                        this.quick_open_query
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.open_in_editor(path.clone(), None, None, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(lang.hsla())
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .text_color(c::text())
+                            .child(rel),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(lang.label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .top(px(46.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px_6()
+            .child(
+                v_flex()
+                    .w(px(580.))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_1()
+                            .child(Icon::new(IconName::Search).small().text_color(c::accent()))
+                            .child(
+                                div().flex_1().child(
+                                    Textarea::new(&self.quick_open_query)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .child(
+                                Button::new("quick-open-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_quick_open(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().h(px(1.)).bg(c::border()))
+                    .when(self.quick_open_loading && rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("Indexing workspace files…"),
+                        )
+                    })
+                    .when(!self.quick_open_loading && rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("No matching files in this workspace."),
+                        )
+                    })
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Go-to-Symbol modal (`Ctrl+Shift+O` document outline / `Ctrl+T` workspace symbols).
+    pub(crate) fn symbol_picker_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.symbol_picker_open {
+            return div().into_any_element();
+        }
+        let query = self.symbol_picker_query.read(cx).value().to_string();
+        let workspace_root = std::path::PathBuf::from(self.workspace_path());
+        let matches = crate::lsp::filter_symbols(&self.symbol_items, &query, 24);
+        let selected = if matches.is_empty() {
+            0
+        } else {
+            self.modal_selected_index.min(matches.len() - 1)
+        };
+        let rows: Vec<AnyElement> = matches
+            .into_iter()
+            .enumerate()
+            .map(|(ix, sym)| {
+                let path = sym.path.clone();
+                let line = sym.line;
+                let col = sym.column;
+                let rel = path
+                    .strip_prefix(&workspace_root)
+                    .map(|p| p.display().to_string().replace('\\', "/"))
+                    .unwrap_or_else(|_| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_owned()
+                    });
+                let kind_color = match sym.kind {
+                    "fn" | "method" | "ctor" => c::accent(),
+                    "struct" | "class" | "enum" | "iface" | "type" => c::yellow(),
+                    "mod" | "ns" | "pkg" => c::purple(),
+                    "const" | "prop" | "field" => c::green(),
+                    _ => c::text_muted(),
+                };
+                h_flex()
+                    .id(("symbol-row", ix))
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()))
+                    .when(ix == selected, |d| d.bg(c::element_selected()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_symbol_picker(window, cx);
+                        this.open_in_editor(path.clone(), Some(line), Some(col), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_none()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(kind_color)
+                            .child(sym.kind),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(c::text())
+                            .truncate()
+                            .child(sym.name.clone()),
+                    )
+                    .when_some(sym.container.clone(), |d, container| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .truncate()
+                                .child(container),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(format!("{rel}:{line}")),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let mode_btn = |id: &'static str, label: &'static str, active: bool| {
+            h_flex()
+                .id(id)
+                .px_2()
+                .h(px(22.))
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(c::element_selected())
+                        .text_color(c::text())
+                        .font_medium()
+                })
+                .when(!active, |d| {
+                    d.text_color(c::text_muted())
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                })
+                .child(label)
+        };
+
+        div()
+            .absolute()
+            .top(px(46.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px_6()
+            .child(
+                v_flex()
+                    .w(px(620.))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_1()
+                            .child(
+                                mode_btn(
+                                    "sym-mode-doc",
+                                    "File Outline (Ctrl+Shift+O)",
+                                    self.symbol_picker_mode == SymbolMode::Document,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_symbol_picker(SymbolMode::Document, window, cx);
+                                })),
+                            )
+                            .child(
+                                mode_btn(
+                                    "sym-mode-ws",
+                                    "Workspace Symbols (Ctrl+T)",
+                                    self.symbol_picker_mode == SymbolMode::Workspace,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_symbol_picker(SymbolMode::Workspace, window, cx);
+                                })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("symbol-picker-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .tooltip("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_symbol_picker(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .child(Icon::new(IconName::Search).small().text_color(c::accent()))
+                            .child(
+                                div().flex_1().child(
+                                    Textarea::new(&self.symbol_picker_query)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            ),
+                    )
+                    .when(self.symbol_loading && rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("Querying language server symbols…"),
+                        )
+                    })
+                    .when(!self.symbol_loading && rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("No matching symbols (make sure a language server is active for this file)."),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .id("symbol-picker-scroll")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .children(rows),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Git Branch Switcher & New Branch popover triggered by the title-bar branch chip.
+    pub(crate) fn branch_menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.branch_menu_open {
+            return div().into_any_element();
+        }
+        let rows: Vec<AnyElement> = self
+            .branches
+            .iter()
+            .enumerate()
+            .map(|(ix, br)| {
+                let name = br.name.clone();
+                let current = br.is_current;
+                h_flex()
+                    .id(("branch-row", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(current, |d| d.bg(c::element_selected()))
+                    .when(!current, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !current {
+                            this.checkout_git_branch(name.clone(), window, cx);
+                        } else {
+                            this.close_branch_menu(window, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(if current {
+                            IconName::Check
+                        } else {
+                            IconName::Github
+                        })
+                        .xsmall()
+                        .text_color(if current {
+                            c::accent()
+                        } else {
+                            c::text_placeholder()
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .text_color(c::text())
+                            .child(br.name.clone()),
+                    )
+                    .when_some(br.upstream.clone(), |d, up| {
+                        d.child(div().text_xs().text_color(c::text_placeholder()).child(up))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .top(px(38.))
+            .left(px(160.))
+            .child(
+                v_flex()
+                    .w(px(340.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("GIT BRANCHES"),
+                            )
+                            .child(
+                                Button::new("branch-menu-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_branch_menu(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(c::border_strong())
+                                    .bg(c::bg())
+                                    .px_1p5()
+                                    .child(
+                                        Textarea::new(&self.branch_input)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                            )
+                            .child(
+                                Button::new("branch-create-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("New")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_new_branch(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.branch_error.clone(), |d, err| {
+                        d.child(div().px_1().text_xs().text_color(c::red()).child(err))
+                    })
+                    .child(div().h(px(1.)).bg(c::border()))
+                    .child(
+                        v_flex()
+                            .id("branch-menu-scroll")
+                            .max_h(px(280.))
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .when(rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .child("No local branches found."),
+                                )
+                            })
+                            .children(rows),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Gojo Roblox Studio sync popover (`gojo --pull` / `gojo --push`).
+    pub(crate) fn gojo_menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.gojo_menu_open {
+            return div().into_any_element();
+        }
+        use crate::toolchains::GojoAction;
+        let actions = [
+            (
+                "gojo-pull",
+                IconName::ArrowDown,
+                GojoAction::Pull,
+                "Pull Studio scripts into place.json / src/",
+            ),
+            (
+                "gojo-push",
+                IconName::ArrowUp,
+                GojoAction::Push,
+                "Save open files and push local Luau scripts to Studio",
+            ),
+            (
+                "gojo-dry-run",
+                IconName::Eye,
+                GojoAction::PushDryRun,
+                "Preview push targets without modifying Studio",
+            ),
+            (
+                "gojo-push-create",
+                IconName::Plus,
+                GojoAction::PushCreate,
+                "Push local scripts and create missing ones in Studio",
+            ),
+        ];
+
+        div()
+            .absolute()
+            .top(px(38.))
+            .left(px(250.))
+            .child(
+                v_flex()
+                    .w(px(340.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::accent())
+                                    .child("GOJO · ROBLOX STUDIO SYNC"),
+                            )
+                            .child(
+                                Button::new("gojo-menu-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gojo_menu_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .children(actions.into_iter().map(|(id, icon, action, desc)| {
+                        h_flex()
+                            .id(id)
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_gojo_action(action, cx);
+                            }))
+                            .child(Icon::new(icon).xsmall().text_color(c::accent()))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div().text_sm().text_color(c::text()).child(action.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c::text_placeholder())
+                                            .truncate()
+                                            .child(desc),
+                                    ),
+                            )
+                    }))
+                    .when(self.gojo_busy, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(c::accent())
+                                .child("Running Gojo sync…"),
+                        )
+                    })
+                    .when_some(self.gojo_notice.clone(), |d, (msg, is_err)| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(c::bg())
+                                .border_1()
+                                .border_color(if is_err { c::red() } else { c::green() })
+                                .text_xs()
+                                .text_color(if is_err { c::red() } else { c::green() })
+                                .child(msg),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Inline AI Edit prompt (`Ctrl+K`) anchored over the active editor.
+    pub(crate) fn inline_edit_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.inline_edit_open {
+            return div().into_any_element();
+        }
+        let target_label = self
+            .inline_edit_target
+            .as_ref()
+            .map(|t| t.display_ref.clone())
+            .unwrap_or_else(|| "Active file".into());
+        let preview_snippet = self
+            .inline_edit_target
+            .as_ref()
+            .and_then(|t| t.selected_code.as_deref())
+            .map(|code| {
+                let lines: Vec<&str> = code.lines().take(4).collect();
+                let mut joined = lines.join("\n");
+                if code.lines().count() > 4 {
+                    joined.push_str("\n…");
+                }
+                joined
+            });
+        let provider_hint = format!(
+            "{} · {}",
+            self.active_provider().label(),
+            self.model_label()
+        );
+
+        div()
+            .absolute()
+            .top(px(46.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px_6()
+            .child(
+                v_flex()
+                    .w(px(640.))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::accent())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2p5()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(IconName::Bot).small().text_color(c::accent()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child("INLINE AI EDIT (Ctrl+K)"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(c::element())
+                                    .text_xs()
+                                    .text_color(c::accent())
+                                    .truncate()
+                                    .child(target_label),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("inline-edit-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .tooltip("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_inline_edit(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(preview_snippet, |d, snippet| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(c::editor_dark())
+                                .border_1()
+                                .border_color(c::border())
+                                .font_family(crate::MONO)
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child(snippet),
+                        )
+                    })
+                    .child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .px_2()
+                            .py_1()
+                            .child(
+                                Textarea::new(&self.inline_edit_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child(format!("Sending via {provider_hint}")),
+                            )
+                            .child(
+                                Button::new("inline-edit-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_inline_edit(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("inline-edit-submit")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Bot)
+                                    .label("Apply with Agent")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_inline_edit(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Go-to-Line modal (`Ctrl+G`) supporting `line` and `line:col`.
+    pub(crate) fn goto_line_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.goto_line_open {
+            return div().into_any_element();
+        }
+        let max_lines = self.active_editor().read(cx).active_line_count(cx);
+        let hint = match max_lines {
+            Some(total) => format!("Type line or line:col (1–{total}) — Enter jumps, Esc cancels"),
+            None => "Open a file to jump to a line.".into(),
+        };
+        div()
+            .absolute()
+            .top(px(46.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px_6()
+            .child(
+                v_flex()
+                    .w(px(420.))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("GO TO LINE (Ctrl+G)"),
+                            )
+                            .child(
+                                Button::new("goto-line-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_goto_line(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .child(
+                                div().flex_1().child(
+                                    Textarea::new(&self.goto_line_query)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .child(
+                                Button::new("goto-line-go")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Go")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_goto_line(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(hint),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Recent Workspaces switcher popover triggered by the title-bar
+    /// project chip or `Ctrl+Alt+O`.
+    pub(crate) fn workspace_menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.workspace_menu_open {
+            return div().into_any_element();
+        }
+        let current = self.workspace_path();
+        let rows: Vec<AnyElement> = self
+            .recent_workspaces
+            .iter()
+            .enumerate()
+            .map(|(ix, ws)| {
+                let is_active = ws.eq_ignore_ascii_case(&current);
+                let name = folder_name(ws);
+                let switch_path = ws.clone();
+                let remove_path = ws.clone();
+                h_flex()
+                    .id(("recent-ws-row", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(is_active, |d| d.bg(c::element_selected()))
+                    .when(!is_active, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_workspace_to(switch_path.clone(), cx);
+                    }))
+                    .child(
+                        Icon::new(if is_active {
+                            IconName::Check
+                        } else {
+                            IconName::Folder
+                        })
+                        .xsmall()
+                        .text_color(if is_active {
+                            c::accent()
+                        } else {
+                            c::text_placeholder()
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(c::text())
+                                    .truncate()
+                                    .child(if name.is_empty() { ws.clone() } else { name }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .truncate()
+                                    .child(ws.clone()),
+                            ),
+                    )
+                    .when(!is_active, |row| {
+                        row.child(
+                            div()
+                                .id(("recent-ws-remove", ix))
+                                .p_0p5()
+                                .rounded_sm()
+                                .text_color(c::text_placeholder())
+                                .hover(|s| s.bg(c::element()).text_color(c::red()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_recent_workspace(&remove_path, cx);
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .top(px(38.))
+            .left(px(96.))
+            .child(
+                v_flex()
+                    .w(px(380.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("RECENT WORKSPACES (Ctrl+Alt+O)"),
+                            )
+                            .child(
+                                Button::new("ws-menu-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workspace_menu_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("recent-ws-scroll")
+                            .max_h(px(280.))
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .when(rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .child("No recent workspaces yet."),
+                                )
+                            })
+                            .children(rows),
+                    )
+                    .child(div().h(px(1.)).bg(c::border()))
+                    .child(
+                        h_flex().gap_2().child(
+                            Button::new("ws-open-another")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .label("Open Another Folder…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace_menu_open = false;
+                                    this.choose_workspace_folder(cx);
+                                })),
+                        ),
+                    ),
             )
             .into_any_element()
     }

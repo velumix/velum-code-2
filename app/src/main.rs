@@ -1,37 +1,86 @@
 #![windows_subsystem = "windows"]
 //! Velum desktop shell prototype on GPUI, styled after Zed's One Dark.
 mod backend;
+mod diff_view;
+mod editor;
+mod explorer;
+mod languages;
+mod lsp;
 mod palette;
 mod panels;
+mod preview;
 mod sample;
+mod search;
 mod terminal;
+mod toolchains;
 mod transcript;
 mod tray;
+mod watcher;
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use backend::{
     AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, Event as BackendEvent,
     KanbanBoard, MemoryView, Provider, ProviderInfo, Request, RunOptions, Snapshot, Summary,
     Update,
 };
+use diff_view::{DiffPanel, DiffPanelEvent};
+use editor::{EditorEvent, EditorPane};
+use explorer::{ExplorerEvent, FileExplorer, IndexedFile, OutlineSymbol};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
+    resizable::{h_resizable, resizable_panel, v_resizable},
     text::{TextView, TextViewStyle},
     v_flex, ActiveTheme as _, Icon, IconName, Root, Sizable as _, StyledExt as _, Theme,
     ThemeConfig, ThemeMode, TitleBar,
 };
 use gpui_kit_assets::IconName as KitIcon;
 use palette as c;
+use preview::{PreviewEvent, PreviewPane};
 use sample::{Entry, Thread, ToolState};
-use terminal::{TerminalEvent, TerminalPanel};
-use transcript::Transcript;
+use search::{SearchEvent, SearchPanel};
+use terminal::{TerminalDock, TerminalEvent};
+use transcript::{Transcript, TranscriptEvent};
 
-actions!(velum, [ToggleTerminal]);
+actions!(
+    velum,
+    [
+        ToggleTerminal,
+        NewTerminalTab,
+        ToggleSidebar,
+        ToggleAgentDock,
+        QuickOpenFile,
+        GoToLine,
+        SwitchWorkspace,
+        GoToDocumentSymbol,
+        GoToWorkspaceSymbol,
+        WorkspaceSearch,
+        WorkspaceReplace,
+        OpenDiffView,
+        TogglePreview,
+        ToggleSplitEditor,
+        ToggleSoftWrap,
+        SendSelectionToAgent,
+        OpenInlineEdit,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        FormatDocument,
+        RenameSymbol,
+        SaveFile,
+        SaveAllFiles,
+        CloseEditorTab,
+        NextEditorTab,
+        PrevEditorTab,
+        OpenCommandPalette,
+    ]
+);
 
 const MONO: &str = "Cascadia Mono";
 pub(crate) const CONTENT_WIDTH: f32 = 780.;
@@ -51,15 +100,37 @@ fn tail_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// What the center column shows: the conversation, or one of the panels
-/// reachable from the sidebar footer.
+/// What the center column shows: the code editor, full-width agent chat, or
+/// one of the panels reachable from the sidebar footer.
 #[derive(Clone, Copy, PartialEq)]
 enum ViewKind {
+    Editor,
+    Diff,
     Chat,
     Kanban,
     Bots,
     Memory,
     Settings,
+}
+
+/// What the left dock displays above the workspace footer links.
+#[derive(Clone, Copy, PartialEq)]
+enum SidebarMode {
+    Files,
+    Search,
+    Threads,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorGroup {
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SymbolMode {
+    Document,
+    Workspace,
 }
 
 /// A surfaced notice, kept for the notifications panel.
@@ -73,7 +144,84 @@ struct Workspace {
     threads: Vec<Thread>,
     active: usize,
     sidebar_open: bool,
+    sidebar_mode: SidebarMode,
+    agent_dock_open: bool,
     view: ViewKind,
+    /// User-chosen workspace folder override (persisted in `settings.gpui`).
+    workspace_override: Option<String>,
+    /// Shared workspace LSP manager feeding both editor panes.
+    lsp: Arc<lsp::LspManager>,
+    /// Primary multi-tab syntax-highlighted code editor.
+    editor: Entity<EditorPane>,
+    /// Secondary side-by-side split code editor (`Ctrl+\`).
+    editor_split: Entity<EditorPane>,
+    editor_split_open: bool,
+    focused_editor: EditorGroup,
+    format_on_save: bool,
+    soft_wrap: bool,
+    editor_font_size: f32,
+    /// Antigravity-style split preview pane (images, SVG, live Markdown, WebView2).
+    preview: Entity<PreviewPane>,
+    preview_open: bool,
+    /// Git diff & Source Control panel.
+    diff_panel: Entity<DiffPanel>,
+    /// Workspace project file tree for the left dock.
+    explorer: Entity<FileExplorer>,
+    /// Workspace-wide search panel (`Ctrl+Shift+F`) for the left dock.
+    search_panel: Entity<SearchPanel>,
+    /// Live LSP diagnostic counts for the status bar.
+    lsp_errors: usize,
+    lsp_warnings: usize,
+    _lsp_diag_pump: Task<()>,
+    /// Quick Open (`Ctrl+P`) state and indexed workspace file list.
+    quick_open_open: bool,
+    quick_open_query: Entity<TextareaState>,
+    quick_open_loading: bool,
+    workspace_files: Vec<IndexedFile>,
+    /// Go-to-Symbol (`Ctrl+Shift+O` / `Ctrl+T`) overlay state.
+    symbol_picker_open: bool,
+    symbol_picker_mode: SymbolMode,
+    symbol_picker_query: Entity<TextareaState>,
+    symbol_items: Vec<lsp::SymbolItem>,
+    symbol_loading: bool,
+    /// Active UI & syntax theme (persisted under `settings.gpui.theme`).
+    theme: palette::AppTheme,
+    /// Git branch switcher popover state.
+    branch_menu_open: bool,
+    branches: Vec<diff_view::GitBranch>,
+    branch_input: Entity<TextareaState>,
+    branch_error: Option<String>,
+    /// Auto-detected workspace language toolchains / LSP servers.
+    toolchains: Vec<toolchains::ToolchainStatus>,
+    toolchain_installing: HashSet<String>,
+    toolchain_notice: Option<(String, bool)>,
+    toolchain_banner_dismissed: HashSet<String>,
+    /// Native Gojo Roblox Studio sync state (`place.json` / `gojo.exe`).
+    gojo_installed: bool,
+    gojo_menu_open: bool,
+    gojo_busy: bool,
+    gojo_notice: Option<(String, bool)>,
+    /// Cached open tab paths persisted per workspace in `settings.gpui`.
+    saved_primary_tabs: Vec<String>,
+    saved_split_tabs: Vec<String>,
+    /// Floating `Ctrl+K` Inline AI Edit prompt & quick-diff banner state.
+    inline_edit_open: bool,
+    inline_edit_input: Entity<TextareaState>,
+    inline_edit_target: Option<editor::InlineEditTarget>,
+    inline_edit_pending_ref: Option<String>,
+    inline_edit_diff_ready: Option<String>,
+    /// Floating `Ctrl+G` Go-to-Line modal state.
+    goto_line_open: bool,
+    goto_line_query: Entity<TextareaState>,
+    /// Keyboard selection cursor shared across Quick Open, Symbol Picker, and Command Palette.
+    modal_selected_index: usize,
+    /// MRU recent workspace folders persisted under `settings.gpui.recent_workspaces`.
+    recent_workspaces: Vec<String>,
+    workspace_menu_open: bool,
+    /// Debounced OS filesystem watcher for the active workspace.
+    fs_tx: futures::channel::mpsc::UnboundedSender<()>,
+    fs_watcher: Option<watcher::WorkspaceWatcher>,
+    _fs_watcher_pump: Task<()>,
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
@@ -116,8 +264,8 @@ struct Workspace {
     more_menu: bool,
     /// Current git branch of the active workspace, if it is a repository.
     branch: String,
-    /// The docked terminal, kept running while hidden (as in Zed).
-    terminal: Option<Entity<TerminalPanel>>,
+    /// Multi-tab docked terminal, kept running while hidden (as in Zed).
+    terminal: Option<Entity<TerminalDock>>,
     terminal_open: bool,
     _terminal_events: Option<Subscription>,
     /// The shell window, for restoring it from the tray.
@@ -139,6 +287,26 @@ enum Backend {
 impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let transcript = cx.new(|cx| Transcript::new(Vec::new(), cx));
+        let transcript_events = cx.subscribe_in(
+            &transcript,
+            window,
+            |this, _, event: &TranscriptEvent, window, cx| match event {
+                TranscriptEvent::OpenFile(raw) => {
+                    let candidate = PathBuf::from(raw);
+                    let path = if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        PathBuf::from(this.workspace_path()).join(candidate)
+                    };
+                    if path.exists() {
+                        this.open_in_editor(path, None, None, window, cx);
+                    }
+                }
+                TranscriptEvent::OpenDiff => {
+                    this.show_view(ViewKind::Diff, cx);
+                }
+            },
+        );
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
@@ -199,9 +367,253 @@ impl Workspace {
             &palette_query,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { shift: false, .. } => this.palette_run_first(window, cx),
+                InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.palette_run_selected(window, cx)
+                }
                 _ => {}
+            },
+        );
+        let quick_open_query = input(
+            "Type a filename or path to open — Up/Down selects, Enter opens",
+            1,
+            window,
+            cx,
+        );
+        let quick_open_events = cx.subscribe_in(
+            &quick_open_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.quick_open_run_selected(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let symbol_picker_query = input(
+            "Type a symbol name — Up/Down selects, Enter jumps",
+            1,
+            window,
+            cx,
+        );
+        let symbol_picker_events = cx.subscribe_in(
+            &symbol_picker_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    if this.symbol_picker_mode == SymbolMode::Workspace {
+                        this.query_symbols(cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.symbol_picker_run_selected(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let branch_input = input("New branch name — Enter creates", 1, window, cx);
+        let branch_input_events = cx.subscribe_in(
+            &branch_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.create_new_branch(window, cx);
+                }
+            },
+        );
+        let inline_edit_input = input(
+            "Describe the edit for this code — Enter sends to Velum Agent",
+            4,
+            window,
+            cx,
+        );
+        let inline_edit_events = cx.subscribe_in(
+            &inline_edit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit_inline_edit(window, cx);
+                }
+            },
+        );
+        let goto_line_query = input("line or line:col (e.g. 42:10)", 1, window, cx);
+        let goto_line_events = cx.subscribe_in(
+            &goto_line_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit_goto_line(window, cx);
+                }
+            },
+        );
+
+        let initial_workspace = std::env::var("VELUM_WORKSPACE")
+            .ok()
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_dir())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .or_else(|| std::env::var("USERPROFILE").ok())
+            .unwrap_or_else(|| ".".into());
+
+        let (lsp_manager, mut diag_rx) = lsp::LspManager::new(PathBuf::from(&initial_workspace));
+        let (fs_tx, mut fs_rx) = futures::channel::mpsc::unbounded::<()>();
+        let fs_watcher = Some(watcher::WorkspaceWatcher::start(
+            PathBuf::from(&initial_workspace),
+            fs_tx.clone(),
+        ));
+        let fs_watcher_pump = cx.spawn(async move |this, cx| {
+            while futures::StreamExt::next(&mut fs_rx).await.is_some() {
+                if this
+                    .update(cx, |this, cx| this.sync_disk_changes(None, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let lsp_diag_pump = cx.spawn(async move |this, cx| {
+            while let Some(update) = futures::StreamExt::next(&mut diag_rx).await {
+                let alive = this.update(cx, |this, cx| {
+                    let path = update.path;
+                    let diags = update.diagnostics;
+                    this.editor.update(cx, |e, cx| {
+                        e.apply_diagnostics(path.clone(), diags.clone(), cx)
+                    });
+                    this.editor_split
+                        .update(cx, |e, cx| e.apply_diagnostics(path, diags, cx));
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let editor = cx.new(|cx| {
+            EditorPane::new(
+                initial_workspace.clone(),
+                lsp_manager.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let editor_split = cx.new(|cx| {
+            EditorPane::new(
+                initial_workspace.clone(),
+                lsp_manager.clone(),
+                true,
+                window,
+                cx,
+            )
+        });
+        let editor_events = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &EditorEvent, window, cx| {
+                this.handle_editor_event(EditorGroup::Primary, event, window, cx);
+            },
+        );
+        let editor_split_events = cx.subscribe_in(
+            &editor_split,
+            window,
+            |this, _, event: &EditorEvent, window, cx| {
+                this.handle_editor_event(EditorGroup::Secondary, event, window, cx);
+            },
+        );
+
+        let diff_panel = cx.new(|cx| DiffPanel::new(initial_workspace.clone(), window, cx));
+        let preview = cx.new(|cx| PreviewPane::new(window, cx));
+        let preview_events =
+            cx.subscribe(&preview, |this, _, event: &PreviewEvent, cx| match event {
+                PreviewEvent::Close => {
+                    this.preview_open = false;
+                    this.preview.update(cx, |p, cx| p.set_obscured(true, cx));
+                    cx.notify();
+                }
+                PreviewEvent::OpenExternal(target) => {
+                    if let Some(app) = this.app_handle() {
+                        let _ = backend::open_path(&app, target);
+                    }
+                }
+            });
+        let diff_events = cx.subscribe_in(
+            &diff_panel,
+            window,
+            |this, _, event: &DiffPanelEvent, window, cx| match event {
+                DiffPanelEvent::OpenFile(path) => {
+                    this.open_in_editor(path.clone(), None, None, window, cx);
+                }
+                DiffPanelEvent::Committed => {
+                    this.load_branch(cx);
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                }
+            },
+        );
+
+        let search_panel = cx.new(|cx| SearchPanel::new(initial_workspace.clone(), window, cx));
+        let search_events = cx.subscribe_in(
+            &search_panel,
+            window,
+            |this, _, event: &SearchEvent, window, cx| match event {
+                SearchEvent::OpenLocation { path, row, column } => {
+                    this.open_in_editor(path.clone(), Some(*row), Some(*column), window, cx);
+                }
+                SearchEvent::FilesReplaced(paths) => {
+                    for path in paths {
+                        this.editor
+                            .update(cx, |e, cx| e.sync_external_save(path, window, cx));
+                        this.editor_split
+                            .update(cx, |e, cx| e.sync_external_save(path, window, cx));
+                    }
+                    this.diff_panel.update(cx, |d, cx| d.refresh(cx));
+                }
+            },
+        );
+
+        let explorer =
+            cx.new(|cx| FileExplorer::new(PathBuf::from(&initial_workspace), window, cx));
+        let explorer_events = cx.subscribe_in(
+            &explorer,
+            window,
+            |this, _, event: &ExplorerEvent, window, cx| match event {
+                ExplorerEvent::OpenFile(path) => {
+                    this.open_in_editor(path.clone(), None, None, window, cx);
+                }
+                ExplorerEvent::AttachToAgent(path) => {
+                    let s = path.display().to_string();
+                    if !this.pending_context.contains(&s) {
+                        this.pending_context.push(s);
+                    }
+                    if this.view != ViewKind::Chat {
+                        this.agent_dock_open = true;
+                    }
+                    cx.notify();
+                }
+                ExplorerEvent::OpenQuickFile => this.open_quick_file(window, cx),
+                ExplorerEvent::FilesChanged => this.refresh_file_index(cx),
+                ExplorerEvent::JumpTo { path, line, column } => {
+                    this.open_in_editor(path.clone(), Some(*line), Some(*column), window, cx);
+                }
+                ExplorerEvent::PathRenamed { from, to } => {
+                    this.handle_path_renamed(from, to, window, cx);
+                }
+                ExplorerEvent::PathDeleted(path) => {
+                    this.close_editor_paths(path, window, cx);
+                    this.refresh_outline(cx);
+                }
             },
         );
 
@@ -279,11 +691,67 @@ impl Workspace {
         })
         .detach();
 
-        Self {
+        let mut this = Self {
             threads: Vec::new(),
             active: 0,
             sidebar_open: true,
-            view: ViewKind::Chat,
+            sidebar_mode: SidebarMode::Files,
+            agent_dock_open: true,
+            view: ViewKind::Editor,
+            workspace_override: None,
+            lsp: lsp_manager,
+            editor,
+            editor_split,
+            editor_split_open: false,
+            focused_editor: EditorGroup::Primary,
+            format_on_save: false,
+            soft_wrap: false,
+            editor_font_size: 13.,
+            preview,
+            preview_open: false,
+            diff_panel,
+            explorer,
+            search_panel,
+            lsp_errors: 0,
+            lsp_warnings: 0,
+            _lsp_diag_pump: lsp_diag_pump,
+            quick_open_open: false,
+            quick_open_query,
+            quick_open_loading: false,
+            workspace_files: Vec::new(),
+            symbol_picker_open: false,
+            symbol_picker_mode: SymbolMode::Document,
+            symbol_picker_query,
+            symbol_items: Vec::new(),
+            symbol_loading: false,
+            theme: palette::active(),
+            branch_menu_open: false,
+            branches: Vec::new(),
+            branch_input,
+            branch_error: None,
+            toolchains: Vec::new(),
+            toolchain_installing: HashSet::new(),
+            toolchain_notice: None,
+            toolchain_banner_dismissed: HashSet::new(),
+            gojo_installed: toolchains::find_gojo_binary().is_some(),
+            gojo_menu_open: false,
+            gojo_busy: false,
+            gojo_notice: None,
+            saved_primary_tabs: Vec::new(),
+            saved_split_tabs: Vec::new(),
+            inline_edit_open: false,
+            inline_edit_input,
+            inline_edit_target: None,
+            inline_edit_pending_ref: None,
+            inline_edit_diff_ready: None,
+            goto_line_open: false,
+            goto_line_query,
+            modal_selected_index: 0,
+            recent_workspaces: vec![initial_workspace.clone()],
+            workspace_menu_open: false,
+            fs_tx,
+            fs_watcher,
+            _fs_watcher_pump: fs_watcher_pump,
             transcript,
             composer,
             backend: Backend::Starting,
@@ -320,11 +788,27 @@ impl Workspace {
             _tray: tray,
             _subscriptions: vec![
                 send_on_enter,
+                transcript_events,
                 card_on_enter,
                 memory_on_enter,
                 palette_events,
+                quick_open_events,
+                symbol_picker_events,
+                branch_input_events,
+                inline_edit_events,
+                goto_line_events,
+                editor_events,
+                editor_split_events,
+                preview_events,
+                diff_events,
+                search_events,
+                explorer_events,
             ],
-        }
+        };
+        this.load_branch(cx);
+        this.refresh_file_index(cx);
+        this.scan_toolchains(cx);
+        this
     }
 
     fn backend_ready(&mut self, app: backend::AppHandle, cx: &mut Context<Self>) {
@@ -334,8 +818,16 @@ impl Workspace {
         if let Ok(Some(profile)) = backend::preferences(&app) {
             self.apply_shell_preferences(&profile);
         }
+        self.apply_theme_to_cx(cx);
+        let font_size = self.editor_font_size;
+        self.editor
+            .update(cx, |e, cx| e.set_font_size(font_size, cx));
+        self.editor_split
+            .update(cx, |e, cx| e.set_font_size(font_size, cx));
         self.backend = Backend::Ready { app, sessions: 0 };
         self.new_thread(cx);
+        self.sync_workspace_views(cx);
+        self.restore_saved_session_tabs(cx);
         // Sidebar badges come from the real board and bot list.
         self.load_board(cx);
         self.load_bots(cx);
@@ -362,6 +854,86 @@ impl Workspace {
         {
             self.sidebar_open = open;
         }
+        if let Some(open) = gpui
+            .get("agent_dock_open")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.agent_dock_open = open;
+        }
+        if let Some(mode) = gpui.get("sidebar_mode").and_then(serde_json::Value::as_str) {
+            self.sidebar_mode = match mode {
+                "threads" => SidebarMode::Threads,
+                "search" => SidebarMode::Search,
+                _ => SidebarMode::Files,
+            };
+        }
+        if let Some(ws) = gpui.get("workspace").and_then(serde_json::Value::as_str) {
+            if !ws.is_empty() && std::path::Path::new(ws).is_dir() {
+                self.workspace_override = Some(ws.to_owned());
+            }
+        }
+        if let Some(split) = gpui
+            .get("editor_split_open")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.editor_split_open = split;
+        }
+        if let Some(fmt) = gpui
+            .get("format_on_save")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.format_on_save = fmt;
+        }
+        if let Some(wrap) = gpui.get("soft_wrap").and_then(serde_json::Value::as_bool) {
+            self.soft_wrap = wrap;
+        }
+        if let Some(size) = gpui
+            .get("editor_font_size")
+            .and_then(serde_json::Value::as_f64)
+        {
+            self.editor_font_size = (size as f32).clamp(9., 28.);
+        }
+        if let Some(theme_id) = gpui.get("theme").and_then(serde_json::Value::as_str) {
+            self.theme = palette::AppTheme::from_id(theme_id);
+        }
+        if let Some(tabs) = gpui.get("open_tabs").and_then(serde_json::Value::as_array) {
+            self.saved_primary_tabs = tabs
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(tabs) = gpui.get("split_tabs").and_then(serde_json::Value::as_array) {
+            self.saved_split_tabs = tabs
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(recent) = gpui
+            .get("recent_workspaces")
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut loaded = Vec::new();
+            for item in recent.iter().filter_map(serde_json::Value::as_str) {
+                if std::path::Path::new(item).is_dir() {
+                    record_recent_workspace(&mut loaded, item);
+                }
+            }
+            // Reverse so MRU order from JSON is preserved.
+            let ordered: Vec<String> = recent
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|p| std::path::Path::new(p).is_dir())
+                .map(str::to_owned)
+                .take(12)
+                .collect();
+            if !ordered.is_empty() {
+                self.recent_workspaces = ordered;
+            } else if !loaded.is_empty() {
+                self.recent_workspaces = loaded;
+            }
+        }
     }
 
     /// Persists this shell's settings without blocking the UI thread.
@@ -373,10 +945,185 @@ impl Workspace {
             "provider": self.provider,
             "yolo": self.yolo,
             "sidebar_open": self.sidebar_open,
+            "agent_dock_open": self.agent_dock_open,
+            "editor_split_open": self.editor_split_open,
+            "format_on_save": self.format_on_save,
+            "soft_wrap": self.soft_wrap,
+            "editor_font_size": self.editor_font_size,
+            "theme": self.theme.id(),
+            "open_tabs": self.saved_primary_tabs,
+            "split_tabs": self.saved_split_tabs,
+            "recent_workspaces": self.recent_workspaces,
+            "sidebar_mode": match self.sidebar_mode {
+                SidebarMode::Files => "files",
+                SidebarMode::Search => "search",
+                SidebarMode::Threads => "threads",
+            },
+            "workspace": self.workspace_override,
         });
         std::thread::spawn(move || {
             let _ = backend::save_shell_preferences(&app, gpui);
         });
+    }
+
+    fn sync_session_tabs_and_save(&mut self, cx: &App) {
+        let primary: Vec<String> = self
+            .editor
+            .read(cx)
+            .open_tab_paths()
+            .into_iter()
+            .take(16)
+            .map(|p| p.display().to_string())
+            .collect();
+        let split: Vec<String> = self
+            .editor_split
+            .read(cx)
+            .open_tab_paths()
+            .into_iter()
+            .take(16)
+            .map(|p| p.display().to_string())
+            .collect();
+        if primary != self.saved_primary_tabs || split != self.saved_split_tabs {
+            self.saved_primary_tabs = primary;
+            self.saved_split_tabs = split;
+            self.save_shell_preferences();
+        }
+    }
+
+    fn restore_saved_session_tabs(&mut self, cx: &mut Context<Self>) {
+        let primary_paths: Vec<PathBuf> = self
+            .saved_primary_tabs
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        let split_paths: Vec<PathBuf> = self
+            .saved_split_tabs
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if primary_paths.is_empty() && split_paths.is_empty() {
+            return;
+        }
+        let editor = self.editor.clone();
+        let editor_split = self.editor_split.clone();
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            for path in primary_paths {
+                editor.update(cx, |e, cx| e.open_file(path, None, None, window, cx));
+            }
+            for path in split_paths {
+                editor_split.update(cx, |e, cx| e.open_file(path, None, None, window, cx));
+            }
+        });
+    }
+
+    /// Reloads any unmodified open tabs that changed on disk and refreshes
+    /// Explorer, Quick Open index, and Git Diff (e.g. after an AI agent turn
+    /// or Gojo pull modifies workspace files).
+    pub(crate) fn sync_disk_changes(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer.update(cx, |e, cx| e.refresh(cx));
+        self.diff_panel.update(cx, |d, cx| d.refresh(cx));
+        self.refresh_file_index(cx);
+        self.load_branch(cx);
+        let editor = self.editor.clone();
+        let editor_split = self.editor_split.clone();
+        if let Some(window) = window {
+            editor.update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+            editor_split.update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+        } else {
+            let _ = self.window_handle.update(cx, |_, window, cx| {
+                editor.update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+                editor_split.update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+            });
+        }
+    }
+
+    pub(crate) fn has_gojo_support(&self) -> bool {
+        let ws = PathBuf::from(self.workspace_path());
+        ws.join("place.json").is_file()
+            || (self.gojo_installed
+                && self
+                    .toolchains
+                    .iter()
+                    .any(|t| t.spec.key == "luau" && t.detected_in_workspace))
+    }
+
+    pub(crate) fn run_gojo_action(
+        &mut self,
+        action: toolchains::GojoAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gojo_busy {
+            return;
+        }
+        if matches!(
+            action,
+            toolchains::GojoAction::Push
+                | toolchains::GojoAction::PushDryRun
+                | toolchains::GojoAction::PushCreate
+        ) {
+            self.save_all_files(cx);
+        }
+        self.gojo_busy = true;
+        self.gojo_notice = None;
+        cx.notify();
+
+        let workspace = PathBuf::from(self.workspace_path());
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(toolchains::run_gojo(&workspace, action));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.gojo_busy = false;
+                match result {
+                    Ok(msg) => {
+                        this.gojo_notice = Some((msg.clone(), false));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: msg,
+                            error: false,
+                        });
+                        if action == toolchains::GojoAction::Pull {
+                            this.sync_disk_changes(None, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.gojo_notice = Some((err.clone(), true));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: err,
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: palette::AppTheme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.apply_theme_to_cx(cx);
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    fn apply_theme_to_cx(&self, cx: &mut Context<Self>) {
+        palette::set_active(self.theme);
+        if let Ok(config) = serde_json::from_str::<ThemeConfig>(self.theme.json()) {
+            Theme::change(self.theme.mode(), None, cx);
+            Theme::global_mut(cx).apply_config(&Rc::new(config));
+        }
     }
 
     /// The backend handle, once startup finished.
@@ -387,9 +1134,13 @@ impl Workspace {
         }
     }
 
-    /// The folder panels and the agent work in: the active conversation's
-    /// registered workspace, else the environment, else the home folder.
+    /// The folder panels, explorer, and the agent work in.
     fn workspace_path(&self) -> String {
+        if let Some(ws) = &self.workspace_override {
+            if !ws.is_empty() && std::path::Path::new(ws).is_dir() {
+                return ws.clone();
+            }
+        }
         if let Some(thread) = self.threads.get(self.active) {
             if !thread.workspace.is_empty() {
                 return thread.workspace.clone();
@@ -400,22 +1151,1187 @@ impl Workspace {
                 return workspace;
             }
         }
+        if let Ok(cwd) = std::env::current_dir() {
+            return cwd.display().to_string();
+        }
         std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())
     }
 
-    /// Shows a panel, or returns to the conversation if it is already open.
+    fn active_editor(&self) -> Entity<EditorPane> {
+        if self.editor_split_open && self.focused_editor == EditorGroup::Secondary {
+            self.editor_split.clone()
+        } else {
+            self.editor.clone()
+        }
+    }
+
+    fn set_focused_editor(&mut self, group: EditorGroup, cx: &mut Context<Self>) {
+        self.focused_editor = group;
+        self.editor.update(cx, |e, cx| {
+            e.set_focused_group(group == EditorGroup::Primary, cx)
+        });
+        self.editor_split.update(cx, |e, cx| {
+            e.set_focused_group(group == EditorGroup::Secondary, cx)
+        });
+    }
+
+    fn handle_editor_event(
+        &mut self,
+        group: EditorGroup,
+        event: &EditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorEvent::Focused => {
+                self.set_focused_editor(group, cx);
+                self.refresh_outline(cx);
+                cx.notify();
+            }
+            EditorEvent::ActiveFileChanged(path) => {
+                if group == self.focused_editor || !self.editor_split_open {
+                    self.explorer
+                        .update(cx, |e, cx| e.set_active_file(path.clone(), cx));
+                    self.refresh_outline(cx);
+                }
+                self.sync_session_tabs_and_save(cx);
+                cx.notify();
+            }
+            EditorEvent::AttachToAgent(path) => {
+                if !self.pending_context.contains(path) {
+                    self.pending_context.push(path.clone());
+                }
+                if self.view != ViewKind::Chat {
+                    self.agent_dock_open = true;
+                }
+                self.composer.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }
+            EditorEvent::OpenToSide(path) => {
+                self.open_to_side(path.clone(), group, window, cx);
+            }
+            EditorEvent::SavedFile(path) => {
+                let sibling = match group {
+                    EditorGroup::Primary => self.editor_split.clone(),
+                    EditorGroup::Secondary => self.editor.clone(),
+                };
+                sibling.update(cx, |e, cx| e.sync_external_save(path, window, cx));
+                self.refresh_outline(cx);
+            }
+            EditorEvent::OpenPreview { path, content } => {
+                self.open_file_preview(path.clone(), content.clone(), window, cx);
+            }
+            EditorEvent::TextChanged { path, content } => {
+                if self.preview_open {
+                    self.preview.update(cx, |p, cx| {
+                        p.update_markdown_if_matching(path, content.clone(), cx);
+                    });
+                }
+            }
+            EditorEvent::DiagnosticsChanged { errors, warnings } => {
+                self.lsp_errors = *errors;
+                self.lsp_warnings = *warnings;
+                cx.notify();
+            }
+            EditorEvent::OpenQuickFile => self.open_quick_file(window, cx),
+            EditorEvent::OpenFilePicker => self.pick_file_to_open(window, cx),
+            EditorEvent::OpenDiff => self.show_view(ViewKind::Diff, cx),
+            EditorEvent::FocusAgent => {
+                if self.view != ViewKind::Chat {
+                    self.agent_dock_open = true;
+                }
+                self.composer.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }
+            EditorEvent::Notice { text, error } => {
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: text.clone(),
+                    error: *error,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_split_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_split_open = !self.editor_split_open;
+        if self.editor_split_open {
+            self.view = ViewKind::Editor;
+            let secondary_empty = self.editor_split.read(cx).active_status(cx).is_none();
+            if secondary_empty {
+                if let Some((path, _)) = self.editor.read(cx).active_file_snapshot(cx) {
+                    self.editor_split
+                        .update(cx, |e, cx| e.open_file(path, None, None, window, cx));
+                }
+            }
+            self.set_focused_editor(EditorGroup::Secondary, cx);
+        } else {
+            self.set_focused_editor(EditorGroup::Primary, cx);
+        }
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    fn open_to_side(
+        &mut self,
+        path: PathBuf,
+        from: EditorGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = ViewKind::Editor;
+        self.editor_split_open = true;
+        let target_group = match from {
+            EditorGroup::Primary => EditorGroup::Secondary,
+            EditorGroup::Secondary => EditorGroup::Primary,
+        };
+        let target = match target_group {
+            EditorGroup::Primary => self.editor.clone(),
+            EditorGroup::Secondary => self.editor_split.clone(),
+        };
+        self.set_focused_editor(target_group, cx);
+        target.update(cx, |e, cx| e.open_file(path, None, None, window, cx));
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn format_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_editor()
+            .update(cx, |e, cx| e.format_active(window, cx));
+    }
+
+    pub(crate) fn rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_editor()
+            .update(cx, |e, cx| e.start_rename(window, cx));
+    }
+
+    pub(crate) fn send_selection_to_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_editor()
+            .update(cx, |e, cx| e.attach_active_to_agent(cx));
+        if self.view != ViewKind::Chat {
+            self.agent_dock_open = true;
+        }
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.soft_wrap = !self.soft_wrap;
+        let wrap = self.soft_wrap;
+        self.editor
+            .update(cx, |e, cx| e.set_soft_wrap(wrap, window, cx));
+        self.editor_split
+            .update(cx, |e, cx| e.set_soft_wrap(wrap, window, cx));
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_editor_font(&mut self, delta: f32, reset: bool, cx: &mut Context<Self>) {
+        self.editor_font_size = if reset {
+            13.
+        } else {
+            (self.editor_font_size + delta).clamp(9., 28.)
+        };
+        let size = self.editor_font_size;
+        self.editor.update(cx, |e, cx| e.set_font_size(size, cx));
+        self.editor_split
+            .update(cx, |e, cx| e.set_font_size(size, cx));
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    /// Keeps Explorer, Editor breadcrumbs, Quick Open index, and git branch aligned.
+    fn sync_workspace_views(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace_path();
+        record_recent_workspace(&mut self.recent_workspaces, &ws);
+        self.fs_watcher = Some(watcher::WorkspaceWatcher::start(
+            PathBuf::from(&ws),
+            self.fs_tx.clone(),
+        ));
+        self.lsp.set_workspace(PathBuf::from(&ws));
+        self.lsp_errors = 0;
+        self.lsp_warnings = 0;
+        self.explorer
+            .update(cx, |e, cx| e.set_root(PathBuf::from(&ws), cx));
+        self.editor
+            .update(cx, |e, cx| e.set_workspace(ws.clone(), cx));
+        self.editor_split
+            .update(cx, |e, cx| e.set_workspace(ws.clone(), cx));
+        self.diff_panel
+            .update(cx, |d, cx| d.set_workspace(ws.clone(), cx));
+        self.search_panel
+            .update(cx, |s, cx| s.set_workspace(ws, cx));
+        self.load_branch(cx);
+        self.refresh_file_index(cx);
+        self.scan_toolchains(cx);
+    }
+
+    pub(crate) fn scan_toolchains(&mut self, cx: &mut Context<Self>) {
+        let workspace = PathBuf::from(self.workspace_path());
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(toolchains::scan_workspace(&workspace));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(list) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.toolchains = list;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_toolchain(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.toolchain_installing.insert(key.clone()) {
+            return;
+        }
+        let label = toolchains::spec_by_key(&key)
+            .map(|s| s.server_name)
+            .unwrap_or("language server");
+        self.toolchain_notice = Some((format!("Installing {label}…"), false));
+        cx.notify();
+
+        let install_key = key.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(toolchains::install_toolchain(&install_key));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.toolchain_installing.remove(&key);
+                match result {
+                    Ok(msg) => {
+                        this.toolchain_notice = Some((msg.clone(), false));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: msg,
+                            error: false,
+                        });
+                        this.lsp.reset_server(&key);
+                        this.editor.read(cx).reannounce_open_tabs(cx);
+                        this.editor_split.read(cx).reannounce_open_tabs(cx);
+                        this.scan_toolchains(cx);
+                    }
+                    Err(err) => {
+                        this.toolchain_notice = Some((err.clone(), true));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: err,
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_all_detected_toolchains(&mut self, cx: &mut Context<Self>) {
+        let missing: Vec<String> = self
+            .toolchains
+            .iter()
+            .filter(|t| t.detected_in_workspace && !t.is_installed())
+            .map(|t| t.spec.key.to_owned())
+            .collect();
+        for key in missing {
+            self.install_toolchain(key, cx);
+        }
+    }
+
+    /// Returns a missing toolchain to offer via the slim editor banner, prioritizing
+    /// the active open file's language (e.g. opening `.luau`) and then workspace-detected
+    /// project languages.
+    fn missing_banner_toolchain(&self, cx: &App) -> Option<toolchains::ToolchainStatus> {
+        if let Some(status) = self.active_editor().read(cx).active_status(cx) {
+            if let Some(spec) = toolchains::spec_for_language(status.language.id) {
+                if !self.toolchain_banner_dismissed.contains(spec.key) {
+                    if let Some(tc) = self
+                        .toolchains
+                        .iter()
+                        .find(|t| t.spec.key == spec.key && !t.is_installed())
+                    {
+                        return Some(tc.clone());
+                    }
+                }
+            }
+        }
+        self.toolchains
+            .iter()
+            .find(|t| {
+                t.detected_in_workspace
+                    && !t.is_installed()
+                    && !self.toolchain_banner_dismissed.contains(t.spec.key)
+            })
+            .cloned()
+    }
+
+    fn toolchain_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(tc) = self.missing_banner_toolchain(cx) {
+            let key = tc.spec.key.to_owned();
+            let dismiss_key = key.clone();
+            let installing = self.toolchain_installing.contains(tc.spec.key);
+            return Some(
+                h_flex()
+                    .h(px(30.))
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .bg(c::surface())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .text_xs()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .text_color(c::yellow()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(c::text_muted())
+                            .child(format!(
+                                "Detected {} — {} is not installed ({})",
+                                tc.spec.name, tc.spec.server_name, tc.spec.install_hint
+                            )),
+                    )
+                    .child(
+                        Button::new("banner-install-toolchain")
+                            .primary()
+                            .xsmall()
+                            .label(if installing {
+                                "Installing…"
+                            } else {
+                                "Auto-Install"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_toolchain(key.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("banner-manage-toolchains")
+                            .ghost()
+                            .xsmall()
+                            .label("Toolchains")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_view(ViewKind::Settings, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("banner-dismiss-toolchain")
+                            .ghost()
+                            .xsmall()
+                            .icon(KitIcon::X)
+                            .tooltip("Dismiss for this session")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toolchain_banner_dismissed.insert(dismiss_key.clone());
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
+    pub(crate) fn open_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.active_editor().read(cx).active_edit_target(cx) else {
+            self.notifications.push(Notification {
+                tab: None,
+                text: "Open a file in the editor before using Inline AI Edit (Ctrl+K).".into(),
+                error: false,
+            });
+            cx.notify();
+            return;
+        };
+        self.inline_edit_target = Some(target);
+        self.inline_edit_open = true;
+        self.quick_open_open = false;
+        self.symbol_picker_open = false;
+        self.branch_menu_open = false;
+        self.gojo_menu_open = false;
+        self.palette_open = false;
+        self.notifications_open = false;
+        self.inline_edit_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline_edit_open = false;
+        self.inline_edit_target = None;
+        self.inline_edit_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let instruction = self.inline_edit_input.read(cx).value().trim().to_owned();
+        let Some(target) = self.inline_edit_target.clone() else {
+            self.close_inline_edit(window, cx);
+            return;
+        };
+        if instruction.is_empty() {
+            return;
+        }
+        // Save the active buffer first so the agent edits the latest text on disk.
+        self.save_active_file(window, cx);
+        self.close_inline_edit(window, cx);
+
+        if self.threads.is_empty() {
+            self.new_thread(cx);
+        }
+        let session = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone());
+        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, session) else {
+            self.notifications.push(Notification {
+                tab: None,
+                text: "Agent session isn't connected yet. Start a thread first.".into(),
+                error: true,
+            });
+            cx.notify();
+            return;
+        };
+        let prompt = editor::build_inline_edit_prompt(&target, &instruction);
+        self.inline_edit_pending_ref = Some(target.display_ref.clone());
+        self.inline_edit_diff_ready = None;
+        if self.view != ViewKind::Chat {
+            self.agent_dock_open = true;
+        }
+        if let Err(error) = backend::send(app, &session, &prompt, self.yolo) {
+            self.inline_edit_pending_ref = None;
+            self.push(
+                self.active,
+                Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn inline_edit_diff_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let target = self.inline_edit_diff_ready.clone()?;
+        Some(
+            h_flex()
+                .h(px(30.))
+                .flex_none()
+                .px_3()
+                .gap_2()
+                .bg(c::surface())
+                .border_b_1()
+                .border_color(c::green())
+                .text_xs()
+                .child(
+                    Icon::new(IconName::CircleCheck)
+                        .xsmall()
+                        .text_color(c::green()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(c::text())
+                        .child(format!(
+                            "Inline AI edit finished for {target} — unmodified tabs reloaded."
+                        )),
+                )
+                .child(
+                    Button::new("inline-edit-view-diff")
+                        .primary()
+                        .xsmall()
+                        .label("View Diff")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inline_edit_diff_ready = None;
+                            this.show_view(ViewKind::Diff, cx);
+                        })),
+                )
+                .child(
+                    Button::new("inline-edit-dismiss-diff")
+                        .ghost()
+                        .xsmall()
+                        .icon(KitIcon::X)
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inline_edit_diff_ready = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_mode = SidebarMode::Search;
+        self.save_shell_preferences();
+        self.search_panel
+            .update(cx, |s, cx| s.focus_input(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn open_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_mode = SidebarMode::Search;
+        self.save_shell_preferences();
+        self.search_panel
+            .update(cx, |s, cx| s.focus_replace(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn open_in_editor(
+        &mut self,
+        path: PathBuf,
+        row: Option<u32>,
+        col: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = ViewKind::Editor;
+        if preview::is_image_path(&path) {
+            self.preview_open = true;
+            self.preview.update(cx, |p, cx| {
+                p.set_obscured(false, cx);
+                p.open_image(path, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.active_editor()
+            .update(cx, |e, cx| e.open_file(path, row, col, window, cx));
+        cx.notify();
+    }
+
+    /// Closes every tab at or below `path` in both editor splits (used after
+    /// the explorer deletes or renames something on disk).
+    fn close_editor_paths(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        for editor in [self.editor.clone(), self.editor_split.clone()] {
+            loop {
+                let tabs = editor.read(cx).open_tab_paths();
+                let Some(ix) = tabs
+                    .iter()
+                    .position(|tab| tab == path || tab.starts_with(path))
+                else {
+                    break;
+                };
+                editor.update(cx, |e, cx| e.close_tab(ix, window, cx));
+            }
+        }
+    }
+
+    /// Re-points open tabs after the explorer renames a file or directory:
+    /// matching tabs close and reopen at the mapped path.
+    fn handle_path_renamed(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reopen = Vec::new();
+        for editor in [self.editor.clone(), self.editor_split.clone()] {
+            loop {
+                let tabs = editor.read(cx).open_tab_paths();
+                let Some((ix, tab)) = tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, tab)| *tab == from || tab.starts_with(from))
+                else {
+                    break;
+                };
+                let mapped = to.join(tab.strip_prefix(from).unwrap_or(std::path::Path::new("")));
+                if mapped.is_file() {
+                    reopen.push(mapped);
+                }
+                editor.update(cx, |e, cx| e.close_tab(ix, window, cx));
+            }
+        }
+        for path in reopen {
+            self.open_in_editor(path, None, None, window, cx);
+        }
+        self.refresh_outline(cx);
+    }
+
+    /// Pulls fresh document symbols for the focused editor's file into the
+    /// docked Outline panel.
+    fn refresh_outline(&mut self, cx: &mut Context<Self>) {
+        let active_status = self.active_editor().read(cx).active_status(cx);
+        let Some(status) = active_status else {
+            self.explorer
+                .update(cx, |e, cx| e.set_outline(None, Vec::new(), cx));
+            return;
+        };
+        let path = status.path.clone();
+        let Some(rx) = self
+            .lsp
+            .request_document_symbols(&status.path, status.language.id)
+        else {
+            self.explorer.update(cx, |e, cx| {
+                e.set_outline(Some(path.clone()), Vec::new(), cx)
+            });
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let symbols = match result {
+                    Ok(items) => items
+                        .into_iter()
+                        .map(|s| OutlineSymbol {
+                            name: s.name.into(),
+                            kind: s.kind.into(),
+                            line: s.line,
+                            column: s.column,
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                this.explorer
+                    .update(cx, |e, cx| e.set_outline(Some(path.clone()), symbols, cx));
+            });
+        })
+        .detach();
+    }
+
+    fn open_file_preview(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = ViewKind::Editor;
+        self.preview_open = true;
+        self.preview.update(cx, |p, cx| {
+            p.set_obscured(false, cx);
+            if preview::is_image_path(&path) {
+                p.open_image(path, cx);
+            } else if preview::is_markdown_path(&path) {
+                p.open_markdown(path, content, cx);
+            } else if preview::is_html_path(&path) {
+                p.open_html_file(&path, window, cx);
+            } else {
+                let url = p.current_web_url();
+                p.open_web(url, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_open && self.view == ViewKind::Editor {
+            self.preview_open = false;
+            self.preview.update(cx, |p, cx| p.set_obscured(true, cx));
+            cx.notify();
+            return;
+        }
+        if let Some((path, content)) = self.active_editor().read(cx).active_file_snapshot(cx) {
+            if preview::is_markdown_path(&path) || preview::is_html_path(&path) {
+                self.open_file_preview(path, content, window, cx);
+                return;
+            }
+        }
+        self.view = ViewKind::Editor;
+        self.preview_open = true;
+        self.preview.update(cx, |p, cx| {
+            p.set_obscured(false, cx);
+            let url = p.current_web_url();
+            p.open_web(url, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let format_on_save = self.format_on_save;
+        self.active_editor().update(cx, |e, cx| {
+            e.save_active_with_format(format_on_save, window, cx)
+        });
+    }
+
+    fn save_all_files(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.save_all(cx));
+        self.editor_split.update(cx, |e, cx| e.save_all(cx));
+    }
+
+    pub(crate) fn toggle_agent_dock(&mut self, cx: &mut Context<Self>) {
+        if self.view == ViewKind::Chat {
+            self.view = ViewKind::Editor;
+            self.agent_dock_open = true;
+        } else {
+            self.agent_dock_open = !self.agent_dock_open;
+        }
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    fn pick_file_to_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open file in editor".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(chosen))) = paths.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                for path in chosen {
+                    this.open_in_editor(path, None, None, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn choose_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut chosen))) = paths.await else {
+                return;
+            };
+            let Some(dir) = chosen.pop() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.switch_workspace_to(dir.display().to_string(), cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_workspace_menu(&mut self, cx: &mut Context<Self>) {
+        self.workspace_menu_open = !self.workspace_menu_open;
+        if self.workspace_menu_open {
+            self.branch_menu_open = false;
+            self.gojo_menu_open = false;
+            self.palette_open = false;
+            self.quick_open_open = false;
+            self.symbol_picker_open = false;
+            self.inline_edit_open = false;
+            self.goto_line_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_workspace_to(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.workspace_menu_open = false;
+        if !std::path::Path::new(&dir).is_dir() {
+            self.notifications.push(Notification {
+                tab: None,
+                text: format!("Workspace folder no longer exists: {dir}"),
+                error: true,
+            });
+            self.remove_recent_workspace(&dir, cx);
+            return;
+        }
+        self.workspace_override = Some(dir.clone());
+        record_recent_workspace(&mut self.recent_workspaces, &dir);
+        self.save_shell_preferences();
+        self.sync_workspace_views(cx);
+        self.load_board(cx);
+        self.load_memory(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_recent_workspace(&mut self, dir: &str, cx: &mut Context<Self>) {
+        self.recent_workspaces
+            .retain(|p| !p.eq_ignore_ascii_case(dir));
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_overlays(window, cx);
+        self.goto_line_open = true;
+        self.goto_line_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_line_open = false;
+        self.goto_line_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.goto_line_query.read(cx).value().to_string();
+        let Some((line, col)) = editor::parse_goto_line(&raw) else {
+            return;
+        };
+        self.close_goto_line(window, cx);
+        self.view = ViewKind::Editor;
+        self.active_editor()
+            .update(cx, |e, cx| e.jump_active(line, col, window, cx));
+        cx.notify();
+    }
+
+    fn has_any_overlay_open(&self) -> bool {
+        self.quick_open_open
+            || self.symbol_picker_open
+            || self.palette_open
+            || self.inline_edit_open
+            || self.goto_line_open
+            || self.branch_menu_open
+            || self.gojo_menu_open
+            || self.workspace_menu_open
+            || self.notifications_open
+            || self.more_menu
+            || self.provider_menu
+            || self.model_menu
+    }
+
+    fn close_all_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open_open = false;
+        self.symbol_picker_open = false;
+        self.palette_open = false;
+        self.inline_edit_open = false;
+        self.inline_edit_target = None;
+        self.goto_line_open = false;
+        self.branch_menu_open = false;
+        self.gojo_menu_open = false;
+        self.workspace_menu_open = false;
+        self.notifications_open = false;
+        self.more_menu = false;
+        self.provider_menu = false;
+        self.model_menu = false;
+        self.modal_selected_index = 0;
+        self.quick_open_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.symbol_picker_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.palette_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.goto_line_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn handle_modal_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_any_overlay_open() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.close_all_overlays(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key != "up" && key != "down" {
+            return;
+        }
+        let count = if self.quick_open_open {
+            let q = self.quick_open_query.read(cx).value().to_string();
+            explorer::filter_files(&self.workspace_files, &q, 18).len()
+        } else if self.symbol_picker_open {
+            let q = self.symbol_picker_query.read(cx).value().to_string();
+            lsp::filter_symbols(&self.symbol_items, &q, 24).len()
+        } else if self.palette_open {
+            self.palette_visible_count(cx)
+        } else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if key == "down" {
+            self.modal_selected_index = (self.modal_selected_index + 1) % count;
+        } else {
+            self.modal_selected_index = if self.modal_selected_index == 0 {
+                count - 1
+            } else {
+                self.modal_selected_index - 1
+            };
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn open_quick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_overlays(window, cx);
+        self.quick_open_open = true;
+        self.modal_selected_index = 0;
+        self.quick_open_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        if self.workspace_files.is_empty() && !self.quick_open_loading {
+            self.refresh_file_index(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_symbol_picker(
+        &mut self,
+        mode: SymbolMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_overlays(window, cx);
+        self.symbol_picker_open = true;
+        self.symbol_picker_mode = mode;
+        self.modal_selected_index = 0;
+        self.symbol_picker_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        self.query_symbols(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_symbol_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.symbol_picker_open = false;
+        self.symbol_picker_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn query_symbols(&mut self, cx: &mut Context<Self>) {
+        let active_status = self.active_editor().read(cx).active_status(cx);
+        let rx = match self.symbol_picker_mode {
+            SymbolMode::Document => {
+                let Some(status) = active_status else {
+                    self.symbol_items.clear();
+                    self.symbol_loading = false;
+                    cx.notify();
+                    return;
+                };
+                self.lsp
+                    .request_document_symbols(&status.path, status.language.id)
+            }
+            SymbolMode::Workspace => {
+                let query = self.symbol_picker_query.read(cx).value().trim().to_owned();
+                let preferred = active_status.as_ref().map(|s| s.language.id);
+                self.lsp.request_workspace_symbols(preferred, query)
+            }
+        };
+        let Some(rx) = rx else {
+            self.symbol_items.clear();
+            self.symbol_loading = false;
+            cx.notify();
+            return;
+        };
+        self.symbol_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.symbol_loading = false;
+                if let Ok(items) = result {
+                    this.symbol_items = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn symbol_picker_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.symbol_picker_query.read(cx).value().to_string();
+        let matches = lsp::filter_symbols(&self.symbol_items, &query, 24);
+        let chosen = if matches.is_empty() {
+            None
+        } else {
+            let ix = self.modal_selected_index.min(matches.len() - 1);
+            Some(matches[ix].clone())
+        };
+        self.close_symbol_picker(window, cx);
+        if let Some(sym) = chosen {
+            self.open_in_editor(sym.path, Some(sym.line), Some(sym.column), window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_branch_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch_menu_open {
+            self.close_branch_menu(window, cx);
+            return;
+        }
+        self.branch_menu_open = true;
+        self.quick_open_open = false;
+        self.symbol_picker_open = false;
+        self.palette_open = false;
+        self.notifications_open = false;
+        self.branch_error = None;
+        self.branch_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(diff_view::list_branches(&workspace));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(branches) => this.branches = branches,
+                    Err(err) => this.branch_error = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn close_branch_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_menu_open = false;
+        self.branch_error = None;
+        self.branch_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn checkout_git_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(diff_view::checkout_branch(&workspace, &branch));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    this.close_branch_menu(window, cx);
+                    this.load_branch(cx);
+                    this.diff_panel.update(cx, |d, cx| d.refresh(cx));
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                }
+                Err(err) => {
+                    this.branch_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn create_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.branch_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(diff_view::create_branch(&workspace, &name));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    this.close_branch_menu(window, cx);
+                    this.load_branch(cx);
+                    this.diff_panel.update(cx, |d, cx| d.refresh(cx));
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                }
+                Err(err) => {
+                    this.branch_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open_open = false;
+        self.quick_open_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.quick_open_query.read(cx).value().to_string();
+        let matches = explorer::filter_files(&self.workspace_files, &query, 18);
+        let chosen = if matches.is_empty() {
+            None
+        } else {
+            let ix = self.modal_selected_index.min(matches.len() - 1);
+            Some(matches[ix].path.clone())
+        };
+        self.close_quick_open(window, cx);
+        if let Some(path) = chosen {
+            self.open_in_editor(path, None, None, window, cx);
+        }
+    }
+
+    fn refresh_file_index(&mut self, cx: &mut Context<Self>) {
+        let root = PathBuf::from(self.workspace_path());
+        self.quick_open_loading = true;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(explorer::index_workspace_files(&root));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(files) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.workspace_files = files;
+                this.quick_open_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a panel, or returns to the editor if it is already open.
     fn open_view(&mut self, kind: ViewKind, cx: &mut Context<Self>) {
         self.view = if self.view == kind {
-            ViewKind::Chat
+            ViewKind::Editor
         } else {
             kind
         };
         self.panel_error = None;
         match self.view {
+            ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
             ViewKind::Kanban => self.load_board(cx),
             ViewKind::Bots => self.load_bots(cx),
             ViewKind::Memory => self.load_memory(cx),
-            ViewKind::Chat | ViewKind::Settings => {}
+            ViewKind::Chat | ViewKind::Editor | ViewKind::Settings => {}
         }
         cx.notify();
     }
@@ -476,7 +2392,10 @@ impl Workspace {
         };
         *sessions += 1;
         let id = format!("gpui-{}-{}", std::process::id(), sessions);
-        let workspace = std::env::var("VELUM_WORKSPACE").ok();
+        let workspace = self
+            .workspace_override
+            .clone()
+            .or_else(|| std::env::var("VELUM_WORKSPACE").ok());
         // A bot chosen in the Bots panel brings its own provider and model.
         let bot = self.pending_bot.take();
         let (provider, options) = match &bot {
@@ -659,31 +2578,49 @@ impl Workspace {
         self.set_terminal_open(true, window, cx);
     }
 
+    /// Opens the terminal dock and appends a new default shell tab (`Ctrl+Shift+``).
+    pub(crate) fn new_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_created = self.terminal.is_some();
+        self.set_terminal_open(true, window, cx);
+        if already_created {
+            if let Some(dock) = &self.terminal {
+                dock.update(cx, |d, cx| d.add_tab("auto", Some(window), cx));
+            }
+        }
+    }
+
     fn set_terminal_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = open;
         if open {
-            let terminal = match &self.terminal {
-                Some(terminal) => terminal.clone(),
+            let dock = match &self.terminal {
+                Some(dock) => dock.clone(),
                 None => {
                     let (workspace, app) = (self.workspace_path(), self.app_handle());
-                    let terminal = cx.new(|cx| TerminalPanel::new(workspace, app, cx));
-                    self._terminal_events = Some(cx.subscribe(
-                        &terminal,
-                        |this, _, event: &TerminalEvent, cx| match event {
+                    let dock = cx.new(|cx| TerminalDock::new(workspace, app, cx));
+                    self._terminal_events = Some(cx.subscribe_in(
+                        &dock,
+                        window,
+                        |this, _, event: &TerminalEvent, window, cx| match event {
                             TerminalEvent::Close => {
                                 this.terminal = None;
                                 this.terminal_open = false;
                                 this._terminal_events = None;
                                 cx.notify();
                             }
+                            TerminalEvent::OpenLocation { path, row, column } => {
+                                if path.is_file() {
+                                    this.open_in_editor(path.clone(), *row, *column, window, cx);
+                                } else if let Some(app) = this.app_handle() {
+                                    let _ = backend::open_terminal_path(&app, path, *row, *column);
+                                }
+                            }
                         },
                     ));
-                    self.terminal = Some(terminal.clone());
-                    terminal
+                    self.terminal = Some(dock.clone());
+                    dock
                 }
             };
-            let focus = terminal.read(cx).focus_handle();
-            focus.focus(window, cx);
+            dock.update(cx, |d, cx| d.focus_active(window, cx));
         }
         cx.notify();
     }
@@ -846,6 +2783,11 @@ impl Workspace {
                         },
                         cx,
                     );
+                }
+                // Pull any files the agent edited on disk into unmodified tabs & Explorer.
+                self.sync_disk_changes(None, cx);
+                if let Some(target_ref) = self.inline_edit_pending_ref.take() {
+                    self.inline_edit_diff_ready = Some(target_ref);
                 }
             }
             Update::Notice(text) => self.push(
@@ -1120,13 +3062,19 @@ impl Workspace {
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.active = ix;
-        self.view = ViewKind::Chat;
+        if self.view == ViewKind::Editor {
+            // Keep the code editor open and surface the selected thread in the
+            // docked agent panel.
+            self.agent_dock_open = true;
+        } else {
+            self.view = ViewKind::Chat;
+        }
         let entries = self.threads[ix].entries.clone();
         self.transcript
             .update(cx, |t, cx| t.set_entries(entries, cx));
         let provider = self.active_provider();
         self.ensure_catalog(provider, cx);
-        self.load_branch(cx);
+        self.sync_workspace_views(cx);
         cx.notify();
     }
 
@@ -1187,11 +3135,30 @@ impl Workspace {
     }
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self
-            .threads
-            .get(self.active)
-            .map(|thread| thread.title.clone())
-            .unwrap_or_else(|| "Velum Code".into());
+        let title: SharedString = if self.view == ViewKind::Editor {
+            if let Some(status) = self.active_editor().read(cx).active_status(cx) {
+                let name = status
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Untitled");
+                if status.dirty {
+                    format!("{name} •").into()
+                } else {
+                    name.to_owned().into()
+                }
+            } else {
+                self.threads
+                    .get(self.active)
+                    .map(|thread| thread.title.clone())
+                    .unwrap_or_else(|| "Velum Code".into())
+            }
+        } else {
+            self.threads
+                .get(self.active)
+                .map(|thread| thread.title.clone())
+                .unwrap_or_else(|| "Velum Code".into())
+        };
         let project = self
             .workspace_path()
             .trim_end_matches(['\\', '/'])
@@ -1216,13 +3183,23 @@ impl Workspace {
                             c::accent(),
                         )
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Chat, cx))),
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
+                        ),
                     )
                     .child(div().text_color(c::text_placeholder()).child("/"))
                     .child(
                         chip_button("project", project)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_workspace_folder(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_workspace_menu(cx))),
+                    )
+                    .child(
+                        icon_button(
+                            "open-folder-os",
+                            IconName::ExternalLink,
+                            "Reveal project folder in Explorer",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_workspace_folder(cx))),
                     )
                     .when(!self.branch.is_empty(), |d| {
                         d.child(
@@ -1233,7 +3210,35 @@ impl Workspace {
                                 c::text_muted(),
                             )
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.load_branch(cx))),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.gojo_menu_open = false;
+                                    this.toggle_branch_menu(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(self.has_gojo_support(), |d| {
+                        d.child(
+                            chip(
+                                "gojo-chip",
+                                IconName::RefreshCw,
+                                if self.gojo_busy {
+                                    "Gojo…".into()
+                                } else {
+                                    "Gojo".into()
+                                },
+                                c::accent(),
+                            )
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.gojo_menu_open = !this.gojo_menu_open;
+                                this.branch_menu_open = false;
+                                this.palette_open = false;
+                                this.quick_open_open = false;
+                                this.symbol_picker_open = false;
+                                cx.notify();
+                            })),
                         )
                     })
                     .child(div().pl_3().text_color(c::text_placeholder()).child(title)),
@@ -1243,13 +3248,51 @@ impl Workspace {
                     .gap_1()
                     .pr_2()
                     .child(
-                        icon_button("search", IconName::Search, "Command palette").on_click(
-                            cx.listener(|this, _, _, cx| {
+                        icon_button(
+                            "quick-open-btn",
+                            IconName::FileText,
+                            "Quick Open File (Ctrl+P)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_quick_file(window, cx);
+                        })),
+                    )
+                    .child(
+                        icon_button("search", IconName::Search, "Command palette (Ctrl+Shift+P)")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.palette_open = !this.palette_open;
+                                this.quick_open_open = false;
                                 this.notifications_open = false;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
+                    )
+                    .child(
+                        icon_button(
+                            "toggle-split-editor-btn",
+                            IconName::Frame,
+                            "Toggle Split Editor Pane (Ctrl+\\)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_split_editor(window, cx);
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "toggle-preview-btn",
+                            IconName::Globe,
+                            "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_preview(window, cx);
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "toggle-agent-dock",
+                            IconName::PanelRight,
+                            "Toggle Agent Panel (Ctrl+Shift+A)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
                     )
                     .child(
                         icon_button(
@@ -1291,36 +3334,98 @@ impl Workspace {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.sidebar_mode;
+        let tab_btn = |id: &'static str, icon: IconName, label: &'static str, active: bool| {
+            h_flex()
+                .id(id)
+                .flex_1()
+                .h(px(24.))
+                .justify_center()
+                .gap_1()
+                .rounded_md()
+                .text_xs()
+                .font_semibold()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(c::element_selected()).text_color(c::text())
+                })
+                .when(!active, |d| {
+                    d.text_color(c::text_muted())
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                })
+                .child(Icon::new(icon).xsmall())
+                .child(label)
+        };
         v_flex()
-            .w(px(248.))
-            .h_full()
-            .flex_none()
+            .size_full()
             .bg(c::surface())
-            .border_r_1()
-            .border_color(c::border())
             .child(
                 h_flex()
                     .h(px(34.))
-                    .px_3()
-                    .justify_between()
+                    .px_1p5()
+                    .gap_1()
+                    .flex_none()
                     .border_b_1()
                     .border_color(c::border())
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(c::text_muted())
-                            .child("THREADS"),
+                        tab_btn(
+                            "sidebar-tab-files",
+                            IconName::Folder,
+                            "Files",
+                            mode == SidebarMode::Files,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_mode = SidebarMode::Files;
+                            this.save_shell_preferences();
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        icon_button("new-thread", IconName::Plus, "New thread")
+                        tab_btn(
+                            "sidebar-tab-search",
+                            IconName::Search,
+                            "Search",
+                            mode == SidebarMode::Search,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_workspace_search(window, cx);
+                        })),
+                    )
+                    .child(
+                        tab_btn(
+                            "sidebar-tab-threads",
+                            IconName::Bot,
+                            "Threads",
+                            mode == SidebarMode::Threads,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_mode = SidebarMode::Threads;
+                            this.save_shell_preferences();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        icon_button("new-thread", IconName::Plus, "New agent thread")
                             .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
                     ),
             )
-            .child(
-                v_flex()
+            .child(match mode {
+                SidebarMode::Files => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.explorer.clone())
+                    .into_any_element(),
+                SidebarMode::Search => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.search_panel.clone())
+                    .into_any_element(),
+                SidebarMode::Threads => v_flex()
                     .id("thread-list")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .p_1p5()
                     .gap_0p5()
@@ -1369,14 +3474,37 @@ impl Workspace {
                                     .child(t.when.clone()),
                             )
                     }))
-                    .children(self.history_section(cx)),
-            )
+                    .children(self.history_section(cx))
+                    .into_any_element(),
+            })
             .child(
                 v_flex()
                     .p_1p5()
                     .gap_0p5()
                     .border_t_1()
                     .border_color(c::border())
+                    .child(
+                        nav_row(
+                            "nav-editor",
+                            IconName::FileText,
+                            "Editor",
+                            None,
+                            self.view == ViewKind::Editor,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
+                        ),
+                    )
+                    .child(
+                        nav_row(
+                            "nav-diff",
+                            IconName::Replace,
+                            "Git Diff",
+                            None,
+                            self.view == ViewKind::Diff,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Diff, cx))),
+                    )
                     .child(
                         nav_row(
                             "kanban",
@@ -1546,12 +3674,38 @@ impl Workspace {
                 )
             })
             .child(
-                icon_button("history", IconName::Inbox, "History (sidebar)").on_click(cx.listener(
+                icon_button("history", IconName::Inbox, "Threads & History").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.sidebar_open = true;
-                        this.show_view(ViewKind::Chat, cx);
+                        this.sidebar_mode = SidebarMode::Threads;
+                        this.save_shell_preferences();
+                        cx.notify();
                     },
                 )),
+            )
+            .child(
+                icon_button(
+                    "expand-agent",
+                    if self.view == ViewKind::Chat {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    },
+                    if self.view == ViewKind::Chat {
+                        "Dock Agent beside Editor"
+                    } else {
+                        "Maximize Agent Chat"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.view == ViewKind::Chat {
+                        this.view = ViewKind::Editor;
+                        this.agent_dock_open = true;
+                    } else {
+                        this.view = ViewKind::Chat;
+                    }
+                    cx.notify();
+                })),
             )
             .child(
                 icon_button("more", IconName::Ellipsis, "More").on_click(cx.listener(
@@ -2066,7 +4220,26 @@ impl Workspace {
             )
     }
 
+    fn agent_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .bg(c::bg())
+            .child(self.agent_toolbar(cx))
+            .child(self.more_menu_panel(cx))
+            .child(
+                self.transcript
+                    .clone()
+                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+            )
+            .child(self.approval_panel(cx))
+            .child(self.provider_menu(cx))
+            .child(self.model_menu(cx))
+            .child(self.composer(cx))
+            .into_any_element()
+    }
+
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor_status = self.active_editor().read(cx).active_status(cx);
         h_flex()
             .h(px(26.))
             .flex_none()
@@ -2078,13 +4251,16 @@ impl Workspace {
             .text_xs()
             .text_color(c::text_muted())
             .child(
-                icon_button("toggle-sidebar", IconName::PanelLeft, "Toggle sidebar").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.sidebar_open = !this.sidebar_open;
-                        this.save_shell_preferences();
-                        cx.notify();
-                    }),
-                ),
+                icon_button(
+                    "toggle-sidebar",
+                    IconName::PanelLeft,
+                    "Toggle Explorer (Ctrl+B)",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_open = !this.sidebar_open;
+                    this.save_shell_preferences();
+                    cx.notify();
+                })),
             )
             .child(
                 icon_button(
@@ -2095,7 +4271,7 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
             )
             .child({
-                let problems = self
+                let thread_errors = self
                     .threads
                     .get(self.active)
                     .map(|t| {
@@ -2105,13 +4281,31 @@ impl Workspace {
                             .count()
                     })
                     .unwrap_or(0);
-                let (icon, color, label) = if problems == 0 {
+                let errors = thread_errors + self.lsp_errors;
+                let warnings = self.lsp_warnings;
+                let (icon, color, label) = if errors == 0 && warnings == 0 {
                     (IconName::CircleCheck, c::green(), "No problems".to_string())
-                } else {
+                } else if errors > 0 && warnings > 0 {
                     (
                         IconName::CircleX,
                         c::red(),
-                        format!("{problems} problem{}", if problems == 1 { "" } else { "s" }),
+                        format!(
+                            "{errors} err{} · {warnings} warn{}",
+                            if errors == 1 { "" } else { "s" },
+                            if warnings == 1 { "" } else { "s" }
+                        ),
+                    )
+                } else if errors > 0 {
+                    (
+                        IconName::CircleX,
+                        c::red(),
+                        format!("{errors} error{}", if errors == 1 { "" } else { "s" }),
+                    )
+                } else {
+                    (
+                        IconName::TriangleAlert,
+                        c::yellow(),
+                        format!("{warnings} warning{}", if warnings == 1 { "" } else { "s" }),
                     )
                 };
                 h_flex()
@@ -2124,10 +4318,58 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.notifications_open = !this.notifications_open;
                         this.palette_open = false;
+                        this.quick_open_open = false;
                         cx.notify();
                     }))
             })
             .child(div().flex_1())
+            .when_some(editor_status, |d, status| {
+                d.child(
+                    div()
+                        .text_color(c::text_muted())
+                        .child(format!("Ln {}, Col {}", status.line, status.column)),
+                )
+                .child(
+                    div()
+                        .id("status-wrap")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(if self.soft_wrap {
+                            c::accent()
+                        } else {
+                            c::text_placeholder()
+                        })
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_soft_wrap(window, cx);
+                        }))
+                        .child(if self.soft_wrap { "Wrap" } else { "NoWrap" }),
+                )
+                .child(
+                    div()
+                        .text_color(c::text_placeholder())
+                        .child(status.line_ending),
+                )
+                .child(
+                    h_flex()
+                        .id("status-language")
+                        .gap_1()
+                        .px_1p5()
+                        .h(px(20.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view = ViewKind::Editor;
+                            this.active_editor()
+                                .update(cx, |e, cx| e.toggle_language_picker(cx));
+                            cx.notify();
+                        }))
+                        .child(dot(status.language.hsla()))
+                        .child(status.language.label),
+                )
+            })
             .child(match &self.backend {
                 Backend::Starting => h_flex()
                     .gap_1p5()
@@ -2144,10 +4386,19 @@ impl Workspace {
                     .child(error.clone()),
             })
             .child(
+                icon_button(
+                    "status-agent-dock",
+                    IconName::PanelRight,
+                    "Toggle Agent Panel (Ctrl+Shift+A)",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
+            )
+            .child(
                 icon_button("status-bell", IconName::Bell, "Notifications").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.notifications_open = !this.notifications_open;
                         this.palette_open = false;
+                        this.quick_open_open = false;
                         cx.notify();
                     },
                 )),
@@ -2157,83 +4408,285 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview_obscured = !self.preview_open
+            || self.view != ViewKind::Editor
+            || self.palette_open
+            || self.quick_open_open
+            || self.symbol_picker_open
+            || self.branch_menu_open
+            || self.gojo_menu_open
+            || self.inline_edit_open
+            || self.goto_line_open
+            || self.workspace_menu_open
+            || self.notifications_open;
+        self.preview
+            .update(cx, |p, cx| p.set_obscured(preview_obscured, cx));
+
         let center: AnyElement = match self.view {
-            ViewKind::Chat => v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(self.agent_toolbar(cx))
-                .child(self.more_menu_panel(cx))
-                .child(
-                    self.transcript
-                        .clone()
-                        .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
-                )
-                .child(self.approval_panel(cx))
-                .child(self.palette_panel(cx))
-                .child(self.notifications_panel(cx))
-                .child(self.provider_menu(cx))
-                .child(self.model_menu(cx))
-                .child(self.composer(cx))
+            ViewKind::Editor => {
+                let split = h_resizable("editor-preview-split")
+                    .child(
+                        resizable_panel()
+                            .size_range(px(240.)..Pixels::MAX)
+                            .child(self.editor.clone()),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(460.))
+                            .size_range(px(240.)..Pixels::MAX)
+                            .visible(self.editor_split_open)
+                            .child(self.editor_split.clone()),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(460.))
+                            .size_range(px(260.)..Pixels::MAX)
+                            .visible(self.preview_open)
+                            .child(self.preview.clone()),
+                    );
+                let diff_banner = self.inline_edit_diff_banner(cx);
+                let tc_banner = self.toolchain_banner(cx);
+                if diff_banner.is_some() || tc_banner.is_some() {
+                    v_flex()
+                        .size_full()
+                        .when_some(diff_banner, |d, b| d.child(b))
+                        .when_some(tc_banner, |d, b| d.child(b))
+                        .child(div().flex_1().min_h_0().w_full().child(split))
+                        .into_any_element()
+                } else {
+                    split.into_any_element()
+                }
+            }
+            ViewKind::Diff => div()
+                .size_full()
+                .child(self.diff_panel.clone())
                 .into_any_element(),
+            ViewKind::Chat => self.agent_panel(cx),
             ViewKind::Kanban => v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .child(self.kanban_panel(cx))
                 .into_any_element(),
             ViewKind::Bots => v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .child(self.bots_panel(cx))
                 .into_any_element(),
             ViewKind::Memory => v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .child(self.memory_panel(cx))
                 .into_any_element(),
             ViewKind::Settings => v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .child(self.settings_panel(cx))
                 .into_any_element(),
         };
+        let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;
         let terminal = self.terminal.clone().filter(|_| self.terminal_open);
+
+        let main_row = h_resizable("workspace-h-split")
+            .child(
+                resizable_panel()
+                    .size(px(250.))
+                    .size_range(px(180.)..px(480.))
+                    .fixed()
+                    .visible(self.sidebar_open)
+                    .child(self.sidebar(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(320.)..Pixels::MAX)
+                    .child(center),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(430.))
+                    .size_range(px(280.)..px(780.))
+                    .fixed()
+                    .visible(show_agent_dock)
+                    .child(self.agent_panel(cx)),
+            );
+
+        let body: AnyElement = if let Some(terminal) = terminal {
+            v_resizable("workspace-v-split")
+                .child(
+                    resizable_panel()
+                        .size_range(px(220.)..Pixels::MAX)
+                        .child(main_row),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(280.))
+                        .size_range(px(140.)..px(560.))
+                        .fixed()
+                        .child(terminal),
+                )
+                .into_any_element()
+        } else {
+            main_row.into_any_element()
+        };
+
         v_flex()
+            .relative()
             .size_full()
             .bg(c::bg())
             .text_color(c::text())
+            .capture_key_down(cx.listener(Self::handle_modal_capture_key))
             .on_action(
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
                     this.toggle_terminal(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &NewTerminalTab, window, cx| {
+                this.new_terminal_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_open = !this.sidebar_open;
+                this.save_shell_preferences();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAgentDock, _, cx| {
+                this.toggle_agent_dock(cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuickOpenFile, window, cx| {
+                if this.quick_open_open {
+                    this.close_quick_open(window, cx);
+                } else {
+                    this.open_quick_file(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+                if this.goto_line_open {
+                    this.close_goto_line(window, cx);
+                } else {
+                    this.open_goto_line(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace, _, cx| {
+                this.toggle_workspace_menu(cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToDocumentSymbol, window, cx| {
+                if this.symbol_picker_open && this.symbol_picker_mode == SymbolMode::Document {
+                    this.close_symbol_picker(window, cx);
+                } else {
+                    this.open_symbol_picker(SymbolMode::Document, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoToWorkspaceSymbol, window, cx| {
+                if this.symbol_picker_open && this.symbol_picker_mode == SymbolMode::Workspace {
+                    this.close_symbol_picker(window, cx);
+                } else {
+                    this.open_symbol_picker(SymbolMode::Workspace, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceSearch, window, cx| {
+                this.open_workspace_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceReplace, window, cx| {
+                this.open_workspace_replace(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDiffView, _, cx| {
+                this.open_view(ViewKind::Diff, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, window, cx| {
+                this.toggle_preview(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplitEditor, window, cx| {
+                this.toggle_split_editor(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSoftWrap, window, cx| {
+                this.toggle_soft_wrap(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SendSelectionToAgent, window, cx| {
+                this.send_selection_to_agent(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInlineEdit, window, cx| {
+                if this.inline_edit_open {
+                    this.close_inline_edit(window, cx);
+                } else {
+                    this.open_inline_edit(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.adjust_editor_font(1., false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.adjust_editor_font(-1., false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.adjust_editor_font(0., true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatDocument, window, cx| {
+                this.format_active_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| {
+                this.rename_symbol(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
+                this.save_active_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveAllFiles, _, cx| {
+                this.save_all_files(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseEditorTab, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.close_active(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextEditorTab, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.next_tab(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevEditorTab, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.prev_tab(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                let opening = !this.palette_open;
+                this.close_all_overlays(window, cx);
+                this.palette_open = opening;
+                this.modal_selected_index = 0;
+                if this.palette_open {
+                    this.palette_query.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            }))
             .child(self.title_bar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .when(self.sidebar_open, |d| d.child(self.sidebar(cx)))
-                    .child(center),
-            )
-            .when_some(terminal, |d, terminal| {
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(self.status_bar(cx))
+            .child(self.quick_open_panel(cx))
+            .child(self.symbol_picker_panel(cx))
+            .child(self.branch_menu_panel(cx))
+            .child(self.gojo_menu_panel(cx))
+            .child(self.inline_edit_panel(cx))
+            .child(self.goto_line_panel(cx))
+            .child(self.workspace_menu_panel(cx))
+            .when(self.palette_open, |d| {
                 d.child(
                     div()
-                        .h(px(320.))
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(c::border())
-                        .child(terminal),
+                        .absolute()
+                        .top(px(46.))
+                        .left_0()
+                        .right_0()
+                        .child(self.palette_panel(cx)),
                 )
             })
-            .child(self.status_bar(cx))
+            .when(self.notifications_open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(46.))
+                        .left_0()
+                        .right_0()
+                        .child(self.notifications_panel(cx)),
+                )
+            })
     }
 }
 
-pub(crate) fn render_entry(ix: usize, entry: &Entry, md_style: &TextViewStyle) -> AnyElement {
+pub(crate) fn render_entry(
+    ix: usize,
+    entry: &Entry,
+    md_style: &TextViewStyle,
+    transcript: WeakEntity<Transcript>,
+) -> AnyElement {
     match entry {
         Entry::User(text) => div()
             .pt_5()
@@ -2281,59 +4734,106 @@ pub(crate) fn render_entry(ix: usize, entry: &Entry, md_style: &TextViewStyle) -
             title,
             detail,
             state,
-        } => div()
-            .pt_2()
-            .child(
-                v_flex()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(c::border())
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .h(px(28.))
-                            .gap_2()
-                            .bg(c::surface())
-                            .text_xs()
-                            .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_color(c::text_muted())
-                                    .child(title.clone()),
-                            )
-                            .child(match state {
-                                ToolState::Done => Icon::new(IconName::Check)
-                                    .xsmall()
-                                    .text_color(c::green())
-                                    .into_any_element(),
-                                ToolState::Failed => Icon::new(IconName::CircleX)
-                                    .xsmall()
-                                    .text_color(c::red())
-                                    .into_any_element(),
-                                ToolState::Running => {
-                                    spinner(("tool-spin", ix), c::accent()).into_any_element()
-                                }
-                            }),
-                    )
-                    .when(!detail.is_empty(), |d| {
-                        d.child(
-                            div()
+        } => {
+            let target = transcript::extract_tool_target(title);
+            div()
+                .pt_2()
+                .child(
+                    v_flex()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(c::border())
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
                                 .px_2()
-                                .py_1p5()
-                                .bg(c::editor_dark())
-                                .border_t_1()
-                                .border_color(c::border())
-                                .font_family(MONO)
+                                .h(px(28.))
+                                .gap_1p5()
+                                .bg(c::surface())
                                 .text_xs()
-                                .text_color(c::text_muted())
-                                .child(detail.clone()),
+                                .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(c::text_muted())
+                                        .child(title.clone()),
+                                )
+                                .when_some(target, |row, (file_path, is_edit)| {
+                                    let open_tx = transcript.clone();
+                                    let diff_tx = transcript.clone();
+                                    row.when(is_edit, |r| {
+                                        r.child(
+                                            div()
+                                                .id(("tool-diff", ix))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(c::element())
+                                                .text_color(c::accent())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(c::element_selected()))
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(t) = diff_tx.upgrade() {
+                                                        t.update(cx, |t, cx| t.emit_open_diff(cx));
+                                                    }
+                                                })
+                                                .child("Diff"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("tool-open", ix))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(c::element())
+                                            .text_color(c::text_muted())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(c::element_selected()).text_color(c::text())
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(t) = open_tx.upgrade() {
+                                                    t.update(cx, |t, cx| {
+                                                        t.emit_open_file(file_path.clone(), cx);
+                                                    });
+                                                }
+                                            })
+                                            .child("Open"),
+                                    )
+                                })
+                                .child(match state {
+                                    ToolState::Done => Icon::new(IconName::Check)
+                                        .xsmall()
+                                        .text_color(c::green())
+                                        .into_any_element(),
+                                    ToolState::Failed => Icon::new(IconName::CircleX)
+                                        .xsmall()
+                                        .text_color(c::red())
+                                        .into_any_element(),
+                                    ToolState::Running => {
+                                        spinner(("tool-spin", ix), c::accent()).into_any_element()
+                                    }
+                                }),
                         )
-                    }),
-            )
-            .into_any_element(),
+                        .when(!detail.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_1p5()
+                                    .bg(c::editor_dark())
+                                    .border_t_1()
+                                    .border_color(c::border())
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(detail.clone()),
+                            )
+                        }),
+                )
+                .into_any_element()
+        }
         Entry::Assistant(md) => div()
             .pt_3()
             .text_sm()
@@ -2363,7 +4863,7 @@ pub(crate) fn markdown_style(cx: &App) -> TextViewStyle {
     };
     TextViewStyle {
         highlight_theme: cx.theme().highlight_theme.clone(),
-        is_dark: true,
+        is_dark: palette::active().mode() == ThemeMode::Dark,
         code_block,
         table,
         table_head,
@@ -2668,13 +5168,46 @@ fn main() {
     if velum_code_lib::headless::tool_adapter_main() {
         return;
     }
+    // Teach the highlight registry the spellings files and fences use
+    // (jsx, pyi, htm, kts, ...) before the first frame renders.
+    languages::register_aliases();
     let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
     app.run(|cx: &mut App| {
         gpui_component::init(cx);
-        cx.bind_keys([KeyBinding::new("ctrl-`", ToggleTerminal, None)]);
-        let config: ThemeConfig =
-            serde_json::from_str(include_str!("../assets/one-dark.json")).expect("theme json");
-        Theme::change(ThemeMode::Dark, None, cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-`", ToggleTerminal, None),
+            KeyBinding::new("ctrl-shift-`", NewTerminalTab, None),
+            KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-shift-a", ToggleAgentDock, None),
+            KeyBinding::new("ctrl-p", QuickOpenFile, None),
+            KeyBinding::new("ctrl-g", GoToLine, None),
+            KeyBinding::new("ctrl-alt-o", SwitchWorkspace, None),
+            KeyBinding::new("ctrl-shift-o", GoToDocumentSymbol, None),
+            KeyBinding::new("ctrl-t", GoToWorkspaceSymbol, None),
+            KeyBinding::new("ctrl-shift-f", WorkspaceSearch, None),
+            KeyBinding::new("ctrl-shift-h", WorkspaceReplace, None),
+            KeyBinding::new("ctrl-shift-g", OpenDiffView, None),
+            KeyBinding::new("ctrl-shift-v", TogglePreview, None),
+            KeyBinding::new("ctrl-\\", ToggleSplitEditor, None),
+            KeyBinding::new("alt-z", ToggleSoftWrap, None),
+            KeyBinding::new("ctrl-l", SendSelectionToAgent, None),
+            KeyBinding::new("ctrl-k", OpenInlineEdit, None),
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-0", ZoomReset, None),
+            KeyBinding::new("shift-alt-f", FormatDocument, None),
+            KeyBinding::new("f2", RenameSymbol, None),
+            KeyBinding::new("ctrl-s", SaveFile, None),
+            KeyBinding::new("ctrl-shift-s", SaveAllFiles, None),
+            KeyBinding::new("ctrl-w", CloseEditorTab, None),
+            KeyBinding::new("ctrl-tab", NextEditorTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevEditorTab, None),
+            KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+        ]);
+        let initial_theme = palette::AppTheme::OneDark;
+        palette::set_active(initial_theme);
+        let config: ThemeConfig = serde_json::from_str(initial_theme.json()).expect("theme json");
+        Theme::change(initial_theme.mode(), None, cx);
         Theme::global_mut(cx).apply_config(&Rc::new(config));
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
@@ -2690,4 +5223,34 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+}
+
+fn record_recent_workspace(list: &mut Vec<String>, path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    list.retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+    list.insert(0, trimmed.to_owned());
+    if list.len() > 12 {
+        list.truncate(12);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::record_recent_workspace;
+
+    #[test]
+    fn records_mru_workspaces_deduplicated_and_capped() {
+        let mut recent = Vec::new();
+        for i in 0..15 {
+            record_recent_workspace(&mut recent, &format!(r"C:\work\proj-{i}"));
+        }
+        assert_eq!(recent.len(), 12);
+        assert_eq!(recent[0], r"C:\work\proj-14");
+        record_recent_workspace(&mut recent, r"c:\work\proj-10");
+        assert_eq!(recent.len(), 12);
+        assert_eq!(recent[0], r"c:\work\proj-10");
+    }
 }
