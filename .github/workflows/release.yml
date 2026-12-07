@@ -114,10 +114,10 @@ jobs:
             $manifestRaw = Get-Content $manifestPath -Raw
             $updatedManifest = [regex]::Replace(
               $manifestRaw,
-              'version="[0-9\.]+"',
-              "version=`"$next.0`""
+              '(<assemblyIdentity\s+version=")[0-9\.]+(")',
+              "`${1}$next.0`${2}"
             )
-            Set-Content -Path $manifestPath -Value $updatedManifest -Encoding UTF8 -NoNewline
+            [System.IO.File]::WriteAllText((Resolve-Path $manifestPath), $updatedManifest, [System.Text.UTF8Encoding]::new($false))
           }
 
           # Build concise release notes from commits since the last tag.

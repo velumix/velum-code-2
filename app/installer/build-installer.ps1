@@ -41,8 +41,8 @@ using System.Reflection;
 
 $manifestOut = Join-Path $obj 'setup.manifest'
 $manifestRaw = Get-Content (Join-Path $PSScriptRoot 'setup.manifest') -Raw
-$manifestRaw = [regex]::Replace($manifestRaw, 'version="[0-9\.]+"', "version=`"$winVer`"")
-Set-Content -Path $manifestOut -Value $manifestRaw -Encoding UTF8
+$manifestRaw = [regex]::Replace($manifestRaw, '(<assemblyIdentity\s+version=")[0-9\.]+(")', "`${1}$winVer`${2}")
+[System.IO.File]::WriteAllText($manifestOut, $manifestRaw, [System.Text.UTF8Encoding]::new($false))
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
