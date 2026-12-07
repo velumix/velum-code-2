@@ -838,7 +838,7 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
             let n: u8 = key[1..].parse().ok()?;
             return match n {
                 1..=4 => {
-                    let f = [b'P', b'Q', b'R', b'S'][n as usize - 1] as char;
+                    let f = b"PQRS"[n as usize - 1] as char;
                     if code > 1 { named(format!("\x1b[1;{code}{f}")) } else { named(format!("\x1bO{f}")) }
                 }
                 5..=12 => {

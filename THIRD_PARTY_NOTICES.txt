@@ -2711,12 +2711,12 @@ License metadata: MIT
 Upstream: https://registry.npmjs.org/zwitch/-/zwitch-2.0.4.tgz
   license: TEXT ca4662cb5d1b738fbe5350c0d5485ba11773b4b7208974082ae6e129a52d631d
 
-runtime: Rust Standard Library 1.98.1
+runtime: Rust Standard Library 1.100.1
 License metadata: MIT OR Apache-2.0 (full standard-library copyright/license report retained)
-Upstream: https://github.com/rust-lang/rust/tree/1.98.1/library
-  legal/upstream/Rust-1.98.1-MIT.txt: TEXT b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0 (https://static.rust-lang.org/dist/rust-1.98.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/MIT.txt)
-  legal/upstream/Rust-1.98.1-Apache-2.0.txt: TEXT 074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff (https://static.rust-lang.org/dist/rust-1.98.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/Apache-2.0.txt)
-  Additional copyright/license report: legal/upstream/Rust-1.98.1-COPYRIGHT-library.html (SHA-256 68129500b616d5838629e68f55ff3aed5e096dacf60ce9eb41bbe599a563afa6; provided in its original format)
+Upstream: https://github.com/rust-lang/rust/tree/1.100.1/library
+  legal/upstream/Rust-1.100.1-MIT.txt: TEXT b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0 (https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/MIT.txt)
+  legal/upstream/Rust-1.100.1-Apache-2.0.txt: TEXT 074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff (https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/Apache-2.0.txt)
+  Additional copyright/license report: legal/upstream/Rust-1.100.1-COPYRIGHT-library.html (SHA-256 626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799; provided in its original format)
 
 LICENSE AND NOTICE TEXTS
 

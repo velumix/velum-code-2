@@ -66,9 +66,9 @@
       "../legal/upstream/webview2-SDK-NOTICE.txt": "legal/upstream/webview2-SDK-NOTICE.txt",
       "../legal/upstream/webview2-com-LICENSE": "legal/upstream/webview2-com-LICENSE",
       "../legal/upstream/webview2-com-macros-LICENSE": "legal/upstream/webview2-com-macros-LICENSE",
-      "../legal/upstream/Rust-1.98.1-MIT.txt": "legal/upstream/Rust-1.98.1-MIT.txt",
-      "../legal/upstream/Rust-1.98.1-Apache-2.0.txt": "legal/upstream/Rust-1.98.1-Apache-2.0.txt",
-      "../legal/upstream/Rust-1.98.1-COPYRIGHT-library.html": "legal/upstream/Rust-1.98.1-COPYRIGHT-library.html"
+      "../legal/upstream/Rust-1.100.1-MIT.txt": "legal/upstream/Rust-1.100.1-MIT.txt",
+      "../legal/upstream/Rust-1.100.1-Apache-2.0.txt": "legal/upstream/Rust-1.100.1-Apache-2.0.txt",
+      "../legal/upstream/Rust-1.100.1-COPYRIGHT-library.html": "legal/upstream/Rust-1.100.1-COPYRIGHT-library.html"
     },
     "icon": [
       "icons/32x32.png",

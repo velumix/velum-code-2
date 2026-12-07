@@ -408,8 +408,7 @@ fn resolve_repo_name(workspace: &str, repo_override: Option<&str>) -> Result<Str
 }
 
 pub fn setup(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let config = crate::paths::config_dir_override()
-        .unwrap_or(app.path().app_config_dir()?);
+    let config = crate::paths::config_dir_override().unwrap_or(app.path().app_config_dir()?);
     app.manage(GitHubState::new(config));
     Ok(())
 }

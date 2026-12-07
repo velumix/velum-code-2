@@ -1853,12 +1853,18 @@ pub(crate) fn render_entry(ix: usize, entry: &Entry, md_style: &TextViewStyle) -
 /// Markdown surfaces in One Dark: code blocks on the editor background,
 /// tables on the raised surface, inline code as a subtle chip.
 pub(crate) fn markdown_style(cx: &App) -> TextViewStyle {
-    let mut code_block = StyleRefinement::default();
-    code_block.background = Some(c::editor_dark().into());
-    let mut table = StyleRefinement::default();
-    table.background = Some(c::bg().into());
-    let mut table_head = StyleRefinement::default();
-    table_head.background = Some(c::surface().into());
+    let code_block = StyleRefinement {
+        background: Some(c::editor_dark().into()),
+        ..Default::default()
+    };
+    let table = StyleRefinement {
+        background: Some(c::bg().into()),
+        ..Default::default()
+    };
+    let table_head = StyleRefinement {
+        background: Some(c::surface().into()),
+        ..Default::default()
+    };
     TextViewStyle {
         highlight_theme: cx.theme().highlight_theme.clone(),
         is_dark: true,

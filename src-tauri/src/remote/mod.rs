@@ -236,8 +236,7 @@ impl Core {
 }
 
 pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let config = crate::paths::config_dir_override()
-        .unwrap_or(app.path().app_config_dir()?);
+    let config = crate::paths::config_dir_override().unwrap_or(app.path().app_config_dir()?);
     let path = config.join("remote.json");
     let saved: Saved = std::fs::read(&path)
         .ok()

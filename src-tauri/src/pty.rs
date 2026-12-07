@@ -458,7 +458,11 @@ pub(crate) fn shell_args(base: Vec<String>, program: &str, syntax_colors: bool) 
         .unwrap_or_default();
     let mut args = base;
     if syntax_colors && (name == "pwsh" || name == "powershell") {
-        args.extend(["-NoExit".into(), "-Command".into(), SHELL_SYNTAX_COLORS.into()]);
+        args.extend([
+            "-NoExit".into(),
+            "-Command".into(),
+            SHELL_SYNTAX_COLORS.into(),
+        ]);
     }
     args
 }
@@ -717,6 +721,7 @@ fn spawn_session(
 /// Input is forwarded raw: no quoting, escaping, or string interpolation is
 /// applied to what the user types or pastes, so Windows paths and backslashes
 /// reach the shell exactly as entered.
+#[allow(clippy::too_many_arguments)] // Tauri injects app and state into this IPC command.
 #[tauri::command]
 pub fn shell_spawn(
     app: AppHandle,

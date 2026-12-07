@@ -242,31 +242,31 @@
     {
       "ecosystem": "runtime",
       "name": "Rust Standard Library",
-      "version": "1.98.1",
+      "version": "1.100.1",
       "license": "MIT OR Apache-2.0 (full standard-library copyright/license report retained)",
-      "repository": "https://github.com/rust-lang/rust/tree/1.98.1/library",
+      "repository": "https://github.com/rust-lang/rust/tree/1.100.1/library",
       "files": [
         {
-          "path": "legal/upstream/Rust-1.98.1-MIT.txt",
+          "path": "legal/upstream/Rust-1.100.1-MIT.txt",
           "sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
-          "sourceUrl": "https://static.rust-lang.org/dist/rust-1.98.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/MIT.txt"
+          "sourceUrl": "https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/MIT.txt"
         },
         {
-          "path": "legal/upstream/Rust-1.98.1-Apache-2.0.txt",
+          "path": "legal/upstream/Rust-1.100.1-Apache-2.0.txt",
           "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
-          "sourceUrl": "https://static.rust-lang.org/dist/rust-1.98.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/Apache-2.0.txt"
+          "sourceUrl": "https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/licenses/Apache-2.0.txt"
         }
       ],
       "additionalMaterials": [
         {
-          "path": "legal/upstream/Rust-1.98.1-COPYRIGHT-library.html",
-          "sha256": "68129500b616d5838629e68f55ff3aed5e096dacf60ce9eb41bbe599a563afa6",
-          "sourceUrl": "https://static.rust-lang.org/dist/rust-1.98.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/COPYRIGHT-library.html"
+          "path": "legal/upstream/Rust-1.100.1-COPYRIGHT-library.html",
+          "sha256": "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799",
+          "sourceUrl": "https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz#share/doc/rust/COPYRIGHT-library.html"
         }
       ],
       "toolchainVerification": {
         "file": "rust-toolchain.toml",
-        "channel": "1.98.1"
+        "channel": "1.100.1"
       }
     }
   ],

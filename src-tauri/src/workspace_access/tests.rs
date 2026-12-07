@@ -238,7 +238,8 @@ fn native_command_stderr_is_not_a_powershell_failure() {
 
 #[test]
 fn native_wrapper_does_not_mask_a_real_powershell_error() {
-    let native = "    + CategoryInfo          : NotSpecified: (progress:String) [], RemoteException\n\
+    let native =
+        "    + CategoryInfo          : NotSpecified: (progress:String) [], RemoteException\n\
                   + FullyQualifiedErrorId : NativeCommandError";
     let real = "    + CategoryInfo          : PermissionDenied: (C:\\secret) [Get-ChildItem], UnauthorizedAccessException\n\
                 + FullyQualifiedErrorId : UnauthorizedAccessException";

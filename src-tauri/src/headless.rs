@@ -5,15 +5,15 @@
 //! arrive through [`on_agent_event`] exactly as the WebView receives them.
 use tauri::{AppHandle, Listener, Manager};
 
+pub use crate::bots::{Profile as BotProfile, View as BotsView};
 pub use crate::events::AgentEvent;
 pub use crate::history::Summary;
 pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
+pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
+pub use crate::memory::{Note as MemoryNote, Request as MemoryRequest, View as MemoryView};
 pub use crate::provider_models::{Catalog, Model, RunOptions};
 pub use crate::providers::Provider;
 pub use crate::runner::NewInfo;
-pub use crate::bots::{Profile as BotProfile, View as BotsView};
-pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
-pub use crate::memory::{Note as MemoryNote, Request as MemoryRequest, View as MemoryView};
 
 /// Serves the per-turn MCP tool adapter when this process was launched as
 /// one (`--velum-tool-stdio`) and returns true. Native shells must call this
@@ -52,7 +52,9 @@ pub fn run(on_ready: impl FnOnce(AppHandle) + Send + 'static) {
             }
             // A headless backend has no windows, so it must not exit when
             // the (nonexistent) last window closes; the shell decides.
-            tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => api.prevent_exit(),
             tauri::RunEvent::Exit => crate::shutdown(app),
             _ => {}
         });
@@ -140,7 +142,10 @@ pub struct ProviderInfo {
 pub fn providers() -> Vec<ProviderInfo> {
     Provider::ALL
         .into_iter()
-        .map(|id| ProviderInfo { id, installed: id.resolve().is_some() })
+        .map(|id| ProviderInfo {
+            id,
+            installed: id.resolve().is_some(),
+        })
         .collect()
 }
 
@@ -183,13 +188,19 @@ pub fn exit(app: &AppHandle) {
 
 /// Runs one kanban board request for a workspace, mirroring `kanban_request`.
 /// Blocking file IO: call from a worker thread.
-pub fn kanban(app: &AppHandle, workspace: &str, request: KanbanRequest) -> Result<KanbanBoard, String> {
+pub fn kanban(
+    app: &AppHandle,
+    workspace: &str,
+    request: KanbanRequest,
+) -> Result<KanbanBoard, String> {
     if let KanbanRequest::Save { card, .. } = &request {
         if let Some(a) = &card.assignment {
             app.state::<crate::bots::Store>().get(&a.bot_id)?;
         }
     }
-    let board = app.state::<crate::kanban::Store>().request(workspace, request)?;
+    let board = app
+        .state::<crate::kanban::Store>()
+        .request(workspace, request)?;
     crate::automation::sync(app, workspace, &board)
         .map_err(|e| format!("Board saved, but its schedule could not be updated: {e}"))?;
     Ok(board)
@@ -208,13 +219,17 @@ pub fn kanban_create(app: &AppHandle, workspace: &str, title: &str) -> Result<Ka
     kanban(
         app,
         workspace,
-        KanbanRequest::Save { revision: board.revision, card: Box::new(card) },
+        KanbanRequest::Save {
+            revision: board.revision,
+            card: Box::new(card),
+        },
     )
 }
 
 /// Every bot profile with the vault root and load warnings.
 pub fn bots(app: &AppHandle) -> Result<BotsView, String> {
-    app.state::<crate::bots::Store>().request(crate::bots::Request::List {})
+    app.state::<crate::bots::Store>()
+        .request(crate::bots::Request::List {})
 }
 
 /// Opens a bot's profile files (or its memory vault) in the file manager.
@@ -224,7 +239,11 @@ pub fn bots_open(app: &AppHandle, id: &str, memory: bool) -> Result<(), String> 
 
 /// Runs one memory-vault request for a workspace, mirroring `memory_request`.
 /// Blocking file IO: call from a worker thread.
-pub fn memory(app: &AppHandle, workspace: &str, request: MemoryRequest) -> Result<MemoryView, String> {
+pub fn memory(
+    app: &AppHandle,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
     crate::memory::memory_request(app.clone(), workspace.to_owned(), request)
 }
 
@@ -251,7 +270,10 @@ pub fn user_shell(shell: &str, syntax_colors: bool) -> (String, Vec<String>, Str
 }
 
 /// The existing path a terminal reference names, resolved against `base`.
-pub fn resolve_terminal_path(base: Option<&std::path::Path>, raw: &str) -> Option<std::path::PathBuf> {
+pub fn resolve_terminal_path(
+    base: Option<&std::path::Path>,
+    raw: &str,
+) -> Option<std::path::PathBuf> {
     crate::terminal_links::resolve_path(base, raw)
 }
 
@@ -278,7 +300,10 @@ pub fn save_shell_preferences(app: &AppHandle, gpui: serde_json::Value) -> Resul
     let mut profile = store
         .load()?
         .unwrap_or_else(|| serde_json::json!({"version": 1, "settings": {}}));
-    let Some(settings) = profile.get_mut("settings").and_then(serde_json::Value::as_object_mut) else {
+    let Some(settings) = profile
+        .get_mut("settings")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
         return Err("Saved settings profile is malformed.".into());
     };
     settings.insert("gpui".into(), gpui);

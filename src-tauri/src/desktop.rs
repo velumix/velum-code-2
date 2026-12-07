@@ -61,8 +61,7 @@ fn status(state: &DesktopState) -> DesktopStatus {
 pub fn setup(app: &mut tauri::App, tray: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Useful for isolated native integration runs; normal installations use
     // the standard per-user application configuration directory.
-    let config_dir = crate::paths::config_dir_override()
-        .unwrap_or(app.path().app_config_dir()?);
+    let config_dir = crate::paths::config_dir_override().unwrap_or(app.path().app_config_dir()?);
     let preferences_path = config_dir.join("desktop.json");
     let preferences: Preferences = std::fs::read(&preferences_path)
         .ok()

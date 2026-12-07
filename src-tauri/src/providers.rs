@@ -143,25 +143,25 @@ pub struct Info {
 #[tauri::command]
 pub fn provider_status() -> Vec<Info> {
     Provider::ALL
-    .into_iter()
-    .map(|id| Info {
-        id,
-        name: id.label(),
-        command: id.command(),
-        installed: id.resolve().is_some(),
-        setup_url: match id {
-            Provider::Muse => "https://github.com/velumix/VelumCode#providers",
-            Provider::Codex => "https://developers.openai.com/codex/cli/",
-            Provider::Claude => "https://code.claude.com/docs/en/overview",
-            Provider::Antigravity => "https://antigravity.google/docs/getting-started?tab=cli",
-            Provider::Bonsai => "http://localhost:8080",
-            Provider::OpenCode => "https://opencode.ai/docs",
-            Provider::SubQ => "https://console.subq.ai/api-keys",
-            Provider::MiMo => "https://platform.xiaomimimo.com",
-            Provider::SillyTavern => "https://docs.sillytavern.app/",
-        },
-    })
-    .collect()
+        .into_iter()
+        .map(|id| Info {
+            id,
+            name: id.label(),
+            command: id.command(),
+            installed: id.resolve().is_some(),
+            setup_url: match id {
+                Provider::Muse => "https://github.com/velumix/VelumCode#providers",
+                Provider::Codex => "https://developers.openai.com/codex/cli/",
+                Provider::Claude => "https://code.claude.com/docs/en/overview",
+                Provider::Antigravity => "https://antigravity.google/docs/getting-started?tab=cli",
+                Provider::Bonsai => "http://localhost:8080",
+                Provider::OpenCode => "https://opencode.ai/docs",
+                Provider::SubQ => "https://console.subq.ai/api-keys",
+                Provider::MiMo => "https://platform.xiaomimimo.com",
+                Provider::SillyTavern => "https://docs.sillytavern.app/",
+            },
+        })
+        .collect()
 }
 
 pub fn exec_command(

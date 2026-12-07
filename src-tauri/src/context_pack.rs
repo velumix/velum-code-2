@@ -141,7 +141,12 @@ fn manifest_summary(root: &Path, files: &[String]) -> Vec<String> {
 
 fn finalize_pack(mut body: String, mut truncated: bool, max_bytes: usize) -> (String, bool) {
     let footer_len = |is_truncated: bool| {
-        CLOSE_TAG.len() + if is_truncated { TRUNCATED_NOTICE.len() } else { 0 }
+        CLOSE_TAG.len()
+            + if is_truncated {
+                TRUNCATED_NOTICE.len()
+            } else {
+                0
+            }
     };
     if body.len() + footer_len(truncated) > max_bytes {
         truncated = true;
@@ -151,7 +156,7 @@ fn finalize_pack(mut body: String, mut truncated: bool, max_bytes: usize) -> (St
             cut = &cut[..=nl];
         }
         body = cut.to_string();
-        if !body.is_empty() && !body.ends_with('\n') && body.len() + 1 <= budget {
+        if !body.is_empty() && !body.ends_with('\n') && body.len() < budget {
             body.push('\n');
         }
     }

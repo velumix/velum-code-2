@@ -334,7 +334,7 @@ impl HistoryState {
                 Some((modified, path))
             })
             .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         files
             .into_iter()
             .filter_map(|(modified, path)| {
@@ -628,7 +628,13 @@ mod tests {
         let logs = SessionLog::default();
         for (tab, prompt) in [("tab-old", "first prompt"), ("tab-new", "second prompt")] {
             logs.register(tab, "project".into());
-            store.bind(tab, tab.into(), "project".into(), Provider::Muse, String::new());
+            store.bind(
+                tab,
+                tab.into(),
+                "project".into(),
+                Provider::Muse,
+                String::new(),
+            );
             logs.record(
                 tab,
                 &AgentEvent::TurnStart {
@@ -646,7 +652,9 @@ mod tests {
         tabs.sort();
         assert_eq!(tabs, vec!["tab-new", "tab-old"]);
         assert!(summaries.iter().any(|s| s.title == "first prompt"));
-        assert!(summaries.iter().all(|s| s.provider == Provider::Muse && s.workspace == "project"));
+        assert!(summaries
+            .iter()
+            .all(|s| s.provider == Provider::Muse && s.workspace == "project"));
         assert_eq!(store.summaries(1).len(), 1);
         for tab in ["tab-old", "tab-new", "desktop", "broken"] {
             fs::remove_file(root.join(format!("{tab}.json"))).unwrap();

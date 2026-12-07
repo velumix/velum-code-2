@@ -22,7 +22,10 @@ pub(crate) fn resolve_path(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
             if path.is_absolute() {
                 path
             } else {
-                base.filter(|b| b.is_dir()).map(Path::to_path_buf).unwrap_or_else(home).join(path)
+                base.filter(|b| b.is_dir())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(home)
+                    .join(path)
             }
         }
     };
@@ -41,7 +44,10 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 /// For each candidate, the absolute path it names, or `None` if nothing
 /// exists there. Lets the terminal underline only real files.
 #[tauri::command]
-pub async fn terminal_resolve_paths(base: Option<String>, paths: Vec<String>) -> Vec<Option<String>> {
+pub async fn terminal_resolve_paths(
+    base: Option<String>,
+    paths: Vec<String>,
+) -> Vec<Option<String>> {
     let base = base.filter(|b| !b.trim().is_empty()).map(PathBuf::from);
     paths
         .iter()
@@ -98,7 +104,9 @@ pub(crate) fn open_location(
             ("Cursor", &["cursor.cmd", "cursor.exe", "cursor"], &["-g"]),
         ];
         for (label, names, flags) in editors {
-            let Some(program) = on_path(names) else { continue };
+            let Some(program) = on_path(names) else {
+                continue;
+            };
             let mut cmd = std::process::Command::new(program);
             cmd.args(flags).arg(&target);
             #[cfg(windows)]
@@ -130,7 +138,10 @@ mod tests {
         let rel = resolve_path(Some(&dir), "src/main.rs").expect("relative");
         assert!(rel.ends_with("main.rs"));
         assert!(!rel.to_string_lossy().starts_with(r"\\?\"));
-        assert_eq!(resolve_path(None, &rel.display().to_string()), Some(rel.clone()));
+        assert_eq!(
+            resolve_path(None, &rel.display().to_string()),
+            Some(rel.clone())
+        );
         assert_eq!(resolve_path(Some(&dir), "src/missing.rs"), None);
         assert_eq!(resolve_path(Some(&dir), ""), None);
         std::fs::remove_dir_all(&dir).ok();

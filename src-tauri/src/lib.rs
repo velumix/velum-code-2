@@ -8,8 +8,8 @@ mod codex_control;
 mod context_pack;
 mod desktop;
 mod events;
-pub mod headless;
 mod github;
+pub mod headless;
 mod history;
 mod interactions;
 mod kanban;
@@ -136,8 +136,8 @@ fn builder(headless: bool) -> tauri::Builder<tauri::Wry> {
         .manage(AgentState::default())
         .manage(session_log::SessionLog::default())
         .setup(move |app| {
-            let config_dir = paths::config_dir_override()
-                .or_else(|| app.path().app_config_dir().ok());
+            let config_dir =
+                paths::config_dir_override().or_else(|| app.path().app_config_dir().ok());
             if let Some(config_dir) = config_dir {
                 install_panic_hook(config_dir);
             }
