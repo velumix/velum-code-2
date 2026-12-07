@@ -25,14 +25,14 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 
 | Area | Capabilities |
 | --- | --- |
-| **Multi-Tab Code Editor** | 36 bundled Tree-sitter grammars + Luau (Roblox), split editor panes (`Ctrl+\`), breadcrumbs, code folding, auto-close, smart indent, `Ctrl+F`, soft wrap (`Alt+Z`), font zoom (`Ctrl+=`/`-`/`0`), `LF`/`CRLF` preservation, unsaved-changes close guard, `Close Others` / `Close Saved` / `Copy Path`, per-file Git diff pill, and on-demand line `Blame`. |
-| **LSP & Auto-Toolchains** | Built-in async stdio LSP client (diagnostics, hover, completions, go-to-definition, code actions, `Shift+Alt+F` format / Format-on-Save, `F2` cross-file rename, `Ctrl+Shift+O` / `Ctrl+T` symbols) + one-click toolchain installer for **Roblox Luau (`luau-lsp` + `globalTypes.d.luau`)**, **Rust**, **TS/JS**, **Python**, **Go**, **C/C++**, **Zig**, and **C#**. |
+| **Multi-Tab Code Editor** | 36 bundled Tree-sitter grammars + Luau (Roblox), split editor panes (`Ctrl+\`), **real Git gutter bars** + inline hunk nav (`Alt+F5`) & single-hunk `Revert Hunk`, `Ctrl+/` comments, `Alt+Up/Down` move lines, `Ctrl+D` multi-cursor next occurrence, `Ctrl+Shift+K` delete line, `Shift+Alt+Down` duplicate line, right-click Tab context menus & reorder, breadcrumbs, code folding, auto-close, smart indent, `Ctrl+F`, soft wrap (`Alt+Z`), font zoom (`Ctrl+=`/`-`/`0`), `LF`/`CRLF` preservation, unsaved-changes close guard, and on-demand line `Blame`. |
+| **LSP & Auto-Toolchains** | Built-in async stdio LSP client (diagnostics, hover, completions, go-to-definition, **`Ctrl+.` Quick Fix & Code Actions**, `Shift+Alt+F` format / Format-on-Save, `F2` cross-file rename, `Ctrl+Shift+O` / `Ctrl+T` symbols) + one-click toolchain installer for **Roblox Luau (`luau-lsp` + `globalTypes.d.luau`)**, **Rust**, **TS/JS**, **Python**, **Go**, **C/C++**, **Zig**, and **C#**. |
 | **Native Gojo Roblox Sync** | Detects Gojo projects (`place.json`, `.server.luau`, `.client.luau`, `.luau`) and `gojo.exe`, surfacing a title-bar **Gojo** control to `Pull`, `Push`, `Dry-Run Push`, and `Push & Create` directly against Roblox Studio. |
 | **Split Preview (`Ctrl+Shift+V`)** | Side-by-side native viewer for **Images & SVGs** (zoom + dark/light backdrop), **live Markdown** synced as you type, and an embedded **WebView2** localhost/web preview with Back/Forward/Reload, Full/Tablet/Mobile viewports, and DevTools. |
 | **Explorer, Search & Navigation** | Lazy project tree (`Ctrl+B`) with New File/Folder, inline Rename (`F2`), Recycle-Bin Delete, `@file` attach, collapsible live **Symbol Outline**, Quick Open (`Ctrl+P`), Go-to-Line (`Ctrl+G`), Workspace Search & Replace (`Ctrl+Shift+F` / `Ctrl+Shift+H`), Recent Workspaces (`Ctrl+Alt+O`), keyboard `Up`/`Down`/`Esc` modal navigation, and a live `notify` OS file watcher. |
 | **Git Source Control (`Ctrl+Shift+G`)** | Syntax-highlighted Split/Unified Diff viewer, `git status` Staged/Unstaged lists, Stage/Stage All/Unstage/Discard/Commit, Fetch/Pull/Push, clickable **Commit History** browser, and a title-bar **Branch Switcher** popover. |
 | **Multi-Tab Terminal (`Ctrl+\``)** | Persistent ConPTY + `alacritty_terminal` tabs (`Ctrl+Shift+\``) supporting **PowerShell (`+PS`)**, **Git Bash (`+Bash`)**, and **CMD (`+CMD`)**, with `Ctrl+click` jumping straight from compiler errors to `path:line:col` in the editor. |
-| **Docked Velum Agent (`Ctrl+Shift+A`)** | Code and AI side-by-side: `Ctrl+L` attaches highlighted lines (`file:L12-L34`), `Ctrl+K` opens a floating **Inline AI Edit** prompt with a post-turn **View Diff** banner, clickable `Open`/`Diff` chips on tool cards, plus full **Kanban**, **Bots**, **Memory Vault**, and **Settings** views. |
+| **Docked Velum Agent (`Ctrl+Shift+A`)** | Code and AI side-by-side: `Ctrl+L` attaches highlighted lines (`file:L12-L34`), `Ctrl+K` opens a floating **Inline AI Edit** prompt with a post-turn **View Diff** banner, **automatic Pre-Turn File Checkpoints** with one-click **Restore Checkpoint** rollback, clickable `Open`/`Diff` chips on tool cards, plus full **Kanban**, **Bots**, **Memory Vault**, and **Settings** views. |
 | **4 Built-In Themes** | Instant live switching across **One Dark**, **One Light**, **Tokyo Night**, and **Catppuccin Mocha** (full 41-token Tree-sitter syntax maps), persisted in `settings.gpui`. |
 | **Auto-Updates & CI Releases** | Built-in GitHub Releases auto-updater (`app/src/updater.rs`) checks `latest.json` on startup, verifies SHA-256 digests, and silently upgrades + relaunches via `VelumCodeGPUI-Setup.exe /quiet /relaunch`. Every push to `main` automatically bumps semver and publishes a new Windows x64 release via `.github/workflows/release.yml`. |
 
@@ -56,7 +56,7 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 
 ```powershell
 cd app
-cargo test                           # 42 unit tests
+cargo test                           # 45 unit tests
 cargo build --release                # -> app\target\release\velum-code-2.exe
 .\installer\build-installer.ps1      # -> app\dist\VelumCodeGPUI-Setup.exe
 ```

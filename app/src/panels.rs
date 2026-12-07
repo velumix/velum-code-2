@@ -40,6 +40,17 @@ enum PaletteItem {
     OpenInlineEdit,
     FormatDocument,
     RenameSymbol,
+    QuickFix,
+    ToggleLineComment,
+    MoveLineUp,
+    MoveLineDown,
+    DeleteLine,
+    DuplicateLine,
+    SelectNextOccurrence,
+    NextHunk,
+    PrevHunk,
+    RevertHunk,
+    RestoreLastCheckpoint,
     SaveFile,
     CloseOtherTabs,
     CloseSavedTabs,
@@ -566,6 +577,63 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Settings),
         );
         push(
+            "Quick Fix / LSP Code Actions (Ctrl+.)".into(),
+            "Editor",
+            PaletteItem::QuickFix,
+        );
+        push(
+            "Toggle Line Comment (Ctrl+/)".into(),
+            "Editor",
+            PaletteItem::ToggleLineComment,
+        );
+        push(
+            "Move Line Up (Alt+Up)".into(),
+            "Editor",
+            PaletteItem::MoveLineUp,
+        );
+        push(
+            "Move Line Down (Alt+Down)".into(),
+            "Editor",
+            PaletteItem::MoveLineDown,
+        );
+        push(
+            "Duplicate Line Down (Shift+Alt+Down)".into(),
+            "Editor",
+            PaletteItem::DuplicateLine,
+        );
+        push(
+            "Delete Line (Ctrl+Shift+K)".into(),
+            "Editor",
+            PaletteItem::DeleteLine,
+        );
+        push(
+            "Select Next Occurrence (Ctrl+D)".into(),
+            "Editor",
+            PaletteItem::SelectNextOccurrence,
+        );
+        push(
+            "Next Git Hunk (Alt+F5)".into(),
+            "Git",
+            PaletteItem::NextHunk,
+        );
+        push(
+            "Previous Git Hunk (Shift+Alt+F5)".into(),
+            "Git",
+            PaletteItem::PrevHunk,
+        );
+        push(
+            "Revert Current Git Hunk".into(),
+            "Git",
+            PaletteItem::RevertHunk,
+        );
+        if self.checkpoints.latest().is_some() {
+            push(
+                "Restore Last Agent Checkpoint".into(),
+                "Agent",
+                PaletteItem::RestoreLastCheckpoint,
+            );
+        }
+        push(
             "Check for Updates (GitHub Releases)".into(),
             "Updates",
             PaletteItem::CheckForUpdates,
@@ -661,6 +729,35 @@ impl Workspace {
             PaletteItem::OpenInlineEdit => self.open_inline_edit(window, cx),
             PaletteItem::FormatDocument => self.format_active_file(window, cx),
             PaletteItem::RenameSymbol => self.rename_symbol(window, cx),
+            PaletteItem::QuickFix => self.open_quick_fix(window, cx),
+            PaletteItem::ToggleLineComment => self
+                .active_editor()
+                .update(cx, |e, cx| e.toggle_line_comment(window, cx)),
+            PaletteItem::MoveLineUp => self
+                .active_editor()
+                .update(cx, |e, cx| e.move_lines_active(true, window, cx)),
+            PaletteItem::MoveLineDown => self
+                .active_editor()
+                .update(cx, |e, cx| e.move_lines_active(false, window, cx)),
+            PaletteItem::DeleteLine => self
+                .active_editor()
+                .update(cx, |e, cx| e.delete_lines_active(window, cx)),
+            PaletteItem::DuplicateLine => self
+                .active_editor()
+                .update(cx, |e, cx| e.duplicate_lines_active(window, cx)),
+            PaletteItem::SelectNextOccurrence => self
+                .active_editor()
+                .update(cx, |e, cx| e.select_next_occurrence(window, cx)),
+            PaletteItem::NextHunk => self
+                .active_editor()
+                .update(cx, |e, cx| e.jump_hunk(true, window, cx)),
+            PaletteItem::PrevHunk => self
+                .active_editor()
+                .update(cx, |e, cx| e.jump_hunk(false, window, cx)),
+            PaletteItem::RevertHunk => self
+                .active_editor()
+                .update(cx, |e, cx| e.revert_active_hunk(window, cx)),
+            PaletteItem::RestoreLastCheckpoint => self.restore_last_checkpoint(Some(window), cx),
             PaletteItem::SaveFile => self.save_active_file(window, cx),
             PaletteItem::CloseOtherTabs => self
                 .active_editor()
@@ -3168,6 +3265,138 @@ impl Workspace {
                                     this.choose_workspace_folder(cx);
                                 })),
                         ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating `Ctrl+.` LSP Quick Fix / Code Actions modal.
+    pub(crate) fn quick_fix_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.quick_fix_open {
+            return div().into_any_element();
+        }
+        let selected = if self.quick_fix_items.is_empty() {
+            0
+        } else {
+            self.modal_selected_index
+                .min(self.quick_fix_items.len() - 1)
+        };
+        let rows: Vec<AnyElement> = self
+            .quick_fix_items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let is_sel = ix == selected;
+                h_flex()
+                    .id(("quick-fix-row", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(is_sel, |d| d.bg(c::element_selected()))
+                    .when(!is_sel, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_quick_fix(ix, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(c::element())
+                            .text_xs()
+                            .text_color(if item.is_preferred {
+                                c::green()
+                            } else {
+                                c::accent()
+                            })
+                            .child(if item.is_preferred {
+                                format!("★ {}", item.kind)
+                            } else {
+                                item.kind.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c::text())
+                            .child(item.title.clone()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .top(px(58.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(520.))
+                    .max_w(px(640.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("QUICK FIX & CODE ACTIONS (Ctrl+.) · Up/Down, Enter"),
+                            )
+                            .child(
+                                Button::new("quick-fix-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quick_fix_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(self.quick_fix_loading, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("Querying language server code actions…"),
+                        )
+                    })
+                    .when(!self.quick_fix_loading && rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("No quick fixes or refactorings available at cursor."),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .id("quick-fix-scroll")
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .children(rows),
                     ),
             )
             .into_any_element()

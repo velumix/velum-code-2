@@ -48,6 +48,15 @@ pub struct SymbolItem {
     pub column: u32,
 }
 
+/// One executable LSP code action / quick fix (`Ctrl+.`).
+#[derive(Clone, Debug)]
+pub struct QuickFixItem {
+    pub title: String,
+    pub kind: String,
+    pub is_preferred: bool,
+    pub edits: Vec<(PathBuf, Vec<TextEdit>)>,
+}
+
 fn lsp_language_id(canonical: &str) -> &'static str {
     match canonical {
         "luau" => "luau",
@@ -532,6 +541,29 @@ impl LspManager {
         ))
     }
 
+    /// Requests executable LSP code actions / quick fixes (`Ctrl+.`) and extracts
+    /// their workspace edits ready to apply.
+    pub fn fetch_code_actions(
+        &self,
+        path: &Path,
+        language_id: &str,
+        start: Position,
+        end: Position,
+    ) -> Option<oneshot::Receiver<Result<Vec<QuickFixItem>, String>>> {
+        let rx = self.request_code_actions(path, language_id, start, end)?;
+        let (tx, out_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match futures::executor::block_on(rx) {
+                Ok(Ok(val)) if !val.is_null() => Ok(parse_quick_fixes(val)),
+                Ok(Ok(_)) => Ok(Vec::new()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Language server disconnected".into()),
+            };
+            let _ = tx.send(res);
+        });
+        Some(out_rx)
+    }
+
     /// Requests whole-document formatting edits (`textDocument/formatting`).
     pub fn request_formatting(
         &self,
@@ -859,6 +891,36 @@ impl CodeActionProvider for LspEditorProvider {
         }
         Task::ready(Ok(()))
     }
+}
+
+/// Extracts executable `QuickFixItem`s from a raw `textDocument/codeAction` JSON response.
+pub fn parse_quick_fixes(val: Value) -> Vec<QuickFixItem> {
+    let items = serde_json::from_value::<Vec<CodeActionOrCommand>>(val).unwrap_or_default();
+    let mut out = Vec::new();
+    for item in items {
+        let CodeActionOrCommand::CodeAction(action) = item else {
+            continue;
+        };
+        let Some(edit) = action.edit else {
+            continue;
+        };
+        let edits = extract_workspace_edits(&edit);
+        if edits.is_empty() {
+            continue;
+        }
+        let kind = action
+            .kind
+            .map(|k| k.as_str().to_owned())
+            .unwrap_or_else(|| "quickfix".into());
+        out.push(QuickFixItem {
+            title: action.title,
+            kind,
+            is_preferred: action.is_preferred.unwrap_or(false),
+            edits,
+        });
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.is_preferred));
+    out
 }
 
 /// Extracts per-file `TextEdit` lists from an LSP `WorkspaceEdit` (supporting

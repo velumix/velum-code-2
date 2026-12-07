@@ -11,11 +11,13 @@ use gpui_component::{
     h_flex,
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{
-        Editor, EditorState, GutterStyle, InputEvent, Position, RopeExt as _, Textarea,
-        TextareaState,
+        Editor, EditorState, GutterDecoration, GutterDecorationCollection, GutterStyle, InputEvent,
+        Position, RopeExt as _, Textarea, TextareaState,
     },
     v_flex, Icon, IconName, Sizable as _, StyledExt as _,
 };
+
+use crate::diff_view::{GitHunk, HunkKind};
 
 use crate::languages::{self, LanguageSpec, ALL_LANGUAGES};
 use crate::lsp::{self, LspEditorProvider, LspManager};
@@ -153,6 +155,7 @@ pub enum EditorEvent {
     OpenQuickFile,
     OpenFilePicker,
     OpenDiff,
+    RequestCodeActions,
     FocusAgent,
     Notice { text: String, error: bool },
 }
@@ -166,6 +169,7 @@ struct EditorTab {
     language: LanguageSpec,
     line_ending: LineEnding,
     state: Entity<EditorState>,
+    gutter_decorations: GutterDecorationCollection,
     saved_text: String,
     dirty: bool,
     banner: Option<(String, bool)>,
@@ -200,6 +204,11 @@ pub struct EditorPane {
     pending_close_tab: Option<u64>,
     /// Per-file live git diff `(+add, -del)` stat for the breadcrumb pill.
     active_git_stat: Option<(PathBuf, usize, usize)>,
+    /// Parsed `git diff -U0` hunks for the active file (powers gutter bars & inline revert).
+    active_hunks: Vec<GitHunk>,
+    active_hunk_index: usize,
+    /// Open right-click context menu for a tab index.
+    tab_context_menu: Option<usize>,
     /// On-demand git blame summary for the active cursor line.
     active_blame: Option<(PathBuf, u32, String)>,
     blame_loading: bool,
@@ -246,6 +255,9 @@ impl EditorPane {
             _rename_sub: rename_sub,
             pending_close_tab: None,
             active_git_stat: None,
+            active_hunks: Vec::new(),
+            active_hunk_index: 0,
+            tab_context_menu: None,
             active_blame: None,
             blame_loading: false,
         }
@@ -668,6 +680,10 @@ impl EditorPane {
             }
             state
         });
+        let gutter_decorations = state.update(cx, |s, cx| {
+            s.set_gutter_decorations_width(px(3.), cx);
+            s.create_gutter_decorations_collection(Vec::new(), cx)
+        });
         self.lsp
             .did_open(loaded.path.clone(), lang.id.to_owned(), saved_text.clone());
         let sub = cx.subscribe(&state, move |this, state, event: &InputEvent, cx| {
@@ -701,6 +717,7 @@ impl EditorPane {
             language: lang,
             line_ending: loaded.line_ending,
             state,
+            gutter_decorations,
             saved_text,
             dirty: false,
             banner: None,
@@ -746,6 +763,7 @@ impl EditorPane {
         }
         self.active = Some(ix);
         self.language_picker_open = false;
+        self.tab_context_menu = None;
         let path = self.tabs[ix].path.clone();
         self.tabs[ix]
             .state
@@ -762,18 +780,320 @@ impl EditorPane {
         let target = path.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::diff_view::file_diff_numstat(&workspace, &target));
+            let stat = crate::diff_view::file_diff_numstat(&workspace, &target);
+            let hunks = crate::diff_view::file_git_hunks(&workspace, &target);
+            let _ = tx.send((stat, hunks));
         });
         cx.spawn(async move |this, cx| {
-            let Ok(stat) = rx.await else {
+            let Ok((stat, hunks)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.active_git_stat = stat.map(|(a, d)| (path, a, d));
+                this.active_git_stat = stat.map(|(a, d)| (path.clone(), a, d));
+                if let Some(tab) = this
+                    .active
+                    .and_then(|ix| this.tabs.get(ix))
+                    .filter(|t| t.path == path)
+                {
+                    let text = tab.state.read(cx).value().to_string();
+                    let decos = build_gutter_decorations(&text, &hunks);
+                    tab.gutter_decorations.set(decos, cx);
+                    this.active_hunks = hunks;
+                    if this.active_hunk_index >= this.active_hunks.len() {
+                        this.active_hunk_index = 0;
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.tab_context_menu.is_some() {
+            self.tab_context_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub fn move_tab(&mut self, ix: usize, delta: isize, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if ix >= len {
+            return;
+        }
+        let target = ix as isize + delta;
+        if target < 0 || target >= len as isize {
+            return;
+        }
+        let target = target as usize;
+        self.tabs.swap(ix, target);
+        if let Some(active) = self.active {
+            if active == ix {
+                self.active = Some(target);
+            } else if active == target {
+                self.active = Some(ix);
+            }
+        }
+        self.tab_context_menu = None;
+        cx.notify();
+    }
+
+    /// Returns `(path, language_id, start, end)` for LSP `textDocument/codeAction`.
+    pub fn active_cursor_lsp_context(
+        &self,
+        cx: &App,
+    ) -> Option<(PathBuf, String, lsp_types::Position, lsp_types::Position)> {
+        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
+        let state = tab.state.read(cx);
+        let range = state.selected_range();
+        let rope = state.text();
+        let start = rope.offset_to_position(range.start);
+        let end = rope.offset_to_position(range.end);
+        Some((
+            tab.path.clone(),
+            tab.language.id.to_owned(),
+            lsp_types::Position::new(start.line, start.character),
+            lsp_types::Position::new(end.line, end.character),
+        ))
+    }
+
+    /// Applies LSP `WorkspaceEdit` file edits to open tabs and disk files.
+    pub fn apply_workspace_edits(
+        &mut self,
+        file_edits: Vec<(PathBuf, Vec<lsp_types::TextEdit>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut touched = 0usize;
+        for (path, edits) in file_edits {
+            if edits.is_empty() {
+                continue;
+            }
+            let norm = normalize_path(&path);
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| normalize_path(&t.path) == norm)
+            {
+                let cur = tab.state.read(cx).value().to_string();
+                let updated = lsp::apply_text_edits(&cur, &edits);
+                if updated != cur {
+                    let pos = tab.state.read(cx).cursor_position();
+                    tab.state.update(cx, |s, cx| {
+                        s.set_value(updated, window, cx);
+                        s.set_cursor_position(pos, window, cx);
+                    });
+                    touched += 1;
+                }
+            } else if let Ok(raw) = std::fs::read_to_string(&path) {
+                let le = LineEnding::detect(&raw);
+                let lf = if le == LineEnding::Crlf {
+                    raw.replace("\r\n", "\n")
+                } else {
+                    raw
+                };
+                let updated = lsp::apply_text_edits(&lf, &edits);
+                if updated != lf && std::fs::write(&path, le.apply(&updated)).is_ok() {
+                    touched += 1;
+                }
+            }
+        }
+        cx.notify();
+        touched
+    }
+
+    fn active_selected_line_bounds(&self, cx: &App) -> Option<(usize, usize, usize)> {
+        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
+        let state = tab.state.read(cx);
+        let range = state.selected_range();
+        let rope = state.text();
+        let start_pos = rope.offset_to_position(range.start);
+        let end_pos = if range.end > range.start {
+            let adjusted = range.end.saturating_sub(1);
+            let p = rope.offset_to_position(adjusted);
+            if rope.offset_to_position(range.end).character == 0 && p.line >= start_pos.line {
+                p
+            } else {
+                rope.offset_to_position(range.end)
+            }
+        } else {
+            start_pos
+        };
+        Some((
+            start_pos.line as usize,
+            end_pos.line as usize,
+            start_pos.character as usize,
+        ))
+    }
+
+    /// Toggles language-aware line comments on the current line or selection (`Ctrl+/`).
+    pub fn toggle_line_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start_line, end_line, col)) = self.active_selected_line_bounds(cx) else {
+            return;
+        };
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let text = tab.state.read(cx).value().to_string();
+        let updated = toggle_line_comments(&text, start_line, end_line, tab.language.id);
+        if updated == text {
+            return;
+        }
+        tab.state.update(cx, |s, cx| {
+            s.set_value(updated, window, cx);
+            s.set_cursor_position(Position::new(start_line as u32, col as u32), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Moves the current line or selected block up or down (`Alt+Up` / `Alt+Down`).
+    pub fn move_lines_active(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start_line, end_line, col)) = self.active_selected_line_bounds(cx) else {
+            return;
+        };
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let text = tab.state.read(cx).value().to_string();
+        let Some((updated, new_start, _new_end)) = move_lines(&text, start_line, end_line, up)
+        else {
+            return;
+        };
+        tab.state.update(cx, |s, cx| {
+            s.set_value(updated, window, cx);
+            s.set_cursor_position(Position::new(new_start as u32, col as u32), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Deletes the current line or selected lines (`Ctrl+Shift+K`).
+    pub fn delete_lines_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start_line, end_line, _)) = self.active_selected_line_bounds(cx) else {
+            return;
+        };
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let text = tab.state.read(cx).value().to_string();
+        let (updated, new_line) = delete_lines(&text, start_line, end_line);
+        tab.state.update(cx, |s, cx| {
+            s.set_value(updated, window, cx);
+            s.set_cursor_position(Position::new(new_line as u32, 0), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Duplicates the current line or selected block directly below (`Shift+Alt+Down`).
+    pub fn duplicate_lines_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start_line, end_line, col)) = self.active_selected_line_bounds(cx) else {
+            return;
+        };
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let text = tab.state.read(cx).value().to_string();
+        let (updated, new_start) = duplicate_lines(&text, start_line, end_line);
+        tab.state.update(cx, |s, cx| {
+            s.set_value(updated, window, cx);
+            s.set_cursor_position(Position::new(new_start as u32, col as u32), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Selects the word under the cursor or adds the next occurrence as a multi-cursor (`Ctrl+D`).
+    pub fn select_next_occurrence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let (text, range) = {
+            let state = tab.state.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let Some((next_start, next_end, is_initial)) =
+            find_next_occurrence(&text, range.start, range.end)
+        else {
+            return;
+        };
+        tab.state.update(cx, |s, cx| {
+            if is_initial {
+                s.set_selected_range(next_start..next_end, cx);
+            } else {
+                s.add_selection(next_start..next_end, cx);
+            }
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Jumps to the next (`Alt+F5`) or previous (`Shift+Alt+F5`) Git hunk in the active file.
+    pub fn jump_hunk(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_hunks.is_empty() {
+            return;
+        }
+        let len = self.active_hunks.len();
+        let cur_line = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .map(|t| t.state.read(cx).cursor_position().line + 1)
+            .unwrap_or(1);
+        let next_ix = if forward {
+            self.active_hunks
+                .iter()
+                .position(|h| h.focus_line_1based() > cur_line)
+                .unwrap_or(0)
+        } else {
+            self.active_hunks
+                .iter()
+                .rposition(|h| h.focus_line_1based() < cur_line)
+                .unwrap_or(len - 1)
+        };
+        self.active_hunk_index = next_ix;
+        let target_line = self.active_hunks[next_ix].focus_line_1based();
+        self.jump_active(target_line, Some(1), window, cx);
+    }
+
+    /// Reverts ONLY the Git hunk at/nearest to the active cursor and saves cleanly.
+    pub fn revert_active_hunk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_hunks.is_empty() {
+            return;
+        }
+        let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+            return;
+        };
+        let cur_line = tab.state.read(cx).cursor_position().line as usize + 1;
+        let hunk_ix = self
+            .active_hunks
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, h)| {
+                let start = h.new_start.max(1);
+                let end = start + h.new_count.saturating_sub(1);
+                if cur_line >= start && cur_line <= end {
+                    0
+                } else if cur_line < start {
+                    start - cur_line
+                } else {
+                    cur_line - end
+                }
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let hunk = self.active_hunks[hunk_ix].clone();
+        let cur_text = tab.state.read(cx).value().to_string();
+        let reverted = crate::diff_view::revert_hunk_in_text(&cur_text, &hunk);
+        if reverted == cur_text {
+            return;
+        }
+        let target_line = hunk.focus_line_1based();
+        tab.state.update(cx, |s, cx| {
+            s.set_value(reverted, window, cx);
+            s.set_cursor_position(Position::new(target_line.saturating_sub(1), 0), window, cx);
+        });
+        self.save_active(cx);
+        cx.emit(EditorEvent::Notice {
+            text: format!("Reverted hunk at line {target_line}."),
+            error: false,
+        });
     }
 
     /// Runs `git blame` for the active cursor line off the UI thread.
@@ -1435,6 +1755,14 @@ impl EditorPane {
                                     this.request_close_tab(ix, window, cx);
                                 }),
                             )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.tab_context_menu = Some(ix);
+                                    this.language_picker_open = false;
+                                    cx.notify();
+                                }),
+                            )
                             .child(div().size(px(7.)).rounded_full().bg(lang_color).flex_none())
                             .child(tab.title.clone())
                             .when(dirty, |d| {
@@ -1568,6 +1896,12 @@ impl EditorPane {
             .as_ref()
             .filter(|(p, a, d)| p == &tab.path && (*a > 0 || *d > 0))
             .map(|(_, a, d)| (*a, *d));
+        let hunk_count = self.active_hunks.len();
+        let active_diag_count = self
+            .diagnostics
+            .get(&normalize_path(&tab.path))
+            .map(Vec::len)
+            .unwrap_or(0);
         h_flex()
             .h(px(24.))
             .flex_none()
@@ -1621,6 +1955,67 @@ impl EditorPane {
                         .when(del > 0, |d| {
                             d.child(div().text_color(c::red()).child(format!("-{del}")))
                         }),
+                )
+            })
+            .when(hunk_count > 0, |row| {
+                row.child(
+                    h_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .id("editor-hunk-prev")
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(c::text_placeholder())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_hunk(false, window, cx);
+                                }))
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id("editor-hunk-next")
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(c::text_placeholder())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_hunk(true, window, cx);
+                                }))
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .id("editor-hunk-revert")
+                                .px_1p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(c::red())
+                                .hover(|s| s.bg(c::element_hover()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.revert_active_hunk(window, cx);
+                                }))
+                                .child("Revert Hunk"),
+                        ),
+                )
+            })
+            .when(active_diag_count > 0, |row| {
+                row.child(
+                    h_flex()
+                        .id("editor-breadcrumb-quickfix")
+                        .px_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(c::element())
+                        .text_color(c::yellow())
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(EditorEvent::RequestCodeActions);
+                        }))
+                        .child(format!("Fix ({active_diag_count})")),
                 )
             })
             .child(
@@ -2048,7 +2443,373 @@ impl Render for EditorPane {
                 None => self.empty_state(cx).into_any_element(),
             })
             .child(self.language_picker(cx))
+            .child(self.tab_context_menu_popover(cx))
     }
+}
+
+impl EditorPane {
+    fn tab_context_menu_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ix) = self.tab_context_menu else {
+            return div().into_any_element();
+        };
+        let Some(tab) = self.tabs.get(ix) else {
+            return div().into_any_element();
+        };
+        let path = tab.path.clone();
+        let can_left = ix > 0;
+        let can_right = ix + 1 < self.tabs.len();
+        let rel = path
+            .strip_prefix(Path::new(&self.workspace))
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let row_btn = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(if danger { c::red() } else { c::text_muted() })
+                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                .child(label)
+        };
+
+        div()
+            .absolute()
+            .left_3()
+            .top(px(36.))
+            .w(px(195.))
+            .rounded_md()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::surface())
+            .shadow_lg()
+            .p_1()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .justify_between()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child(div().flex_1().truncate().child(tab.title.clone()))
+                            .child(
+                                div()
+                                    .id("tab-ctx-close-menu")
+                                    .cursor_pointer()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.text_color(c::text()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_tab_context_menu(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
+                            ),
+                    )
+                    .when(can_left, |d| {
+                        d.child(
+                            row_btn("tab-ctx-move-left", "Move Tab Left", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.move_tab(ix, -1, cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .when(can_right, |d| {
+                        d.child(
+                            row_btn("tab-ctx-move-right", "Move Tab Right", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.move_tab(ix, 1, cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .child(row_btn("tab-ctx-side", "Open to the Side", false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.tab_context_menu = None;
+                            cx.emit(EditorEvent::OpenToSide(path.clone()));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        row_btn("tab-ctx-copy-rel", "Copy Relative Path", false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.tab_context_menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
+                                cx.emit(EditorEvent::Notice {
+                                    text: format!("Copied {rel}"),
+                                    error: false,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        row_btn("tab-ctx-close-others", "Close Other Tabs", false).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.active = Some(ix);
+                                this.tab_context_menu = None;
+                                this.close_other_tabs(window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        row_btn("tab-ctx-close-saved", "Close Saved Tabs", false).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.tab_context_menu = None;
+                                this.close_saved_tabs(window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        row_btn("tab-ctx-close", "Close Tab", true).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.tab_context_menu = None;
+                                this.request_close_tab(ix, window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn build_gutter_decorations(text: &str, hunks: &[GitHunk]) -> Vec<GutterDecoration> {
+    if hunks.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let mut line_offsets = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        line_offsets.push((offset, offset + line.len()));
+        offset += line.len() + 1;
+    }
+    let mut out = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        let color = match hunk.kind {
+            HunkKind::Added => c::green(),
+            HunkKind::Modified => c::accent(),
+            HunkKind::Deleted => c::red(),
+        };
+        if hunk.new_count == 0 {
+            let line_ix = hunk
+                .new_start
+                .saturating_sub(1)
+                .min(line_offsets.len().saturating_sub(1));
+            let pos = line_offsets[line_ix].0;
+            out.push(GutterDecoration::new(pos..pos).with_color(color));
+        } else {
+            let start_ix = hunk
+                .new_start
+                .saturating_sub(1)
+                .min(line_offsets.len().saturating_sub(1));
+            let end_ix = (start_ix + hunk.new_count.saturating_sub(1))
+                .min(line_offsets.len().saturating_sub(1));
+            let byte_start = line_offsets[start_ix].0;
+            let byte_end = line_offsets[end_ix].1.max(byte_start);
+            out.push(GutterDecoration::new(byte_start..byte_end).with_color(color));
+        }
+    }
+    out
+}
+
+pub fn comment_delimiters(lang_id: &str) -> (&'static str, &'static str) {
+    match lang_id {
+        "lua" | "luau" | "sql" => ("-- ", ""),
+        "python" | "bash" | "yaml" | "toml" | "ruby" | "elixir" | "cmake" | "make" => ("# ", ""),
+        "html" | "xml" | "svg" | "markdown" => ("<!-- ", " -->"),
+        "css" | "scss" => ("/* ", " */"),
+        _ => ("// ", ""),
+    }
+}
+
+pub fn toggle_line_comments(
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+    lang_id: &str,
+) -> String {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.is_empty() {
+        return text.to_owned();
+    }
+    let start = start_line.min(lines.len() - 1);
+    let end = end_line.min(lines.len() - 1).max(start);
+    let (open, close) = comment_delimiters(lang_id);
+    let open_trimmed = open.trim();
+    let close_trimmed = close.trim();
+
+    let non_empty: Vec<usize> = (start..=end)
+        .filter(|&i| !lines[i].trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return text.to_owned();
+    }
+
+    let all_commented = non_empty.iter().all(|&i| {
+        let t = lines[i].trim();
+        t.starts_with(open_trimmed) && (close_trimmed.is_empty() || t.ends_with(close_trimmed))
+    });
+
+    if all_commented {
+        for i in non_empty {
+            let indent_len = lines[i].len() - lines[i].trim_start().len();
+            let indent = lines[i][..indent_len].to_owned();
+            let rest = &lines[i][indent_len..];
+            let without_open = rest
+                .strip_prefix(open)
+                .or_else(|| rest.strip_prefix(open_trimmed))
+                .unwrap_or(rest);
+            let without_close = if close.is_empty() {
+                without_open
+            } else {
+                without_open
+                    .strip_suffix(close)
+                    .or_else(|| without_open.strip_suffix(close_trimmed))
+                    .unwrap_or(without_open)
+            };
+            lines[i] = format!("{indent}{without_close}");
+        }
+    } else {
+        let min_indent = non_empty
+            .iter()
+            .map(|&i| lines[i].len() - lines[i].trim_start().len())
+            .min()
+            .unwrap_or(0);
+        for i in non_empty {
+            let (indent, rest) = lines[i].split_at(min_indent);
+            lines[i] = format!("{indent}{open}{rest}{close}");
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn move_lines(
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+    up: bool,
+) -> Option<(String, usize, usize)> {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = start_line.min(lines.len() - 1);
+    let end = end_line.min(lines.len() - 1).max(start);
+
+    let (new_start, new_end) = if up {
+        if start == 0 {
+            return None;
+        }
+        let above = lines.remove(start - 1);
+        lines.insert(end, above);
+        (start - 1, end - 1)
+    } else {
+        if end + 1 >= lines.len() {
+            return None;
+        }
+        let below = lines.remove(end + 1);
+        lines.insert(start, below);
+        (start + 1, end + 1)
+    };
+
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    Some((out, new_start, new_end))
+}
+
+pub fn delete_lines(text: &str, start_line: usize, end_line: usize) -> (String, usize) {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.is_empty() {
+        return (String::new(), 0);
+    }
+    let start = start_line.min(lines.len() - 1);
+    let end = end_line.min(lines.len() - 1).max(start);
+    lines.drain(start..=end);
+    let new_line = start.min(lines.len().saturating_sub(1));
+    let mut out = lines.join("\n");
+    if trailing_newline && !out.is_empty() {
+        out.push('\n');
+    }
+    (out, new_line)
+}
+
+pub fn duplicate_lines(text: &str, start_line: usize, end_line: usize) -> (String, usize) {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.is_empty() {
+        return (text.to_owned(), 0);
+    }
+    let start = start_line.min(lines.len() - 1);
+    let end = end_line.min(lines.len() - 1).max(start);
+    let copy: Vec<String> = lines[start..=end].to_vec();
+    let insert_at = end + 1;
+    lines.splice(insert_at..insert_at, copy);
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    (out, insert_at)
+}
+
+/// Finds the word under cursor (when `sel_start == sel_end`) or the next
+/// occurrence of the selected token, returning `(byte_start, byte_end, is_initial_word)`.
+pub fn find_next_occurrence(
+    text: &str,
+    sel_start: usize,
+    sel_end: usize,
+) -> Option<(usize, usize, bool)> {
+    let len = text.len();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = text.as_bytes();
+    if sel_start == sel_end {
+        let mut idx = sel_start.min(len);
+        if idx == len || !is_word(bytes[idx]) {
+            if idx > 0 && is_word(bytes[idx - 1]) {
+                idx -= 1;
+            } else {
+                return None;
+            }
+        }
+        let mut start = idx;
+        while start > 0 && is_word(bytes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < len && is_word(bytes[end]) {
+            end += 1;
+        }
+        return Some((start, end, true));
+    }
+
+    let needle = text.get(sel_start..sel_end)?;
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(rel) = text.get(sel_end..)?.find(needle) {
+        let start = sel_end + rel;
+        return Some((start, start + needle.len(), false));
+    }
+    if let Some(start) = text.get(..sel_start)?.find(needle) {
+        return Some((start, start + needle.len(), false));
+    }
+    None
 }
 
 fn format_selection_ref(path: &Path, start_line: u32, end_line: u32) -> String {
@@ -2136,7 +2897,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        build_inline_edit_prompt, format_selection_ref, parse_goto_line, InlineEditTarget,
+        build_inline_edit_prompt, delete_lines, duplicate_lines, find_next_occurrence,
+        format_selection_ref, move_lines, parse_goto_line, toggle_line_comments, InlineEditTarget,
         LineEnding,
     };
 
@@ -2197,5 +2959,40 @@ mod tests {
         assert_eq!(parse_goto_line("0"), Some((1, None)));
         assert_eq!(parse_goto_line("   "), None);
         assert_eq!(parse_goto_line("abc"), None);
+    }
+
+    #[test]
+    fn wave6_line_editing_transforms_round_trip() {
+        let rust = "fn main() {\n    let x = 1;\n    let y = 2;\n}\n";
+        let commented = toggle_line_comments(rust, 1, 2, "rust");
+        assert_eq!(
+            commented,
+            "fn main() {\n    // let x = 1;\n    // let y = 2;\n}\n"
+        );
+        assert_eq!(toggle_line_comments(&commented, 1, 2, "rust"), rust);
+
+        let luau = "local a = 1\n";
+        assert_eq!(toggle_line_comments(luau, 0, 0, "luau"), "-- local a = 1\n");
+
+        let (moved_up, ns, ne) = move_lines(rust, 2, 2, true).unwrap();
+        assert_eq!((ns, ne), (1, 1));
+        assert_eq!(moved_up, "fn main() {\n    let y = 2;\n    let x = 1;\n}\n");
+
+        let (duped, dup_line) = duplicate_lines("a\nb\nc\n", 1, 1);
+        assert_eq!(dup_line, 2);
+        assert_eq!(duped, "a\nb\nb\nc\n");
+
+        let (deleted, del_line) = delete_lines("a\nb\nc\n", 1, 1);
+        assert_eq!(del_line, 1);
+        assert_eq!(deleted, "a\nc\n");
+
+        let code = "let foo = 1;\nlet bar = foo + foo;";
+        let (s0, e0, initial) = find_next_occurrence(code, 5, 5).unwrap();
+        assert!(initial);
+        assert_eq!(&code[s0..e0], "foo");
+        let (s1, e1, initial2) = find_next_occurrence(code, s0, e0).unwrap();
+        assert!(!initial2);
+        assert_eq!(&code[s1..e1], "foo");
+        assert!(s1 > e0);
     }
 }

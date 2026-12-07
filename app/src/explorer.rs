@@ -55,6 +55,7 @@ enum CreateKind {
 
 pub enum ExplorerEvent {
     OpenFile(PathBuf),
+    OpenToSide(PathBuf),
     AttachToAgent(PathBuf),
     OpenQuickFile,
     FilesChanged,
@@ -103,6 +104,8 @@ pub struct FileExplorer {
     outline_path: Option<PathBuf>,
     outline: Vec<OutlineSymbol>,
     outline_open: bool,
+    /// Open right-click context menu `(path, is_dir)`.
+    context_menu: Option<(PathBuf, bool)>,
     error: Option<String>,
     _sub: Subscription,
     _rename_sub: Subscription,
@@ -155,6 +158,7 @@ impl FileExplorer {
             outline_path: None,
             outline: Vec::new(),
             outline_open: true,
+            context_menu: None,
             error: None,
             _sub: sub,
             _rename_sub: rename_sub,
@@ -164,13 +168,32 @@ impl FileExplorer {
     }
 
     fn begin_create(&mut self, kind: CreateKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_create_with_prefix(kind, "", window, cx);
+    }
+
+    fn begin_create_with_prefix(
+        &mut self,
+        kind: CreateKind,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.creating = Some(kind);
+        self.context_menu = None;
         self.error = None;
+        let initial = prefix.to_owned();
         self.create_input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(initial, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+        }
     }
 
     fn cancel_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -523,6 +546,7 @@ impl Render for FileExplorer {
             .to_ascii_uppercase();
 
         v_flex()
+            .relative()
             .size_full()
             .bg(c::surface())
             .child(
@@ -742,6 +766,7 @@ impl Render for FileExplorer {
                     .on_key_down(cx.listener(Self::key_down))
                     .children(rows.into_iter().enumerate().map(|(ix, row)| {
                         let path = row.entry.path.clone();
+                        let ctx_path = path.clone();
                         let attach_path = path.clone();
                         let rename_path = path.clone();
                         let delete_path = path.clone();
@@ -788,6 +813,7 @@ impl Render for FileExplorer {
                                 d.hover(|s| s.bg(c::element_hover()))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.context_menu = None;
                                 this.selected = Some(path.clone());
                                 this.focus_handle.focus(window, cx);
                                 if is_dir {
@@ -796,6 +822,14 @@ impl Render for FileExplorer {
                                     cx.emit(ExplorerEvent::OpenFile(path.clone()));
                                 }
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.selected = Some(ctx_path.clone());
+                                    this.context_menu = Some((ctx_path.clone(), is_dir));
+                                    cx.notify();
+                                }),
+                            )
                             .child(if is_dir {
                                 Icon::new(if row.expanded {
                                     IconName::ChevronDown
@@ -1000,6 +1034,201 @@ impl Render for FileExplorer {
                         )
                     }),
             )
+            .when_some(self.context_menu.clone(), |d, (path, is_dir)| {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("item")
+                    .to_owned();
+                let rel = path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let dir_prefix = if is_dir {
+                    format!("{rel}/")
+                } else {
+                    path.parent()
+                        .and_then(|p| p.strip_prefix(&self.root).ok())
+                        .map(|p| {
+                            let s = p.to_string_lossy().replace('\\', "/");
+                            if s.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{s}/")
+                            }
+                        })
+                        .unwrap_or_default()
+                };
+                let open_path = path.clone();
+                let side_path = path.clone();
+                let attach_path = path.clone();
+                let rename_path = path.clone();
+                let reveal_path = path.clone();
+                let delete_path = path.clone();
+                let file_prefix = dir_prefix.clone();
+                let folder_prefix = dir_prefix;
+
+                let menu_row = |id: &'static str, label: &'static str, danger: bool| {
+                    div()
+                        .id(id)
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(if danger { c::red() } else { c::text_muted() })
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .child(label)
+                };
+
+                d.child(
+                    div()
+                        .absolute()
+                        .left_2()
+                        .right_2()
+                        .top(px(34.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .bg(c::surface())
+                        .shadow_lg()
+                        .p_1()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .px_2()
+                                        .py_1()
+                                        .justify_between()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(div().flex_1().truncate().child(name))
+                                        .child(
+                                            div()
+                                                .id("exp-ctx-close")
+                                                .cursor_pointer()
+                                                .text_color(c::text_placeholder())
+                                                .hover(|s| s.text_color(c::text()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_context_menu(cx);
+                                                }))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        ),
+                                )
+                                .when(!is_dir, |m| {
+                                    m.child(menu_row("exp-ctx-open", "Open", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.emit(ExplorerEvent::OpenFile(open_path.clone()));
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        menu_row("exp-ctx-side", "Open to the Side", false)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(ExplorerEvent::OpenToSide(
+                                                    side_path.clone(),
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        menu_row("exp-ctx-attach", "Attach @file to Agent", false)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(ExplorerEvent::AttachToAgent(
+                                                    attach_path.clone(),
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(menu_row("exp-ctx-new-file", "New File…", false).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.begin_create_with_prefix(
+                                            CreateKind::File,
+                                            &file_prefix,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(
+                                    menu_row("exp-ctx-new-folder", "New Folder…", false).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.begin_create_with_prefix(
+                                                CreateKind::Folder,
+                                                &folder_prefix,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                )
+                                .child(menu_row("exp-ctx-rename", "Rename (F2)", false).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.context_menu = None;
+                                        this.selected = Some(rename_path.clone());
+                                        this.begin_rename(window, cx);
+                                    }),
+                                ))
+                                .child(
+                                    menu_row("exp-ctx-copy", "Copy Relative Path", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                rel.clone(),
+                                            ));
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    menu_row("exp-ctx-reveal", "Reveal in File Explorer", false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            reveal_in_os_explorer(&reveal_path, is_dir);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    menu_row("exp-ctx-delete", "Delete (Recycle Bin)", true)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            this.selected = Some(delete_path.clone());
+                                            this.begin_delete(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+fn reveal_in_os_explorer(path: &Path, is_dir: bool) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if is_dir {
+            cmd.arg(path);
+        } else {
+            cmd.arg(format!("/select,{}", path.display()));
+        }
+        let _ = cmd.creation_flags(0x0800_0000).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let target = if is_dir {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
     }
 }
 

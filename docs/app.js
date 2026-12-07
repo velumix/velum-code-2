@@ -108,4 +108,27 @@
   };
   window.addEventListener("scroll", onScroll, { passive: true });
   onScroll();
+
+  // Live latest release version & direct Windows installer link from GitHub Releases
+  fetch("https://api.github.com/repos/velumix/velum-code-2/releases/latest", {
+    headers: { Accept: "application/vnd.github+json" },
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((rel) => {
+      if (!rel || !rel.tag_name) return;
+      const pill = document.getElementById("live-version-pill");
+      if (pill) pill.textContent = `GPUI · ${rel.tag_name}`;
+      const btn = document.getElementById("live-download-btn");
+      if (btn && Array.isArray(rel.assets)) {
+        const setup = rel.assets.find((a) =>
+          typeof a.name === "string" && a.name.toLowerCase().endsWith(".exe")
+        );
+        if (setup && setup.browser_download_url) {
+          const mb = setup.size ? ` (${(setup.size / (1024 * 1024)).toFixed(1)} MB)` : "";
+          btn.href = setup.browser_download_url;
+          btn.textContent = `Download ${rel.tag_name} Installer${mb}`;
+        }
+      }
+    })
+    .catch(() => {});
 })();

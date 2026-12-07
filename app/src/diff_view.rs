@@ -1531,13 +1531,161 @@ pub fn parse_porcelain_status(stdout: &str) -> Vec<GitStatusEntry> {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One zero-context (`git diff -U0`) hunk for gutter bars and inline revert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHunk {
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub kind: HunkKind,
+    pub removed_lines: Vec<String>,
+    pub added_lines: Vec<String>,
+}
+
+impl GitHunk {
+    /// 1-based line number in the new file where this hunk sits (for navigation).
+    pub fn focus_line_1based(&self) -> u32 {
+        self.new_start.max(1) as u32
+    }
+}
+
+/// Runs `git diff -U0 -- <file>` against HEAD (or index) and parses hunks.
+pub fn file_git_hunks(workspace: &str, path: &Path) -> Vec<GitHunk> {
+    let rel = path
+        .strip_prefix(Path::new(workspace))
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let out = exec_git(
+        workspace,
+        &[
+            "diff".into(),
+            "-U0".into(),
+            "HEAD".into(),
+            "--".into(),
+            rel.clone(),
+        ],
+    )
+    .or_else(|_| exec_git(workspace, &["diff".into(), "-U0".into(), "--".into(), rel]));
+    match out {
+        Ok(stdout) => parse_unified_zero_hunks(&stdout),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_range_pair(token: &str) -> Option<(usize, usize)> {
+    let trimmed = token.trim_start_matches(['-', '+']);
+    if let Some((a, b)) = trimmed.split_once(',') {
+        Some((a.parse().ok()?, b.parse().ok()?))
+    } else {
+        Some((trimmed.parse().ok()?, 1))
+    }
+}
+
+/// Parses `git diff -U0` output into exact `GitHunk`s.
+pub fn parse_unified_zero_hunks(patch: &str) -> Vec<GitHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<GitHunk> = None;
+
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            if let Some(h) = current.take() {
+                hunks.push(h);
+            }
+            let Some((range_part, _)) = rest.split_once(" @@") else {
+                continue;
+            };
+            let mut parts = range_part.split_whitespace();
+            let Some(old_tok) = parts.next() else {
+                continue;
+            };
+            let Some(new_tok) = parts.next() else {
+                continue;
+            };
+            let (Some((old_start, old_count)), Some((new_start, new_count))) =
+                (parse_range_pair(old_tok), parse_range_pair(new_tok))
+            else {
+                continue;
+            };
+            let kind = match (old_count, new_count) {
+                (0, n) if n > 0 => HunkKind::Added,
+                (o, 0) if o > 0 => HunkKind::Deleted,
+                _ => HunkKind::Modified,
+            };
+            current = Some(GitHunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                kind,
+                removed_lines: Vec::new(),
+                added_lines: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(h) = current.as_mut() {
+            if let Some(removed) = line.strip_prefix('-') {
+                if !line.starts_with("--- ") {
+                    h.removed_lines.push(removed.to_owned());
+                }
+            } else if let Some(added) = line.strip_prefix('+') {
+                if !line.starts_with("+++ ") {
+                    h.added_lines.push(added.to_owned());
+                }
+            } else if line.starts_with("diff --git ") {
+                if let Some(done) = current.take() {
+                    hunks.push(done);
+                }
+            }
+        }
+    }
+    if let Some(h) = current {
+        hunks.push(h);
+    }
+    hunks
+}
+
+/// Applies the reverse of a single `GitHunk` onto an LF-normalized buffer.
+pub fn revert_hunk_in_text(text: &str, hunk: &GitHunk) -> String {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.lines().map(str::to_owned).collect()
+    };
+
+    if hunk.new_count == 0 {
+        // Pure deletion: re-insert removed_lines right after `new_start` (1-based).
+        let insert_at = hunk.new_start.min(lines.len());
+        lines.splice(insert_at..insert_at, hunk.removed_lines.iter().cloned());
+    } else {
+        let start = hunk.new_start.saturating_sub(1).min(lines.len());
+        let end = (start + hunk.new_count).min(lines.len());
+        lines.splice(start..end, hunk.removed_lines.iter().cloned());
+    }
+
+    let mut out = lines.join("\n");
+    if trailing_newline && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_component::diff::{DiffFile, DiffParseOptions};
 
     use super::{
         parse_blame_porcelain, parse_git_branches, parse_git_log, parse_numstat_line,
-        parse_porcelain_status,
+        parse_porcelain_status, parse_unified_zero_hunks, revert_hunk_in_text, HunkKind,
     };
 
     #[test]
@@ -1619,6 +1767,33 @@ mod tests {
         assert_eq!(
             parse_blame_porcelain(uncommitted).as_deref(),
             Some("Not committed yet")
+        );
+    }
+
+    #[test]
+    fn parses_u0_hunks_and_reverts_single_hunk_cleanly() {
+        let patch = concat!(
+            "diff --git a/demo.rs b/demo.rs\n",
+            "--- a/demo.rs\n",
+            "+++ b/demo.rs\n",
+            "@@ -2,1 +2,2 @@\n",
+            "-let a = 1;\n",
+            "+let a = 2;\n",
+            "+let b = 3;\n",
+            "@@ -5,2 +6,0 @@\n",
+            "-// old 1\n",
+            "-// old 2\n",
+        );
+        let hunks = parse_unified_zero_hunks(patch);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].kind, HunkKind::Modified);
+        assert_eq!(hunks[1].kind, HunkKind::Deleted);
+
+        let modified = "fn main() {\nlet a = 2;\nlet b = 3;\nlet c = 4;\nlet d = 5;\n}\n";
+        let reverted_first = revert_hunk_in_text(modified, &hunks[0]);
+        assert_eq!(
+            reverted_first,
+            "fn main() {\nlet a = 1;\nlet c = 4;\nlet d = 5;\n}\n"
         );
     }
 }

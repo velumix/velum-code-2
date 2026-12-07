@@ -27,12 +27,19 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+F` | Find / Replace inside active buffer |
 | `Alt+Z` | Toggle Soft Wrap across editor panes |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom editor font in / out / reset to 13px |
+| `Ctrl+/` | Toggle language-aware line comment on line or selection |
+| `Alt+Up` / `Alt+Down` | Move current line or selected block up / down |
+| `Shift+Alt+Down` | Duplicate current line or selected block below |
+| `Ctrl+Shift+K` | Delete current line or selected lines |
+| `Ctrl+D` | Select word under cursor / add next occurrence (multi-cursor) |
+| Right-Click Tab / Row | Context menus for Tab reorder/close & Explorer file actions |
 
 ## LSP Intelligence
 
 | Shortcut | Action |
 | --- | --- |
 | `Shift+Alt+F` | Format document via active language server |
+| `Ctrl+.` | Open floating LSP Quick Fix & Code Actions modal |
 | `F2` | Rename symbol across open & workspace files (or rename item in Explorer) |
 | Hover / `Ctrl+Click` | LSP hover documentation & go-to-definition |
 
@@ -44,6 +51,7 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+Shift+F` | Workspace-wide Search (literal / regex / case-sensitive) |
 | `Ctrl+Shift+H` | Workspace-wide Search & Replace |
 | `Ctrl+Shift+G` | Open Git Source Control, Split/Unified Diff & Commit History |
+| `Alt+F5` / `Shift+Alt+F5` | Jump to Next / Previous Git gutter hunk (with inline Revert Hunk) |
 | `Ctrl+\`` | Toggle bottom multi-tab Terminal dock |
 | `Ctrl+Shift+\`` | Open new Terminal tab (`+PS`, `+Bash`, `+CMD`) |
 | `Ctrl+Shift+A` | Toggle Right Velum Agent dock |

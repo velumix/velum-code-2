@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Velum desktop shell prototype on GPUI, styled after Zed's One Dark.
 mod backend;
+mod checkpoints;
 mod diff_view;
 mod editor;
 mod explorer;
@@ -74,6 +75,15 @@ actions!(
         ZoomReset,
         FormatDocument,
         RenameSymbol,
+        QuickFix,
+        ToggleLineComment,
+        MoveLineUp,
+        MoveLineDown,
+        DeleteLine,
+        DuplicateLine,
+        SelectNextOccurrence,
+        NextHunk,
+        PrevHunk,
         SaveFile,
         SaveAllFiles,
         CloseEditorTab,
@@ -226,6 +236,13 @@ struct Workspace {
     /// GitHub Releases auto-updater state and startup preference.
     auto_check_updates: bool,
     update_state: updater::UpdateState,
+    /// Pre-turn file checkpoints for one-click agent rollback.
+    checkpoints: checkpoints::CheckpointStore,
+    checkpoint_banner_dismissed: bool,
+    /// Floating `Ctrl+.` LSP Quick Fix / Code Actions modal state.
+    quick_fix_open: bool,
+    quick_fix_loading: bool,
+    quick_fix_items: Vec<lsp::QuickFixItem>,
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
@@ -596,6 +613,9 @@ impl Workspace {
                 ExplorerEvent::OpenFile(path) => {
                     this.open_in_editor(path.clone(), None, None, window, cx);
                 }
+                ExplorerEvent::OpenToSide(path) => {
+                    this.open_to_side(path.clone(), EditorGroup::Primary, window, cx);
+                }
                 ExplorerEvent::AttachToAgent(path) => {
                     let s = path.display().to_string();
                     if !this.pending_context.contains(&s) {
@@ -758,6 +778,11 @@ impl Workspace {
             _fs_watcher_pump: fs_watcher_pump,
             auto_check_updates: true,
             update_state: updater::UpdateState::Idle,
+            checkpoints: checkpoints::CheckpointStore::new(),
+            checkpoint_banner_dismissed: false,
+            quick_fix_open: false,
+            quick_fix_loading: false,
+            quick_fix_items: Vec::new(),
             transcript,
             composer,
             backend: Backend::Starting,
@@ -1252,6 +1277,7 @@ impl Workspace {
             EditorEvent::OpenQuickFile => self.open_quick_file(window, cx),
             EditorEvent::OpenFilePicker => self.pick_file_to_open(window, cx),
             EditorEvent::OpenDiff => self.show_view(ViewKind::Diff, cx),
+            EditorEvent::RequestCodeActions => self.open_quick_fix(window, cx),
             EditorEvent::FocusAgent => {
                 if self.view != ViewKind::Chat {
                     self.agent_dock_open = true;
@@ -1366,6 +1392,8 @@ impl Workspace {
             self.fs_tx.clone(),
         ));
         self.lsp.set_workspace(PathBuf::from(&ws));
+        self.checkpoints.clear();
+        self.checkpoint_banner_dismissed = false;
         self.lsp_errors = 0;
         self.lsp_warnings = 0;
         self.explorer
@@ -1755,6 +1783,170 @@ impl Workspace {
         cx.notify();
     }
 
+    fn checkpoint_review_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.checkpoint_banner_dismissed {
+            return None;
+        }
+        let cp = self.checkpoints.latest()?;
+        if cp.touched_files.is_empty() {
+            return None;
+        }
+        let count = cp.touched_files.len();
+        let label = cp.label.clone();
+        Some(
+            h_flex()
+                .h(px(30.))
+                .flex_none()
+                .px_3()
+                .gap_2()
+                .bg(c::surface())
+                .border_b_1()
+                .border_color(c::accent())
+                .text_xs()
+                .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(c::text())
+                        .child(format!(
+                            "Agent checkpoint · {count} file{} changed ({label})",
+                            if count == 1 { "" } else { "s" }
+                        )),
+                )
+                .child(
+                    Button::new("checkpoint-view-diff")
+                        .ghost()
+                        .xsmall()
+                        .label("Diff")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_view(ViewKind::Diff, cx);
+                        })),
+                )
+                .child(
+                    Button::new("checkpoint-restore")
+                        .danger()
+                        .xsmall()
+                        .label("Restore Checkpoint")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.restore_last_checkpoint(Some(window), cx);
+                        })),
+                )
+                .child(
+                    Button::new("checkpoint-keep")
+                        .primary()
+                        .xsmall()
+                        .label("Keep")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.checkpoint_banner_dismissed = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn restore_last_checkpoint(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cp) = self.checkpoints.pop_latest() else {
+            self.notifications.push(Notification {
+                tab: None,
+                text: "No agent checkpoint available to restore.".into(),
+                error: false,
+            });
+            cx.notify();
+            return;
+        };
+        let label = cp.label.clone();
+        match checkpoints::restore_checkpoint(&cp) {
+            Ok(summary) => {
+                self.checkpoint_banner_dismissed = true;
+                self.inline_edit_diff_ready = None;
+                self.sync_disk_changes(window, cx);
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: format!(
+                        "Restored checkpoint \"{label}\" ({} restored, {} removed).",
+                        summary.restored, summary.removed
+                    ),
+                    error: false,
+                });
+            }
+            Err(err) => {
+                self.checkpoints.push(cp);
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: format!("Checkpoint restore failed: {err}"),
+                    error: true,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_quick_fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, lang_id, start, end)) =
+            self.active_editor().read(cx).active_cursor_lsp_context(cx)
+        else {
+            return;
+        };
+        self.close_all_overlays(window, cx);
+        self.quick_fix_open = true;
+        self.quick_fix_loading = true;
+        self.quick_fix_items.clear();
+        self.modal_selected_index = 0;
+        cx.notify();
+
+        let Some(rx) = self.lsp.fetch_code_actions(&path, &lang_id, start, end) else {
+            self.quick_fix_loading = false;
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.quick_fix_loading = false;
+                if let Ok(items) = result {
+                    this.quick_fix_items = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_quick_fix(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.quick_fix_items.get(ix).cloned() else {
+            return;
+        };
+        self.quick_fix_open = false;
+        self.quick_fix_items.clear();
+        self.modal_selected_index = 0;
+        let title = item.title.clone();
+        let edits = item.edits;
+        let touched = self
+            .active_editor()
+            .update(cx, |e, cx| e.apply_workspace_edits(edits, window, cx));
+        if touched > 0 {
+            self.notifications.push(Notification {
+                tab: None,
+                text: format!("Applied quick fix: {title}"),
+                error: false,
+            });
+        }
+        cx.notify();
+    }
+
     fn inline_edit_diff_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let target = self.inline_edit_diff_ready.clone()?;
         Some(
@@ -2128,6 +2320,7 @@ impl Workspace {
             || self.palette_open
             || self.inline_edit_open
             || self.goto_line_open
+            || self.quick_fix_open
             || self.branch_menu_open
             || self.gojo_menu_open
             || self.workspace_menu_open
@@ -2144,6 +2337,7 @@ impl Workspace {
         self.inline_edit_open = false;
         self.inline_edit_target = None;
         self.goto_line_open = false;
+        self.quick_fix_open = false;
         self.branch_menu_open = false;
         self.gojo_menu_open = false;
         self.workspace_menu_open = false;
@@ -2152,6 +2346,10 @@ impl Workspace {
         self.provider_menu = false;
         self.model_menu = false;
         self.modal_selected_index = 0;
+        self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
+        self.editor_split
+            .update(cx, |e, cx| e.close_tab_context_menu(cx));
+        self.explorer.update(cx, |e, cx| e.close_context_menu(cx));
         self.quick_open_query
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.symbol_picker_query
@@ -2178,6 +2376,16 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if key == "enter" && self.quick_fix_open {
+            if !self.quick_fix_items.is_empty() {
+                let ix = self
+                    .modal_selected_index
+                    .min(self.quick_fix_items.len() - 1);
+                self.apply_quick_fix(ix, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if key != "up" && key != "down" {
             return;
         }
@@ -2189,6 +2397,8 @@ impl Workspace {
             lsp::filter_symbols(&self.symbol_items, &q, 24).len()
         } else if self.palette_open {
             self.palette_visible_count(cx)
+        } else if self.quick_fix_open {
+            self.quick_fix_items.len()
         } else {
             return;
         };
@@ -2659,6 +2869,16 @@ impl Workspace {
         };
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
+        // Capture a pre-turn workspace checkpoint before the agent can edit files.
+        let mut open_paths = self.editor.read(cx).open_tab_paths();
+        open_paths.extend(self.editor_split.read(cx).open_tab_paths());
+        let cp = checkpoints::capture_checkpoint(
+            Path::new(&self.workspace_path()),
+            title_from(&text),
+            &open_paths,
+        );
+        self.checkpoints.push(cp);
+        self.checkpoint_banner_dismissed = true;
         if let Err(error) = backend::send(app, &session, &text, self.yolo) {
             self.push(
                 self.active,
@@ -2919,6 +3139,30 @@ impl Workspace {
                 self.sync_disk_changes(None, cx);
                 if let Some(target_ref) = self.inline_edit_pending_ref.take() {
                     self.inline_edit_diff_ready = Some(target_ref);
+                }
+                if let Some(cp_snapshot) = self.checkpoints.latest().cloned() {
+                    let cp_id = cp_snapshot.id;
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(checkpoints::compute_touched_files(&cp_snapshot));
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let Ok(touched) = rx.await else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(latest) = this.checkpoints.latest_mut() {
+                                if latest.id == cp_id {
+                                    latest.touched_files = touched;
+                                    if !latest.touched_files.is_empty() {
+                                        this.checkpoint_banner_dismissed = false;
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
             }
             Update::Notice(text) => self.push(
@@ -4599,11 +4843,13 @@ impl Render for Workspace {
                             .child(self.preview.clone()),
                     );
                 let diff_banner = self.inline_edit_diff_banner(cx);
+                let cp_banner = self.checkpoint_review_banner(cx);
                 let tc_banner = self.toolchain_banner(cx);
-                if diff_banner.is_some() || tc_banner.is_some() {
+                if diff_banner.is_some() || cp_banner.is_some() || tc_banner.is_some() {
                     v_flex()
                         .size_full()
                         .when_some(diff_banner, |d, b| d.child(b))
+                        .when_some(cp_banner, |d, b| d.child(b))
                         .when_some(tc_banner, |d, b| d.child(b))
                         .child(div().flex_1().min_h_0().w_full().child(split))
                         .into_any_element()
@@ -4774,6 +5020,41 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| {
                 this.rename_symbol(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &QuickFix, window, cx| {
+                this.open_quick_fix(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.toggle_line_comment(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.move_lines_active(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.move_lines_active(false, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.delete_lines_active(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.duplicate_lines_active(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.select_next_occurrence(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextHunk, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.jump_hunk(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevHunk, window, cx| {
+                this.active_editor()
+                    .update(cx, |e, cx| e.jump_hunk(false, window, cx));
+            }))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
                 this.save_active_file(window, cx);
             }))
@@ -4811,6 +5092,7 @@ impl Render for Workspace {
             .child(self.gojo_menu_panel(cx))
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
+            .child(self.quick_fix_panel(cx))
             .child(self.workspace_menu_panel(cx))
             .when(self.palette_open, |d| {
                 d.child(
@@ -5351,6 +5633,15 @@ fn main() {
             KeyBinding::new("ctrl-0", ZoomReset, None),
             KeyBinding::new("shift-alt-f", FormatDocument, None),
             KeyBinding::new("f2", RenameSymbol, None),
+            KeyBinding::new("ctrl-.", QuickFix, None),
+            KeyBinding::new("ctrl-/", ToggleLineComment, None),
+            KeyBinding::new("alt-up", MoveLineUp, None),
+            KeyBinding::new("alt-down", MoveLineDown, None),
+            KeyBinding::new("ctrl-shift-k", DeleteLine, None),
+            KeyBinding::new("shift-alt-down", DuplicateLine, None),
+            KeyBinding::new("ctrl-d", SelectNextOccurrence, None),
+            KeyBinding::new("alt-f5", NextHunk, None),
+            KeyBinding::new("shift-alt-f5", PrevHunk, None),
             KeyBinding::new("ctrl-s", SaveFile, None),
             KeyBinding::new("ctrl-shift-s", SaveAllFiles, None),
             KeyBinding::new("ctrl-w", CloseEditorTab, None),
