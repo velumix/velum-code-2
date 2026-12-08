@@ -14,9 +14,7 @@ use gpui_component::{
 };
 use serde_json::json;
 
-use crate::ext_host::{
-    ExtHostEvent, ExtJupyterCommand, ExtJupyterServer, QuickPickItemData,
-};
+use crate::ext_host::{ExtHostEvent, ExtJupyterCommand, ExtJupyterServer, QuickPickItemData};
 use crate::extensions;
 use crate::jupyter::{JupyterServerInfo, KernelSource};
 use crate::notebook::NotebookEvent;
@@ -53,7 +51,8 @@ fn open_external_url(url: &str) {
     {
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]).creation_flags(0x0800_0000);
+        cmd.args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000);
         let _ = cmd.spawn();
     }
     #[cfg(target_os = "macos")]
@@ -111,8 +110,9 @@ impl Workspace {
         match event {
             NotebookEvent::OpenRawJson(path) => {
                 self.view = ViewKind::Editor;
-                self.active_editor()
-                    .update(cx, |e, cx| e.open_file(path.clone(), None, None, window, cx));
+                self.active_editor().update(cx, |e, cx| {
+                    e.open_file(path.clone(), None, None, window, cx)
+                });
                 cx.notify();
             }
             NotebookEvent::RequestKernelPicker => {
@@ -716,11 +716,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_ext_quick_pick(
-        &self,
-        qp: &ExtQuickPickState,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_ext_quick_pick(&self, qp: &ExtQuickPickState, cx: &mut Context<Self>) -> AnyElement {
         let req_id = qp.id;
         let title = if qp.title.is_empty() {
             "Extension Quick Pick".to_owned()
@@ -860,11 +856,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_ext_input_box(
-        &self,
-        ib: &ExtInputBoxState,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_ext_input_box(&self, ib: &ExtInputBoxState, cx: &mut Context<Self>) -> AnyElement {
         let title = if ib.title.is_empty() {
             "Extension Input".to_owned()
         } else {
@@ -1015,8 +1007,7 @@ impl Workspace {
                                 let btn = if ix == 0 { btn.primary() } else { btn };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                     this.ext_message = None;
-                                    this.ext_host
-                                        .reply_ui(req_id, json!({ "actionIndex": ix }));
+                                    this.ext_host.reply_ui(req_id, json!({ "actionIndex": ix }));
                                     cx.notify();
                                 }))
                             })),

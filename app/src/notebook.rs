@@ -514,15 +514,11 @@ impl NotebookPanel {
                 .auto_grow(1, 1)
                 .placeholder("http://127.0.0.1:8888/?token=… — Enter to connect")
         });
-        let url_sub = cx.subscribe_in(
-            &url_input,
-            window,
-            |this, _, event: &InputEvent, _, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.connect_direct_from_input(cx);
-                }
-            },
-        );
+        let url_sub = cx.subscribe_in(&url_input, window, |this, _, event: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
+                this.connect_direct_from_input(cx);
+            }
+        });
         Self {
             path: None,
             metadata: json!({}),
@@ -639,8 +635,8 @@ impl NotebookPanel {
                 cx.notify();
             }
         });
-        let editing_markdown = cell.kind == CellKind::Markdown
-            && editor.read(cx).value().trim().is_empty();
+        let editing_markdown =
+            cell.kind == CellKind::Markdown && editor.read(cx).value().trim().is_empty();
         CellView {
             id: cell.id,
             kind: cell.kind,
@@ -1025,13 +1021,12 @@ impl NotebookPanel {
                 CellExecutionEvent::Finished { ok, error } => {
                     cell.running = false;
                     if let Some(err) = error {
-                        cell.outputs.push(RenderedOutput::from_output(
-                            NotebookOutput::Error {
+                        cell.outputs
+                            .push(RenderedOutput::from_output(NotebookOutput::Error {
                                 ename: "ExecutionError".into(),
                                 evalue: err.clone(),
                                 traceback: Vec::new(),
-                            },
-                        ));
+                            }));
                         self.banner = Some((err, true));
                     } else if !ok {
                         self.kernel_state = KernelState::Idle;
@@ -1070,16 +1065,12 @@ impl NotebookPanel {
                 let mut box_el = v_flex().gap_1p5().w_full();
                 if let Some(path) = &out.image_path {
                     box_el = box_el.child(
-                        div()
-                            .p_2()
-                            .rounded_sm()
-                            .bg(rgb(0xffffff))
-                            .child(
-                                img(path.clone())
-                                    .max_w(px(640.))
-                                    .max_h(px(420.))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
+                        div().p_2().rounded_sm().bg(rgb(0xffffff)).child(
+                            img(path.clone())
+                                .max_w(px(640.))
+                                .max_h(px(420.))
+                                .object_fit(ObjectFit::Contain),
+                        ),
                     );
                 }
                 if let Some(plain) = &data.text_plain {
@@ -1374,9 +1365,8 @@ impl Render for NotebookPanel {
                     .children(self.cells.iter().enumerate().map(|(ix, cell)| {
                         let is_active = self.active_cell == Some(ix);
                         let lines = cell.editor.read(cx).value().lines().count().max(1);
-                        let editor_h = ((lines.clamp(2, 26) as f32) * (self.font_size * 1.45)
-                            + 16.)
-                            .max(52.);
+                        let editor_h =
+                            ((lines.clamp(2, 26) as f32) * (self.font_size * 1.45) + 16.).max(52.);
                         let counter = if cell.running {
                             "[*]".to_owned()
                         } else if let Some(n) = cell.execution_count {
@@ -1389,11 +1379,8 @@ impl Render for NotebookPanel {
                         } else {
                             None
                         };
-                        let outputs: Vec<AnyElement> = cell
-                            .outputs
-                            .iter()
-                            .map(|o| self.render_output(o))
-                            .collect();
+                        let outputs: Vec<AnyElement> =
+                            cell.outputs.iter().map(|o| self.render_output(o)).collect();
 
                         v_flex()
                             .id(("nb-cell", ix))
@@ -1401,11 +1388,7 @@ impl Render for NotebookPanel {
                             .max_w(px(980.))
                             .rounded_md()
                             .border_1()
-                            .border_color(if is_active {
-                                c::accent()
-                            } else {
-                                c::border()
-                            })
+                            .border_color(if is_active { c::accent() } else { c::border() })
                             .bg(c::surface())
                             .overflow_hidden()
                             .on_mouse_down(
@@ -1502,37 +1485,39 @@ impl Render for NotebookPanel {
                                             })),
                                     ),
                             )
-                            .child(if cell.kind == CellKind::Markdown && !cell.editing_markdown {
-                                div()
-                                    .p_3()
-                                    .bg(c::bg())
-                                    .text_sm()
-                                    .child(
-                                        TextView::markdown(
-                                            ("nb-md-view", ix),
-                                            md_source.unwrap_or_default(),
+                            .child(
+                                if cell.kind == CellKind::Markdown && !cell.editing_markdown {
+                                    div()
+                                        .p_3()
+                                        .bg(c::bg())
+                                        .text_sm()
+                                        .child(
+                                            TextView::markdown(
+                                                ("nb-md-view", ix),
+                                                md_source.unwrap_or_default(),
+                                            )
+                                            .style(md_style.clone())
+                                            .selectable(true),
                                         )
-                                        .style(md_style.clone())
-                                        .selectable(true),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .w_full()
-                                    .h(px(editor_h))
-                                    .bg(c::editor_dark())
-                                    .child(
-                                        Editor::new(&cell.editor)
-                                            .bordered(false)
-                                            .appearance(true)
-                                            .font_family(MONO)
-                                            .text_size(px(self.font_size))
-                                            .h_full()
-                                            .w_full()
-                                            .bg(c::editor_dark()),
-                                    )
-                                    .into_any_element()
-                            })
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w_full()
+                                        .h(px(editor_h))
+                                        .bg(c::editor_dark())
+                                        .child(
+                                            Editor::new(&cell.editor)
+                                                .bordered(false)
+                                                .appearance(true)
+                                                .font_family(MONO)
+                                                .text_size(px(self.font_size))
+                                                .h_full()
+                                                .w_full()
+                                                .bg(c::editor_dark()),
+                                        )
+                                        .into_any_element()
+                                },
+                            )
                             .when(!outputs.is_empty(), |card| {
                                 card.child(
                                     v_flex()

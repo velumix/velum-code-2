@@ -203,9 +203,7 @@ impl HostProcess {
                             };
                             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                                 let id = msg.get("id").and_then(Value::as_u64);
-                                if let Some(ev) =
-                                    parse_host_event(method, id, msg.get("params"))
-                                {
+                                if let Some(ev) = parse_host_event(method, id, msg.get("params")) {
                                     let _ = events_tx.unbounded_send(ev);
                                 }
                             } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
@@ -467,13 +465,15 @@ impl ExtHostManager {
             let proc = match this.ensure_process() {
                 Ok(p) => p,
                 Err(err) => {
-                    let _ = this.events_tx.unbounded_send(ExtHostEvent::JupyterCellEvent {
-                        cell_id,
-                        event: CellExecutionEvent::Finished {
-                            ok: false,
-                            error: Some(err),
-                        },
-                    });
+                    let _ = this
+                        .events_tx
+                        .unbounded_send(ExtHostEvent::JupyterCellEvent {
+                            cell_id,
+                            event: CellExecutionEvent::Finished {
+                                ok: false,
+                                error: Some(err),
+                            },
+                        });
                     return;
                 }
             };
@@ -720,9 +720,7 @@ pub(crate) fn parse_host_event(
             let ev = p.get("event")?;
             let kind = ev.get("kind")?.as_str()?;
             let event = match kind {
-                "execution_count" => {
-                    CellExecutionEvent::ExecutionCount(ev.get("count")?.as_u64()?)
-                }
+                "execution_count" => CellExecutionEvent::ExecutionCount(ev.get("count")?.as_u64()?),
                 "output" => {
                     let output: NotebookOutput =
                         serde_json::from_value(ev.get("output")?.clone()).ok()?;
@@ -839,11 +837,7 @@ mod tests {
         match cell {
             Some(ExtHostEvent::JupyterCellEvent {
                 cell_id,
-                event:
-                    CellExecutionEvent::Output(NotebookOutput::Stream {
-                        name,
-                        text,
-                    }),
+                event: CellExecutionEvent::Output(NotebookOutput::Stream { name, text }),
             }) => {
                 assert_eq!(cell_id, "cell-1");
                 assert_eq!(name, "stdout");

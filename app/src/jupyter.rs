@@ -199,11 +199,7 @@ pub fn parse_mime_bundle(data: &Value) -> MimeBundle {
     let Some(obj) = data.as_object() else {
         return MimeBundle::default();
     };
-    let get_str = |key: &str| {
-        obj.get(key)
-            .map(join_json_text)
-            .filter(|s| !s.is_empty())
-    };
+    let get_str = |key: &str| obj.get(key).map(join_json_text).filter(|s| !s.is_empty());
     MimeBundle {
         text_plain: get_str("text/plain"),
         text_html: get_str("text/html"),
@@ -221,14 +217,11 @@ pub fn parse_iopub_message(val: &Value, parent_msg_id: &str) -> Option<IopubEven
     if parent != parent_msg_id {
         return None;
     }
-    let msg_type = val
-        .get("msg_type")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("header")
-                .and_then(|h| h.get("msg_type"))
-                .and_then(Value::as_str)
-        })?;
+    let msg_type = val.get("msg_type").and_then(Value::as_str).or_else(|| {
+        val.get("header")
+            .and_then(|h| h.get("msg_type"))
+            .and_then(Value::as_str)
+    })?;
     let content = val.get("content")?;
     match msg_type {
         "status" => {
