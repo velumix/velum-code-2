@@ -20,6 +20,8 @@ const CLOSE_TAG: &str = "</velum-context-pack>\n\n";
 pub struct Pack {
     pub text: String,
     pub hash: String,
+    pub static_hash: String,
+    pub git_summary: String,
     pub bytes: usize,
     pub file_count: usize,
     pub truncated: bool,
@@ -28,6 +30,7 @@ pub struct Pack {
 #[derive(Clone, Debug, Default)]
 pub struct PackSession {
     pub hash: String,
+    pub static_hash: String,
     pub turn: u64,
     pub sent_turn: u64,
 }
@@ -175,6 +178,8 @@ pub fn build(root: &Path) -> Pack {
         let hash = crate::memory::hash(&text)[..16].to_string();
         return Pack {
             bytes: text.len(),
+            static_hash: hash.clone(),
+            git_summary: String::new(),
             hash,
             file_count: 0,
             truncated: false,
@@ -243,27 +248,34 @@ pub fn build(root: &Path) -> Pack {
             .collect();
         text.push_str(&format!("Top level: {}\n", tops.join(" · ")));
     }
+    let mut static_prefix = text.clone();
     if !git.is_empty() {
         text.push_str(&format!("Git: {git}\n"));
     }
+    let mut suffix = String::new();
     if !conventions.is_empty() {
-        text.push_str(&format!("Conventions:{conventions}"));
+        suffix.push_str(&format!("Conventions:{conventions}"));
     }
-    text.push_str("Repo files:\n");
+    suffix.push_str("Repo files:\n");
     let reserve = TRUNCATED_NOTICE.len() + CLOSE_TAG.len();
     for f in map_files {
-        if text.len() + f.len() + 1 + reserve > MAX_PACK_BYTES {
+        if text.len() + suffix.len() + f.len() + 1 + reserve > MAX_PACK_BYTES {
             truncated = true;
             break;
         }
-        text.push_str(f);
-        text.push('\n');
+        suffix.push_str(f);
+        suffix.push('\n');
     }
+    text.push_str(&suffix);
+    static_prefix.push_str(&suffix);
     let (text, truncated) = finalize_pack(text, truncated, MAX_PACK_BYTES);
     let hash = crate::memory::hash(&text)[..16].to_string();
+    let static_hash = crate::memory::hash(&static_prefix)[..16].to_string();
     Pack {
         bytes: text.len(),
         hash,
+        static_hash,
+        git_summary: git,
         file_count: files.len(),
         truncated,
         text,
@@ -333,16 +345,45 @@ pub fn build_json(root: &Path) -> Value {
 /// Returns the pack to inject, or `None` when an identical pack was already
 /// sent within the last 8 turns of this conversation, or when the workspace is
 /// the user profile root (where host workspace tools are also withheld).
+///
+/// When only git status/commits changed while the repository structure and
+/// conventions are identical within the 8-turn window, returns a compact git
+/// delta instead of resending the full 6.5 KB tree.
 pub fn inject(root: &Path, session: &mut PackSession) -> Option<Pack> {
     if crate::workspace_access::is_profile_root(root) {
         return None;
     }
     let pack = build(root);
     session.turn += 1;
-    if pack.hash == session.hash && session.turn.saturating_sub(session.sent_turn) < 8 {
+    let within_window = session.turn.saturating_sub(session.sent_turn) < 8;
+    if pack.hash == session.hash && within_window {
         return None;
     }
+    if !session.static_hash.is_empty() && pack.static_hash == session.static_hash && within_window {
+        session.hash = pack.hash.clone();
+        let text = if pack.git_summary.is_empty() {
+            format!(
+                "<velum-context-pack>\nProject structure unchanged (ref {}).\n{CLOSE_TAG}",
+                pack.static_hash
+            )
+        } else {
+            format!(
+                "<velum-context-pack>\nProject structure unchanged (ref {}). Updated git: {}\n{CLOSE_TAG}",
+                pack.static_hash, pack.git_summary
+            )
+        };
+        return Some(Pack {
+            bytes: text.len(),
+            hash: pack.hash,
+            static_hash: pack.static_hash,
+            git_summary: pack.git_summary,
+            file_count: pack.file_count,
+            truncated: false,
+            text,
+        });
+    }
     session.hash = pack.hash.clone();
+    session.static_hash = pack.static_hash.clone();
     session.sent_turn = session.turn;
     Some(pack)
 }
@@ -395,6 +436,42 @@ mod tests {
         fs::write(root.join("src/new.ts"), "export {};\n").unwrap();
         // A changed tree is eligible immediately.
         assert!(inject(&root, &mut session).is_some());
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn git_only_change_emits_compact_delta_without_resending_full_repo_map() {
+        let root = fixture();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-b", "main"]).status.success());
+        assert!(git(&["config", "user.name", "Velum Test"]).status.success());
+        assert!(git(&["config", "user.email", "test@velum.local"])
+            .status
+            .success());
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-m", "initial commit"]).status.success());
+
+        let mut session = PackSession::default();
+        let first = inject(&root, &mut session).expect("turn 1 should send full pack");
+        assert!(first.text.contains("Repo files:\n"));
+        assert!(first.text.contains("src/main.tsx"));
+
+        // Mutate existing file content (changes git status, NOT file list or conventions).
+        fs::write(root.join("src/main.tsx"), "export const v = 2;\n").unwrap();
+        let delta = inject(&root, &mut session).expect("git change should emit compact delta");
+        assert!(delta.text.contains("Project structure unchanged"));
+        assert!(delta.text.contains("Updated git:"));
+        assert!(!delta.text.contains("Repo files:\n"));
+        assert!(delta.bytes < first.bytes);
+
+        // Next turn with no further git change suppresses pack completely.
+        assert!(inject(&root, &mut session).is_none());
+
         fs::remove_dir_all(&root).unwrap();
     }
     #[test]

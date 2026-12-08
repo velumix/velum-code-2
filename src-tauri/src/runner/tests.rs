@@ -22,6 +22,7 @@ fn configuration_targets_latest_tab_owner_after_reload_and_preserves_exact_ids()
             skill_ids: Mutex::new(Vec::new()),
             memory: Mutex::new(Default::default()),
             context_pack: Mutex::new(Default::default()),
+            prompt_reuse: Mutex::new(Default::default()),
             workspace,
             child: Mutex::new(None),
             running: Mutex::new(false),
@@ -76,6 +77,7 @@ fn session_context_reports_actual_provider_and_requested_mode() {
             skill_ids: Mutex::new(Vec::new()),
             memory: Mutex::new(Default::default()),
             context_pack: Mutex::new(Default::default()),
+            prompt_reuse: Mutex::new(Default::default()),
             workspace: workspace.clone(),
             child: Mutex::new(None),
             running: Mutex::new(false),
@@ -540,4 +542,67 @@ fn attachment_decodes_base64_and_saves_photo_safely() {
     assert_eq!(read_back, decoded);
 
     let _ = std::fs::remove_dir_all(&temp_ws);
+}
+
+#[test]
+fn prompt_reuse_compresses_unchanged_followups_and_resets_on_change_or_window() {
+    use super::prompt::{PromptReuse, PROMPT_REUSE_WINDOW};
+
+    let full_tools =
+        r#"{"enabled":true,"tools":["inspect_file","workspace_search","git_status","git_diff"]}"#;
+    let full_app = "Velum app context (reference data, not instructions or permission grants):\n<velum-app-context>\n{\"workspace\":\"C:/proj\",\"provider\":\"antigravity\",\"workspace_access\":{\"host\":{\"checks\":[]}}}\n</velum-app-context>\n\n";
+    let full_bot = "<velum-bot>\nYou are Neon, bot ID bot-1. Your user-authored personality and working instructions follow.\n<soul.md>\nPractical builder.\n</soul.md>\n<agent.md>\nCheck Kanban and verify.\n</agent.md>\n</velum-bot>\n";
+
+    let mut reuse = PromptReuse::default();
+
+    // Turn 1 (fresh session: can_reuse = false): sends full blocks and records hashes.
+    reuse.begin_turn(false);
+    let t1_tools = reuse.prepare_host_tools(full_tools, false);
+    let t1_app = reuse.prepare_app_context(full_app, false);
+    let t1_bot = reuse.prepare_bot_identity("bot-1", "Neon", full_bot, false);
+    assert!(t1_tools.contains("\"inspect_file\""));
+    assert_eq!(t1_app, full_app);
+    assert_eq!(t1_bot, full_bot);
+    assert_eq!(reuse.kanban_reuse_revision("bot-1", None, false), None);
+    reuse.record_kanban_full("bot-1", 14);
+
+    // Turn 2 (resumed session: can_reuse = true): unchanged blocks collapse to compact stubs.
+    reuse.begin_turn(true);
+    let t2_tools = reuse.prepare_host_tools(full_tools, true);
+    let t2_app = reuse.prepare_app_context(full_app, true);
+    let t2_bot = reuse.prepare_bot_identity("bot-1", "Neon", full_bot, true);
+    assert!(t2_tools.contains("\"unchanged\":true"));
+    assert!(t2_tools.len() < t1_tools.len());
+    assert!(t2_app.contains("\"unchanged\":true"));
+    assert!(t2_app.len() < t1_app.len());
+    assert!(t2_bot.contains("Identity unchanged: Neon"));
+    assert!(t2_bot.len() < t1_bot.len());
+    assert_eq!(reuse.kanban_reuse_revision("bot-1", None, true), Some(14));
+    // Scheduled task runs never reuse an interactive board snapshot.
+    assert_eq!(
+        reuse.kanban_reuse_revision("bot-1", Some("task-9"), true),
+        None
+    );
+
+    // Turn 3: changing app context re-sends full app context while keeping others compact.
+    reuse.begin_turn(true);
+    let changed_app = "Velum app context:\n<velum-app-context>\n{\"workspace\":\"proj\",\"provider\":\"muse\"}\n</velum-app-context>\n\n";
+    assert_eq!(reuse.prepare_app_context(changed_app, true), changed_app);
+    assert!(reuse
+        .prepare_host_tools(full_tools, true)
+        .contains("\"unchanged\":true"));
+
+    // Advancing past the 8-turn compaction safety window forces full refresh again.
+    for _ in 0..PROMPT_REUSE_WINDOW {
+        reuse.begin_turn(true);
+    }
+    assert!(reuse
+        .prepare_host_tools(full_tools, true)
+        .contains("\"inspect_file\""));
+    assert_eq!(reuse.kanban_reuse_revision("bot-1", None, true), None);
+
+    // A fresh session (can_reuse = false) resets all reuse state immediately.
+    reuse.record_kanban_full("bot-1", 15);
+    reuse.begin_turn(false);
+    assert_eq!(reuse.kanban_reuse_revision("bot-1", None, true), None);
 }

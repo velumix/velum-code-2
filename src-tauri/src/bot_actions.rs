@@ -341,16 +341,34 @@ fn resolve_teammate(
     Ok(next)
 }
 
+/// Prepare per-turn Kanban board context. When `reuse_revision` matches the
+/// current board revision on an interactive follow-up turn (`task.is_none()`),
+/// returns a compact ticket-refresh stub instead of re-sending up to 20 KB of
+/// unchanged card JSON. Returns `(context, prompt_block, sent_full_snapshot)`.
 pub fn prepare(
     app: &tauri::AppHandle,
     profile: &bots::Profile,
     workspace: &str,
     task: Option<&str>,
     ticket: &str,
-) -> Result<(Context, String), String> {
+    reuse_revision: Option<u64>,
+) -> Result<(Context, String, bool), String> {
     let board = app
         .state::<kanban::Store>()
         .request(workspace, kanban::Request::Load {})?;
+    if task.is_none() && reuse_revision == Some(board.revision) {
+        let instructions = compact_kanban_stub(&board, profile.allow_handoffs, ticket);
+        return Ok((
+            Context {
+                ticket: ticket.into(),
+                revision: board.revision,
+                bot_id: profile.id.clone(),
+                task_id: None,
+            },
+            instructions,
+            false,
+        ));
+    }
     let mut cards = board.cards.clone();
     cards.sort_by_key(|c| {
         (
@@ -387,7 +405,19 @@ pub fn prepare(
             task_id: task.map(str::to_owned),
         },
         instructions,
+        true,
     ))
+}
+
+fn compact_kanban_stub(board: &kanban::Board, allow_handoffs: bool, ticket: &str) -> String {
+    format!(
+        "\n<velum-kanban>\nBoard unchanged at revision {} ({} tasks; full snapshot sent earlier in this conversation). To update the board this turn, append at most ONE fenced `velum-action` JSON object using ticket \"{}\" and revision {} (same schema as earlier; handoffs {}). Actions are applied only after a successful turn.\n</velum-kanban>\n",
+        board.revision,
+        board.cards.len(),
+        ticket,
+        board.revision,
+        if allow_handoffs { "enabled" } else { "disabled" }
+    )
 }
 
 fn summary(value: &str) -> Result<(), String> {
@@ -1123,5 +1153,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compact_kanban_stub_keeps_fresh_ticket_and_revision() {
+        let board = kanban::Board {
+            revision: 14,
+            cards: vec![kanban::Card {
+                id: "c1".into(),
+                title: "Task 1".into(),
+                description: "Long details".repeat(50),
+                column: "review".into(),
+                priority: "high".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let stub = compact_kanban_stub(&board, true, "ticket-turn-2");
+        assert!(stub.contains("<velum-kanban>"));
+        assert!(stub.contains("Board unchanged at revision 14 (1 tasks"));
+        assert!(stub.contains("ticket \"ticket-turn-2\" and revision 14"));
+        assert!(stub.contains("handoffs enabled"));
+        assert!(!stub.contains("Long details"));
+        assert!(stub.len() < 400);
     }
 }

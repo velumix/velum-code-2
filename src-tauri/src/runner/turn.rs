@@ -293,7 +293,8 @@ pub(super) fn spawn_reader(
                         .access
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if access.observe_session(&previous, resume_id) {
+                    let session_changed = access.observe_session(&previous, resume_id);
+                    if session_changed {
                         if let Some(probe) = probe.as_mut() {
                             probe.report.revision = access.revision;
                             access.agent = probe.report.clone();
@@ -302,6 +303,17 @@ pub(super) fn spawn_reader(
                     *previous = resume_id.clone();
                     drop(access);
                     drop(previous);
+                    if session_changed {
+                        session
+                            .prompt_reuse
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .reset();
+                        *session
+                            .context_pack
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Default::default();
+                    }
                     app.state::<crate::history::HistoryState>()
                         .resume_id(&id, resume_id);
                 }
