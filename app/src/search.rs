@@ -18,8 +18,15 @@ use crate::palette as c;
 use crate::MONO;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SEARCH_HITS: usize = 500;
+const MAX_SEARCH_HITS: usize = 2_000;
 const MAX_SNIPPET_CHARS: usize = 120;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SearchOptions {
+    case_sensitive: bool,
+    use_regex: bool,
+    whole_word: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
@@ -56,9 +63,12 @@ pub struct SearchPanel {
     workspace: String,
     query: Entity<TextareaState>,
     replace_input: Entity<TextareaState>,
+    files_filter: Entity<TextareaState>,
     replace_open: bool,
+    filter_open: bool,
     case_sensitive: bool,
     use_regex: bool,
+    whole_word: bool,
     searching: bool,
     replacing: bool,
     truncated: bool,
@@ -82,6 +92,11 @@ impl SearchPanel {
                 .auto_grow(1, 2)
                 .placeholder("Replace with…")
         });
+        let files_filter = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Files glob (e.g. *.rs, src/**, !tests/**)")
+        });
         let sub = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| {
             if let InputEvent::PressEnter { shift: false, .. } = event {
                 this.run_search(cx);
@@ -96,13 +111,25 @@ impl SearchPanel {
                 }
             },
         );
+        let filter_sub = cx.subscribe_in(
+            &files_filter,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.run_search(cx);
+                }
+            },
+        );
         Self {
             workspace,
             query,
             replace_input,
+            files_filter,
             replace_open: false,
+            filter_open: false,
             case_sensitive: false,
             use_regex: false,
+            whole_word: false,
             searching: false,
             replacing: false,
             truncated: false,
@@ -111,7 +138,15 @@ impl SearchPanel {
             notice: None,
             error: None,
             generation: 0,
-            _subs: vec![sub, rep_sub],
+            _subs: vec![sub, rep_sub, filter_sub],
+        }
+    }
+
+    fn search_options(&self) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: self.case_sensitive,
+            use_regex: self.use_regex,
+            whole_word: self.whole_word,
         }
     }
 
@@ -148,8 +183,7 @@ impl SearchPanel {
             return;
         }
         let replacement = self.replace_input.read(cx).value().to_string();
-        let case_sensitive = self.case_sensitive;
-        let use_regex = self.use_regex;
+        let options = self.search_options();
         self.replacing = true;
         self.notice = None;
         self.error = None;
@@ -157,13 +191,7 @@ impl SearchPanel {
 
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(replace_in_files(
-                &paths,
-                &raw,
-                &replacement,
-                case_sensitive,
-                use_regex,
-            ));
+            let _ = tx.send(replace_in_files(&paths, &raw, &replacement, options));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -213,8 +241,8 @@ impl SearchPanel {
         }
 
         let workspace = self.workspace.clone();
-        let case_sensitive = self.case_sensitive;
-        let use_regex = self.use_regex;
+        let options = self.search_options();
+        let filter_raw = self.files_filter.read(cx).value().trim().to_owned();
         self.searching = true;
         self.error = None;
         cx.notify();
@@ -224,8 +252,8 @@ impl SearchPanel {
             let _ = tx.send(search_workspace(
                 Path::new(&workspace),
                 &raw,
-                case_sensitive,
-                use_regex,
+                options,
+                &filter_raw,
             ));
         });
         cx.spawn(async move |this, cx| {
@@ -333,6 +361,22 @@ impl Render for SearchPanel {
                                 ),
                         )
                     })
+                    .when(self.filter_open, |d| {
+                        d.child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::editor_dark())
+                                .px_1p5()
+                                .py_0p5()
+                                .child(
+                                    Textarea::new(&self.files_filter)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .gap_1()
@@ -344,12 +388,31 @@ impl Render for SearchPanel {
                                     }),
                                 ),
                             )
+                            .child(
+                                toggle_chip("search-whole-word", r"\b", self.whole_word).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.whole_word = !this.whole_word;
+                                        this.run_search(cx);
+                                    }),
+                                ),
+                            )
                             .child(toggle_chip("search-regex", ".*", self.use_regex).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.use_regex = !this.use_regex;
                                     this.run_search(cx);
                                 }),
                             ))
+                            .child(
+                                toggle_chip("search-toggle-filter", "*.*", self.filter_open)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.filter_open = !this.filter_open;
+                                        if this.filter_open {
+                                            this.files_filter
+                                                .update(cx, |s, cx| s.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 toggle_chip("search-toggle-replace", "⇄", self.replace_open)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -489,11 +552,11 @@ impl Render for SearchPanel {
                                     }))
                                     .child(
                                         div()
-                                            .w(px(34.))
+                                            .w(px(46.))
                                             .flex_none()
                                             .font_family(MONO)
                                             .text_color(c::text_placeholder())
-                                            .child(format!("{row}")),
+                                            .child(format!("{row}:{col}")),
                                     )
                                     .child(
                                         div()
@@ -510,21 +573,94 @@ impl Render for SearchPanel {
     }
 }
 
-fn search_workspace(
-    root: &Path,
-    query: &str,
-    case_sensitive: bool,
-    use_regex: bool,
-) -> Result<SearchOutcome, String> {
-    let pattern = if use_regex {
+struct GlobMatcher {
+    match_full_path: bool,
+    regex: regex::Regex,
+}
+
+impl GlobMatcher {
+    fn compile(pattern: &str) -> Result<Self, String> {
+        let normalized = pattern.trim().replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+        let match_full_path = trimmed.contains('/');
+        let expr = format!("^{}$", explorer::glob_to_regex(trimmed));
+        let regex = RegexBuilder::new(&expr)
+            .case_insensitive(cfg!(windows))
+            .build()
+            .map_err(|e| format!("Invalid file filter `{pattern}`: {e}"))?;
+        Ok(Self {
+            match_full_path,
+            regex,
+        })
+    }
+
+    fn is_match(&self, rel: &str) -> bool {
+        let target = if self.match_full_path {
+            rel
+        } else {
+            rel.rsplit('/').next().unwrap_or(rel)
+        };
+        self.regex.is_match(target)
+    }
+}
+
+#[derive(Default)]
+struct FileGlobFilter {
+    includes: Vec<GlobMatcher>,
+    excludes: Vec<GlobMatcher>,
+}
+
+impl FileGlobFilter {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut filter = Self::default();
+        for token in raw.split([',', ';']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                let neg = neg.trim();
+                if !neg.is_empty() {
+                    filter.excludes.push(GlobMatcher::compile(neg)?);
+                }
+            } else {
+                filter.includes.push(GlobMatcher::compile(trimmed)?);
+            }
+        }
+        Ok(filter)
+    }
+
+    fn matches(&self, rel: &str) -> bool {
+        let included = self.includes.is_empty() || self.includes.iter().any(|g| g.is_match(rel));
+        included && !self.excludes.iter().any(|g| g.is_match(rel))
+    }
+}
+
+fn build_search_regex(query: &str, options: SearchOptions) -> Result<regex::Regex, String> {
+    let base = if options.use_regex {
         query.to_owned()
     } else {
         regex::escape(query)
     };
-    let regex = RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
+    let pattern = if options.whole_word {
+        format!(r"\b(?:{base})\b")
+    } else {
+        base
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
         .build()
-        .map_err(|e| format!("Invalid search pattern: {e}"))?;
+        .map_err(|e| format!("Invalid search pattern: {e}"))
+}
+
+fn search_workspace(
+    root: &Path,
+    query: &str,
+    options: SearchOptions,
+    files_filter: &str,
+) -> Result<SearchOutcome, String> {
+    let regex = build_search_regex(query, options)?;
+    let glob_filter = FileGlobFilter::parse(files_filter)?;
 
     let indexed = explorer::index_workspace_files(root);
     let mut files = Vec::new();
@@ -535,6 +671,9 @@ fn search_workspace(
         if total_hits >= MAX_SEARCH_HITS {
             truncated = true;
             break;
+        }
+        if !glob_filter.matches(&file.rel) {
+            continue;
         }
         let Ok(meta) = std::fs::metadata(&file.path) else {
             continue;
@@ -577,21 +716,29 @@ fn search_workspace(
 fn search_text(text: &str, regex: &regex::Regex, max_hits: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     for (line_ix, line) in text.lines().enumerate() {
-        if let Some(m) = regex.find(line) {
+        let mut preview_cache: Option<String> = None;
+        for m in regex.find_iter(line) {
             let column = line[..m.start()].chars().count() as u32 + 1;
-            let trimmed = line.trim();
-            let preview = match trimmed.char_indices().nth(MAX_SNIPPET_CHARS) {
-                Some((cut, _)) => format!("{}…", &trimmed[..cut]),
-                None => trimmed.to_owned(),
-            };
+            let preview = preview_cache
+                .get_or_insert_with(|| {
+                    let trimmed = line.trim();
+                    match trimmed.char_indices().nth(MAX_SNIPPET_CHARS) {
+                        Some((cut, _)) => format!("{}…", &trimmed[..cut]),
+                        None => trimmed.to_owned(),
+                    }
+                })
+                .clone();
             hits.push(SearchHit {
                 line: line_ix as u32 + 1,
                 column,
                 preview,
             });
-            if hits.len() >= max_hits {
+            if hits.len() >= max_hits || m.is_empty() {
                 break;
             }
+        }
+        if hits.len() >= max_hits {
+            break;
         }
     }
     hits
@@ -601,23 +748,14 @@ fn replace_in_text(
     text: &str,
     query: &str,
     replacement: &str,
-    case_sensitive: bool,
-    use_regex: bool,
+    options: SearchOptions,
 ) -> Result<(String, usize), String> {
-    let pattern = if use_regex {
-        query.to_owned()
-    } else {
-        regex::escape(query)
-    };
-    let regex = RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
-        .build()
-        .map_err(|e| format!("Invalid search pattern: {e}"))?;
+    let regex = build_search_regex(query, options)?;
     let count = regex.find_iter(text).count();
     if count == 0 {
         return Ok((text.to_owned(), 0));
     }
-    let replaced = if use_regex {
+    let replaced = if options.use_regex {
         regex.replace_all(text, replacement).into_owned()
     } else {
         regex.replace_all(text, NoExpand(replacement)).into_owned()
@@ -629,8 +767,7 @@ fn replace_in_files(
     paths: &[PathBuf],
     query: &str,
     replacement: &str,
-    case_sensitive: bool,
-    use_regex: bool,
+    options: SearchOptions,
 ) -> Result<(usize, usize, Vec<PathBuf>), String> {
     let mut files_changed = 0usize;
     let mut total_count = 0usize;
@@ -645,8 +782,7 @@ fn replace_in_files(
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let (updated, count) =
-            replace_in_text(text, query, replacement, case_sensitive, use_regex)?;
+        let (updated, count) = replace_in_text(text, query, replacement, options)?;
         if count > 0 && updated != text {
             std::fs::write(path, updated.as_bytes())
                 .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
@@ -662,7 +798,7 @@ fn replace_in_files(
 mod tests {
     use regex::RegexBuilder;
 
-    use super::{replace_in_text, search_text};
+    use super::{build_search_regex, replace_in_text, search_text, FileGlobFilter, SearchOptions};
 
     #[test]
     fn finds_literal_and_case_sensitive_matches() {
@@ -686,6 +822,55 @@ mod tests {
     }
 
     #[test]
+    fn finds_multiple_matches_on_the_same_line() {
+        let sample = "foo + bar + foo + foo\n";
+        let re = build_search_regex(
+            "foo",
+            SearchOptions {
+                case_sensitive: true,
+                use_regex: false,
+                whole_word: false,
+            },
+        )
+        .unwrap();
+        let hits = search_text(sample, &re, 50);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits.iter().map(|h| (h.line, h.column)).collect::<Vec<_>>(),
+            vec![(1, 1), (1, 13), (1, 19)]
+        );
+    }
+
+    #[test]
+    fn supports_whole_word_search_and_replace() {
+        let sample = "let foo = foobar + foo;\n";
+        let opts = SearchOptions {
+            case_sensitive: true,
+            use_regex: false,
+            whole_word: true,
+        };
+        let re = build_search_regex("foo", opts).unwrap();
+        let hits = search_text(sample, &re, 50);
+        assert_eq!(hits.len(), 2);
+        let (out, count) = replace_in_text(sample, "foo", "baz", opts).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "let baz = foobar + baz;\n");
+    }
+
+    #[test]
+    fn filters_files_with_include_and_exclude_globs() {
+        let filter = FileGlobFilter::parse("*.rs, src/**, !tests/**, !*_test.rs").unwrap();
+        assert!(filter.matches("app/src/main.rs"));
+        assert!(filter.matches("src/assets/icon.svg"));
+        assert!(!filter.matches("docs/index.html"));
+        assert!(!filter.matches("tests/integration.rs"));
+        assert!(!filter.matches("app/src/foo_test.rs"));
+
+        let empty = FileGlobFilter::parse("").unwrap();
+        assert!(empty.matches("anything/file.txt"));
+    }
+
+    #[test]
     fn supports_regex_patterns() {
         let sample = "let x1 = 10;\nlet y2 = 20;\n";
         let re = RegexBuilder::new(r"[xy]\d\s*=\s*\d+")
@@ -698,12 +883,21 @@ mod tests {
 
     #[test]
     fn replaces_literal_and_regex_matches_safely() {
-        let (out, n) = replace_in_text("price = OLD + OLD", "OLD", "$100", true, false).unwrap();
+        let lit = SearchOptions {
+            case_sensitive: true,
+            use_regex: false,
+            whole_word: false,
+        };
+        let (out, n) = replace_in_text("price = OLD + OLD", "OLD", "$100", lit).unwrap();
         assert_eq!(n, 2);
         assert_eq!(out, "price = $100 + $100");
 
-        let (out_re, n_re) =
-            replace_in_text("fn foo_1() {}", r"foo_(\d+)", "bar_$1", true, true).unwrap();
+        let re = SearchOptions {
+            case_sensitive: true,
+            use_regex: true,
+            whole_word: false,
+        };
+        let (out_re, n_re) = replace_in_text("fn foo_1() {}", r"foo_(\d+)", "bar_$1", re).unwrap();
         assert_eq!(n_re, 1);
         assert_eq!(out_re, "fn bar_1() {}");
     }

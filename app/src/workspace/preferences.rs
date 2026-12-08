@@ -30,6 +30,9 @@ impl Workspace {
             .update(cx, |e, cx| e.set_font_size(font_size, cx));
         self.notebook
             .update(cx, |n, cx| n.set_font_size(font_size, cx));
+        if let Some(dock) = &self.terminal {
+            dock.update(cx, |d, cx| d.set_font_size(font_size, cx));
+        }
         self.activate_runtime_extensions(cx);
         self.backend = Backend::Ready { app, sessions: 0 };
         self.new_thread(cx);
@@ -362,6 +365,9 @@ impl Workspace {
         self.theme = theme;
         self.custom_theme_id = None;
         self.apply_theme_to_cx(cx);
+        if let Some(dock) = &self.terminal {
+            dock.update(cx, |d, cx| d.notify_theme_changed(cx));
+        }
         self.save_shell_preferences();
         cx.notify();
     }
@@ -372,6 +378,9 @@ impl Workspace {
         }
         self.custom_theme_id = Some(theme_id);
         self.apply_theme_to_cx(cx);
+        if let Some(dock) = &self.terminal {
+            dock.update(cx, |d, cx| d.notify_theme_changed(cx));
+        }
         self.save_shell_preferences();
         cx.notify();
     }

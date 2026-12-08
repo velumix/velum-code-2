@@ -396,7 +396,8 @@ impl Workspace {
                 Some(dock) => dock.clone(),
                 None => {
                     let (workspace, app) = (self.workspace_path(), self.app_handle());
-                    let dock = cx.new(|cx| TerminalDock::new(workspace, app, cx));
+                    let font_size = self.editor_font_size;
+                    let dock = cx.new(|cx| TerminalDock::new(workspace, app, font_size, cx));
                     self._terminal_events = Some(cx.subscribe_in(
                         &dock,
                         window,
