@@ -1006,11 +1006,7 @@ impl Render for FileExplorer {
                             )
                             .when_some(git_badge, |d, (code, color)| {
                                 d.child(
-                                    div()
-                                        .px_0p5()
-                                        .font_semibold()
-                                        .text_color(color)
-                                        .child(code),
+                                    div().px_0p5().font_semibold().text_color(color).child(code),
                                 )
                             })
                             .when(is_selected, |d| {

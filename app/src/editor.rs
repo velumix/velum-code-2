@@ -1821,11 +1821,8 @@ impl EditorPane {
                         let is_active = self.active == Some(ix);
                         let lang_color = tab.language.hsla();
                         let dirty = tab.dirty;
-                        let duplicate_title = title_counts
-                            .get(tab.title.as_ref())
-                            .copied()
-                            .unwrap_or(0)
-                            > 1;
+                        let duplicate_title =
+                            title_counts.get(tab.title.as_ref()).copied().unwrap_or(0) > 1;
                         let disambig_parent = duplicate_title.then(|| {
                             tab.path
                                 .parent()
