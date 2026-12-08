@@ -75,7 +75,7 @@ and `src/backend.rs` decodes them into transcript rows.
 
 ## Layout
 
-- `src/main.rs`: Zed-style resizable 4-dock workspace (Left Files/Search/Threads sidebar, Center Editor/Diff/Panels, Right Agent Dock, Bottom Terminal), title bar, status bar, shortcuts, event handling
+- `src/main.rs` + `src/workspace/`: Zed-style resizable 4-dock workspace split into focused submodules (`workspace/preferences.rs`, `workspace/extensions.rs`, `workspace/editor_ops.rs`, `workspace/navigation.rs`, `workspace/agent.rs`, `workspace/agent_ui.rs`, `workspace/chrome.rs`, `workspace/mod.rs`)
 - `src/languages.rs`: 36-language Tree-sitter catalog, file-extension/filename/shebang detection, and `LanguageRegistry` alias registration
 - `src/editor.rs`: multi-tab syntax-highlighted `EditorPane` with side-by-side split editing (`Ctrl+\`), unsaved-changes close guard (`Save & Close` / `Discard` / `Cancel`), `Close Others` / `Close Saved` / `Copy Path`, per-file Git diff pill + on-demand `Blame` bar, line numbers, folding, auto-close, smart indent, `Ctrl+F`, breadcrumbs, `LF`/`CRLF`-preserving save, language mode switcher, Format Document (`Shift+Alt+F`), Format-on-Save, inline Symbol Rename (`F2`), and live LSP diagnostics
 - `src/preview.rs`: Antigravity-style split `PreviewPane` (`Ctrl+Shift+V`) for native images/SVGs (zoom + light/dark backdrop), live side-by-side Markdown preview, and embedded WebView2 live web/localhost preview (URL bar, Back/Forward/Reload, Full/Tablet/Mobile viewport presets, DevTools)
@@ -84,7 +84,7 @@ and `src/backend.rs` decodes them into transcript rows.
 - `src/diff_view.rs`: Git Source Control & syntax-highlighted Diff viewer (`Ctrl+Shift+G`, Split/Unified, Stage/Stage All/Unstage/Discard/Commit, Fetch/Pull/Push, Commit History browser, and local branch listing/checkout/creation)
 - `src/lsp.rs`: async stdio JSON-RPC LSP client (`luau-lsp`, `rust-analyzer`, `typescript-language-server`, `basedpyright`/`pyright`/`pylsp`, `gopls`, `clangd`, `zls`, `csharp-ls`) wiring hover, completions, go-to-definition, document & workspace symbols (`Ctrl+Shift+O` / `Ctrl+T`), code actions, formatting, cross-file rename, and `publishDiagnostics`
 - `src/toolchains.rs`: automatic workspace/file language detection, one-click LSP & toolchain installer (Roblox `luau-lsp` + `globalTypes.d.luau`, `rust-analyzer`, `typescript-language-server`, `basedpyright`, `gopls`, `clangd`, `zls`, `csharp-ls`) into `%LOCALAPPDATA%\Velum Code GPUI\tools\`, and native Gojo Roblox Studio Sync (`gojo --pull` / `--push` / `--dry-run` / `--create`)
-- `src/panels.rs`: Kanban, Bots, Memory and Settings panels (incl. Theme Switcher & Languages/LSP Toolchain Manager), Quick Open (`Ctrl+P`), Go-to-Line (`Ctrl+G`), Go-to-Symbol (`Ctrl+Shift+O` / `Ctrl+T`), Inline AI Edit (`Ctrl+K`), Recent Workspaces (`Ctrl+Alt+O`), Branch Switcher & Gojo Sync popovers, command palette (`Ctrl+Shift+P`), live Problems & notifications, and the toolbar More menu
+- `src/panels/`: focused sidebar views and floating overlays (`panels/workspace_views.rs` for Kanban/Bots/Memory, `panels/settings.rs`, `panels/extensions.rs`, `panels/palette.rs`, `panels/modals.rs` for Quick Open/Go-to-Symbol/Inline Edit/Go-to-Line/Quick Fix, and `panels/menus.rs` for Problems/Notifications/Branch/Gojo/Recent Workspaces)
 - `src/watcher.rs`: debounced OS-native (`notify`) filesystem watcher that auto-reloads unmodified tabs, Explorer, and Git status on external disk edits with 0% idle CPU
 - `src/terminal.rs`: multi-tab embedded ConPTY + `alacritty_terminal` dock (`Ctrl+\``, new tab `Ctrl+Shift+\``) with PowerShell / Git Bash / CMD tabs and Ctrl+click jump directly into `EditorPane`
 - `src/backend.rs`: headless backend bridge and event decoding
@@ -102,8 +102,10 @@ Upstream invalidates every window on every vblank, so an idle window wakes the
 main thread at the display refresh rate (~6% of a core at 240 Hz). The patch
 implements GPUI's existing frame-demand hooks (`frame_waker`,
 `schedule_frame`) so the vsync thread sleeps until a window wants a frame.
-Changes are marked `VELUM PATCH`; `patches/gpui-pre-windows-demand-vsync.patch`
-is the diff against upstream 0.3.15, for reapplying on upgrade or upstreaming.
+Changes are marked `VELUM PATCH`; the patch series against upstream 0.3.15 is exported in `patches/` for reapplying on upgrade or upstreaming:
+
+- `patches/gpui-pre-windows-demand-vsync.patch` — demand-driven vsync so idle windows sleep until a frame is requested.
+- `patches/gpui-pre-windows-titlebar-clicks.patch` — honors `default_prevented` and `SetCapture`/`ReleaseCapture` on `WM_NCLBUTTONDOWN`/`WM_NCLBUTTONUP` so interactive buttons and chips inside `TitleBar`'s `HTCAPTION` drag zone receive clicks reliably on Windows.
 
 ## Measured (240 Hz display)
 

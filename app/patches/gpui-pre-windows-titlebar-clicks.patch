@@ -1,0 +1,50 @@
+commit 026c09ce48726bdd7508840026f674085bd81eeb
+Author: velumix <c0deconnoiseur@gmail.com>
+Date:   Mon Dec 7 17:17:35 2026 -0600
+
+    fix(windows): honor default_prevented and pointer capture for TitleBar buttons and occlude overlays
+
+diff --git a/app/vendor/gpui-pre-windows/src/events.rs b/app/vendor/gpui-pre-windows/src/events.rs
+index d5e8fe6..1bcc1ae 100644
+--- a/app/vendor/gpui-pre-windows/src/events.rs
++++ b/app/vendor/gpui-pre-windows/src/events.rs
+@@ -1088,10 +1088,18 @@ impl WindowsWindowInner {
+                 click_count,
+                 first_mouse: false,
+             });
+-            let handled = !func(input).propagate;
++            let result = func(input);
++            // VELUM PATCH: gpui-component controls (like Button) call
++            // `window.prevent_default()` without `stop_propagation()` on mouse
++            // down inside TitleBar (`WindowControlArea::Drag` -> `HTCAPTION`).
++            // Treat `default_prevented` as handled and capture the pointer so
++            // DefWindowProcW does not enter the modal drag loop and swallow
++            // MouseUp (which prevented `on_click` from ever firing).
++            let handled = !result.propagate || result.default_prevented;
+             self.state.callbacks.input.set(Some(func));
+ 
+             if handled {
++                unsafe { SetCapture(handle) };
+                 return Some(0);
+             }
+         } else {
+@@ -1118,6 +1126,9 @@ impl WindowsWindowInner {
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> Option<isize> {
++        // VELUM PATCH: release any capture acquired in handle_nc_mouse_down_msg.
++        unsafe { ReleaseCapture().log_err() };
++
+         if let Some(mut func) = self.state.callbacks.input.take() {
+             let scale_factor = self.state.scale_factor.get();
+ 
+@@ -1132,7 +1143,8 @@ impl WindowsWindowInner {
+                 modifiers: current_modifiers(),
+                 click_count: 1,
+             });
+-            let handled = !func(input).propagate;
++            let result = func(input);
++            let handled = !result.propagate || result.default_prevented;
+             self.state.callbacks.input.set(Some(func));
+ 
+             if handled {

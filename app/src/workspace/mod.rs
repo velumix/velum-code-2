@@ -1,0 +1,354 @@
+//! Workspace submodules splitting preferences, extensions, editor operations,
+//! navigation, agent runtime, window chrome, and shared UI micro-components.
+mod agent;
+mod agent_ui;
+mod chrome;
+mod editor_ops;
+mod extensions;
+mod navigation;
+mod preferences;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex, Icon, IconName, Sizable as _, StyledExt as _,
+};
+
+use crate::backend::{AgentEvent, Catalog, Provider};
+use crate::palette as c;
+use crate::sample::{self, Entry, ToolState};
+use crate::tail_lines;
+
+pub(crate) fn icon_button(id: &'static str, icon: IconName, tip: &'static str) -> Button {
+    Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
+}
+
+/// A button inside an approval or question card; the primary one is filled.
+pub(crate) fn request_button(id: (&'static str, usize), label: String, primary: bool) -> Button {
+    let button = Button::new(id).small().label(label);
+    if primary {
+        button.primary()
+    } else {
+        button
+    }
+}
+
+/// A muted line inside the model menu.
+pub(crate) fn menu_note(text: String) -> AnyElement {
+    div()
+        .px_2()
+        .py_2()
+        .text_xs()
+        .text_color(c::text_muted())
+        .child(text)
+        .into_any_element()
+}
+
+/// "now", "5m", "3h", "2d" from a unix timestamp in seconds.
+pub(crate) fn relative_time(modified: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(modified);
+    age_label(now.saturating_sub(modified))
+}
+
+pub(crate) fn age_label(age: u64) -> String {
+    match age {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{}m", age / 60),
+        3600..=86399 => format!("{}h", age / 3600),
+        _ => format!("{}d", age / 86400),
+    }
+}
+
+/// Folds a saved conversation's events into transcript rows.
+pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut tools: std::collections::HashMap<String, usize> = Default::default();
+    for event in events {
+        match event {
+            AgentEvent::TurnStart { prompt, .. } => {
+                entries.push(Entry::User(prompt.clone().into()))
+            }
+            AgentEvent::UserMessage { text } => entries.push(Entry::User(text.clone().into())),
+            AgentEvent::AssistantDelta { text } => match entries.last_mut() {
+                Some(Entry::Assistant(previous)) => {
+                    *previous = format!("{previous}{text}").into();
+                }
+                _ => entries.push(Entry::Assistant(text.clone().into())),
+            },
+            AgentEvent::Reasoning { .. } => {
+                if !matches!(entries.last(), Some(Entry::Thinking(_))) {
+                    entries.push(Entry::Thinking("Thinking".into()));
+                }
+            }
+            AgentEvent::ToolStart {
+                task_id,
+                name,
+                detail,
+            } => {
+                let title = match detail {
+                    Some(detail) if !detail.is_empty() => format!("{name}  {detail}"),
+                    _ => name.clone(),
+                };
+                tools.insert(task_id.clone(), entries.len());
+                entries.push(Entry::Tool {
+                    icon: sample::tool_icon(name),
+                    title: title.into(),
+                    detail: SharedString::default(),
+                    state: ToolState::Running,
+                });
+            }
+            AgentEvent::ToolDelta { task_id, text }
+            | AgentEvent::ToolResult {
+                task_id: Some(task_id),
+                text,
+                ..
+            } => {
+                if let Some(&row) = tools.get(task_id) {
+                    if let Some(Entry::Tool {
+                        icon, title, state, ..
+                    }) = entries.get(row).cloned()
+                    {
+                        entries[row] = Entry::Tool {
+                            icon,
+                            title,
+                            detail: tail_lines(text, 6).into(),
+                            state,
+                        };
+                    }
+                }
+            }
+            AgentEvent::ToolEnd {
+                task_id, status, ..
+            } => {
+                if let Some(row) = tools.remove(task_id) {
+                    if let Some(Entry::Tool {
+                        icon,
+                        title,
+                        detail,
+                        ..
+                    }) = entries.get(row).cloned()
+                    {
+                        let state = if matches!(status.as_str(), "failed" | "blocked" | "cancelled")
+                        {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Done
+                        };
+                        entries[row] = Entry::Tool {
+                            icon,
+                            title,
+                            detail,
+                            state,
+                        };
+                    }
+                }
+            }
+            AgentEvent::Notice { text } => entries.push(Entry::Notice {
+                text: text.clone().into(),
+                error: false,
+            }),
+            _ => {}
+        }
+    }
+    entries
+}
+
+pub(crate) fn pill(id: &'static str, icon: IconName, label: &'static str) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_1()
+        .px_2()
+        .h(px(24.))
+        .rounded_md()
+        .text_xs()
+        .text_color(c::text_muted())
+        .cursor_pointer()
+        .hover(|s| s.bg(c::element_hover()))
+        .child(Icon::new(icon).xsmall())
+        .child(label)
+}
+
+pub(crate) fn chip(id: &'static str, icon: IconName, label: String, color: Hsla) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_1()
+        .px_1p5()
+        .h(px(22.))
+        .rounded_md()
+        .hover(|s| s.bg(c::element_hover()))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .child(Icon::new(icon).xsmall().text_color(color))
+        .child(label)
+}
+
+pub(crate) fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_0p5()
+        .px_1p5()
+        .h(px(22.))
+        .rounded_md()
+        .font_medium()
+        .hover(|s| s.bg(c::element_hover()))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .child(label)
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .xsmall()
+                .text_color(c::text_muted()),
+        )
+}
+
+pub(crate) fn nav_row(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    badge: Option<String>,
+    active: bool,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_2()
+        .px_2()
+        .h(px(28.))
+        .rounded_md()
+        .text_sm()
+        .text_color(if active { c::text() } else { c::text_muted() })
+        .cursor_pointer()
+        .when(active, |d| d.bg(c::element_selected()))
+        .when(!active, |d| {
+            d.hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+        })
+        .child(Icon::new(icon).small())
+        .child(div().flex_1().child(label))
+        .when_some(badge, |d, b| {
+            d.child(
+                div()
+                    .px_1p5()
+                    .rounded_full()
+                    .bg(c::element())
+                    .text_xs()
+                    .child(b),
+            )
+        })
+}
+
+pub(crate) fn dot(color: Hsla) -> Div {
+    div().size(px(7.)).rounded_full().bg(color).flex_none()
+}
+
+/// A status dot that breathes while its work is live. Synced so every live
+/// dot pulses together, and capped at 30 fps: with demand-driven vsync this
+/// is what keeps the window waking, so it shouldn't wake it more than needed.
+pub(crate) fn pulse_dot(id: impl Into<ElementId>, color: Hsla) -> AnimationElement<Div> {
+    dot(color).with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(1400))
+            .repeat_synced()
+            .with_easing(pulsating_between(0.3, 1.))
+            .with_max_fps(30.),
+        |dot, opacity| dot.opacity(opacity),
+    )
+}
+
+/// A spinning loader for in-flight work (gpui-component's `Spinner` can't
+/// cap its frame rate).
+pub(crate) fn spinner(id: impl Into<ElementId>, color: Hsla) -> AnimationElement<Icon> {
+    Icon::new(IconName::LoaderCircle)
+        .xsmall()
+        .text_color(color)
+        .with_animation(
+            id,
+            Animation::new(std::time::Duration::from_millis(900))
+                .repeat_synced()
+                .with_max_fps(60.),
+            |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
+        )
+}
+
+pub(crate) fn catalog_cache_path() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("Velum Code GPUI")
+            .join("catalog-cache.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("velum-code-gpui")
+            .join("catalog-cache.json");
+    }
+    std::env::temp_dir().join("velum-code-gpui-catalog-cache.json")
+}
+
+pub(crate) fn load_catalog_cache() -> HashMap<Provider, Catalog> {
+    let Ok(raw) = std::fs::read_to_string(catalog_cache_path()) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<Provider, Catalog>>(&raw).unwrap_or_default()
+}
+
+pub(crate) fn save_catalog_cache(catalogs: &HashMap<Provider, Catalog>) {
+    let path = catalog_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(payload) = serde_json::to_string(catalogs) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, payload).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub(crate) fn reasoning_label(effort: &str) -> SharedString {
+    match effort {
+        "none" => "Off".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra High".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        "" => "Default".into(),
+        other => other.to_owned().into(),
+    }
+}
+
+pub(crate) fn reasoning_description(effort: &str) -> &'static str {
+    match effort {
+        "none" => "Direct responses with extended thinking disabled.",
+        "minimal" => "Very light reasoning for quick lookups.",
+        "low" => "Fast responses with light step-by-step thinking.",
+        "medium" => "Balanced speed and reasoning depth for everyday coding.",
+        "high" => "Deep multi-step reasoning for complex refactors and debugging.",
+        "xhigh" => "Extended reasoning budget for tough architecture & edge cases.",
+        "max" | "ultra" => "Maximum reasoning depth before answering.",
+        _ => "Provider-defined reasoning effort level.",
+    }
+}
+
+pub(crate) fn record_recent_workspace(list: &mut Vec<String>, path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    list.retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+    list.insert(0, trimmed.to_owned());
+    if list.len() > 12 {
+        list.truncate(12);
+    }
+}

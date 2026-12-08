@@ -1,0 +1,1099 @@
+//! Agent threads, history, provider preloading & model/reasoning selection,
+//! prompt submission, embedded terminal dock, approvals, and streaming updates.
+use std::path::PathBuf;
+
+use gpui::*;
+
+use crate::backend::{self, Answer, Decision, Provider, RunOptions, Snapshot, Update};
+use crate::checkpoints;
+use crate::sample::{self, Entry, ToolState};
+use crate::terminal::{TerminalDock, TerminalEvent};
+use crate::tray;
+use crate::workspace::{relative_time, restored_entries, save_catalog_cache};
+use crate::{tail_lines, title_from, Backend, Notification, ViewKind, Workspace};
+
+impl Workspace {
+    /// Shows a panel, or returns to the editor if it is already open.
+    pub(crate) fn open_view(&mut self, kind: ViewKind, cx: &mut Context<Self>) {
+        self.view = if self.view == kind {
+            ViewKind::Editor
+        } else {
+            kind
+        };
+        self.panel_error = None;
+        match self.view {
+            ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
+            ViewKind::Kanban => self.load_board(cx),
+            ViewKind::Bots => self.load_bots(cx),
+            ViewKind::Memory => self.load_memory(cx),
+            ViewKind::Extensions => self.refresh_extensions_view(cx),
+            ViewKind::Chat | ViewKind::Editor | ViewKind::Settings => {}
+        }
+        cx.notify();
+    }
+
+    /// Reads saved conversations for the sidebar off the UI thread.
+    pub(crate) fn load_history(&mut self, app: backend::AppHandle, cx: &mut Context<Self>) {
+        let (history_tx, history_rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = history_tx.send(backend::history(&app, 40));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(history) = history_rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.history = history;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The provider of the visible conversation (or the next one).
+    pub(crate) fn active_provider(&self) -> Provider {
+        self.threads
+            .get(self.active)
+            .map(|t| t.provider)
+            .unwrap_or(self.provider)
+    }
+
+    /// Pre-warms installed core providers (Muse, Antigravity, Claude, Codex,
+    /// Bonsai, SubQ) in parallel background threads at startup so switching to
+    /// Muse or opening its model/reasoning picker has zero cold-start lag.
+    pub(crate) fn preload_installed_providers(&mut self, cx: &mut Context<Self>) {
+        let providers: Vec<Provider> = self
+            .provider_list
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|info| {
+                info.installed
+                    && !matches!(
+                        info.id,
+                        Provider::SillyTavern | Provider::OpenCode | Provider::MiMo
+                    )
+            })
+            .map(|info| info.id)
+            .collect();
+        for provider in providers {
+            if !self.catalog_loading.insert(provider) {
+                continue;
+            }
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(backend::warmup(provider));
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(catalog) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.catalog_loading.remove(&provider);
+                    if !catalog.models.is_empty() || !this.catalogs.contains_key(&provider) {
+                        this.catalogs.insert(provider, catalog);
+                        let snapshot = this.catalogs.clone();
+                        std::thread::spawn(move || save_catalog_cache(&snapshot));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Starts model discovery for a provider if its catalog isn't loaded.
+    /// Discovery spawns the provider CLI, so it runs off the UI thread.
+    pub(crate) fn ensure_catalog(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        if self.catalogs.contains_key(&provider) || !self.catalog_loading.insert(provider) {
+            return;
+        }
+        let (catalog_tx, catalog_rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = catalog_tx.send(backend::models(provider));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(catalog) = catalog_rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.catalog_loading.remove(&provider);
+                this.catalogs.insert(provider, catalog);
+                let snapshot = this.catalogs.clone();
+                std::thread::spawn(move || save_catalog_cache(&snapshot));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a live thread on the backend; falls back to a notice on failure.
+    pub(crate) fn new_thread(&mut self, cx: &mut Context<Self>) {
+        let Backend::Ready { app, sessions } = &mut self.backend else {
+            return;
+        };
+        *sessions += 1;
+        let id = format!("gpui-{}-{}", std::process::id(), sessions);
+        let workspace = self
+            .workspace_override
+            .clone()
+            .or_else(|| std::env::var("VELUM_WORKSPACE").ok());
+        // A bot chosen in the Bots panel brings its own provider and model.
+        let bot = self.pending_bot.take();
+        let (provider, options) = match &bot {
+            Some(profile) => (profile.provider, profile.options.clone()),
+            None => (self.provider, self.options.clone()),
+        };
+        let bot_id = bot.as_ref().map(|profile| profile.id.as_str());
+        let mut thread = sample::live_thread(id.clone(), id.clone(), provider, options.clone());
+        if let Some(profile) = &bot {
+            thread.bot = profile.name.clone().into();
+            thread.bot_id = Some(profile.id.clone());
+        }
+        match backend::new_session(app, &id, workspace, provider, options, bot_id) {
+            Ok(info) => {
+                thread.workspace = info.workspace.clone();
+                thread.session = Some(info.id);
+                thread.tab = Some(id);
+            }
+            Err(error) => {
+                thread.session = None;
+                thread.tab = None;
+                thread.entries = vec![Entry::Notice {
+                    text: format!("Couldn't start a session: {error}").into(),
+                    error: true,
+                }];
+            }
+        }
+        self.threads.insert(0, thread);
+        self.select(0, cx);
+    }
+
+    /// Continues a saved conversation under its durable tab id.
+    pub(crate) fn resume(&mut self, tab: String, cx: &mut Context<Self>) {
+        // Already open in this window: just switch to it.
+        if let Some(ix) = self
+            .threads
+            .iter()
+            .position(|t| t.tab.as_deref() == Some(tab.as_str()))
+        {
+            self.select(ix, cx);
+            return;
+        }
+        let Some(summary) = self.history.iter().find(|s| s.tab == tab).cloned() else {
+            return;
+        };
+        let Backend::Ready { app, sessions } = &mut self.backend else {
+            return;
+        };
+        *sessions += 1;
+        let id = format!("gpui-{}-{}", std::process::id(), sessions);
+        // The shell's model choice only applies to its own provider; a saved
+        // conversation on another provider resumes with that provider's defaults.
+        let options = if summary.provider == self.provider {
+            self.options.clone()
+        } else {
+            RunOptions::default()
+        };
+        match backend::resume_session(
+            app,
+            &id,
+            &summary.tab,
+            summary.workspace.clone(),
+            summary.provider,
+            options.clone(),
+        ) {
+            Ok(info) => {
+                let mut thread = sample::live_thread(
+                    info.id.clone(),
+                    summary.tab.clone(),
+                    summary.provider,
+                    options,
+                );
+                thread.workspace = info.workspace.clone();
+                if let Some(bot) = &info.bot {
+                    thread.bot = bot.name.clone().into();
+                    thread.bot_id = Some(bot.id.clone());
+                }
+                thread.title = summary.title.clone().into();
+                thread.when = relative_time(summary.modified).into();
+                thread.entries = restored_entries(&info.restored);
+                if thread.entries.is_empty() {
+                    thread.entries.push(Entry::Notice {
+                        text: "The saved transcript is empty. Send a message to continue this conversation.".into(),
+                        error: false,
+                    });
+                }
+                self.threads.insert(0, thread);
+                self.select(0, cx);
+            }
+            Err(error) => {
+                let note = Entry::Notice {
+                    text: format!("Couldn't resume this conversation: {error}").into(),
+                    error: true,
+                };
+                self.push(self.active, note, cx);
+            }
+        }
+    }
+
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().trim().to_string();
+        if (text.is_empty() && self.pending_context.is_empty()) || self.threads.is_empty() {
+            return;
+        }
+        let thread = &self.threads[self.active];
+        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
+        else {
+            let note = Entry::Notice {
+                text: "This conversation isn't connected to the agent. Start a new thread.".into(),
+                error: false,
+            };
+            self.push(self.active, note, cx);
+            return;
+        };
+        // Attached paths ride at the top of the prompt as @references.
+        let text = if self.pending_context.is_empty() {
+            text
+        } else {
+            let refs = self
+                .pending_context
+                .drain(..)
+                .map(|path| format!("@{path}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text.is_empty() {
+                refs
+            } else {
+                format!("{refs}\n\n{text}")
+            }
+        };
+        self.composer
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        // Capture the pre-turn checkpoint and submit the prompt off the UI thread
+        // so pressing Enter never stalls on git status/diff or CLI setup.
+        let mut open_paths = self.editor.read(cx).open_tab_paths();
+        open_paths.extend(self.editor_split.read(cx).open_tab_paths());
+        let workspace_dir = PathBuf::from(self.workspace_path());
+        let cp_label = title_from(&text);
+        let app = app.clone();
+        let yolo = self.yolo;
+        let active_ix = self.active;
+        let provider_label = self.threads[active_ix].provider.label();
+        self.threads[active_ix].running = true;
+        self.checkpoint_banner_dismissed = true;
+        if !matches!(
+            self.threads[active_ix].entries.last(),
+            Some(Entry::Thinking(_))
+        ) {
+            self.push(
+                active_ix,
+                Entry::Thinking(format!("Connecting to {provider_label}…").into()),
+                cx,
+            );
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let cp = checkpoints::capture_checkpoint(&workspace_dir, cp_label, &open_paths);
+            let res = backend::send(&app, &session, &text, yolo);
+            let _ = tx.send((cp, res));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((cp, res)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.checkpoints.push(cp);
+                if let Err(error) = res {
+                    if let Some(thread) = this.threads.get_mut(active_ix) {
+                        thread.running = false;
+                    }
+                    this.push(
+                        active_ix,
+                        Entry::Notice {
+                            text: error.into(),
+                            error: true,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        // The user message arrives as the runner's turn_start event.
+    }
+
+    /// File/folder picker for the composer's "Add context" pill; chosen paths
+    /// become chips above the composer and @references on the next send.
+    pub(crate) fn add_context(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add context".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(chosen))) = paths.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                for path in chosen {
+                    let path = path.display().to_string();
+                    if !this.pending_context.contains(&path) {
+                        this.pending_context.push(path);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows or hides the docked terminal (status-bar button, Ctrl+`). The
+    /// shell starts in the active workspace and keeps running while hidden.
+    pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_terminal_open(!self.terminal_open, window, cx);
+    }
+
+    /// Shows (and focuses) the docked terminal.
+    pub(crate) fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_terminal_open(true, window, cx);
+    }
+
+    /// Opens the terminal dock and appends a new default shell tab (`Ctrl+Shift+``).
+    pub(crate) fn new_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_created = self.terminal.is_some();
+        self.set_terminal_open(true, window, cx);
+        if already_created {
+            if let Some(dock) = &self.terminal {
+                dock.update(cx, |d, cx| d.add_tab("auto", Some(window), cx));
+            }
+        }
+    }
+
+    pub(crate) fn set_terminal_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_open = open;
+        if open {
+            let dock = match &self.terminal {
+                Some(dock) => dock.clone(),
+                None => {
+                    let (workspace, app) = (self.workspace_path(), self.app_handle());
+                    let dock = cx.new(|cx| TerminalDock::new(workspace, app, cx));
+                    self._terminal_events = Some(cx.subscribe_in(
+                        &dock,
+                        window,
+                        |this, _, event: &TerminalEvent, window, cx| match event {
+                            TerminalEvent::Close => {
+                                this.terminal = None;
+                                this.terminal_open = false;
+                                this._terminal_events = None;
+                                cx.notify();
+                            }
+                            TerminalEvent::OpenLocation { path, row, column } => {
+                                if path.is_file() {
+                                    this.open_in_editor(path.clone(), *row, *column, window, cx);
+                                } else if let Some(app) = this.app_handle() {
+                                    let _ = backend::open_terminal_path(&app, path, *row, *column);
+                                }
+                            }
+                        },
+                    ));
+                    self.terminal = Some(dock.clone());
+                    dock
+                }
+            };
+            dock.update(cx, |d, cx| d.focus_active(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens the active workspace folder in Explorer.
+    pub(crate) fn open_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace_path();
+        if let Some(app) = self.app_handle() {
+            if let Err(error) = backend::open_path(&app, &workspace) {
+                if !self.threads.is_empty() {
+                    let note = Entry::Notice {
+                        text: error.into(),
+                        error: true,
+                    };
+                    let active = self.active;
+                    self.push(active, note, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        let session = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone());
+        if let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, session) {
+            if let Err(error) = backend::stop(app, &session) {
+                self.push(
+                    self.active,
+                    Entry::Notice {
+                        text: error.into(),
+                        error: true,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Applies a tray icon click or menu choice on the UI thread.
+    pub(crate) fn tray_command(&mut self, command: tray::Command, cx: &mut Context<Self>) {
+        match command {
+            tray::Command::Open => {
+                tray::show_main_window();
+                let handle = self.window_handle;
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            tray::Command::Hide => tray::hide_main_window(),
+            tray::Command::Quit => cx.quit(),
+        }
+    }
+
+    pub(crate) fn apply_agent_update(
+        &mut self,
+        session: String,
+        update: Update,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self
+            .threads
+            .iter()
+            .position(|t| t.session.as_deref() == Some(session.as_str()))
+        else {
+            return;
+        };
+        match update {
+            Update::TurnStart { prompt } => {
+                self.threads[ix].running = true;
+                if self.threads[ix].title.as_ref() == "New conversation" {
+                    self.threads[ix].title = title_from(&prompt).into();
+                }
+                // Replace the optimistic pre-turn "Connecting…" placeholder cleanly.
+                if matches!(
+                    self.threads[ix].entries.last(),
+                    Some(Entry::Thinking(t)) if t.starts_with("Connecting to ")
+                ) {
+                    let last = self.threads[ix].entries.len() - 1;
+                    self.replace(ix, last, Entry::User(prompt.into()), cx);
+                } else {
+                    self.push(ix, Entry::User(prompt.into()), cx);
+                }
+            }
+            Update::AssistantDelta(text) => match self.threads[ix].entries.last() {
+                Some(Entry::Assistant(previous)) => {
+                    let last = self.threads[ix].entries.len() - 1;
+                    let mut joined = String::with_capacity(previous.len() + text.len());
+                    joined.push_str(previous);
+                    joined.push_str(&text);
+                    self.replace(ix, last, Entry::Assistant(joined.into()), cx);
+                }
+                _ => self.push(ix, Entry::Assistant(text.into()), cx),
+            },
+            Update::Activity(text) => {
+                let label = text.trim();
+                if label.is_empty() {
+                    return;
+                }
+                if matches!(self.threads[ix].entries.last(), Some(Entry::Thinking(_))) {
+                    let last = self.threads[ix].entries.len() - 1;
+                    self.replace(ix, last, Entry::Thinking(label.to_owned().into()), cx);
+                } else {
+                    self.push(ix, Entry::Thinking(label.to_owned().into()), cx);
+                }
+            }
+            Update::Reasoning => {
+                if !matches!(self.threads[ix].entries.last(), Some(Entry::Thinking(_))) {
+                    self.push(ix, Entry::Thinking("Thinking".into()), cx);
+                }
+            }
+            Update::ToolStart {
+                task_id,
+                name,
+                detail,
+            } => {
+                let title = match detail {
+                    Some(detail) if !detail.is_empty() => format!("{name}  {detail}"),
+                    _ => name.clone(),
+                };
+                let row = self.threads[ix].entries.len();
+                self.threads[ix].tools.insert(task_id, row);
+                let entry = Entry::Tool {
+                    icon: sample::tool_icon(&name),
+                    title: title.into(),
+                    detail: SharedString::default(),
+                    state: ToolState::Running,
+                };
+                self.push(ix, entry, cx);
+            }
+            Update::ToolOutput { task_id, text } => {
+                if let Some(&row) = self.threads[ix].tools.get(&task_id) {
+                    if let Some(Entry::Tool {
+                        icon, title, state, ..
+                    }) = self.threads[ix].entries.get(row).cloned()
+                    {
+                        let entry = Entry::Tool {
+                            icon,
+                            title,
+                            detail: tail_lines(&text, 6).into(),
+                            state,
+                        };
+                        self.replace(ix, row, entry, cx);
+                    }
+                }
+            }
+            Update::ToolEnd { task_id, failed } => {
+                if let Some(row) = self.threads[ix].tools.remove(&task_id) {
+                    if let Some(Entry::Tool {
+                        icon,
+                        title,
+                        detail,
+                        ..
+                    }) = self.threads[ix].entries.get(row).cloned()
+                    {
+                        let state = if failed {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Done
+                        };
+                        self.replace(
+                            ix,
+                            row,
+                            Entry::Tool {
+                                icon,
+                                title,
+                                detail,
+                                state,
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
+            Update::TurnEnd { error } => {
+                self.threads[ix].running = false;
+                self.threads[ix].tools.clear();
+                // Nothing can still be pending once the turn is over.
+                self.threads[ix].approvals = Snapshot::default();
+                if let Some(error) = error {
+                    self.push(
+                        ix,
+                        Entry::Notice {
+                            text: error.into(),
+                            error: true,
+                        },
+                        cx,
+                    );
+                }
+                // Pull any files the agent edited on disk into unmodified tabs & Explorer.
+                self.sync_disk_changes(None, cx);
+                if let Some(target_ref) = self.inline_edit_pending_ref.take() {
+                    self.inline_edit_diff_ready = Some(target_ref);
+                }
+                if let Some(cp_snapshot) = self.checkpoints.latest().cloned() {
+                    let cp_id = cp_snapshot.id;
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(checkpoints::compute_touched_files(&cp_snapshot));
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let Ok(touched) = rx.await else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(latest) = this.checkpoints.latest_mut() {
+                                if latest.id == cp_id {
+                                    latest.touched_files = touched;
+                                    if !latest.touched_files.is_empty() {
+                                        this.checkpoint_banner_dismissed = false;
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Update::Notice(text) => self.push(
+                ix,
+                Entry::Notice {
+                    text: text.into(),
+                    error: false,
+                },
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    /// Pending approvals/questions changed for one conversation.
+    pub(crate) fn interactions_event(&mut self, payload: &str, cx: &mut Context<Self>) {
+        let Some((session, snapshot)) = backend::decode_interactions(payload) else {
+            return;
+        };
+        let Some(ix) = self
+            .threads
+            .iter()
+            .position(|t| t.session.as_deref() == Some(session.as_str()))
+        else {
+            return;
+        };
+        self.threads[ix].approvals = snapshot;
+        cx.notify();
+    }
+
+    /// Answers an approval request with one of its offered choices.
+    pub(crate) fn respond_choice(
+        &mut self,
+        request: usize,
+        choice: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.respond(request, Some(choice), Vec::new(), false, cx);
+    }
+
+    /// Sends the selected options for every question of a request.
+    pub(crate) fn respond_answers(&mut self, request_ix: usize, cx: &mut Context<Self>) {
+        let Some(request) = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.approvals.requests.get(request_ix))
+        else {
+            return;
+        };
+        let questions = request.questions.clone();
+        let answers: Vec<Answer> = questions
+            .iter()
+            .map(|question| Answer {
+                question_id: question.id.clone(),
+                selected: self.threads[self.active]
+                    .selections
+                    .get(&question.id)
+                    .cloned()
+                    .unwrap_or_default(),
+                text: None,
+            })
+            .collect();
+        let ready = questions.iter().zip(&answers).all(|(question, answer)| {
+            let count = answer.selected.len();
+            count >= question.min && count <= question.max && (question.multiple || count == 1)
+        });
+        if ready {
+            self.respond(request_ix, None, answers, false, cx);
+        }
+    }
+
+    pub(crate) fn respond(
+        &mut self,
+        request: usize,
+        choice: Option<String>,
+        answers: Vec<Answer>,
+        cancel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let thread = &self.threads[self.active];
+        let Some(request) = thread.approvals.requests.get(request) else {
+            return;
+        };
+        let decision = Decision {
+            generation: thread.approvals.generation.clone(),
+            id: request.id.clone(),
+            revision: request.revision,
+            choice_id: choice,
+            feedback: None,
+            answers,
+            cancel,
+        };
+        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
+        else {
+            return;
+        };
+        match backend::respond(app, &session, decision) {
+            Ok(snapshot) => self.threads[self.active].approvals = snapshot,
+            Err(error) => {
+                let note = Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                };
+                self.push(self.active, note, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles one option of a multi-select question.
+    pub(crate) fn toggle_answer(
+        &mut self,
+        question: String,
+        option: String,
+        max: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.threads[self.active]
+            .selections
+            .entry(question)
+            .or_default();
+        if let Some(ix) = selected.iter().position(|label| *label == option) {
+            selected.remove(ix);
+        } else if selected.len() < max {
+            selected.push(option);
+        }
+        cx.notify();
+    }
+
+    /// Applies a model from the catalog to this and future conversations.
+    pub(crate) fn choose_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        let provider = self.active_provider();
+        let Some(catalog) = self.catalogs.get(&provider) else {
+            return;
+        };
+        let Some(model) = catalog.models.get(index).cloned() else {
+            return;
+        };
+        let current_reasoning = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.reasoning.clone())
+            .unwrap_or_else(|| self.options.reasoning.clone());
+        let reasoning = if !current_reasoning.is_empty()
+            && model.efforts.iter().any(|e| e == &current_reasoning)
+        {
+            current_reasoning
+        } else {
+            model.default_effort.clone()
+        };
+        let options = RunOptions {
+            model: model.id.clone(),
+            reasoning,
+        };
+        self.model_menu = false;
+        self.reasoning_menu = false;
+        let tab = self
+            .threads
+            .get(self.active)
+            .and_then(|thread| thread.tab.clone());
+        if let (Backend::Ready { app, .. }, Some(tab)) = (&self.backend, tab) {
+            // A running turn keeps its model; the notice explains why.
+            if let Err(error) = backend::configure(app, &tab, options.clone()) {
+                let note = Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                };
+                self.push(self.active, note, cx);
+                cx.notify();
+                return;
+            }
+        }
+        // Future conversations inherit the choice only on their own provider.
+        if provider == self.provider {
+            self.options = options.clone();
+            self.save_shell_preferences();
+        }
+        if let Some(thread) = self.threads.get_mut(self.active) {
+            thread.options = options;
+        }
+        cx.notify();
+    }
+
+    /// Applies a reasoning effort level for the active model/conversation.
+    pub(crate) fn choose_reasoning(&mut self, effort: String, cx: &mut Context<Self>) {
+        let provider = self.active_provider();
+        let current_model = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.model.clone())
+            .filter(|m| !m.is_empty())
+            .or_else(|| {
+                self.active_model_entry()
+                    .map(|m| m.id.clone())
+                    .filter(|m| !m.is_empty())
+            })
+            .unwrap_or_default();
+        let options = RunOptions {
+            model: current_model,
+            reasoning: effort,
+        };
+        self.reasoning_menu = false;
+        let tab = self
+            .threads
+            .get(self.active)
+            .and_then(|thread| thread.tab.clone());
+        if let (Backend::Ready { app, .. }, Some(tab)) = (&self.backend, tab) {
+            if let Err(error) = backend::configure(app, &tab, options.clone()) {
+                let note = Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                };
+                self.push(self.active, note, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if provider == self.provider {
+            self.options = options.clone();
+            self.save_shell_preferences();
+        }
+        if let Some(thread) = self.threads.get_mut(self.active) {
+            thread.options = options;
+        }
+        cx.notify();
+    }
+
+    /// Switches provider for new conversations. A conversation's provider is
+    /// fixed (as in the WebView app), so picking a different one starts a
+    /// fresh thread on it; picking the current one just closes the menu.
+    pub(crate) fn choose_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        self.provider_menu = false;
+        self.reasoning_menu = false;
+        self.provider = provider;
+        if self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| t.provider == provider)
+        {
+            self.save_shell_preferences();
+            cx.notify();
+            return;
+        }
+        // Model choices don't carry across providers.
+        self.options = RunOptions::default();
+        self.save_shell_preferences();
+        self.new_thread(cx);
+        cx.notify();
+    }
+
+    /// Settings-panel provider choice: changes the default for new
+    /// conversations without disturbing the visible one.
+    pub(crate) fn set_default_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        self.provider = provider;
+        self.options = RunOptions::default();
+        self.save_shell_preferences();
+        self.ensure_catalog(provider, cx);
+        cx.notify();
+    }
+
+    /// Open-card count for the sidebar Kanban badge.
+    pub(crate) fn board_badge(&self) -> Option<String> {
+        self.board.as_ref().map(|board| {
+            board
+                .cards
+                .iter()
+                .filter(|card| card.column != "done")
+                .count()
+                .to_string()
+        })
+    }
+
+    /// Enabled-bot count for the sidebar Bots badge.
+    pub(crate) fn bots_badge(&self) -> Option<String> {
+        self.bots_view.as_ref().map(|view| {
+            view.profiles
+                .iter()
+                .filter(|bot| bot.enabled)
+                .count()
+                .to_string()
+        })
+    }
+
+    /// Note count for the sidebar Memory badge.
+    pub(crate) fn memory_badge(&self) -> Option<String> {
+        self.memory_view
+            .as_ref()
+            .map(|view| view.notes.len().to_string())
+    }
+
+    /// Installed extension + Velum plugin count for the sidebar badge.
+    pub(crate) fn extensions_badge(&self) -> Option<String> {
+        let count = self.installed_extensions.len() + self.velum_plugins.len();
+        (count > 0).then(|| count.to_string())
+    }
+
+    /// The active model's catalog entry, falling back to the catalog's default.
+    pub(crate) fn active_model_entry(&self) -> Option<&velum_code_lib::headless::Model> {
+        let catalog = self.catalogs.get(&self.active_provider())?;
+        let current = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.model.as_str())
+            .unwrap_or(self.options.model.as_str());
+        if !current.is_empty() {
+            if let Some(found) = catalog.models.iter().find(|m| m.id == current) {
+                return Some(found);
+            }
+        }
+        catalog
+            .models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| catalog.models.first())
+    }
+
+    /// Supported reasoning effort levels for the active model (empty when unsupported).
+    pub(crate) fn active_reasoning_efforts(&self) -> Vec<String> {
+        self.active_model_entry()
+            .map(|m| m.efforts.clone())
+            .unwrap_or_default()
+    }
+
+    /// The effective reasoning effort level shown on the composer chip.
+    pub(crate) fn active_reasoning(&self) -> String {
+        let current = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.reasoning.as_str())
+            .unwrap_or(self.options.reasoning.as_str());
+        let efforts = self.active_reasoning_efforts();
+        if !current.is_empty() && (efforts.is_empty() || efforts.iter().any(|e| e == current)) {
+            return current.to_owned();
+        }
+        if let Some(model) = self.active_model_entry() {
+            if !model.default_effort.is_empty() {
+                return model.default_effort.clone();
+            }
+            if let Some(first) = model.efforts.first() {
+                return first.clone();
+            }
+        }
+        String::new()
+    }
+
+    /// The label of the active conversation's model, from the catalog.
+    pub(crate) fn model_label(&self) -> String {
+        let options = self
+            .threads
+            .get(self.active)
+            .map(|t| &t.options)
+            .unwrap_or(&self.options);
+        if options.model.is_empty() {
+            return "Default model".into();
+        }
+        match self.catalogs.get(&self.active_provider()) {
+            Some(catalog) => catalog
+                .models
+                .iter()
+                .find(|model| model.id == options.model)
+                .map(|model| model.label.clone())
+                .unwrap_or_else(|| options.model.clone()),
+            None => options.model.clone(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, thread: usize, entry: Entry, cx: &mut Context<Self>) {
+        if let Entry::Notice { text, error } = &entry {
+            self.notifications.push(Notification {
+                tab: self.threads[thread].tab.clone(),
+                text: text.to_string(),
+                error: *error,
+            });
+            if self.notifications.len() > 50 {
+                self.notifications.drain(..self.notifications.len() - 50);
+            }
+        }
+        self.threads[thread].entries.push(entry.clone());
+        if thread == self.active {
+            self.transcript
+                .update(cx, |t, cx| t.append(vec![entry], cx));
+        }
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        thread: usize,
+        row: usize,
+        entry: Entry,
+        cx: &mut Context<Self>,
+    ) {
+        self.threads[thread].entries[row] = entry.clone();
+        if thread == self.active {
+            self.transcript
+                .update(cx, |t, cx| t.replace(row, entry, cx));
+        }
+    }
+
+    pub(crate) fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.active = ix;
+        if self.view == ViewKind::Editor {
+            // Keep the code editor open and surface the selected thread in the
+            // docked agent panel.
+            self.agent_dock_open = true;
+        } else {
+            self.view = ViewKind::Chat;
+        }
+        let entries = self.threads[ix].entries.clone();
+        self.transcript
+            .update(cx, |t, cx| t.set_entries(entries, cx));
+        let provider = self.active_provider();
+        self.ensure_catalog(provider, cx);
+        self.sync_workspace_views(cx);
+        cx.notify();
+    }
+
+    /// Resolves the active workspace's git branch for the title bar.
+    pub(crate) fn load_branch(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace_path();
+        let (branch_tx, branch_rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args([
+                "--no-optional-locks",
+                "-C",
+                &workspace,
+                "branch",
+                "--show-current",
+            ])
+            .stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let branch = cmd
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .unwrap_or_default();
+            let _ = branch_tx.send(branch);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(branch) = branch_rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.branch = branch;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Removes the active conversation from the shell, stopping its turn.
+    pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
+        self.more_menu = false;
+        if self.threads.is_empty() {
+            return;
+        }
+        self.stop(cx);
+        self.threads.remove(self.active);
+        if self.threads.is_empty() {
+            self.new_thread(cx);
+        } else {
+            let next = self.active.min(self.threads.len() - 1);
+            self.select(next, cx);
+        }
+        cx.notify();
+    }
+}

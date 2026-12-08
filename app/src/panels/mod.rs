@@ -1,0 +1,125 @@
+//! Sidebar panels (Kanban, Bots, Memory, Extensions, Settings), command palette,
+//! and floating modals/popovers. Data comes from the same backend stores the
+//! WebView app uses; every load and mutation runs on a worker thread.
+mod extensions;
+mod menus;
+mod modals;
+mod palette;
+mod settings;
+mod workspace_views;
+
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex, Sizable as _, StyledExt as _,
+};
+use gpui_kit_assets::IconName as KitIcon;
+
+use crate::{palette as c, ViewKind, Workspace};
+
+/// Board columns in display order, with the WebView board's labels.
+pub(super) const COLUMNS: [(&str, &str); 4] = [
+    ("backlog", "Backlog"),
+    ("progress", "In Progress"),
+    ("review", "Review"),
+    ("done", "Done"),
+];
+
+/// First `n` characters of a card/note body, for previews.
+pub(super) fn excerpt(text: &str, n: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(n) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// Last path segment of a workspace folder.
+pub(super) fn folder_name(path: &str) -> String {
+    path.trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Parses a bot profile's `#rrggbb` color, falling back to the accent.
+pub(super) fn bot_color(color: &str) -> Hsla {
+    let hex = color.trim_start_matches('#');
+    u32::from_str_radix(hex, 16)
+        .map(|value| rgb(value).into())
+        .unwrap_or_else(|_| c::accent())
+}
+
+impl Workspace {
+    /// Shows a view without the nav-row toggle behavior (palette actions).
+    pub(crate) fn show_view(&mut self, kind: ViewKind, cx: &mut Context<Self>) {
+        if self.view != kind {
+            self.view = kind;
+            self.panel_error = None;
+            match kind {
+                ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
+                ViewKind::Kanban => self.load_board(cx),
+                ViewKind::Bots => self.load_bots(cx),
+                ViewKind::Memory => self.load_memory(cx),
+                ViewKind::Extensions => self.refresh_extensions_view(cx),
+                ViewKind::Chat | ViewKind::Editor | ViewKind::Settings => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// Panel chrome: header with title, folder context and a way back.
+    pub(super) fn panel_frame(
+        &self,
+        title: &'static str,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .px_3()
+                    .gap_2()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(c::border())
+                    .child(div().text_sm().font_semibold().child(title))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child(folder_name(&self.workspace_path())),
+                    )
+                    .child(
+                        Button::new("panel-back")
+                            .ghost()
+                            .xsmall()
+                            .icon(KitIcon::X)
+                            .label("Back to editor")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
+                            ),
+                    ),
+            )
+            .when_some(self.panel_error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(c::red())
+                        .border_b_1()
+                        .border_color(c::border())
+                        .child(error),
+                )
+            })
+            .child(content)
+            .into_any_element()
+    }
+}

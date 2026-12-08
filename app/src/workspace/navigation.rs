@@ -1,0 +1,688 @@
+//! Workspace navigation: opening files, outline sync, split preview,
+//! recent workspaces, Go-to-Line, Quick Open, Go-to-Symbol, Git branches,
+//! and capture-phase keyboard overlay handling.
+use std::path::{Path, PathBuf};
+
+use gpui::*;
+
+use crate::diff_view;
+use crate::editor;
+use crate::explorer::{self, OutlineSymbol};
+use crate::lsp;
+use crate::preview;
+use crate::workspace::record_recent_workspace;
+use crate::{Notification, SidebarMode, SymbolMode, ViewKind, Workspace};
+
+impl Workspace {
+    pub(crate) fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_mode = SidebarMode::Search;
+        self.save_shell_preferences();
+        self.search_panel
+            .update(cx, |s, cx| s.focus_input(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn open_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_mode = SidebarMode::Search;
+        self.save_shell_preferences();
+        self.search_panel
+            .update(cx, |s, cx| s.focus_replace(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn open_in_editor(
+        &mut self,
+        path: PathBuf,
+        row: Option<u32>,
+        col: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = ViewKind::Editor;
+        if preview::is_image_path(&path) {
+            self.preview_open = true;
+            self.preview.update(cx, |p, cx| {
+                p.set_obscured(false, cx);
+                p.open_image(path, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.active_editor()
+            .update(cx, |e, cx| e.open_file(path, row, col, window, cx));
+        cx.notify();
+    }
+
+    /// Closes every tab at or below `path` in both editor splits (used after
+    /// the explorer deletes or renames something on disk).
+    pub(crate) fn close_editor_paths(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for editor in [self.editor.clone(), self.editor_split.clone()] {
+            loop {
+                let tabs = editor.read(cx).open_tab_paths();
+                let Some(ix) = tabs
+                    .iter()
+                    .position(|tab| tab == path || tab.starts_with(path))
+                else {
+                    break;
+                };
+                editor.update(cx, |e, cx| e.close_tab(ix, window, cx));
+            }
+        }
+    }
+
+    /// Re-points open tabs after the explorer renames a file or directory:
+    /// matching tabs close and reopen at the mapped path.
+    pub(crate) fn handle_path_renamed(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reopen = Vec::new();
+        for editor in [self.editor.clone(), self.editor_split.clone()] {
+            loop {
+                let tabs = editor.read(cx).open_tab_paths();
+                let Some((ix, tab)) = tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, tab)| *tab == from || tab.starts_with(from))
+                else {
+                    break;
+                };
+                let mapped = to.join(tab.strip_prefix(from).unwrap_or(std::path::Path::new("")));
+                if mapped.is_file() {
+                    reopen.push(mapped);
+                }
+                editor.update(cx, |e, cx| e.close_tab(ix, window, cx));
+            }
+        }
+        for path in reopen {
+            self.open_in_editor(path, None, None, window, cx);
+        }
+        self.refresh_outline(cx);
+    }
+
+    /// Pulls fresh document symbols for the focused editor's file into the
+    /// docked Outline panel.
+    pub(crate) fn refresh_outline(&mut self, cx: &mut Context<Self>) {
+        let active_status = self.active_editor().read(cx).active_status(cx);
+        let Some(status) = active_status else {
+            self.explorer
+                .update(cx, |e, cx| e.set_outline(None, Vec::new(), cx));
+            return;
+        };
+        let path = status.path.clone();
+        let Some(rx) = self
+            .lsp
+            .request_document_symbols(&status.path, status.language.id)
+        else {
+            self.explorer.update(cx, |e, cx| {
+                e.set_outline(Some(path.clone()), Vec::new(), cx)
+            });
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let symbols = match result {
+                    Ok(items) => items
+                        .into_iter()
+                        .map(|s| OutlineSymbol {
+                            name: s.name.into(),
+                            kind: s.kind.into(),
+                            line: s.line,
+                            column: s.column,
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                this.explorer
+                    .update(cx, |e, cx| e.set_outline(Some(path.clone()), symbols, cx));
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_file_preview(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = ViewKind::Editor;
+        self.preview_open = true;
+        self.preview.update(cx, |p, cx| {
+            p.set_obscured(false, cx);
+            if preview::is_image_path(&path) {
+                p.open_image(path, cx);
+            } else if preview::is_markdown_path(&path) {
+                p.open_markdown(path, content, cx);
+            } else if preview::is_html_path(&path) {
+                p.open_html_file(&path, window, cx);
+            } else {
+                let url = p.current_web_url();
+                p.open_web(url, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_open && self.view == ViewKind::Editor {
+            self.preview_open = false;
+            self.preview.update(cx, |p, cx| p.set_obscured(true, cx));
+            cx.notify();
+            return;
+        }
+        if let Some((path, content)) = self.active_editor().read(cx).active_file_snapshot(cx) {
+            if preview::is_markdown_path(&path) || preview::is_html_path(&path) {
+                self.open_file_preview(path, content, window, cx);
+                return;
+            }
+        }
+        self.view = ViewKind::Editor;
+        self.preview_open = true;
+        self.preview.update(cx, |p, cx| {
+            p.set_obscured(false, cx);
+            let url = p.current_web_url();
+            p.open_web(url, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let format_on_save = self.format_on_save;
+        self.active_editor().update(cx, |e, cx| {
+            e.save_active_with_format(format_on_save, window, cx)
+        });
+    }
+
+    pub(crate) fn save_all_files(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.save_all(cx));
+        self.editor_split.update(cx, |e, cx| e.save_all(cx));
+    }
+
+    pub(crate) fn toggle_agent_dock(&mut self, cx: &mut Context<Self>) {
+        if self.view == ViewKind::Chat {
+            self.view = ViewKind::Editor;
+            self.agent_dock_open = true;
+        } else {
+            self.agent_dock_open = !self.agent_dock_open;
+        }
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn pick_file_to_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open file in editor".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(chosen))) = paths.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                for path in chosen {
+                    this.open_in_editor(path, None, None, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn choose_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut chosen))) = paths.await else {
+                return;
+            };
+            let Some(dir) = chosen.pop() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.switch_workspace_to(dir.display().to_string(), cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_workspace_menu(&mut self, cx: &mut Context<Self>) {
+        self.workspace_menu_open = !self.workspace_menu_open;
+        if self.workspace_menu_open {
+            self.branch_menu_open = false;
+            self.gojo_menu_open = false;
+            self.palette_open = false;
+            self.quick_open_open = false;
+            self.symbol_picker_open = false;
+            self.inline_edit_open = false;
+            self.goto_line_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_workspace_to(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.workspace_menu_open = false;
+        if !std::path::Path::new(&dir).is_dir() {
+            self.notifications.push(Notification {
+                tab: None,
+                text: format!("Workspace folder no longer exists: {dir}"),
+                error: true,
+            });
+            self.remove_recent_workspace(&dir, cx);
+            return;
+        }
+        self.workspace_override = Some(dir.clone());
+        record_recent_workspace(&mut self.recent_workspaces, &dir);
+        self.save_shell_preferences();
+        self.sync_workspace_views(cx);
+        self.load_board(cx);
+        self.load_memory(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_recent_workspace(&mut self, dir: &str, cx: &mut Context<Self>) {
+        self.recent_workspaces
+            .retain(|p| !p.eq_ignore_ascii_case(dir));
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_overlays(window, cx);
+        self.goto_line_open = true;
+        self.goto_line_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_line_open = false;
+        self.goto_line_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.goto_line_query.read(cx).value().to_string();
+        let Some((line, col)) = editor::parse_goto_line(&raw) else {
+            return;
+        };
+        self.close_goto_line(window, cx);
+        self.view = ViewKind::Editor;
+        self.active_editor()
+            .update(cx, |e, cx| e.jump_active(line, col, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn has_any_overlay_open(&self) -> bool {
+        self.quick_open_open
+            || self.symbol_picker_open
+            || self.palette_open
+            || self.inline_edit_open
+            || self.goto_line_open
+            || self.quick_fix_open
+            || self.branch_menu_open
+            || self.gojo_menu_open
+            || self.workspace_menu_open
+            || self.notifications_open
+            || self.more_menu
+            || self.provider_menu
+            || self.model_menu
+            || self.reasoning_menu
+    }
+
+    pub(crate) fn close_all_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open_open = false;
+        self.symbol_picker_open = false;
+        self.palette_open = false;
+        self.inline_edit_open = false;
+        self.inline_edit_target = None;
+        self.goto_line_open = false;
+        self.quick_fix_open = false;
+        self.branch_menu_open = false;
+        self.gojo_menu_open = false;
+        self.workspace_menu_open = false;
+        self.notifications_open = false;
+        self.more_menu = false;
+        self.provider_menu = false;
+        self.model_menu = false;
+        self.reasoning_menu = false;
+        self.modal_selected_index = 0;
+        self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
+        self.editor_split
+            .update(cx, |e, cx| e.close_tab_context_menu(cx));
+        self.explorer.update(cx, |e, cx| e.close_context_menu(cx));
+        self.quick_open_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.symbol_picker_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.palette_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.goto_line_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn handle_modal_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_any_overlay_open() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.close_all_overlays(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "enter" && self.quick_fix_open {
+            if !self.quick_fix_items.is_empty() {
+                let ix = self
+                    .modal_selected_index
+                    .min(self.quick_fix_items.len() - 1);
+                self.apply_quick_fix(ix, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key != "up" && key != "down" {
+            return;
+        }
+        let count = if self.quick_open_open {
+            let q = self.quick_open_query.read(cx).value().to_string();
+            explorer::filter_files(&self.workspace_files, &q, 18).len()
+        } else if self.symbol_picker_open {
+            let q = self.symbol_picker_query.read(cx).value().to_string();
+            lsp::filter_symbols(&self.symbol_items, &q, 24).len()
+        } else if self.palette_open {
+            self.palette_visible_count(cx)
+        } else if self.quick_fix_open {
+            self.quick_fix_items.len()
+        } else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if key == "down" {
+            self.modal_selected_index = (self.modal_selected_index + 1) % count;
+        } else {
+            self.modal_selected_index = if self.modal_selected_index == 0 {
+                count - 1
+            } else {
+                self.modal_selected_index - 1
+            };
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn open_quick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_overlays(window, cx);
+        self.quick_open_open = true;
+        self.modal_selected_index = 0;
+        self.quick_open_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        if self.workspace_files.is_empty() && !self.quick_open_loading {
+            self.refresh_file_index(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_symbol_picker(
+        &mut self,
+        mode: SymbolMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_overlays(window, cx);
+        self.symbol_picker_open = true;
+        self.symbol_picker_mode = mode;
+        self.modal_selected_index = 0;
+        self.symbol_picker_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        self.query_symbols(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_symbol_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.symbol_picker_open = false;
+        self.symbol_picker_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn query_symbols(&mut self, cx: &mut Context<Self>) {
+        let active_status = self.active_editor().read(cx).active_status(cx);
+        let rx = match self.symbol_picker_mode {
+            SymbolMode::Document => {
+                let Some(status) = active_status else {
+                    self.symbol_items.clear();
+                    self.symbol_loading = false;
+                    cx.notify();
+                    return;
+                };
+                self.lsp
+                    .request_document_symbols(&status.path, status.language.id)
+            }
+            SymbolMode::Workspace => {
+                let query = self.symbol_picker_query.read(cx).value().trim().to_owned();
+                let preferred = active_status.as_ref().map(|s| s.language.id);
+                self.lsp.request_workspace_symbols(preferred, query)
+            }
+        };
+        let Some(rx) = rx else {
+            self.symbol_items.clear();
+            self.symbol_loading = false;
+            cx.notify();
+            return;
+        };
+        self.symbol_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.symbol_loading = false;
+                if let Ok(items) = result {
+                    this.symbol_items = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn symbol_picker_run_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.symbol_picker_query.read(cx).value().to_string();
+        let matches = lsp::filter_symbols(&self.symbol_items, &query, 24);
+        let chosen = if matches.is_empty() {
+            None
+        } else {
+            let ix = self.modal_selected_index.min(matches.len() - 1);
+            Some(matches[ix].clone())
+        };
+        self.close_symbol_picker(window, cx);
+        if let Some(sym) = chosen {
+            self.open_in_editor(sym.path, Some(sym.line), Some(sym.column), window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_branch_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch_menu_open {
+            self.close_branch_menu(window, cx);
+            return;
+        }
+        self.branch_menu_open = true;
+        self.quick_open_open = false;
+        self.symbol_picker_open = false;
+        self.palette_open = false;
+        self.notifications_open = false;
+        self.branch_error = None;
+        self.branch_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(diff_view::list_branches(&workspace));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(branches) => this.branches = branches,
+                    Err(err) => this.branch_error = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn close_branch_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_menu_open = false;
+        self.branch_error = None;
+        self.branch_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn checkout_git_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(diff_view::checkout_branch(&workspace, &branch));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    this.close_branch_menu(window, cx);
+                    this.load_branch(cx);
+                    this.diff_panel.update(cx, |d, cx| d.refresh(cx));
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                }
+                Err(err) => {
+                    this.branch_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn create_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.branch_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(diff_view::create_branch(&workspace, &name));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    this.close_branch_menu(window, cx);
+                    this.load_branch(cx);
+                    this.diff_panel.update(cx, |d, cx| d.refresh(cx));
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                }
+                Err(err) => {
+                    this.branch_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open_open = false;
+        self.quick_open_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.quick_open_query.read(cx).value().to_string();
+        let matches = explorer::filter_files(&self.workspace_files, &query, 18);
+        let chosen = if matches.is_empty() {
+            None
+        } else {
+            let ix = self.modal_selected_index.min(matches.len() - 1);
+            Some(matches[ix].path.clone())
+        };
+        self.close_quick_open(window, cx);
+        if let Some(path) = chosen {
+            self.open_in_editor(path, None, None, window, cx);
+        }
+    }
+
+    pub(crate) fn refresh_file_index(&mut self, cx: &mut Context<Self>) {
+        let root = PathBuf::from(self.workspace_path());
+        self.quick_open_loading = true;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(explorer::index_workspace_files(&root));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(files) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.workspace_files = files;
+                this.quick_open_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
