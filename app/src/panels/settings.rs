@@ -95,13 +95,38 @@ impl Workspace {
                     .gap_2()
                     .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
                         let active = self.custom_theme_id.is_none() && self.theme == theme;
-                        let btn = Button::new(("settings-theme", ix))
-                            .small()
-                            .label(theme.label());
-                        let btn = if active { btn.primary() } else { btn };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_theme(theme, cx);
-                        }))
+                        let swatches = c::preview_swatches(theme);
+                        h_flex()
+                            .id(("settings-theme", ix))
+                            .px_2p5()
+                            .py_1()
+                            .gap_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if active { c::accent() } else { c::border_strong() })
+                            .bg(if active {
+                                c::element_selected()
+                            } else {
+                                c::surface()
+                            })
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(c::text())
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_theme(theme, cx);
+                            }))
+                            .child(
+                                h_flex().gap_0p5().children(swatches.into_iter().map(|hex| {
+                                    div()
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(c::border_strong())
+                                        .bg(rgb(hex))
+                                })),
+                            )
+                            .child(theme.label())
                     }))
                     .children(
                         self.installed_extensions
@@ -112,13 +137,47 @@ impl Workspace {
                             .map(|(ix, theme)| {
                                 let tid = theme.id.clone();
                                 let active = self.custom_theme_id.as_deref() == Some(tid.as_str());
-                                let btn = Button::new(("settings-ext-theme", ix))
-                                    .small()
-                                    .label(theme.name.clone());
-                                let btn = if active { btn.primary() } else { btn };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_custom_theme(tid.clone(), cx);
-                                }))
+                                let swatches = [
+                                    theme.palette.bg,
+                                    theme.palette.surface,
+                                    theme.palette.accent,
+                                    theme.palette.green,
+                                ];
+                                h_flex()
+                                    .id(("settings-ext-theme", ix))
+                                    .px_2p5()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if active {
+                                        c::accent()
+                                    } else {
+                                        c::border_strong()
+                                    })
+                                    .bg(if active {
+                                        c::element_selected()
+                                    } else {
+                                        c::surface()
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(c::text())
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_custom_theme(tid.clone(), cx);
+                                    }))
+                                    .child(h_flex().gap_0p5().children(swatches.into_iter().map(
+                                        |hex| {
+                                            div()
+                                                .size(px(8.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(c::border_strong())
+                                                .bg(rgb(hex))
+                                        },
+                                    )))
+                                    .child(theme.name.clone())
                             }),
                     )
                     .child(
@@ -338,6 +397,7 @@ impl Workspace {
             .child(section("EDITOR & LSP"))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child({
                         let btn = Button::new("settings-format-on-save").small().label(

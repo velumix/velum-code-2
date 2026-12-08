@@ -93,6 +93,7 @@ actions!(
         PrevEditorTab,
         OpenCommandPalette,
         OpenExtensions,
+        OpenSettings,
     ]
 );
 
@@ -1126,7 +1127,11 @@ impl Render for Workspace {
                 .into_any_element(),
         };
         let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;
-        let terminal = self.terminal.clone().filter(|_| self.terminal_open);
+        let terminal_visible = self.terminal_open && self.terminal.is_some();
+        let terminal_el: AnyElement = match &self.terminal {
+            Some(dock) => dock.clone().into_any_element(),
+            None => div().into_any_element(),
+        };
 
         let main_row = h_resizable("workspace-h-split")
             .child(
@@ -1151,24 +1156,21 @@ impl Render for Workspace {
                     .child(self.agent_panel(cx)),
             );
 
-        let body: AnyElement = if let Some(terminal) = terminal {
-            v_resizable("workspace-v-split")
-                .child(
-                    resizable_panel()
-                        .size_range(px(220.)..Pixels::MAX)
-                        .child(main_row),
-                )
-                .child(
-                    resizable_panel()
-                        .size(px(280.))
-                        .size_range(px(140.)..px(560.))
-                        .fixed()
-                        .child(terminal),
-                )
-                .into_any_element()
-        } else {
-            main_row.into_any_element()
-        };
+        let body: AnyElement = v_resizable("workspace-v-split")
+            .child(
+                resizable_panel()
+                    .size_range(px(220.)..Pixels::MAX)
+                    .child(main_row),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(280.))
+                    .size_range(px(140.)..px(760.))
+                    .fixed()
+                    .visible(terminal_visible)
+                    .child(terminal_el),
+            )
+            .into_any_element();
 
         v_flex()
             .relative()
@@ -1358,6 +1360,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenExtensions, _, cx| {
                 this.open_view(ViewKind::Extensions, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.open_view(ViewKind::Settings, cx);
             }))
             .child(self.title_bar(cx))
             .child(div().flex_1().min_h_0().w_full().child(body))
@@ -1874,6 +1879,7 @@ fn main() {
             KeyBinding::new("ctrl-shift-tab", PrevEditorTab, None),
             KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
             KeyBinding::new("ctrl-shift-x", OpenExtensions, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
         ]);
         let initial_theme = palette::AppTheme::OneDark;
         palette::set_active(initial_theme);

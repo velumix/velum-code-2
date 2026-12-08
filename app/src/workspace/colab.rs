@@ -46,7 +46,7 @@ pub(crate) struct ExtMessageState {
     pub actions: Vec<String>,
 }
 
-fn open_external_url(url: &str) {
+pub(crate) fn open_external_url(url: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

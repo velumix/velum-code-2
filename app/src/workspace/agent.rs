@@ -478,6 +478,24 @@ impl Workspace {
                                     let _ = backend::open_terminal_path(&app, path, *row, *column);
                                 }
                             }
+                            TerminalEvent::OpenUrl(url) => {
+                                let lower = url.to_ascii_lowercase();
+                                let is_local = lower.starts_with("http://localhost")
+                                    || lower.starts_with("http://127.0.0.1")
+                                    || lower.starts_with("http://0.0.0.0")
+                                    || lower.starts_with("https://localhost")
+                                    || lower.starts_with("https://127.0.0.1");
+                                if is_local {
+                                    this.view = ViewKind::Editor;
+                                    this.preview_open = true;
+                                    this.preview.update(cx, |p, cx| {
+                                        p.open_web(url.clone(), window, cx);
+                                    });
+                                    cx.notify();
+                                } else {
+                                    crate::workspace::colab::open_external_url(url);
+                                }
+                            }
                         },
                     ));
                     self.terminal = Some(dock.clone());

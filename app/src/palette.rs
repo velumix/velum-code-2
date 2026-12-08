@@ -324,6 +324,11 @@ pub fn set_custom_palette(palette: Option<Palette>) {
     }
 }
 
+pub fn preview_swatches(theme: AppTheme) -> [u32; 4] {
+    let p = PALETTES[theme as usize];
+    [p.bg, p.surface, p.accent, p.green]
+}
+
 pub fn active() -> AppTheme {
     match ACTIVE_THEME.load(Ordering::Relaxed) {
         1 => AppTheme::OneLight,

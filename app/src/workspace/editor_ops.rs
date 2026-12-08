@@ -109,6 +109,28 @@ impl Workspace {
                     EditorGroup::Secondary => self.editor.clone(),
                 };
                 sibling.update(cx, |e, cx| e.sync_external_save(path, window, cx));
+                if self.preview_open {
+                    let is_web_asset = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "html"
+                                    | "htm"
+                                    | "css"
+                                    | "js"
+                                    | "jsx"
+                                    | "ts"
+                                    | "tsx"
+                                    | "svelte"
+                                    | "vue"
+                            )
+                        });
+                    if is_web_asset {
+                        self.preview.read(cx).reload_if_web();
+                    }
+                }
                 self.refresh_outline(cx);
             }
             EditorEvent::OpenPreview { path, content } => {

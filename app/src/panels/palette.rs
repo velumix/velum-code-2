@@ -241,7 +241,7 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Extensions),
         );
         push(
-            "Open Settings".into(),
+            "Open Settings (Ctrl+,)".into(),
             "Command",
             PaletteItem::Show(ViewKind::Settings),
         );

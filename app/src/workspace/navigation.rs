@@ -223,6 +223,9 @@ impl Workspace {
     pub(crate) fn save_all_files(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| e.save_all(cx));
         self.editor_split.update(cx, |e, cx| e.save_all(cx));
+        if self.notebook.read(cx).is_dirty() {
+            self.notebook.update(cx, |nb, cx| nb.save(cx));
+        }
     }
 
     pub(crate) fn toggle_agent_dock(&mut self, cx: &mut Context<Self>) {
