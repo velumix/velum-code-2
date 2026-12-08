@@ -1,0 +1,855 @@
+//! Rust-side manager for the scoped Node.js VS Code Extension Host sidecar
+//! (`app/ext-host/host.cjs`).
+//!
+//! Spawns one persistent `node` process per workspace over line-delimited JSON-RPC 2.0,
+//! activates installed VS Code `.vsix` extensions (such as `Google.colab`), forwards
+//! interactive UI prompts (`QuickPick`, `InputBox`, messages, `openExternal`, status bar)
+//! to GPUI, and proxies Jupyter kernel execution through extension-provided transports
+//! (including Colab's authenticated `colabProxyWebSocket`).
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures::channel::{mpsc, oneshot};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::jupyter::{CellExecutionEvent, NotebookOutput};
+
+const HOST_SCRIPT: &str = include_str!("../ext-host/host.cjs");
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickPickItemData {
+    pub index: usize,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub separator: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtStatusBarItem {
+    pub text: String,
+    #[serde(default)]
+    pub tooltip: String,
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtJupyterServer {
+    pub collection_id: String,
+    pub collection_label: String,
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtJupyterCommand {
+    pub collection_id: String,
+    pub collection_label: String,
+    pub label: String,
+    pub clean_label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JupyterListing {
+    #[serde(default)]
+    pub servers: Vec<ExtJupyterServer>,
+    #[serde(default)]
+    pub commands: Vec<ExtJupyterCommand>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExtHostEvent {
+    QuickPickRequest {
+        id: u64,
+        title: String,
+        placeholder: String,
+        items: Vec<QuickPickItemData>,
+    },
+    InputBoxRequest {
+        id: u64,
+        title: String,
+        prompt: String,
+        placeholder: String,
+        value: String,
+    },
+    MessageRequest {
+        id: u64,
+        level: String,
+        message: String,
+        detail: String,
+        actions: Vec<String>,
+    },
+    OpenExternal {
+        id: u64,
+        url: String,
+    },
+    Progress {
+        title: String,
+        active: bool,
+    },
+    StatusBarUpdate(Vec<ExtStatusBarItem>),
+    JupyterCellEvent {
+        cell_id: String,
+        event: CellExecutionEvent,
+    },
+    CommandsChanged(Vec<String>),
+    Log {
+        level: String,
+        channel: String,
+        message: String,
+    },
+}
+
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+struct HostProcess {
+    stdin: Arc<Mutex<ChildStdin>>,
+    next_id: AtomicU64,
+    pending: PendingMap,
+    alive: Arc<AtomicBool>,
+    child: Mutex<Child>,
+}
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl HostProcess {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn spawn(
+        workspace: &Path,
+        events_tx: mpsc::UnboundedSender<ExtHostEvent>,
+    ) -> Result<Arc<Self>, String> {
+        let node = resolve_node_binary().ok_or_else(|| {
+            "Node.js (v18+) is required to run VS Code extensions like Google Colab.".to_owned()
+        })?;
+        let state_dir = ext_host_state_dir();
+        std::fs::create_dir_all(&state_dir)
+            .map_err(|e| format!("Failed to create ext-host state dir: {e}"))?;
+        let script_path = state_dir.join("host.cjs");
+        std::fs::write(&script_path, HOST_SCRIPT.as_bytes())
+            .map_err(|e| format!("Failed to write ext-host script: {e}"))?;
+
+        let mut cmd = Command::new(&node);
+        cmd.arg(&script_path)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--workspace")
+            .arg(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Node.js extension host ({node}): {e}"))?;
+        let stdin = Arc::new(Mutex::new(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| "Extension host stdin unavailable".to_owned())?,
+        ));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Extension host stdout unavailable".to_owned())?;
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let reader_pending = pending.clone();
+        let reader_alive = alive.clone();
+        let _ = std::thread::Builder::new()
+            .name("velum-ext-host-read".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                                let id = msg.get("id").and_then(Value::as_u64);
+                                if let Some(ev) =
+                                    parse_host_event(method, id, msg.get("params"))
+                                {
+                                    let _ = events_tx.unbounded_send(ev);
+                                }
+                            } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                                if let Some(tx) = reader_pending
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&id))
+                                {
+                                    if let Some(err) = msg.get("error") {
+                                        let m = err
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Extension host error")
+                                            .to_owned();
+                                        let _ = tx.send(Err(m));
+                                    } else {
+                                        let _ = tx.send(Ok(msg
+                                            .get("result")
+                                            .cloned()
+                                            .unwrap_or(Value::Null)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                reader_alive.store(false, Ordering::Release);
+                if let Ok(mut map) = reader_pending.lock() {
+                    for (_, tx) in map.drain() {
+                        let _ = tx.send(Err("Extension host process exited".into()));
+                    }
+                }
+            });
+
+        Ok(Arc::new(Self {
+            stdin,
+            next_id: AtomicU64::new(1),
+            pending,
+            alive,
+            child: Mutex::new(child),
+        }))
+    }
+
+    fn send_line(&self, value: &Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(value)
+            .map_err(|e| format!("Failed to encode RPC message: {e}"))?;
+        line.push('\n');
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| "Extension host stdin lock poisoned".to_owned())?;
+        guard
+            .write_all(line.as_bytes())
+            .and_then(|()| guard.flush())
+            .map_err(|e| {
+                self.alive.store(false, Ordering::Release);
+                format!("Failed to write to extension host: {e}")
+            })
+    }
+
+    fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, tx);
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.send_line(&msg) {
+            if let Ok(mut map) = self.pending.lock() {
+                if let Some(tx) = map.remove(&id) {
+                    let _ = tx.send(Err(err));
+                }
+            }
+        }
+        rx
+    }
+
+    fn reply(&self, id: u64, result: Value) {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        });
+        let _ = self.send_line(&msg);
+    }
+}
+
+pub struct ExtHostManager {
+    workspace: Mutex<PathBuf>,
+    process: Mutex<Option<Arc<HostProcess>>>,
+    events_tx: mpsc::UnboundedSender<ExtHostEvent>,
+}
+
+impl ExtHostManager {
+    pub fn new(workspace: PathBuf) -> (Arc<Self>, mpsc::UnboundedReceiver<ExtHostEvent>) {
+        let (events_tx, events_rx) = mpsc::unbounded();
+        let mgr = Arc::new(Self {
+            workspace: Mutex::new(workspace),
+            process: Mutex::new(None),
+            events_tx,
+        });
+        (mgr, events_rx)
+    }
+
+    pub fn set_workspace(&self, workspace: PathBuf) {
+        let changed = {
+            let Ok(mut cur) = self.workspace.lock() else {
+                return;
+            };
+            if *cur == workspace {
+                false
+            } else {
+                *cur = workspace;
+                true
+            }
+        };
+        if changed {
+            if let Ok(mut proc_slot) = self.process.lock() {
+                *proc_slot = None;
+            }
+        }
+    }
+
+    fn ensure_process(&self) -> Result<Arc<HostProcess>, String> {
+        {
+            let guard = self
+                .process
+                .lock()
+                .map_err(|_| "ExtHost lock poisoned".to_owned())?;
+            if let Some(proc) = guard.as_ref() {
+                if proc.is_alive() {
+                    return Ok(proc.clone());
+                }
+            }
+        }
+        let ws = self
+            .workspace
+            .lock()
+            .map_err(|_| "Workspace lock poisoned".to_owned())?
+            .clone();
+        let spawned = HostProcess::spawn(&ws, self.events_tx.clone())?;
+        if let Ok(mut guard) = self.process.lock() {
+            *guard = Some(spawned.clone());
+        }
+        Ok(spawned)
+    }
+
+    pub fn reply_ui(&self, id: u64, result: Value) {
+        if let Ok(guard) = self.process.lock() {
+            if let Some(proc) = guard.as_ref() {
+                proc.reply(id, result);
+            }
+        }
+    }
+
+    pub fn activate_extension(
+        self: &Arc<Self>,
+        id: String,
+        install_dir: String,
+        main_rel: Option<String>,
+    ) -> oneshot::Receiver<Result<Value, String>> {
+        let this = self.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match this.ensure_process() {
+                Ok(proc) => {
+                    let r = proc.request(
+                        "ext/activate",
+                        json!({
+                            "id": id,
+                            "installDir": install_dir,
+                            "mainRel": main_rel,
+                        }),
+                    );
+                    futures::executor::block_on(r)
+                        .unwrap_or_else(|_| Err("Extension host closed".into()))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn list_jupyter(self: &Arc<Self>) -> oneshot::Receiver<Result<JupyterListing, String>> {
+        let this = self.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match this.ensure_process() {
+                Ok(proc) => {
+                    let r = proc.request("jupyter/list", json!({}));
+                    match futures::executor::block_on(r) {
+                        Ok(Ok(val)) => serde_json::from_value::<JupyterListing>(val)
+                            .map_err(|e| format!("Invalid jupyter/list response: {e}")),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("Extension host closed".into()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn run_jupyter_command(
+        self: &Arc<Self>,
+        collection_id: String,
+        label: String,
+    ) -> oneshot::Receiver<Result<Option<ExtJupyterServer>, String>> {
+        let this = self.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match this.ensure_process() {
+                Ok(proc) => {
+                    let r = proc.request(
+                        "jupyter/runCommand",
+                        json!({
+                            "collectionId": collection_id,
+                            "label": label,
+                        }),
+                    );
+                    match futures::executor::block_on(r) {
+                        Ok(Ok(val)) => {
+                            let srv = val.get("server").cloned().unwrap_or(Value::Null);
+                            if srv.is_null() {
+                                Ok(None)
+                            } else {
+                                serde_json::from_value::<ExtJupyterServer>(srv)
+                                    .map(Some)
+                                    .map_err(|e| format!("Invalid server payload: {e}"))
+                            }
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("Extension host closed".into()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn execute_jupyter_cell(
+        self: &Arc<Self>,
+        collection_id: String,
+        server_id: String,
+        cell_id: String,
+        code: String,
+    ) {
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let proc = match this.ensure_process() {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = this.events_tx.unbounded_send(ExtHostEvent::JupyterCellEvent {
+                        cell_id,
+                        event: CellExecutionEvent::Finished {
+                            ok: false,
+                            error: Some(err),
+                        },
+                    });
+                    return;
+                }
+            };
+            let rx = proc.request(
+                "jupyter/executeCell",
+                json!({
+                    "collectionId": collection_id,
+                    "serverId": server_id,
+                    "cellId": cell_id,
+                    "code": code,
+                }),
+            );
+            let _ = futures::executor::block_on(rx);
+        });
+    }
+
+    pub fn interrupt_jupyter(self: &Arc<Self>, collection_id: String, server_id: String) {
+        let this = self.clone();
+        std::thread::spawn(move || {
+            if let Ok(proc) = this.ensure_process() {
+                let rx = proc.request(
+                    "jupyter/interrupt",
+                    json!({
+                        "collectionId": collection_id,
+                        "serverId": server_id,
+                    }),
+                );
+                let _ = futures::executor::block_on(rx);
+            }
+        });
+    }
+
+    pub fn restart_jupyter(
+        self: &Arc<Self>,
+        collection_id: String,
+        server_id: String,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let this = self.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match this.ensure_process() {
+                Ok(proc) => {
+                    let r = proc.request(
+                        "jupyter/restart",
+                        json!({
+                            "collectionId": collection_id,
+                            "serverId": server_id,
+                        }),
+                    );
+                    match futures::executor::block_on(r) {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("Extension host closed".into()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn execute_command(self: &Arc<Self>, command: String) {
+        let this = self.clone();
+        std::thread::spawn(move || {
+            if let Ok(proc) = this.ensure_process() {
+                let rx = proc.request("ext/executeCommand", json!({ "command": command }));
+                let _ = futures::executor::block_on(rx);
+            }
+        });
+    }
+}
+
+fn ext_host_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("Velum Code GPUI")
+            .join("ext-host");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("velum-code-gpui")
+            .join("ext-host");
+    }
+    std::env::temp_dir().join("velum-code-gpui-ext-host")
+}
+
+pub fn resolve_node_binary() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let managed = PathBuf::from(&local)
+                .join("Velum Code GPUI")
+                .join("tools")
+                .join("node")
+                .join("node.exe");
+            if managed.is_file() {
+                return Some(managed.display().to_string());
+            }
+            let user_node = PathBuf::from(&local)
+                .join("Programs")
+                .join("nodejs")
+                .join("node.exe");
+            if user_node.is_file() {
+                return Some(user_node.display().to_string());
+            }
+        }
+        let prog = Path::new(r"C:\Program Files\nodejs\node.exe");
+        if prog.is_file() {
+            return Some(prog.display().to_string());
+        }
+    }
+    let mut cmd = Command::new("node");
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status()
+        .ok()
+        .filter(|s| s.success())
+        .map(|_| "node".to_owned())
+}
+
+pub(crate) fn parse_host_event(
+    method: &str,
+    id: Option<u64>,
+    params: Option<&Value>,
+) -> Option<ExtHostEvent> {
+    let p = params?;
+    match method {
+        "ui/quickPick" => {
+            let id = id?;
+            let title = p
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let placeholder = p
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let items: Vec<QuickPickItemData> = p
+                .get("items")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            Some(ExtHostEvent::QuickPickRequest {
+                id,
+                title,
+                placeholder,
+                items,
+            })
+        }
+        "ui/inputBox" => {
+            let id = id?;
+            Some(ExtHostEvent::InputBoxRequest {
+                id,
+                title: p
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                prompt: p
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                placeholder: p
+                    .get("placeholder")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                value: p
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        }
+        "ui/message" => {
+            let id = id?;
+            let actions = p
+                .get("actions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ExtHostEvent::MessageRequest {
+                id,
+                level: p
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or("info")
+                    .to_owned(),
+                message: p
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                detail: p
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                actions,
+            })
+        }
+        "ui/openExternal" => {
+            let id = id?;
+            let url = p.get("url")?.as_str()?.to_owned();
+            Some(ExtHostEvent::OpenExternal { id, url })
+        }
+        "ui/progress" => Some(ExtHostEvent::Progress {
+            title: p
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            active: p.get("active").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "ui/statusBarUpdate" => {
+            let items: Vec<ExtStatusBarItem> = p
+                .get("items")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            Some(ExtHostEvent::StatusBarUpdate(items))
+        }
+        "jupyter/cellEvent" => {
+            let cell_id = p.get("cellId")?.as_str()?.to_owned();
+            let ev = p.get("event")?;
+            let kind = ev.get("kind")?.as_str()?;
+            let event = match kind {
+                "execution_count" => {
+                    CellExecutionEvent::ExecutionCount(ev.get("count")?.as_u64()?)
+                }
+                "output" => {
+                    let output: NotebookOutput =
+                        serde_json::from_value(ev.get("output")?.clone()).ok()?;
+                    CellExecutionEvent::Output(output)
+                }
+                "finished" => CellExecutionEvent::Finished {
+                    ok: ev.get("ok").and_then(Value::as_bool).unwrap_or(true),
+                    error: ev.get("error").and_then(Value::as_str).map(str::to_owned),
+                },
+                _ => return None,
+            };
+            Some(ExtHostEvent::JupyterCellEvent { cell_id, event })
+        }
+        "ext/commandsChanged" => {
+            let cmds = p
+                .get("commands")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ExtHostEvent::CommandsChanged(cmds))
+        }
+        "host/log" => Some(ExtHostEvent::Log {
+            level: p
+                .get("level")
+                .and_then(Value::as_str)
+                .unwrap_or("info")
+                .to_owned(),
+            channel: p
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("ext-host")
+                .to_owned(),
+            message: p
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{parse_host_event, ExtHostEvent, HOST_SCRIPT};
+    use crate::jupyter::{CellExecutionEvent, NotebookOutput};
+
+    #[test]
+    fn embedded_host_script_contains_jupyter_and_vscode_shims() {
+        assert!(HOST_SCRIPT.contains("ms-toolsai.jupyter"));
+        assert!(HOST_SCRIPT.contains("createJupyterServerCollection"));
+        assert!(HOST_SCRIPT.contains("registerAuthenticationProvider"));
+    }
+
+    #[test]
+    fn parses_quickpick_statusbar_and_cell_events() {
+        let qp = parse_host_event(
+            "ui/quickPick",
+            Some(7),
+            Some(&json!({
+                "title": "Select Colab GPU",
+                "placeholder": "Choose accelerator",
+                "items": [{ "index": 0, "label": "A100 GPU", "description": "80 GB VRAM" }]
+            })),
+        );
+        match qp {
+            Some(ExtHostEvent::QuickPickRequest {
+                id, title, items, ..
+            }) => {
+                assert_eq!(id, 7);
+                assert_eq!(title, "Select Colab GPU");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].label, "A100 GPU");
+            }
+            other => panic!("unexpected quickPick event: {other:?}"),
+        }
+
+        let sb = parse_host_event(
+            "ui/statusBarUpdate",
+            None,
+            Some(&json!({
+                "items": [{
+                    "text": "1,984.5 CU",
+                    "tooltip": "Colab Compute Units"
+                }]
+            })),
+        );
+        match sb {
+            Some(ExtHostEvent::StatusBarUpdate(items)) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].text, "1,984.5 CU");
+            }
+            other => panic!("unexpected statusBar event: {other:?}"),
+        }
+
+        let cell = parse_host_event(
+            "jupyter/cellEvent",
+            None,
+            Some(&json!({
+                "cellId": "cell-1",
+                "event": {
+                    "kind": "output",
+                    "output": { "kind": "stream", "name": "stdout", "text": "GPU ready\n" }
+                }
+            })),
+        );
+        match cell {
+            Some(ExtHostEvent::JupyterCellEvent {
+                cell_id,
+                event:
+                    CellExecutionEvent::Output(NotebookOutput::Stream {
+                        name,
+                        text,
+                    }),
+            }) => {
+                assert_eq!(cell_id, "cell-1");
+                assert_eq!(name, "stdout");
+                assert_eq!(text, "GPU ready\n");
+            }
+            other => panic!("unexpected cell event: {other:?}"),
+        }
+    }
+}

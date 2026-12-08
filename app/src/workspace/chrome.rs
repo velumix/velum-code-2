@@ -1,7 +1,10 @@
 //! Main window chrome: TitleBar, Left Sidebar (Files/Search/Threads + nav),
 //! conversation history list, and Status Bar.
 use gpui::{prelude::FluentBuilder as _, *};
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+};
 
 use crate::palette as c;
 use crate::sample::Entry;
@@ -11,7 +14,16 @@ use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
     pub(crate) fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = if self.view == ViewKind::Editor {
+        let title: SharedString = if self.view == ViewKind::Notebook {
+            self.notebook
+                .read(cx)
+                .current_path()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Notebook")
+                .to_owned()
+                .into()
+        } else if self.view == ViewKind::Editor {
             if let Some(status) = self.active_editor().read(cx).active_status(cx) {
                 let name = status
                     .path
@@ -646,6 +658,36 @@ impl Workspace {
                     }))
             })
             .child(div().flex_1())
+            .when_some(self.ext_progress.clone(), |d, label| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .text_color(c::accent())
+                        .child(pulse_dot("ext-progress-dot", c::accent()))
+                        .child(label),
+                )
+            })
+            .children(self.ext_status_items.iter().enumerate().map(|(ix, item)| {
+                let cmd = item.command.clone();
+                let tip = if item.tooltip.is_empty() {
+                    item.text.clone()
+                } else {
+                    item.tooltip.clone()
+                };
+                let btn = Button::new(("ext-status-item", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Cpu)
+                    .label(item.text.clone())
+                    .tooltip(tip);
+                if let Some(c_name) = cmd {
+                    btn.on_click(cx.listener(move |this, _, _, _| {
+                        this.ext_host.execute_command(c_name.clone());
+                    }))
+                } else {
+                    btn
+                }
+            }))
             .when_some(editor_status, |d, status| {
                 d.child(
                     div()

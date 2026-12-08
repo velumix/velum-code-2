@@ -233,6 +233,7 @@ impl Workspace {
         self.editor.update(cx, |e, cx| e.set_font_size(size, cx));
         self.editor_split
             .update(cx, |e, cx| e.set_font_size(size, cx));
+        self.notebook.update(cx, |n, cx| n.set_font_size(size, cx));
         self.save_shell_preferences();
         cx.notify();
     }
@@ -246,6 +247,7 @@ impl Workspace {
             self.fs_tx.clone(),
         ));
         self.lsp.set_workspace(PathBuf::from(&ws));
+        self.ext_host.set_workspace(PathBuf::from(&ws));
         self.checkpoints.clear();
         self.checkpoint_banner_dismissed = false;
         self.lsp_errors = 0;

@@ -58,6 +58,8 @@ enum PaletteItem {
     Thread(usize),
     History(String),
     Provider(Provider),
+    SelectKernel,
+    ExtCommand(String),
 }
 
 impl Workspace {
@@ -387,6 +389,18 @@ impl Workspace {
                 PaletteItem::History(saved.tab.clone()),
             );
         }
+        push(
+            "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
+            "Notebook",
+            PaletteItem::SelectKernel,
+        );
+        for cmd in self.ext_commands.iter().take(24) {
+            push(
+                format!("Extension: {cmd}"),
+                "VS Code Ext",
+                PaletteItem::ExtCommand(cmd.clone()),
+            );
+        }
         items
     }
 
@@ -496,6 +510,8 @@ impl Workspace {
             PaletteItem::Thread(ix) => self.select(ix, cx),
             PaletteItem::History(tab) => self.resume(tab, cx),
             PaletteItem::Provider(provider) => self.choose_provider(provider, cx),
+            PaletteItem::SelectKernel => self.open_kernel_picker(window, cx),
+            PaletteItem::ExtCommand(cmd) => self.ext_host.execute_command(cmd),
         }
     }
 

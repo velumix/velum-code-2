@@ -3,10 +3,13 @@
 mod agent;
 mod agent_ui;
 mod chrome;
+mod colab;
 mod editor_ops;
 mod extensions;
 mod navigation;
 mod preferences;
+
+pub(crate) use colab::{ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
