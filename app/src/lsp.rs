@@ -10,7 +10,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::channel::{mpsc, oneshot};
@@ -75,17 +76,86 @@ fn lsp_language_id(canonical: &str) -> &'static str {
 }
 
 type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type RawDiagnosticsMap = Arc<Mutex<HashMap<PathBuf, Vec<lsp_types::Diagnostic>>>>;
+
+const DID_CHANGE_DEBOUNCE: Duration = Duration::from_millis(75);
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RESTARTS_PER_WINDOW: usize = 3;
+
+#[derive(Clone)]
+struct OpenDocument {
+    path: PathBuf,
+    language_id: String,
+    text: String,
+}
+
+struct PendingChange {
+    language_id: String,
+    text: String,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct RestartPolicy {
+    crashes: Vec<Instant>,
+}
+
+impl RestartPolicy {
+    fn record_crash(&mut self, now: Instant) -> bool {
+        self.crashes
+            .retain(|ts| now.saturating_duration_since(*ts) <= RESTART_WINDOW);
+        if self.crashes.len() >= MAX_RESTARTS_PER_WINDOW {
+            return false;
+        }
+        self.crashes.push(now);
+        true
+    }
+}
+
+enum SyncOp {
+    DidOpen {
+        path: PathBuf,
+        language_id: String,
+        text: String,
+    },
+    ScheduleFlush,
+    DidSave {
+        path: PathBuf,
+        language_id: String,
+        text: String,
+    },
+    DidClose {
+        path: PathBuf,
+        language_id: String,
+    },
+    ServerReady {
+        server_key: &'static str,
+        generation: u64,
+    },
+    ServerExited {
+        server_key: &'static str,
+        generation: u64,
+    },
+    RestartIfDead {
+        server_key: &'static str,
+        language_id: String,
+    },
+}
 
 struct LspClient {
+    generation: u64,
     stdin: Arc<Mutex<ChildStdin>>,
     next_id: AtomicU64,
     pending: PendingRpcMap,
     ready: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     child: Mutex<Child>,
 }
 
 impl Drop for LspClient {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -94,11 +164,22 @@ impl Drop for LspClient {
 }
 
 impl LspClient {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.is_alive() && self.ready.load(Ordering::Acquire)
+    }
+
     fn spawn(
         server_key: &'static str,
+        generation: u64,
         resolved: toolchains::ResolvedCommand,
         workspace: PathBuf,
         diag_tx: mpsc::UnboundedSender<DiagnosticUpdate>,
+        raw_diagnostics: RawDiagnosticsMap,
+        sync_tx: std_mpsc::Sender<SyncOp>,
     ) -> Option<Arc<Self>> {
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.args)
@@ -116,9 +197,14 @@ impl LspClient {
         let stdout = child.stdout.take()?;
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let ready = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let reader_pending = pending.clone();
         let reader_stdin = stdin.clone();
+        let reader_ready = ready.clone();
+        let reader_alive = alive.clone();
+        let reader_raw_diags = raw_diagnostics;
+        let reader_sync_tx = sync_tx.clone();
         let _ = std::thread::Builder::new()
             .name(format!("velum-lsp-{server_key}"))
             .spawn(move || {
@@ -154,23 +240,41 @@ impl LspClient {
                     } else if msg.get("method").and_then(Value::as_str)
                         == Some("textDocument/publishDiagnostics")
                     {
-                        if let Some(update) = parse_publish_diagnostics(msg.get("params")) {
+                        if let Some((update, raw_diags)) =
+                            parse_publish_diagnostics_with_raw(msg.get("params"))
+                        {
+                            let key = normalize_diag_path(&update.path);
+                            if let Ok(mut map) = reader_raw_diags.lock() {
+                                if raw_diags.is_empty() {
+                                    map.remove(&key);
+                                } else {
+                                    map.insert(key, raw_diags);
+                                }
+                            }
                             let _ = diag_tx.unbounded_send(update);
                         }
                     }
                 }
+                reader_ready.store(false, Ordering::Release);
+                reader_alive.store(false, Ordering::Release);
                 if let Ok(mut map) = reader_pending.lock() {
                     for (_, tx) in map.drain() {
                         let _ = tx.send(Err("Language server exited".into()));
                     }
                 }
+                let _ = reader_sync_tx.send(SyncOp::ServerExited {
+                    server_key,
+                    generation,
+                });
             });
 
         let client = Arc::new(Self {
+            generation,
             stdin,
             next_id: AtomicU64::new(1),
             pending,
             ready,
+            alive,
             child: Mutex::new(child),
         });
 
@@ -233,9 +337,13 @@ impl LspClient {
                 }
             });
             let rx = init_client.request("initialize", params);
-            if futures::executor::block_on(rx).is_ok() {
+            if futures::executor::block_on(rx).is_ok() && init_client.is_alive() {
                 init_client.notify("initialized", json!({}));
                 init_client.ready.store(true, Ordering::Release);
+                let _ = sync_tx.send(SyncOp::ServerReady {
+                    server_key,
+                    generation,
+                });
             }
         });
 
@@ -261,6 +369,8 @@ impl LspClient {
             .and_then(|mut w| write_rpc_message(&mut *w, &body).ok())
             .is_some();
         if !write_ok {
+            self.alive.store(false, Ordering::Release);
+            self.ready.store(false, Ordering::Release);
             if let Ok(mut pending) = self.pending.lock() {
                 if let Some(tx) = pending.remove(&id) {
                     let _ = tx.send(Err("Failed to write to language server".into()));
@@ -276,8 +386,15 @@ impl LspClient {
             "method": method,
             "params": params,
         });
-        if let Ok(mut w) = self.stdin.lock() {
-            let _ = write_rpc_message(&mut *w, &body);
+        let write_ok = self
+            .stdin
+            .lock()
+            .ok()
+            .and_then(|mut w| write_rpc_message(&mut *w, &body).ok())
+            .is_some();
+        if !write_ok {
+            self.alive.store(false, Ordering::Release);
+            self.ready.store(false, Ordering::Release);
         }
     }
 }
@@ -288,23 +405,44 @@ enum ServerSlot {
 }
 
 /// Workspace-scoped manager that lazily spawns one language server per language
-/// family and streams diagnostics back to the editor.
+/// family, orders and debounces document sync notifications on a dedicated worker,
+/// caches raw diagnostics for `textDocument/codeAction`, and auto-restarts crashed
+/// servers with crash-loop protection.
 pub struct LspManager {
     workspace: Mutex<PathBuf>,
     servers: Mutex<HashMap<&'static str, ServerSlot>>,
+    restarts: Mutex<HashMap<&'static str, RestartPolicy>>,
     versions: Mutex<HashMap<PathBuf, i32>>,
+    open_docs: Mutex<HashMap<PathBuf, OpenDocument>>,
+    pending_changes: Mutex<HashMap<PathBuf, PendingChange>>,
+    raw_diagnostics: RawDiagnosticsMap,
+    sync_lock: Mutex<()>,
+    next_generation: AtomicU64,
+    sync_tx: std_mpsc::Sender<SyncOp>,
     diag_tx: mpsc::UnboundedSender<DiagnosticUpdate>,
 }
 
 impl LspManager {
     pub fn new(workspace: PathBuf) -> (Arc<Self>, mpsc::UnboundedReceiver<DiagnosticUpdate>) {
         let (diag_tx, diag_rx) = mpsc::unbounded();
+        let (sync_tx, sync_rx) = std_mpsc::channel();
         let manager = Arc::new(Self {
             workspace: Mutex::new(workspace),
             servers: Mutex::new(HashMap::new()),
+            restarts: Mutex::new(HashMap::new()),
             versions: Mutex::new(HashMap::new()),
+            open_docs: Mutex::new(HashMap::new()),
+            pending_changes: Mutex::new(HashMap::new()),
+            raw_diagnostics: Arc::new(Mutex::new(HashMap::new())),
+            sync_lock: Mutex::new(()),
+            next_generation: AtomicU64::new(1),
+            sync_tx,
             diag_tx,
         });
+        let weak = Arc::downgrade(&manager);
+        let _ = std::thread::Builder::new()
+            .name("velum-lsp-sync".into())
+            .spawn(move || run_sync_worker(weak, sync_rx));
         (manager, diag_rx)
     }
 
@@ -324,8 +462,20 @@ impl LspManager {
             if let Ok(mut servers) = self.servers.lock() {
                 servers.clear();
             }
+            if let Ok(mut restarts) = self.restarts.lock() {
+                restarts.clear();
+            }
             if let Ok(mut versions) = self.versions.lock() {
                 versions.clear();
+            }
+            if let Ok(mut docs) = self.open_docs.lock() {
+                docs.clear();
+            }
+            if let Ok(mut pending) = self.pending_changes.lock() {
+                pending.clear();
+            }
+            if let Ok(mut diags) = self.raw_diagnostics.lock() {
+                diags.clear();
             }
         }
     }
@@ -336,22 +486,76 @@ impl LspManager {
         if let Ok(mut servers) = self.servers.lock() {
             servers.remove(key);
         }
+        if let Ok(mut restarts) = self.restarts.lock() {
+            restarts.remove(key);
+        }
     }
 
-    fn client_for(&self, language_id: &str) -> Option<Arc<LspClient>> {
+    /// Non-blocking client lookup for UI-thread LSP requests. If a previously
+    /// running server crashed, queues an off-thread restart and returns `None`.
+    fn ready_client(&self, language_id: &str) -> Option<Arc<LspClient>> {
+        let spec = toolchains::spec_for_language(language_id)?;
+        let slot_client = self
+            .servers
+            .lock()
+            .ok()
+            .and_then(|s| match s.get(spec.key) {
+                Some(ServerSlot::Running(client)) => Some(client.clone()),
+                _ => None,
+            })?;
+        if slot_client.is_ready() {
+            return Some(slot_client);
+        }
+        if !slot_client.is_alive() {
+            let _ = self.sync_tx.send(SyncOp::RestartIfDead {
+                server_key: spec.key,
+                language_id: language_id.to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Returns a ready client for `language_id` and flushes any debounced
+    /// `didChange` for `path` first so completions, hover, and quick fixes
+    /// always see the latest buffer state.
+    fn ready_client_for_doc(&self, path: &Path, language_id: &str) -> Option<Arc<LspClient>> {
+        let client = self.ready_client(language_id)?;
+        self.flush_path_change(path, &client);
+        if client.is_ready() {
+            Some(client)
+        } else {
+            None
+        }
+    }
+
+    /// Worker-only helper that spawns (or restarts) the server for `language_id`.
+    fn ensure_client(&self, language_id: &str) -> Option<Arc<LspClient>> {
         let spec = toolchains::spec_for_language(language_id)?;
         {
             let servers = self.servers.lock().ok()?;
             if let Some(slot) = servers.get(spec.key) {
-                return match slot {
-                    ServerSlot::Running(client) => Some(client.clone()),
-                    ServerSlot::Unavailable => None,
-                };
+                match slot {
+                    ServerSlot::Running(client) if client.is_alive() => {
+                        return Some(client.clone());
+                    }
+                    ServerSlot::Unavailable => return None,
+                    ServerSlot::Running(_) => {}
+                }
             }
         }
         let workspace = self.workspace.lock().ok()?.clone();
-        let spawned = toolchains::resolve_lsp_command(language_id, &workspace)
-            .and_then(|cmd| LspClient::spawn(spec.key, cmd, workspace, self.diag_tx.clone()));
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let spawned = toolchains::resolve_lsp_command(language_id, &workspace).and_then(|cmd| {
+            LspClient::spawn(
+                spec.key,
+                generation,
+                cmd,
+                workspace,
+                self.diag_tx.clone(),
+                self.raw_diagnostics.clone(),
+                self.sync_tx.clone(),
+            )
+        });
         let mut servers = self.servers.lock().ok()?;
         match spawned {
             Some(client) => {
@@ -365,99 +569,389 @@ impl LspManager {
         }
     }
 
-    /// Announces an opened buffer to the language server off the UI thread.
-    pub fn did_open(self: &Arc<Self>, path: PathBuf, language_id: String, text: String) {
-        let this = self.clone();
-        std::thread::spawn(move || {
-            let Some(client) = this.client_for(&language_id) else {
+    fn send_did_open_now(&self, client: &LspClient, path: &Path, language_id: &str, text: &str) {
+        let Ok(_guard) = self.sync_lock.lock() else {
+            return;
+        };
+        if !client.is_ready() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_changes.lock() {
+            pending.remove(path);
+        }
+        let version = 1;
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.insert(path.to_path_buf(), version);
+        }
+        let uri = path_to_uri_string(path);
+        client.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": lsp_language_id(language_id),
+                    "version": version,
+                    "text": text,
+                }
+            }),
+        );
+    }
+
+    fn flush_path_change(&self, path: &Path, client: &LspClient) {
+        let Ok(_guard) = self.sync_lock.lock() else {
+            return;
+        };
+        if !client.is_ready() {
+            return;
+        }
+        let pending = self
+            .pending_changes
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(path));
+        let Some(change) = pending else {
+            return;
+        };
+        let version = {
+            let Ok(mut versions) = self.versions.lock() else {
                 return;
             };
-            let version = 1;
-            if let Ok(mut versions) = this.versions.lock() {
-                versions.insert(path.clone(), version);
+            let Some(entry) = versions.get_mut(path) else {
+                // `didOpen` has not been sent yet for this server instance;
+                // `ServerReady` will open the document with the latest text.
+                return;
+            };
+            *entry += 1;
+            *entry
+        };
+        let uri = path_to_uri_string(path);
+        client.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": change.text }],
+            }),
+        );
+    }
+
+    fn next_pending_deadline(&self) -> Option<Instant> {
+        self.pending_changes
+            .lock()
+            .ok()?
+            .values()
+            .map(|p| p.deadline)
+            .min()
+    }
+
+    fn flush_due_changes(&self, now: Instant) {
+        let due: Vec<(PathBuf, String)> = self
+            .pending_changes
+            .lock()
+            .ok()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, p)| p.deadline <= now)
+                    .map(|(path, p)| (path.clone(), p.language_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (path, language_id) in due {
+            if let Some(client) = self.ensure_client(&language_id) {
+                if client.is_ready() {
+                    self.flush_path_change(&path, &client);
+                }
             }
-            let uri = path_to_uri_string(&path);
-            client.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": lsp_language_id(&language_id),
-                        "version": version,
-                        "text": text,
+        }
+    }
+
+    fn clear_server_documents(&self, server_key: &'static str) {
+        let paths: Vec<PathBuf> = self
+            .open_docs
+            .lock()
+            .ok()
+            .map(|docs| {
+                docs.values()
+                    .filter(|doc| {
+                        toolchains::spec_for_language(&doc.language_id)
+                            .is_some_and(|spec| spec.key == server_key)
+                    })
+                    .map(|doc| doc.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut versions) = self.versions.lock() {
+            for path in &paths {
+                versions.remove(path);
+            }
+        }
+        if let Ok(mut pending) = self.pending_changes.lock() {
+            for path in &paths {
+                pending.remove(path);
+            }
+        }
+        if let Ok(mut diags) = self.raw_diagnostics.lock() {
+            for path in &paths {
+                diags.remove(&normalize_diag_path(path));
+            }
+        }
+    }
+
+    fn replay_open_docs(&self, server_key: &'static str, generation: u64) {
+        let client = self
+            .servers
+            .lock()
+            .ok()
+            .and_then(|servers| match servers.get(server_key) {
+                Some(ServerSlot::Running(c)) if c.generation == generation && c.is_ready() => {
+                    Some(c.clone())
+                }
+                _ => None,
+            });
+        let Some(client) = client else {
+            return;
+        };
+        let docs: Vec<OpenDocument> = self
+            .open_docs
+            .lock()
+            .ok()
+            .map(|map| {
+                map.values()
+                    .filter(|doc| {
+                        toolchains::spec_for_language(&doc.language_id)
+                            .is_some_and(|spec| spec.key == server_key)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for doc in docs {
+            self.send_did_open_now(&client, &doc.path, &doc.language_id, &doc.text);
+        }
+    }
+
+    fn handle_server_crash(&self, server_key: &'static str, expected_generation: Option<u64>) {
+        let removed_dead = {
+            let Ok(mut servers) = self.servers.lock() else {
+                return;
+            };
+            let matches = match servers.get(server_key) {
+                Some(ServerSlot::Running(c)) => match expected_generation {
+                    Some(expected) => c.generation == expected && !c.is_alive(),
+                    None => !c.is_alive(),
+                },
+                _ => false,
+            };
+            if matches {
+                servers.remove(server_key);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed_dead {
+            return;
+        }
+        self.clear_server_documents(server_key);
+        let allow_restart = self.restarts.lock().ok().is_some_and(|mut map| {
+            map.entry(server_key)
+                .or_default()
+                .record_crash(Instant::now())
+        });
+        if !allow_restart {
+            if let Ok(mut servers) = self.servers.lock() {
+                servers.insert(server_key, ServerSlot::Unavailable);
+            }
+            return;
+        }
+        let sample_lang = self.open_docs.lock().ok().and_then(|docs| {
+            docs.values()
+                .find(|doc| {
+                    toolchains::spec_for_language(&doc.language_id)
+                        .is_some_and(|spec| spec.key == server_key)
+                })
+                .map(|doc| doc.language_id.clone())
+        });
+        if let Some(language_id) = sample_lang {
+            let _ = self.ensure_client(&language_id);
+        }
+    }
+
+    fn handle_sync_op(&self, op: SyncOp) {
+        match op {
+            SyncOp::DidOpen {
+                path,
+                language_id,
+                text,
+            } => {
+                if let Some(client) = self.ensure_client(&language_id) {
+                    if client.is_ready() {
+                        self.send_did_open_now(&client, &path, &language_id, &text);
                     }
-                }),
+                }
+            }
+            SyncOp::ScheduleFlush => {}
+            SyncOp::DidSave {
+                path,
+                language_id,
+                text,
+            } => {
+                if let Some(client) = self.ensure_client(&language_id) {
+                    if client.is_ready() {
+                        self.flush_path_change(&path, &client);
+                        let Ok(_guard) = self.sync_lock.lock() else {
+                            return;
+                        };
+                        let uri = path_to_uri_string(&path);
+                        client.notify(
+                            "textDocument/didSave",
+                            json!({
+                                "textDocument": { "uri": uri },
+                                "text": text,
+                            }),
+                        );
+                    }
+                }
+            }
+            SyncOp::DidClose { path, language_id } => {
+                let Ok(_guard) = self.sync_lock.lock() else {
+                    return;
+                };
+                if let Ok(mut versions) = self.versions.lock() {
+                    versions.remove(&path);
+                }
+                let Some(spec) = toolchains::spec_for_language(&language_id) else {
+                    return;
+                };
+                let client = self
+                    .servers
+                    .lock()
+                    .ok()
+                    .and_then(|s| match s.get(spec.key) {
+                        Some(ServerSlot::Running(c)) if c.is_ready() => Some(c.clone()),
+                        _ => None,
+                    });
+                if let Some(client) = client {
+                    let uri = path_to_uri_string(&path);
+                    client.notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": uri } }),
+                    );
+                }
+            }
+            SyncOp::ServerReady {
+                server_key,
+                generation,
+            } => {
+                self.replay_open_docs(server_key, generation);
+            }
+            SyncOp::ServerExited {
+                server_key,
+                generation,
+            } => {
+                self.handle_server_crash(server_key, Some(generation));
+            }
+            SyncOp::RestartIfDead {
+                server_key,
+                language_id,
+            } => {
+                self.handle_server_crash(server_key, None);
+                let _ = self.ensure_client(&language_id);
+            }
+        }
+    }
+
+    fn diagnostics_for_range(
+        &self,
+        path: &Path,
+        start: Position,
+        end: Position,
+    ) -> Vec<lsp_types::Diagnostic> {
+        let key = normalize_diag_path(path);
+        let Ok(map) = self.raw_diagnostics.lock() else {
+            return Vec::new();
+        };
+        let Some(list) = map.get(&key) else {
+            return Vec::new();
+        };
+        overlapping_diagnostics(list, start, end)
+    }
+
+    /// Announces an opened buffer to the language server via the ordered sync worker.
+    pub fn did_open(self: &Arc<Self>, path: PathBuf, language_id: String, text: String) {
+        if let Ok(mut docs) = self.open_docs.lock() {
+            docs.insert(
+                path.clone(),
+                OpenDocument {
+                    path: path.clone(),
+                    language_id: language_id.clone(),
+                    text: text.clone(),
+                },
             );
+        }
+        if let Ok(mut pending) = self.pending_changes.lock() {
+            pending.remove(&path);
+        }
+        let _ = self.sync_tx.send(SyncOp::DidOpen {
+            path,
+            language_id,
+            text,
         });
     }
 
+    /// Coalesces and debounces document changes on the ordered sync worker.
     pub fn did_change(self: &Arc<Self>, path: PathBuf, language_id: String, text: String) {
-        let this = self.clone();
-        std::thread::spawn(move || {
-            let Some(client) = this.client_for(&language_id) else {
-                return;
-            };
-            let version = {
-                let Ok(mut versions) = this.versions.lock() else {
-                    return;
-                };
-                let entry = versions.entry(path.clone()).or_insert(1);
-                *entry += 1;
-                *entry
-            };
-            let uri = path_to_uri_string(&path);
-            client.notify(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": { "uri": uri, "version": version },
-                    "contentChanges": [{ "text": text }],
-                }),
+        if let Ok(mut docs) = self.open_docs.lock() {
+            docs.insert(
+                path.clone(),
+                OpenDocument {
+                    path: path.clone(),
+                    language_id: language_id.clone(),
+                    text: text.clone(),
+                },
             );
-        });
+        }
+        if let Ok(mut pending) = self.pending_changes.lock() {
+            pending.insert(
+                path,
+                PendingChange {
+                    language_id,
+                    text,
+                    deadline: Instant::now() + DID_CHANGE_DEBOUNCE,
+                },
+            );
+        }
+        let _ = self.sync_tx.send(SyncOp::ScheduleFlush);
     }
 
     pub fn did_save(self: &Arc<Self>, path: PathBuf, language_id: String, text: String) {
-        let this = self.clone();
-        std::thread::spawn(move || {
-            let Some(client) = this.client_for(&language_id) else {
-                return;
-            };
-            let uri = path_to_uri_string(&path);
-            client.notify(
-                "textDocument/didSave",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "text": text,
-                }),
+        if let Ok(mut docs) = self.open_docs.lock() {
+            docs.insert(
+                path.clone(),
+                OpenDocument {
+                    path: path.clone(),
+                    language_id: language_id.clone(),
+                    text: text.clone(),
+                },
             );
+        }
+        let _ = self.sync_tx.send(SyncOp::DidSave {
+            path,
+            language_id,
+            text,
         });
     }
 
     pub fn did_close(self: &Arc<Self>, path: PathBuf, language_id: String) {
-        let this = self.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut versions) = this.versions.lock() {
-                versions.remove(&path);
-            }
-            let Some(spec) = toolchains::spec_for_language(&language_id) else {
-                return;
-            };
-            let client = this
-                .servers
-                .lock()
-                .ok()
-                .and_then(|s| match s.get(spec.key) {
-                    Some(ServerSlot::Running(c)) => Some(c.clone()),
-                    _ => None,
-                });
-            if let Some(client) = client {
-                let uri = path_to_uri_string(&path);
-                client.notify(
-                    "textDocument/didClose",
-                    json!({ "textDocument": { "uri": uri } }),
-                );
-            }
-        });
+        if let Ok(mut docs) = self.open_docs.lock() {
+            docs.remove(&path);
+        }
+        if let Ok(mut pending) = self.pending_changes.lock() {
+            pending.remove(&path);
+        }
+        if let Ok(mut diags) = self.raw_diagnostics.lock() {
+            diags.remove(&normalize_diag_path(&path));
+        }
+        let _ = self.sync_tx.send(SyncOp::DidClose { path, language_id });
     }
 
     fn request_hover(
@@ -466,10 +960,7 @@ impl LspManager {
         language_id: &str,
         pos: Position,
     ) -> Option<oneshot::Receiver<Result<Value, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
         Some(client.request(
             "textDocument/hover",
             json!({
@@ -485,10 +976,7 @@ impl LspManager {
         language_id: &str,
         pos: Position,
     ) -> Option<oneshot::Receiver<Result<Value, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
         Some(client.request(
             "textDocument/completion",
             json!({
@@ -504,10 +992,7 @@ impl LspManager {
         language_id: &str,
         pos: Position,
     ) -> Option<oneshot::Receiver<Result<Value, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
         Some(client.request(
             "textDocument/definition",
             json!({
@@ -524,10 +1009,8 @@ impl LspManager {
         start: Position,
         end: Position,
     ) -> Option<oneshot::Receiver<Result<Value, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
+        let diagnostics = self.diagnostics_for_range(path, start, end);
         Some(client.request(
             "textDocument/codeAction",
             json!({
@@ -536,7 +1019,7 @@ impl LspManager {
                     "start": { "line": start.line, "character": start.character },
                     "end": { "line": end.line, "character": end.character },
                 },
-                "context": { "diagnostics": [] }
+                "context": { "diagnostics": diagnostics }
             }),
         ))
     }
@@ -572,10 +1055,7 @@ impl LspManager {
         tab_size: u32,
         insert_spaces: bool,
     ) -> Option<oneshot::Receiver<Result<Vec<TextEdit>, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
         let rx = client.request(
             "textDocument/formatting",
             json!({
@@ -608,10 +1088,7 @@ impl LspManager {
         pos: Position,
         new_name: String,
     ) -> Option<oneshot::Receiver<Result<WorkspaceEdit, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
         let rx = client.request(
             "textDocument/rename",
             json!({
@@ -640,10 +1117,7 @@ impl LspManager {
         path: &Path,
         language_id: &str,
     ) -> Option<oneshot::Receiver<Result<Vec<SymbolItem>, String>>> {
-        let client = self.client_for(language_id)?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let client = self.ready_client_for_doc(path, language_id)?;
         let rx = client.request(
             "textDocument/documentSymbol",
             json!({
@@ -676,20 +1150,15 @@ impl LspManager {
         query: String,
     ) -> Option<oneshot::Receiver<Result<Vec<SymbolItem>, String>>> {
         let client = preferred_language
-            .and_then(|lang| self.client_for(lang))
+            .and_then(|lang| self.ready_client(lang))
             .or_else(|| {
                 self.servers.lock().ok().and_then(|map| {
                     map.values().find_map(|slot| match slot {
-                        ServerSlot::Running(c) if c.ready.load(Ordering::Acquire) => {
-                            Some(c.clone())
-                        }
+                        ServerSlot::Running(c) if c.is_ready() => Some(c.clone()),
                         _ => None,
                     })
                 })
             })?;
-        if !client.ready.load(Ordering::Acquire) {
-            return None;
-        }
         let rx = client.request("workspace/symbol", json!({ "query": query }));
         let (tx, out_rx) = oneshot::channel();
         std::thread::spawn(move || {
@@ -707,6 +1176,89 @@ impl LspManager {
             let _ = tx.send(res);
         });
         Some(out_rx)
+    }
+}
+
+fn run_sync_worker(weak: Weak<LspManager>, rx: std_mpsc::Receiver<SyncOp>) {
+    loop {
+        let timeout = {
+            let Some(manager) = weak.upgrade() else {
+                break;
+            };
+            manager.next_pending_deadline()
+        };
+        let recv_res = match timeout {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                rx.recv_timeout(wait)
+            }
+            None => rx
+                .recv()
+                .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected),
+        };
+        let Some(manager) = weak.upgrade() else {
+            break;
+        };
+        match recv_res {
+            Ok(op) => {
+                manager.handle_sync_op(op);
+                manager.flush_due_changes(Instant::now());
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                manager.flush_due_changes(Instant::now());
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn pos_le(a: Position, b: Position) -> bool {
+    (a.line, a.character) <= (b.line, b.character)
+}
+
+/// Selects published LSP diagnostics overlapping `[start, end]`. When the cursor
+/// is a point (`start == end`) with no exact character overlap, falls back to
+/// diagnostics on the cursor's line so `Ctrl+.` works from anywhere on the line.
+pub(crate) fn overlapping_diagnostics(
+    diagnostics: &[lsp_types::Diagnostic],
+    start: Position,
+    end: Position,
+) -> Vec<lsp_types::Diagnostic> {
+    let (range_start, range_end) = if pos_le(start, end) {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let exact: Vec<lsp_types::Diagnostic> = diagnostics
+        .iter()
+        .filter(|d| pos_le(d.range.start, range_end) && pos_le(range_start, d.range.end))
+        .cloned()
+        .collect();
+    if !exact.is_empty() || range_start != range_end {
+        return exact;
+    }
+    diagnostics
+        .iter()
+        .filter(|d| d.range.start.line <= range_start.line && d.range.end.line >= range_start.line)
+        .cloned()
+        .collect()
+}
+
+fn normalize_diag_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(
+            path.to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
     }
 }
 
@@ -1166,14 +1718,16 @@ fn normalize_definitions(resp: GotoDefinitionResponse) -> Vec<LocationLink> {
     }
 }
 
-fn parse_publish_diagnostics(params: Option<&Value>) -> Option<DiagnosticUpdate> {
+fn parse_publish_diagnostics_with_raw(
+    params: Option<&Value>,
+) -> Option<(DiagnosticUpdate, Vec<lsp_types::Diagnostic>)> {
     let params = params?;
     let uri = params.get("uri")?.as_str()?;
     let path = uri_str_to_path(uri)?;
     let raw = params.get("diagnostics")?.clone();
     let lsp_diags: Vec<lsp_types::Diagnostic> = serde_json::from_value(raw).ok()?;
-    let diagnostics = lsp_diags.into_iter().map(Diagnostic::from).collect();
-    Some(DiagnosticUpdate { path, diagnostics })
+    let diagnostics = lsp_diags.iter().cloned().map(Diagnostic::from).collect();
+    Some((DiagnosticUpdate { path, diagnostics }, lsp_diags))
 }
 
 pub fn write_rpc_message<W: Write>(writer: &mut W, value: &Value) -> std::io::Result<()> {
@@ -1284,15 +1838,18 @@ fn percent_decode(input: &str) -> String {
 mod tests {
     use std::io::Cursor;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use lsp_types::{
-        DocumentSymbol, DocumentSymbolResponse, Position, Range, SymbolKind, TextEdit,
+        Diagnostic, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse, NumberOrString,
+        Position, Range, SymbolKind, TextEdit,
     };
     use serde_json::json;
 
     use super::{
-        apply_text_edits, filter_symbols, flatten_document_symbols, path_to_uri_string,
-        read_rpc_message, uri_str_to_path, write_rpc_message,
+        apply_text_edits, filter_symbols, flatten_document_symbols, overlapping_diagnostics,
+        parse_publish_diagnostics_with_raw, path_to_uri_string, read_rpc_message, uri_str_to_path,
+        write_rpc_message, RestartPolicy, MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
     };
 
     #[test]
@@ -1369,5 +1926,86 @@ mod tests {
         let decoded = uri_str_to_path(&uri).unwrap();
         assert!(decoded.to_string_lossy().contains("VelumCode 2.0"));
         assert!(decoded.to_string_lossy().ends_with("main.rs"));
+    }
+
+    #[test]
+    fn overlapping_diagnostics_matches_exact_and_same_line_fallback() {
+        let diag_a = Diagnostic {
+            range: Range::new(Position::new(5, 4), Position::new(5, 10)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("E0425".into())),
+            source: Some("rustc".into()),
+            message: "cannot find value".into(),
+            ..Default::default()
+        };
+        let diag_b = Diagnostic {
+            range: Range::new(Position::new(8, 0), Position::new(8, 12)),
+            severity: Some(DiagnosticSeverity::WARNING),
+            message: "unused variable".into(),
+            ..Default::default()
+        };
+        let list = vec![diag_a, diag_b];
+
+        // Exact cursor inside diag_a.
+        let exact = overlapping_diagnostics(&list, Position::new(5, 6), Position::new(5, 6));
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].message, "cannot find value");
+
+        // Point cursor elsewhere on line 5 falls back to same-line diagnostics.
+        let same_line = overlapping_diagnostics(&list, Position::new(5, 20), Position::new(5, 20));
+        assert_eq!(same_line.len(), 1);
+        assert_eq!(same_line[0].message, "cannot find value");
+
+        // Explicit non-overlapping range on line 5 does not pull unrelated diagnostics.
+        let disjoint_sel =
+            overlapping_diagnostics(&list, Position::new(5, 15), Position::new(5, 20));
+        assert!(disjoint_sel.is_empty());
+
+        // Reversed range spanning both diagnostics matches both.
+        let spanning = overlapping_diagnostics(&list, Position::new(8, 5), Position::new(5, 8));
+        assert_eq!(spanning.len(), 2);
+
+        // Cursor on an unrelated line returns nothing.
+        let none = overlapping_diagnostics(&list, Position::new(2, 0), Position::new(2, 0));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn restart_policy_caps_crash_loops_and_recovers_after_window() {
+        let mut policy = RestartPolicy::default();
+        let start = Instant::now();
+        for i in 0..MAX_RESTARTS_PER_WINDOW {
+            assert!(policy.record_crash(start + Duration::from_secs(i as u64)));
+        }
+        // Exceeding MAX_RESTARTS_PER_WINDOW inside the window halts restarts.
+        assert!(!policy.record_crash(start + Duration::from_secs(10)));
+        // Once the window elapses, restarts are permitted again.
+        assert!(policy.record_crash(start + RESTART_WINDOW + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn parse_publish_diagnostics_preserves_raw_metadata() {
+        let uri = path_to_uri_string(Path::new(r"C:\work\demo\src\lib.rs"));
+        let params = json!({
+            "uri": uri,
+            "diagnostics": [{
+                "range": {
+                    "start": { "line": 2, "character": 4 },
+                    "end": { "line": 2, "character": 9 }
+                },
+                "severity": 1,
+                "code": "unused_imports",
+                "source": "rust-analyzer",
+                "message": "unused import"
+            }]
+        });
+        let (update, raw) = parse_publish_diagnostics_with_raw(Some(&params)).unwrap();
+        assert_eq!(update.diagnostics.len(), 1);
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].source.as_deref(), Some("rust-analyzer"));
+        assert_eq!(
+            raw[0].code,
+            Some(NumberOrString::String("unused_imports".into()))
+        );
     }
 }
