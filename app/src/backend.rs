@@ -10,8 +10,8 @@ use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
     AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, KanbanBoard, KanbanCard,
-    KanbanRequest, MemoryRequest, MemoryView, NewInfo, Provider, ProviderInfo, Request, RunOptions,
-    Snapshot, Summary,
+    KanbanRequest, MemoryRequest, MemoryView, NewInfo, PluginInstalled, PluginPreview, Provider,
+    ProviderInfo, Request, RunOptions, Snapshot, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -155,6 +155,34 @@ pub fn preferences(app: &AppHandle) -> Result<Option<Value>, String> {
 /// Persists this shell's settings inside the shared preferences profile.
 pub fn save_shell_preferences(app: &AppHandle, gpui: Value) -> Result<(), String> {
     headless::save_shell_preferences(app, gpui)
+}
+
+pub fn plugins_list(app: &AppHandle) -> Vec<PluginInstalled> {
+    headless::plugins_list(app)
+}
+
+pub fn plugins_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<PluginPreview, String> {
+    headless::plugins_preview(app, repository, commit)
+}
+
+pub fn plugins_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    headless::plugins_install(app, repository, reviewed_digest)
+}
+
+pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    headless::plugins_enable(app, id, enabled)
+}
+
+pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::plugins_remove(app, id)
 }
 
 /// What the transcript needs from one agent event.

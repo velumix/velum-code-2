@@ -5,6 +5,7 @@ mod checkpoints;
 mod diff_view;
 mod editor;
 mod explorer;
+mod extensions;
 mod languages;
 mod lsp;
 mod palette;
@@ -26,8 +27,8 @@ use std::sync::Arc;
 
 use backend::{
     AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, Event as BackendEvent,
-    KanbanBoard, MemoryView, Provider, ProviderInfo, Request, RunOptions, Snapshot, Summary,
-    Update,
+    KanbanBoard, MemoryView, PluginInstalled, PluginPreview, Provider, ProviderInfo, Request,
+    RunOptions, Snapshot, Summary, Update,
 };
 use diff_view::{DiffPanel, DiffPanelEvent};
 use editor::{EditorEvent, EditorPane};
@@ -90,6 +91,7 @@ actions!(
         NextEditorTab,
         PrevEditorTab,
         OpenCommandPalette,
+        OpenExtensions,
     ]
 );
 
@@ -121,7 +123,16 @@ enum ViewKind {
     Kanban,
     Bots,
     Memory,
+    Extensions,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtensionsTab {
+    BrowseZed,
+    BrowseOpenVsx,
+    Installed,
+    VelumPlugins,
 }
 
 /// What the left dock displays above the workspace footer links.
@@ -197,6 +208,22 @@ struct Workspace {
     symbol_loading: bool,
     /// Active UI & syntax theme (persisted under `settings.gpui.theme`).
     theme: palette::AppTheme,
+    /// Optional installed extension theme ID (`ext_id::theme_name`) overriding `theme`.
+    custom_theme_id: Option<String>,
+    /// Installed Zed & VS Code (Open VSX) extensions persisted under AppData.
+    installed_extensions: Vec<extensions::InstalledExtension>,
+    extensions_tab: ExtensionsTab,
+    extensions_query: Entity<TextareaState>,
+    extensions_results: Vec<extensions::MarketplaceItem>,
+    extensions_loading: bool,
+    extensions_loaded_once: bool,
+    extensions_installing: HashSet<String>,
+    extensions_notice: Option<(String, bool)>,
+    /// Velum command plugins (`velum-plugin.json`) managed by the backend.
+    velum_plugins: Vec<PluginInstalled>,
+    plugin_repo_input: Entity<TextareaState>,
+    plugin_preview: Option<PluginPreview>,
+    plugin_busy: bool,
     /// Git branch switcher popover state.
     branch_menu_open: bool,
     branches: Vec<diff_view::GitBranch>,
@@ -258,6 +285,7 @@ struct Workspace {
     provider_list: Option<Vec<ProviderInfo>>,
     model_menu: bool,
     provider_menu: bool,
+    reasoning_menu: bool,
     /// Saved conversations from earlier sessions.
     history: Vec<Summary>,
     /// Kanban board for the active workspace, once loaded.
@@ -477,6 +505,39 @@ impl Workspace {
                 }
             },
         );
+        let extensions_query = input(
+            "Search Zed or VS Code extensions (e.g. dracula, gruvbox, nord, python)…",
+            1,
+            window,
+            cx,
+        );
+        let extensions_query_events = cx.subscribe_in(
+            &extensions_query,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    let q = this.extensions_query.read(cx).value().to_string();
+                    this.search_extensions(q, cx);
+                }
+            },
+        );
+        let plugin_repo_input = input(
+            "GitHub repo (e.g. velumix/velum-plugin-project-tools) — Enter previews",
+            1,
+            window,
+            cx,
+        );
+        let plugin_repo_events = cx.subscribe_in(
+            &plugin_repo_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.preview_velum_plugin(cx);
+                }
+            },
+        );
+        let installed_extensions = extensions::load_installed();
+        extensions::sync_language_associations(&installed_extensions);
 
         let initial_workspace = std::env::var("VELUM_WORKSPACE")
             .ok()
@@ -749,6 +810,19 @@ impl Workspace {
             symbol_items: Vec::new(),
             symbol_loading: false,
             theme: palette::active(),
+            custom_theme_id: None,
+            installed_extensions,
+            extensions_tab: ExtensionsTab::BrowseZed,
+            extensions_query,
+            extensions_results: Vec::new(),
+            extensions_loading: false,
+            extensions_loaded_once: false,
+            extensions_installing: HashSet::new(),
+            extensions_notice: None,
+            velum_plugins: Vec::new(),
+            plugin_repo_input,
+            plugin_preview: None,
+            plugin_busy: false,
             branch_menu_open: false,
             branches: Vec::new(),
             branch_input,
@@ -794,6 +868,7 @@ impl Workspace {
             provider_list: None,
             model_menu: false,
             provider_menu: false,
+            reasoning_menu: false,
             history: Vec::new(),
             board: None,
             bots_view: None,
@@ -828,6 +903,8 @@ impl Workspace {
                 branch_input_events,
                 inline_edit_events,
                 goto_line_events,
+                extensions_query_events,
+                plugin_repo_events,
                 editor_events,
                 editor_split_events,
                 preview_events,
@@ -844,6 +921,7 @@ impl Workspace {
 
     fn backend_ready(&mut self, app: backend::AppHandle, cx: &mut Context<Self>) {
         self.load_history(app.clone(), cx);
+        self.velum_plugins = backend::plugins_list(&app);
         // Restore this shell's saved settings before the first thread picks
         // up the default provider and approval mode.
         if let Ok(Some(profile)) = backend::preferences(&app) {
@@ -878,6 +956,12 @@ impl Workspace {
             .and_then(|v| serde_json::from_value::<Provider>(v).ok())
         {
             self.provider = provider;
+        }
+        if let Some(model) = gpui.get("model").and_then(serde_json::Value::as_str) {
+            self.options.model = model.to_owned();
+        }
+        if let Some(reasoning) = gpui.get("reasoning").and_then(serde_json::Value::as_str) {
+            self.options.reasoning = reasoning.to_owned();
         }
         if let Some(yolo) = gpui.get("yolo").and_then(serde_json::Value::as_bool) {
             self.yolo = yolo;
@@ -930,6 +1014,11 @@ impl Workspace {
         if let Some(theme_id) = gpui.get("theme").and_then(serde_json::Value::as_str) {
             self.theme = palette::AppTheme::from_id(theme_id);
         }
+        self.custom_theme_id = gpui
+            .get("custom_theme")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(auto) = gpui
             .get("auto_check_updates")
             .and_then(serde_json::Value::as_bool)
@@ -983,6 +1072,8 @@ impl Workspace {
         };
         let gpui = serde_json::json!({
             "provider": self.provider,
+            "model": self.options.model,
+            "reasoning": self.options.reasoning,
             "yolo": self.yolo,
             "sidebar_open": self.sidebar_open,
             "agent_dock_open": self.agent_dock_open,
@@ -991,6 +1082,7 @@ impl Workspace {
             "soft_wrap": self.soft_wrap,
             "editor_font_size": self.editor_font_size,
             "theme": self.theme.id(),
+            "custom_theme": self.custom_theme_id,
             "auto_check_updates": self.auto_check_updates,
             "open_tabs": self.saved_primary_tabs,
             "split_tabs": self.saved_split_tabs,
@@ -1154,17 +1246,333 @@ impl Workspace {
 
     pub(crate) fn set_theme(&mut self, theme: palette::AppTheme, cx: &mut Context<Self>) {
         self.theme = theme;
+        self.custom_theme_id = None;
+        self.apply_theme_to_cx(cx);
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn set_custom_theme(&mut self, theme_id: String, cx: &mut Context<Self>) {
+        if extensions::find_installed_theme(&self.installed_extensions, &theme_id).is_none() {
+            return;
+        }
+        self.custom_theme_id = Some(theme_id);
         self.apply_theme_to_cx(cx);
         self.save_shell_preferences();
         cx.notify();
     }
 
     fn apply_theme_to_cx(&self, cx: &mut Context<Self>) {
+        if let Some(custom_id) = &self.custom_theme_id {
+            if let Some(custom) =
+                extensions::find_installed_theme(&self.installed_extensions, custom_id)
+            {
+                if let Ok(config) = serde_json::from_str::<ThemeConfig>(&custom.theme_config_json) {
+                    palette::set_custom_palette(Some(custom.palette.into()));
+                    Theme::change(custom.mode(), None, cx);
+                    Theme::global_mut(cx).apply_config(&Rc::new(config));
+                    return;
+                }
+            }
+        }
         palette::set_active(self.theme);
         if let Ok(config) = serde_json::from_str::<ThemeConfig>(self.theme.json()) {
             Theme::change(self.theme.mode(), None, cx);
             Theme::global_mut(cx).apply_config(&Rc::new(config));
         }
+    }
+
+    pub(crate) fn refresh_extensions_view(&mut self, cx: &mut Context<Self>) {
+        self.installed_extensions = extensions::load_installed();
+        extensions::sync_language_associations(&self.installed_extensions);
+        self.load_velum_plugins(cx);
+        if !self.extensions_loaded_once
+            && matches!(
+                self.extensions_tab,
+                ExtensionsTab::BrowseZed | ExtensionsTab::BrowseOpenVsx
+            )
+        {
+            self.extensions_loaded_once = true;
+            let q = self.extensions_query.read(cx).value().to_string();
+            self.search_extensions(q, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_extensions_tab(&mut self, tab: ExtensionsTab, cx: &mut Context<Self>) {
+        self.extensions_tab = tab;
+        self.extensions_notice = None;
+        match tab {
+            ExtensionsTab::BrowseZed | ExtensionsTab::BrowseOpenVsx => {
+                let q = self.extensions_query.read(cx).value().to_string();
+                self.search_extensions(q, cx);
+            }
+            ExtensionsTab::Installed => {
+                self.installed_extensions = extensions::load_installed();
+            }
+            ExtensionsTab::VelumPlugins => {
+                self.load_velum_plugins(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn search_extensions(&mut self, query: String, cx: &mut Context<Self>) {
+        let source = match self.extensions_tab {
+            ExtensionsTab::BrowseOpenVsx => extensions::ExtensionSource::OpenVsx,
+            _ => extensions::ExtensionSource::Zed,
+        };
+        self.extensions_loading = true;
+        self.extensions_notice = None;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match source {
+                extensions::ExtensionSource::Zed => extensions::search_zed(&query),
+                extensions::ExtensionSource::OpenVsx => extensions::search_open_vsx(&query, None),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.extensions_loading = false;
+                match res {
+                    Ok(items) => {
+                        this.extensions_results = items;
+                    }
+                    Err(err) => {
+                        this.extensions_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn install_extension(
+        &mut self,
+        item: extensions::MarketplaceItem,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.extensions_installing.insert(item.id.clone()) {
+            return;
+        }
+        self.extensions_notice = Some((format!("Installing {}…", item.name), false));
+        let item_id = item.id.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(extensions::install_marketplace_item(&item));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.extensions_installing.remove(&item_id);
+                match res {
+                    Ok((installed, all)) => {
+                        this.installed_extensions = all;
+                        let mut parts = Vec::new();
+                        if !installed.themes.is_empty() {
+                            parts.push(format!("{} theme(s)", installed.themes.len()));
+                        }
+                        if !installed.file_associations.is_empty() {
+                            parts.push(format!(
+                                "{} file association(s)",
+                                installed.file_associations.len()
+                            ));
+                        }
+                        if installed.snippet_count > 0 {
+                            parts.push(format!("{} snippet pack(s)", installed.snippet_count));
+                        }
+                        let detail = if parts.is_empty() {
+                            "Installed".to_owned()
+                        } else {
+                            format!("Installed with {}", parts.join(", "))
+                        };
+                        this.extensions_notice = Some((
+                            format!("{} v{} — {detail}.", installed.name, installed.version),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        this.extensions_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_extension_enabled(
+        &mut self,
+        id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match extensions::toggle_extension(&id, enabled) {
+            Ok(all) => {
+                self.installed_extensions = all;
+                self.apply_theme_to_cx(cx);
+                self.extensions_notice = None;
+            }
+            Err(err) => self.extensions_notice = Some((err, true)),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        match extensions::uninstall_extension(&id) {
+            Ok(all) => {
+                self.installed_extensions = all;
+                if self
+                    .custom_theme_id
+                    .as_deref()
+                    .is_some_and(|tid| tid.starts_with(&format!("{id}::")))
+                {
+                    self.custom_theme_id = None;
+                    self.save_shell_preferences();
+                }
+                self.apply_theme_to_cx(cx);
+                self.extensions_notice = Some(("Extension uninstalled.".into(), false));
+            }
+            Err(err) => self.extensions_notice = Some((err, true)),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_extensions_folder(&self) {
+        let root = extensions::extensions_root();
+        let _ = std::fs::create_dir_all(&root);
+        if let Some(app) = self.app_handle() {
+            let _ = backend::open_path(&app, &root.display().to_string());
+        }
+    }
+
+    pub(crate) fn load_velum_plugins(&mut self, cx: &mut Context<Self>) {
+        if let Some(app) = self.app_handle() {
+            self.velum_plugins = backend::plugins_list(&app);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn preview_velum_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let repo = self.plugin_repo_input.read(cx).value().trim().to_owned();
+        if repo.is_empty() {
+            self.extensions_notice = Some(("Enter a GitHub repository (owner/repo).".into(), true));
+            cx.notify();
+            return;
+        }
+        self.plugin_busy = true;
+        self.plugin_preview = None;
+        self.extensions_notice = Some((format!("Fetching {repo}…"), false));
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::plugins_preview(&app, &repo, None));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.plugin_busy = false;
+                match res {
+                    Ok(preview) => {
+                        this.extensions_notice = Some((
+                            format!(
+                                "Reviewed {} v{} — confirm Install below.",
+                                preview.manifest.name, preview.manifest.version
+                            ),
+                            false,
+                        ));
+                        this.plugin_preview = Some(preview);
+                    }
+                    Err(err) => {
+                        this.extensions_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn install_velum_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let Some(preview) = self.plugin_preview.clone() else {
+            return;
+        };
+        let repo = preview.origin.repository.clone();
+        let digest = preview.digest.clone();
+        self.plugin_busy = true;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::plugins_install(&app, &repo, &digest));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.plugin_busy = false;
+                match res {
+                    Ok(()) => {
+                        this.plugin_preview = None;
+                        this.load_velum_plugins(cx);
+                        this.extensions_notice = Some((
+                            format!("Installed Velum plugin {}.", preview.manifest.name),
+                            false,
+                        ));
+                    }
+                    Err(err) => this.extensions_notice = Some((err, true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_velum_plugin(
+        &mut self,
+        id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        match backend::plugins_enable(&app, &id, enabled) {
+            Ok(()) => self.load_velum_plugins(cx),
+            Err(err) => self.extensions_notice = Some((err, true)),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_velum_plugin(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        match backend::plugins_remove(&app, &id) {
+            Ok(()) => {
+                self.load_velum_plugins(cx);
+                self.extensions_notice = Some(("Velum plugin removed.".into(), false));
+            }
+            Err(err) => self.extensions_notice = Some((err, true)),
+        }
+        cx.notify();
     }
 
     /// The backend handle, once startup finished.
@@ -2328,6 +2736,7 @@ impl Workspace {
             || self.more_menu
             || self.provider_menu
             || self.model_menu
+            || self.reasoning_menu
     }
 
     fn close_all_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2345,6 +2754,7 @@ impl Workspace {
         self.more_menu = false;
         self.provider_menu = false;
         self.model_menu = false;
+        self.reasoning_menu = false;
         self.modal_selected_index = 0;
         self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
         self.editor_split
@@ -2672,6 +3082,7 @@ impl Workspace {
             ViewKind::Kanban => self.load_board(cx),
             ViewKind::Bots => self.load_bots(cx),
             ViewKind::Memory => self.load_memory(cx),
+            ViewKind::Extensions => self.refresh_extensions_view(cx),
             ViewKind::Chat | ViewKind::Editor | ViewKind::Settings => {}
         }
         cx.notify();
@@ -3296,11 +3707,24 @@ impl Workspace {
         let Some(model) = catalog.models.get(index).cloned() else {
             return;
         };
+        let current_reasoning = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.reasoning.clone())
+            .unwrap_or_else(|| self.options.reasoning.clone());
+        let reasoning = if !current_reasoning.is_empty()
+            && model.efforts.iter().any(|e| e == &current_reasoning)
+        {
+            current_reasoning
+        } else {
+            model.default_effort.clone()
+        };
         let options = RunOptions {
             model: model.id.clone(),
-            reasoning: model.default_effort.clone(),
+            reasoning,
         };
         self.model_menu = false;
+        self.reasoning_menu = false;
         let tab = self
             .threads
             .get(self.active)
@@ -3320,6 +3744,51 @@ impl Workspace {
         // Future conversations inherit the choice only on their own provider.
         if provider == self.provider {
             self.options = options.clone();
+            self.save_shell_preferences();
+        }
+        if let Some(thread) = self.threads.get_mut(self.active) {
+            thread.options = options;
+        }
+        cx.notify();
+    }
+
+    /// Applies a reasoning effort level for the active model/conversation.
+    fn choose_reasoning(&mut self, effort: String, cx: &mut Context<Self>) {
+        let provider = self.active_provider();
+        let current_model = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.model.clone())
+            .filter(|m| !m.is_empty())
+            .or_else(|| {
+                self.active_model_entry()
+                    .map(|m| m.id.clone())
+                    .filter(|m| !m.is_empty())
+            })
+            .unwrap_or_default();
+        let options = RunOptions {
+            model: current_model,
+            reasoning: effort,
+        };
+        self.reasoning_menu = false;
+        let tab = self
+            .threads
+            .get(self.active)
+            .and_then(|thread| thread.tab.clone());
+        if let (Backend::Ready { app, .. }, Some(tab)) = (&self.backend, tab) {
+            if let Err(error) = backend::configure(app, &tab, options.clone()) {
+                let note = Entry::Notice {
+                    text: error.into(),
+                    error: true,
+                };
+                self.push(self.active, note, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if provider == self.provider {
+            self.options = options.clone();
+            self.save_shell_preferences();
         }
         if let Some(thread) = self.threads.get_mut(self.active) {
             thread.options = options;
@@ -3332,18 +3801,20 @@ impl Workspace {
     /// fresh thread on it; picking the current one just closes the menu.
     fn choose_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.provider_menu = false;
+        self.reasoning_menu = false;
         self.provider = provider;
-        self.save_shell_preferences();
         if self
             .threads
             .get(self.active)
             .is_some_and(|t| t.provider == provider)
         {
+            self.save_shell_preferences();
             cx.notify();
             return;
         }
         // Model choices don't carry across providers.
         self.options = RunOptions::default();
+        self.save_shell_preferences();
         self.new_thread(cx);
         cx.notify();
     }
@@ -3386,6 +3857,61 @@ impl Workspace {
         self.memory_view
             .as_ref()
             .map(|view| view.notes.len().to_string())
+    }
+
+    /// Installed extension + Velum plugin count for the sidebar badge.
+    fn extensions_badge(&self) -> Option<String> {
+        let count = self.installed_extensions.len() + self.velum_plugins.len();
+        (count > 0).then(|| count.to_string())
+    }
+
+    /// The active model's catalog entry, falling back to the catalog's default.
+    fn active_model_entry(&self) -> Option<&velum_code_lib::headless::Model> {
+        let catalog = self.catalogs.get(&self.active_provider())?;
+        let current = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.model.as_str())
+            .unwrap_or(self.options.model.as_str());
+        if !current.is_empty() {
+            if let Some(found) = catalog.models.iter().find(|m| m.id == current) {
+                return Some(found);
+            }
+        }
+        catalog
+            .models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| catalog.models.first())
+    }
+
+    /// Supported reasoning effort levels for the active model (empty when unsupported).
+    fn active_reasoning_efforts(&self) -> Vec<String> {
+        self.active_model_entry()
+            .map(|m| m.efforts.clone())
+            .unwrap_or_default()
+    }
+
+    /// The effective reasoning effort level shown on the composer chip.
+    fn active_reasoning(&self) -> String {
+        let current = self
+            .threads
+            .get(self.active)
+            .map(|t| t.options.reasoning.as_str())
+            .unwrap_or(self.options.reasoning.as_str());
+        let efforts = self.active_reasoning_efforts();
+        if !current.is_empty() && (efforts.is_empty() || efforts.iter().any(|e| e == current)) {
+            return current.to_owned();
+        }
+        if let Some(model) = self.active_model_entry() {
+            if !model.default_effort.is_empty() {
+                return model.default_effort.clone();
+            }
+            if let Some(first) = model.efforts.first() {
+                return first.clone();
+            }
+        }
+        String::new()
     }
 
     /// The label of the active conversation's model, from the catalog.
@@ -3956,6 +4482,18 @@ impl Workspace {
                     )
                     .child(
                         nav_row(
+                            "extensions",
+                            IconName::Globe,
+                            "Extensions",
+                            self.extensions_badge(),
+                            self.view == ViewKind::Extensions,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Extensions, cx)),
+                        ),
+                    )
+                    .child(
+                        nav_row(
                             "settings",
                             IconName::Settings,
                             "Settings",
@@ -4318,6 +4856,96 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Reasoning effort picker, shown above the composer while open.
+    fn reasoning_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.reasoning_menu {
+            return div().into_any_element();
+        }
+        let efforts = self.active_reasoning_efforts();
+        let active = self.active_reasoning();
+        let mut rows: Vec<AnyElement> = vec![menu_note(format!(
+            "Reasoning effort for {}",
+            self.model_label()
+        ))];
+        if efforts.is_empty() {
+            rows.push(menu_note(
+                "This model does not expose configurable reasoning effort.".into(),
+            ));
+        } else {
+            for (ix, effort) in efforts.into_iter().enumerate() {
+                let selected = effort == active;
+                let choice = effort.clone();
+                rows.push(
+                    h_flex()
+                        .id(("reasoning-choice", ix))
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(c::element_selected()))
+                        .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
+                        .child(
+                            Icon::new(if selected {
+                                IconName::Check
+                            } else {
+                                IconName::Settings2
+                            })
+                            .xsmall()
+                            .text_color(if selected {
+                                c::accent()
+                            } else {
+                                c::text_placeholder()
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(c::text())
+                                        .child(reasoning_label(&effort)),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(reasoning_description(&effort)),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_reasoning(choice.clone(), cx)
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     /// Tool approvals and agent questions waiting on this conversation.
     fn approval_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(thread) = self.threads.get(self.active) else {
@@ -4594,6 +5222,7 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.provider_menu = !this.provider_menu;
                                         this.model_menu = false;
+                                        this.reasoning_menu = false;
                                         cx.notify();
                                     })),
                             )
@@ -4618,9 +5247,38 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model_menu = !this.model_menu;
                                         this.provider_menu = false;
+                                        this.reasoning_menu = false;
                                         cx.notify();
                                     })),
                             )
+                            .when(!self.active_reasoning_efforts().is_empty(), |row| {
+                                let effort = self.active_reasoning();
+                                row.child(
+                                    h_flex()
+                                        .id("reasoning")
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(24.))
+                                        .rounded_md()
+                                        .text_xs()
+                                        .text_color(if self.reasoning_menu {
+                                            c::accent()
+                                        } else {
+                                            c::text_muted()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c::element_hover()))
+                                        .child(Icon::new(IconName::Settings2).xsmall())
+                                        .child(reasoning_label(&effort))
+                                        .child(Icon::new(IconName::ChevronDown).xsmall())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reasoning_menu = !this.reasoning_menu;
+                                            this.provider_menu = false;
+                                            this.model_menu = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("send")
                                     .primary()
@@ -4649,6 +5307,7 @@ impl Workspace {
             .child(self.approval_panel(cx))
             .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
+            .child(self.reasoning_menu(cx))
             .child(self.composer(cx))
             .into_any_element()
     }
@@ -4892,6 +5551,10 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.memory_panel(cx))
                 .into_any_element(),
+            ViewKind::Extensions => v_flex()
+                .size_full()
+                .child(self.extensions_panel(cx))
+                .into_any_element(),
             ViewKind::Settings => v_flex()
                 .size_full()
                 .child(self.settings_panel(cx))
@@ -5100,6 +5763,9 @@ impl Render for Workspace {
                     this.palette_query.update(cx, |s, cx| s.focus(window, cx));
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenExtensions, _, cx| {
+                this.open_view(ViewKind::Extensions, cx);
             }))
             .child(self.title_bar(cx))
             .child(div().flex_1().min_h_0().w_full().child(body))
@@ -5672,6 +6338,7 @@ fn main() {
             KeyBinding::new("ctrl-tab", NextEditorTab, None),
             KeyBinding::new("ctrl-shift-tab", PrevEditorTab, None),
             KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+            KeyBinding::new("ctrl-shift-x", OpenExtensions, None),
         ]);
         let initial_theme = palette::AppTheme::OneDark;
         palette::set_active(initial_theme);
@@ -5694,6 +6361,34 @@ fn main() {
     });
 }
 
+fn reasoning_label(effort: &str) -> SharedString {
+    match effort {
+        "none" => "Off".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra High".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        "" => "Default".into(),
+        other => other.to_owned().into(),
+    }
+}
+
+fn reasoning_description(effort: &str) -> &'static str {
+    match effort {
+        "none" => "Direct responses with extended thinking disabled.",
+        "minimal" => "Very light reasoning for quick lookups.",
+        "low" => "Fast responses with light step-by-step thinking.",
+        "medium" => "Balanced speed and reasoning depth for everyday coding.",
+        "high" => "Deep multi-step reasoning for complex refactors and debugging.",
+        "xhigh" => "Extended reasoning budget for tough architecture & edge cases.",
+        "max" | "ultra" => "Maximum reasoning depth before answering.",
+        _ => "Provider-defined reasoning effort level.",
+    }
+}
+
 fn record_recent_workspace(list: &mut Vec<String>, path: &str) {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -5708,7 +6403,7 @@ fn record_recent_workspace(list: &mut Vec<String>, path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::record_recent_workspace;
+    use super::{reasoning_description, reasoning_label, record_recent_workspace};
 
     #[test]
     fn records_mru_workspaces_deduplicated_and_capped() {
@@ -5721,5 +6416,16 @@ mod tests {
         record_recent_workspace(&mut recent, r"c:\work\proj-10");
         assert_eq!(recent.len(), 12);
         assert_eq!(recent[0], r"c:\work\proj-10");
+    }
+
+    #[test]
+    fn formats_reasoning_labels_and_descriptions() {
+        assert_eq!(reasoning_label("none").as_ref(), "Off");
+        assert_eq!(reasoning_label("low").as_ref(), "Low");
+        assert_eq!(reasoning_label("medium").as_ref(), "Medium");
+        assert_eq!(reasoning_label("high").as_ref(), "High");
+        assert_eq!(reasoning_label("xhigh").as_ref(), "Extra High");
+        assert_eq!(reasoning_label("max").as_ref(), "Max");
+        assert!(!reasoning_description("high").is_empty());
     }
 }

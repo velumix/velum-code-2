@@ -11,6 +11,10 @@ pub use crate::history::Summary;
 pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
 pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
 pub use crate::memory::{Note as MemoryNote, Request as MemoryRequest, View as MemoryView};
+pub use crate::plugins::{
+    Command as PluginCommand, Installed as PluginInstalled, Manifest as PluginManifest,
+    Preview as PluginPreview,
+};
 pub use crate::provider_models::{Catalog, Model, RunOptions};
 pub use crate::providers::Provider;
 pub use crate::runner::NewInfo;
@@ -308,4 +312,39 @@ pub fn save_shell_preferences(app: &AppHandle, gpui: serde_json::Value) -> Resul
     };
     settings.insert("gpui".into(), gpui);
     store.save(&profile)
+}
+
+/// Lists installed Velum command plugins (`velum-plugin.json`).
+pub fn plugins_list(app: &AppHandle) -> Vec<PluginInstalled> {
+    crate::plugins::plugins_list(app.state())
+}
+
+/// Fetches and validates a GitHub Velum plugin (`owner/repo`) for review before install.
+pub fn plugins_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<PluginPreview, String> {
+    app.state::<crate::plugins::PluginState>()
+        .preview_sync(repository, commit)
+}
+
+/// Installs a previously reviewed GitHub Velum plugin by its digest.
+pub fn plugins_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    app.state::<crate::plugins::PluginState>()
+        .install(repository, reviewed_digest)
+}
+
+/// Enables or disables an installed Velum plugin.
+pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    crate::plugins::plugins_enable(app.state(), id.to_owned(), enabled)
+}
+
+/// Uninstalls a Velum plugin by id.
+pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::plugins::plugins_remove(app.state(), id.to_owned())
 }

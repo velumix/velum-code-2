@@ -12,7 +12,10 @@ use gpui_component::{
 use gpui_kit_assets::IconName as KitIcon;
 
 use crate::backend::{self, KanbanRequest, MemoryRequest, Provider};
-use crate::{markdown_style, palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH};
+use crate::extensions;
+use crate::{
+    markdown_style, palette as c, ExtensionsTab, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH,
+};
 
 /// Board columns in display order, with the WebView board's labels.
 const COLUMNS: [(&str, &str); 4] = [
@@ -358,6 +361,7 @@ impl Workspace {
                 ViewKind::Kanban => self.load_board(cx),
                 ViewKind::Bots => self.load_bots(cx),
                 ViewKind::Memory => self.load_memory(cx),
+                ViewKind::Extensions => self.refresh_extensions_view(cx),
                 ViewKind::Chat | ViewKind::Editor | ViewKind::Settings => {}
             }
         }
@@ -535,6 +539,11 @@ impl Workspace {
             "Open Memory".into(),
             "Command",
             PaletteItem::Show(ViewKind::Memory),
+        );
+        push(
+            "Open Extensions & Plugins (Ctrl+Shift+X)".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Extensions),
         );
         push(
             "Open Settings".into(),
@@ -1499,9 +1508,10 @@ impl Workspace {
             .child(section("THEME"))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
-                        let active = self.theme == theme;
+                        let active = self.custom_theme_id.is_none() && self.theme == theme;
                         let btn = Button::new(("settings-theme", ix))
                             .small()
                             .label(theme.label());
@@ -1509,7 +1519,35 @@ impl Workspace {
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.set_theme(theme, cx);
                         }))
-                    })),
+                    }))
+                    .children(
+                        self.installed_extensions
+                            .iter()
+                            .filter(|ext| ext.enabled)
+                            .flat_map(|ext| ext.themes.iter())
+                            .enumerate()
+                            .map(|(ix, theme)| {
+                                let tid = theme.id.clone();
+                                let active = self.custom_theme_id.as_deref() == Some(tid.as_str());
+                                let btn = Button::new(("settings-ext-theme", ix))
+                                    .small()
+                                    .label(theme.name.clone());
+                                let btn = if active { btn.primary() } else { btn };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_custom_theme(tid.clone(), cx);
+                                }))
+                            }),
+                    )
+                    .child(
+                        Button::new("settings-browse-themes")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Globe)
+                            .label("Browse Zed / VS Code Themes…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_view(ViewKind::Extensions, cx);
+                            })),
+                    ),
             )
             .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
             .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
@@ -1946,6 +1984,764 @@ impl Workspace {
             .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."))
             .into_any_element();
         self.panel_frame("Settings", content, cx)
+    }
+
+    /// Zed & VS Code (Open VSX) Extensions Marketplace + Velum Command Plugins.
+    pub(crate) fn extensions_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let installed_ids: std::collections::HashSet<&str> = self
+            .installed_extensions
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+
+        let tab_btn = |id: &'static str, label: String, tab: ExtensionsTab| {
+            let active = self.extensions_tab == tab;
+            let btn = Button::new(id).small().label(label);
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.switch_extensions_tab(tab, cx);
+            }))
+        };
+
+        let header = h_flex()
+            .flex_wrap()
+            .gap_1p5()
+            .pb_2()
+            .border_b_1()
+            .border_color(c::border())
+            .child(tab_btn(
+                "ext-tab-zed",
+                "Zed Extensions".into(),
+                ExtensionsTab::BrowseZed,
+            ))
+            .child(tab_btn(
+                "ext-tab-vsx",
+                "VS Code (Open VSX)".into(),
+                ExtensionsTab::BrowseOpenVsx,
+            ))
+            .child(tab_btn(
+                "ext-tab-installed",
+                format!("Installed ({})", self.installed_extensions.len()),
+                ExtensionsTab::Installed,
+            ))
+            .child(tab_btn(
+                "ext-tab-velum",
+                format!("Velum Plugins ({})", self.velum_plugins.len()),
+                ExtensionsTab::VelumPlugins,
+            ))
+            .child(div().flex_1())
+            .child(
+                Button::new("ext-open-folder")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .label("Folder")
+                    .on_click(cx.listener(|this, _, _, _| this.open_extensions_folder())),
+            )
+            .child(
+                Button::new("ext-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.extensions_loaded_once = false;
+                        this.refresh_extensions_view(cx);
+                    })),
+            );
+
+        let notice = self.extensions_notice.clone().map(|(msg, is_err)| {
+            div()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(c::surface())
+                .border_1()
+                .border_color(if is_err { c::red() } else { c::accent() })
+                .text_xs()
+                .text_color(if is_err { c::red() } else { c::text() })
+                .child(msg)
+        });
+
+        let body: AnyElement = match self.extensions_tab {
+            ExtensionsTab::BrowseZed | ExtensionsTab::BrowseOpenVsx => {
+                let quick_queries = [
+                    "dracula",
+                    "gruvbox",
+                    "nord",
+                    "catppuccin",
+                    "rose pine",
+                    "kanagawa",
+                    "solarized",
+                    "material",
+                    "python",
+                    "rust",
+                ];
+                let source_hint = match self.extensions_tab {
+                    ExtensionsTab::BrowseZed => {
+                        "Live Zed Extensions Registry (api.zed.dev) — installs Zed themes & language file associations natively."
+                    }
+                    _ => {
+                        "Live Open VSX Registry (VS Code .vsix marketplace) — converts VS Code color themes & language definitions into VelumCode."
+                    }
+                };
+                let cards: Vec<AnyElement> = if self.extensions_loading {
+                    vec![div()
+                        .py_6()
+                        .text_sm()
+                        .text_color(c::text_muted())
+                        .child("Searching registry…")
+                        .into_any_element()]
+                } else if self.extensions_results.is_empty() {
+                    vec![div()
+                        .py_6()
+                        .text_sm()
+                        .text_color(c::text_placeholder())
+                        .child("No matching extensions found. Try another search term.")
+                        .into_any_element()]
+                } else {
+                    self.extensions_results
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, item)| {
+                            let is_installed = installed_ids.contains(item.id.as_str());
+                            let is_installing = self.extensions_installing.contains(&item.id);
+                            let item_clone = item.clone();
+                            let installed_themes: Vec<extensions::InstalledTheme> = self
+                                .installed_extensions
+                                .iter()
+                                .find(|e| e.id == item.id && e.enabled)
+                                .map(|e| e.themes.clone())
+                                .unwrap_or_default();
+
+                            v_flex()
+                                .id(("ext-card", ix))
+                                .p_2p5()
+                                .gap_1p5()
+                                .rounded_lg()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(if is_installed {
+                                    c::accent()
+                                } else {
+                                    c::border()
+                                })
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_semibold()
+                                                                .text_color(c::text())
+                                                                .truncate()
+                                                                .child(item.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(c::element())
+                                                                .text_xs()
+                                                                .text_color(c::accent())
+                                                                .child(item.source.short_badge()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(c::text_placeholder())
+                                                                .child(format!("v{}", item.version)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c::text_muted())
+                                                        .truncate()
+                                                        .child(if item.description.is_empty() {
+                                                            "No description provided.".to_owned()
+                                                        } else {
+                                                            item.description.clone()
+                                                        }),
+                                                ),
+                                        )
+                                        .child({
+                                            let label = if is_installing {
+                                                "Installing…"
+                                            } else if is_installed {
+                                                "Reinstall"
+                                            } else {
+                                                "Install"
+                                            };
+                                            let btn = Button::new(("ext-install", ix))
+                                                .small()
+                                                .label(label)
+                                                .disabled(is_installing);
+                                            let btn = if is_installed {
+                                                btn.ghost()
+                                            } else {
+                                                btn.primary()
+                                            };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.install_extension(item_clone.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(format!("by {}", item.author))
+                                        .child("·")
+                                        .child(format!(
+                                            "{} downloads",
+                                            extensions::format_downloads(item.downloads)
+                                        ))
+                                        .children(item.provides.iter().map(|tag| {
+                                            div()
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(c::bg())
+                                                .text_color(c::text_muted())
+                                                .child(tag.clone())
+                                        })),
+                                )
+                                .when(!installed_themes.is_empty(), |card| {
+                                    card.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pt_1()
+                                            .children(installed_themes.into_iter().enumerate().map(
+                                                |(tix, theme)| {
+                                                    let tid = theme.id.clone();
+                                                    let active = self.custom_theme_id.as_deref()
+                                                        == Some(tid.as_str());
+                                                    let swatch = rgb(theme.palette.accent);
+                                                    let bg_dot = rgb(theme.palette.editor_dark);
+                                                    h_flex()
+                                                        .id(("ext-apply-theme", ix * 32 + tix))
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            c::accent()
+                                                        } else {
+                                                            c::border_strong()
+                                                        })
+                                                        .bg(if active {
+                                                            c::element_selected()
+                                                        } else {
+                                                            c::bg()
+                                                        })
+                                                        .hover(|s| s.bg(c::element_hover()))
+                                                        .child(
+                                                            div()
+                                                                .size(px(10.))
+                                                                .rounded_full()
+                                                                .bg(bg_dot)
+                                                                .border_1()
+                                                                .border_color(swatch),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(if active {
+                                                                    c::text()
+                                                                } else {
+                                                                    c::text_muted()
+                                                                })
+                                                                .child(if active {
+                                                                    format!("✓ {}", theme.name)
+                                                                } else {
+                                                                    format!("Apply {}", theme.name)
+                                                                }),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_custom_theme(
+                                                                    tid.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                };
+
+                v_flex()
+                    .gap_2()
+                    .child(div().text_xs().text_color(c::text_placeholder()).child(source_hint))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Textarea::new(&self.extensions_query).appearance(true)),
+                            )
+                            .child(
+                                Button::new("ext-search-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Search)
+                                    .label("Search")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let q = this.extensions_query.read(cx).value().to_string();
+                                        this.search_extensions(q, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(quick_queries.iter().enumerate().map(|(ix, &term)| {
+                                Button::new(("ext-chip", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(term)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.extensions_query
+                                            .update(cx, |s, cx| s.set_value(term, window, cx));
+                                        this.search_extensions(term.to_owned(), cx);
+                                    }))
+                            })),
+                    )
+                    .children(cards)
+                    .into_any_element()
+            }
+            ExtensionsTab::Installed => {
+                if self.installed_extensions.is_empty() {
+                    v_flex()
+                        .py_6()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(c::text_muted())
+                                .child("No Zed or VS Code extensions installed yet."),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child("Switch to Zed Extensions or VS Code (Open VSX) above to install themes and language associations in one click."),
+                        )
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap_2()
+                        .when(self.custom_theme_id.is_some(), |d| {
+                            d.child(
+                                h_flex()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(c::surface())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(c::text_muted())
+                                            .child("An extension theme is currently active."),
+                                    )
+                                    .child(
+                                        Button::new("ext-reset-theme")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset to One Dark")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_theme(c::AppTheme::OneDark, cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .children(self.installed_extensions.iter().enumerate().map(|(ix, ext)| {
+                            let id_toggle = ext.id.clone();
+                            let id_remove = ext.id.clone();
+                            let next_enabled = !ext.enabled;
+                            v_flex()
+                                .id(("ext-inst", ix))
+                                .p_2p5()
+                                .gap_1p5()
+                                .rounded_lg()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::border())
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_semibold()
+                                                                .text_color(if ext.enabled {
+                                                                    c::text()
+                                                                } else {
+                                                                    c::text_placeholder()
+                                                                })
+                                                                .child(ext.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .rounded_sm()
+                                                                .bg(c::element())
+                                                                .text_xs()
+                                                                .text_color(c::accent())
+                                                                .child(ext.source.short_badge()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(c::text_placeholder())
+                                                                .child(format!(
+                                                                    "v{} · by {}",
+                                                                    ext.version, ext.author
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c::text_muted())
+                                                        .truncate()
+                                                        .child(ext.description.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("ext-toggle", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(if ext.enabled { "Disable" } else { "Enable" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_extension_enabled(
+                                                        id_toggle.clone(),
+                                                        next_enabled,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("ext-uninstall", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Uninstall")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_extension(id_remove.clone(), cx);
+                                                })),
+                                        ),
+                                )
+                                .when(!ext.file_associations.is_empty(), |card| {
+                                    let exts: Vec<String> = ext
+                                        .file_associations
+                                        .iter()
+                                        .take(10)
+                                        .map(|(e, l)| format!(".{e}→{l}"))
+                                        .collect();
+                                    card.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c::text_placeholder())
+                                            .child(format!("File types: {}", exts.join("  "))),
+                                    )
+                                })
+                                .when(ext.enabled && !ext.themes.is_empty(), |card| {
+                                    card.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pt_0p5()
+                                            .children(ext.themes.iter().enumerate().map(
+                                                |(tix, theme)| {
+                                                    let tid = theme.id.clone();
+                                                    let active = self.custom_theme_id.as_deref()
+                                                        == Some(tid.as_str());
+                                                    let swatch = rgb(theme.palette.accent);
+                                                    let bg_dot = rgb(theme.palette.editor_dark);
+                                                    h_flex()
+                                                        .id(("ext-inst-theme", ix * 32 + tix))
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            c::accent()
+                                                        } else {
+                                                            c::border_strong()
+                                                        })
+                                                        .bg(if active {
+                                                            c::element_selected()
+                                                        } else {
+                                                            c::bg()
+                                                        })
+                                                        .hover(|s| s.bg(c::element_hover()))
+                                                        .child(
+                                                            div()
+                                                                .size(px(10.))
+                                                                .rounded_full()
+                                                                .bg(bg_dot)
+                                                                .border_1()
+                                                                .border_color(swatch),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(if active {
+                                                                    c::text()
+                                                                } else {
+                                                                    c::text_muted()
+                                                                })
+                                                                .child(if active {
+                                                                    format!("✓ {}", theme.name)
+                                                                } else {
+                                                                    format!("Apply {}", theme.name)
+                                                                }),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_custom_theme(
+                                                                    tid.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    )
+                                })
+                        }))
+                        .into_any_element()
+                }
+            }
+            ExtensionsTab::VelumPlugins => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_placeholder())
+                        .child("Install sandboxed Velum command plugins (velum-plugin.json + index.js) from any public GitHub repository."),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Textarea::new(&self.plugin_repo_input).appearance(true)),
+                        )
+                        .child(
+                            Button::new("velum-plugin-preview")
+                                .primary()
+                                .small()
+                                .disabled(self.plugin_busy)
+                                .label(if self.plugin_busy { "Checking…" } else { "Review GitHub Repo" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_velum_plugin(cx);
+                                })),
+                        ),
+                )
+                .when_some(self.plugin_preview.clone(), |d, preview| {
+                    let perms = if preview.manifest.permissions.is_empty() {
+                        "None".to_owned()
+                    } else {
+                        preview.manifest.permissions.join(", ")
+                    };
+                    let cmds: Vec<String> = preview
+                        .manifest
+                        .commands
+                        .iter()
+                        .map(|c| c.title.clone())
+                        .collect();
+                    d.child(
+                        v_flex()
+                            .p_2p5()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(c::accent())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child(format!(
+                                        "{} v{} by {}",
+                                        preview.manifest.name,
+                                        preview.manifest.version,
+                                        preview.manifest.author
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(preview.manifest.description.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child(format!(
+                                        "Permissions: {perms} · Commands: {}",
+                                        cmds.join(", ")
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("velum-plugin-confirm")
+                                            .primary()
+                                            .small()
+                                            .disabled(self.plugin_busy)
+                                            .label("Install Plugin")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_velum_plugin(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("velum-plugin-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.plugin_preview = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
+                .when(self.velum_plugins.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .py_4()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .child("No Velum command plugins installed yet."),
+                    )
+                })
+                .children(self.velum_plugins.iter().enumerate().map(|(ix, plugin)| {
+                    let id_toggle = plugin.manifest.id.clone();
+                    let id_remove = plugin.manifest.id.clone();
+                    let next_enabled = !plugin.enabled;
+                    h_flex()
+                        .id(("vplugin-row", ix))
+                        .p_2p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded_lg()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(c::border())
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(if plugin.enabled {
+                                            c::text()
+                                        } else {
+                                            c::text_placeholder()
+                                        })
+                                        .child(format!(
+                                            "{} v{}",
+                                            plugin.manifest.name, plugin.manifest.version
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .truncate()
+                                        .child(plugin.manifest.description.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(("vplugin-toggle", ix))
+                                .ghost()
+                                .xsmall()
+                                .label(if plugin.enabled { "Disable" } else { "Enable" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_velum_plugin(id_toggle.clone(), next_enabled, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("vplugin-remove", ix))
+                                .ghost()
+                                .xsmall()
+                                .label("Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_velum_plugin(id_remove.clone(), cx);
+                                })),
+                        )
+                }))
+                .into_any_element(),
+        };
+
+        let content = v_flex()
+            .id("extensions-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2p5()
+            .child(header)
+            .when_some(notice, |d, n| d.child(n))
+            .child(body)
+            .into_any_element();
+        self.panel_frame("Extensions & Plugins", content, cx)
     }
 
     /// Command palette overlay, shown above the composer while open.

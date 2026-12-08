@@ -1,7 +1,10 @@
 //! Dynamic workspace color palette + built-in themes (One Dark, One Light,
 //! Tokyo Night, Catppuccin Mocha). Chrome reads these directly so live theme
 //! switching updates every dock, toolbar, modal, and editor highlight together.
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    RwLock,
+};
 
 use gpui::{rgb, Hsla};
 use gpui_component::ThemeMode;
@@ -71,24 +74,24 @@ impl AppTheme {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: u32,
-    surface: u32,
-    editor_dark: u32,
-    element: u32,
-    element_hover: u32,
-    element_selected: u32,
-    border: u32,
-    border_strong: u32,
-    text: u32,
-    text_muted: u32,
-    text_placeholder: u32,
-    accent: u32,
-    green: u32,
-    purple: u32,
-    red: u32,
-    yellow: u32,
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub bg: u32,
+    pub surface: u32,
+    pub editor_dark: u32,
+    pub element: u32,
+    pub element_hover: u32,
+    pub element_selected: u32,
+    pub border: u32,
+    pub border_strong: u32,
+    pub text: u32,
+    pub text_muted: u32,
+    pub text_placeholder: u32,
+    pub accent: u32,
+    pub green: u32,
+    pub purple: u32,
+    pub red: u32,
+    pub yellow: u32,
 }
 
 const PALETTES: [Palette; 4] = [
@@ -171,9 +174,19 @@ const PALETTES: [Palette; 4] = [
 ];
 
 static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(AppTheme::OneDark as usize);
+static CUSTOM_PALETTE: RwLock<Option<Palette>> = RwLock::new(None);
 
 pub fn set_active(theme: AppTheme) {
+    if let Ok(mut guard) = CUSTOM_PALETTE.write() {
+        *guard = None;
+    }
     ACTIVE_THEME.store(theme as usize, Ordering::Relaxed);
+}
+
+pub fn set_custom_palette(palette: Option<Palette>) {
+    if let Ok(mut guard) = CUSTOM_PALETTE.write() {
+        *guard = palette;
+    }
 }
 
 pub fn active() -> AppTheme {
@@ -185,8 +198,13 @@ pub fn active() -> AppTheme {
     }
 }
 
-fn current() -> &'static Palette {
-    &PALETTES[active() as usize]
+fn current() -> Palette {
+    if let Ok(guard) = CUSTOM_PALETTE.read() {
+        if let Some(custom) = *guard {
+            return custom;
+        }
+    }
+    PALETTES[active() as usize]
 }
 
 pub fn bg() -> Hsla {
