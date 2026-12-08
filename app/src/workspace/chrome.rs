@@ -204,9 +204,11 @@ impl Workspace {
                                     IconName::Frame,
                                     "Toggle Split Editor Pane (Ctrl+\\)",
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_split_editor(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_split_editor(window, cx);
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -219,9 +221,11 @@ impl Workspace {
                                     IconName::Globe,
                                     "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_preview(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_preview(window, cx);
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -250,12 +254,14 @@ impl Workspace {
                                         "Notifications"
                                     },
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let opening = !this.notifications_open;
-                                    this.close_all_overlays(window, cx);
-                                    this.notifications_open = opening;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let opening = !this.notifications_open;
+                                        this.close_all_overlays(window, cx);
+                                        this.notifications_open = opening;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .when(errors > 0 || !self.notifications.is_empty(), |d| {
                                 d.child(
