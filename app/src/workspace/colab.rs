@@ -3,6 +3,7 @@
 //! Connects `ExtHostManager` events (`QuickPick`, `InputBox`, `Message`,
 //! `openExternal`, live status bar CCU items, and streamed Jupyter cell outputs)
 //! directly to `NotebookPanel` and floating GPUI overlays.
+#[cfg(not(windows))]
 use std::process::Command;
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -46,22 +47,53 @@ pub(crate) struct ExtMessageState {
     pub actions: Vec<String>,
 }
 
-pub(crate) fn open_external_url(url: &str) {
+pub(crate) fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+pub(crate) fn open_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return false;
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000);
-        let _ = cmd.spawn();
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // ShellExecuteW passes the URL directly to the OS URL handler without
+        // invoking cmd.exe, preserving '&', '%', and other OAuth query characters.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        (result.0 as isize) > 32
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        Command::new("open").arg(trimmed).spawn().is_ok()
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        Command::new("xdg-open").arg(trimmed).spawn().is_ok()
     }
 }
 
@@ -255,8 +287,8 @@ impl Workspace {
                 cx.notify();
             }
             ExtHostEvent::OpenExternal { id, url } => {
-                open_external_url(&url);
-                self.ext_host.reply_ui(id, json!({ "opened": true }));
+                let opened = open_external_url(&url);
+                self.ext_host.reply_ui(id, json!({ "opened": opened }));
             }
             ExtHostEvent::Progress { title, active } => {
                 self.ext_progress = if active && !title.is_empty() {
@@ -1027,5 +1059,30 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_external_url;
+
+    #[test]
+    fn allows_oauth_urls_with_query_ampersands() {
+        let oauth = "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&response_type=code&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321&state=nonce%3Dabc&scope=profile%20email&code_challenge=xyz&client_id=12345.apps.googleusercontent.com";
+        assert!(is_allowed_external_url(oauth));
+        assert!(is_allowed_external_url(
+            "http://127.0.0.1:8888/callback?code=1&state=2"
+        ));
+        assert!(is_allowed_external_url("mailto:support@velumix.dev"));
+    }
+
+    #[test]
+    fn rejects_non_web_or_control_urls() {
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url(
+            "file:///C:/Windows/System32/calc.exe"
+        ));
+        assert!(!is_allowed_external_url("cmd.exe /c calc"));
+        assert!(!is_allowed_external_url("https://example.com/a\nb"));
     }
 }

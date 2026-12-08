@@ -9,7 +9,7 @@ mod extensions;
 mod navigation;
 mod preferences;
 
-pub(crate) use colab::{ExtInputBoxState, ExtMessageState, ExtQuickPickState};
+pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
