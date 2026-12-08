@@ -210,6 +210,8 @@ struct Workspace {
     theme: palette::AppTheme,
     /// Optional installed extension theme ID (`ext_id::theme_name`) overriding `theme`.
     custom_theme_id: Option<String>,
+    /// Optional active icon theme ID (`ext_id::icon::name`) for Explorer, Tabs, and Quick Open.
+    icon_theme_id: Option<String>,
     /// Installed Zed & VS Code (Open VSX) extensions persisted under AppData.
     installed_extensions: Vec<extensions::InstalledExtension>,
     extensions_tab: ExtensionsTab,
@@ -811,6 +813,7 @@ impl Workspace {
             symbol_loading: false,
             theme: palette::active(),
             custom_theme_id: None,
+            icon_theme_id: None,
             installed_extensions,
             extensions_tab: ExtensionsTab::BrowseZed,
             extensions_query,
@@ -1019,6 +1022,21 @@ impl Workspace {
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        self.icon_theme_id = gpui
+            .get("icon_theme")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.icon_theme_id.is_none() {
+            // Auto-pick an installed icon theme if the user already installed one.
+            self.icon_theme_id = self
+                .installed_extensions
+                .iter()
+                .filter(|ext| ext.enabled)
+                .flat_map(|ext| ext.icon_themes.iter())
+                .next()
+                .map(|t| t.id.clone());
+        }
         if let Some(auto) = gpui
             .get("auto_check_updates")
             .and_then(serde_json::Value::as_bool)
@@ -1083,6 +1101,7 @@ impl Workspace {
             "editor_font_size": self.editor_font_size,
             "theme": self.theme.id(),
             "custom_theme": self.custom_theme_id,
+            "icon_theme": self.icon_theme_id,
             "auto_check_updates": self.auto_check_updates,
             "open_tabs": self.saved_primary_tabs,
             "split_tabs": self.saved_split_tabs,
@@ -1262,7 +1281,60 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn set_icon_theme(&mut self, icon_theme_id: Option<String>, cx: &mut Context<Self>) {
+        match &icon_theme_id {
+            Some(id) => {
+                let Some(spec) =
+                    extensions::find_installed_icon_theme(&self.installed_extensions, id)
+                else {
+                    return;
+                };
+                match extensions::set_active_icon_theme(Some(spec)) {
+                    Ok(count) => {
+                        self.icon_theme_id = Some(id.clone());
+                        self.extensions_notice = Some((
+                            format!(
+                                "Activated icon theme {} ({count} icon mappings).",
+                                spec.name
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        self.extensions_notice = Some((err, true));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            None => {
+                let _ = extensions::set_active_icon_theme(None);
+                self.icon_theme_id = None;
+                self.extensions_notice =
+                    Some(("Switched back to default built-in icons.".into(), false));
+            }
+        }
+        self.save_shell_preferences();
+        self.explorer.update(cx, |_, cx| cx.notify());
+        self.editor.update(cx, |_, cx| cx.notify());
+        self.editor_split.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn apply_icon_theme(&self) {
+        if let Some(id) = &self.icon_theme_id {
+            if let Some(spec) =
+                extensions::find_installed_icon_theme(&self.installed_extensions, id)
+            {
+                let _ = extensions::set_active_icon_theme(Some(spec));
+                return;
+            }
+        }
+        let _ = extensions::set_active_icon_theme(None);
+    }
+
     fn apply_theme_to_cx(&self, cx: &mut Context<Self>) {
+        self.apply_icon_theme();
         if let Some(custom_id) = &self.custom_theme_id {
             if let Some(custom) =
                 extensions::find_installed_theme(&self.installed_extensions, custom_id)
@@ -1378,7 +1450,10 @@ impl Workspace {
                         this.installed_extensions = all;
                         let mut parts = Vec::new();
                         if !installed.themes.is_empty() {
-                            parts.push(format!("{} theme(s)", installed.themes.len()));
+                            parts.push(format!("{} color theme(s)", installed.themes.len()));
+                        }
+                        if !installed.icon_themes.is_empty() {
+                            parts.push(format!("{} icon theme(s)", installed.icon_themes.len()));
                         }
                         if !installed.file_associations.is_empty() {
                             parts.push(format!(
@@ -1389,10 +1464,43 @@ impl Workspace {
                         if installed.snippet_count > 0 {
                             parts.push(format!("{} snippet pack(s)", installed.snippet_count));
                         }
+
+                        // Auto-activate the first contributed icon theme or color theme immediately!
+                        let want_light = this.theme.mode() == ThemeMode::Light;
+                        if let Some(icon_theme) = installed
+                            .icon_themes
+                            .iter()
+                            .find(|t| t.is_light == want_light)
+                            .or_else(|| installed.icon_themes.first())
+                        {
+                            if let Ok(count) = extensions::set_active_icon_theme(Some(icon_theme)) {
+                                this.icon_theme_id = Some(icon_theme.id.clone());
+                                this.save_shell_preferences();
+                                this.explorer.update(cx, |_, cx| cx.notify());
+                                this.editor.update(cx, |_, cx| cx.notify());
+                                this.editor_split.update(cx, |_, cx| cx.notify());
+                                parts.push(format!(
+                                    "activated '{}' ({count} icons)",
+                                    icon_theme.name
+                                ));
+                            }
+                        }
+                        if let Some(color_theme) = installed
+                            .themes
+                            .iter()
+                            .find(|t| t.is_light == want_light)
+                            .or_else(|| installed.themes.first())
+                        {
+                            this.custom_theme_id = Some(color_theme.id.clone());
+                            this.apply_theme_to_cx(cx);
+                            this.save_shell_preferences();
+                            parts.push(format!("activated '{}'", color_theme.name));
+                        }
+
                         let detail = if parts.is_empty() {
-                            "Installed".to_owned()
+                            "Installed (no color/icon theme or file-type grammar found; note: VS Code JS / Zed WASM runtime extensions require native LSP toolchains in Settings)".to_owned()
                         } else {
-                            format!("Installed with {}", parts.join(", "))
+                            format!("Installed & {}", parts.join(" · "))
                         };
                         this.extensions_notice = Some((
                             format!("{} v{} — {detail}.", installed.name, installed.version),
@@ -1420,6 +1528,9 @@ impl Workspace {
             Ok(all) => {
                 self.installed_extensions = all;
                 self.apply_theme_to_cx(cx);
+                self.explorer.update(cx, |_, cx| cx.notify());
+                self.editor.update(cx, |_, cx| cx.notify());
+                self.editor_split.update(cx, |_, cx| cx.notify());
                 self.extensions_notice = None;
             }
             Err(err) => self.extensions_notice = Some((err, true)),
@@ -1431,15 +1542,30 @@ impl Workspace {
         match extensions::uninstall_extension(&id) {
             Ok(all) => {
                 self.installed_extensions = all;
+                let mut prefs_changed = false;
                 if self
                     .custom_theme_id
                     .as_deref()
                     .is_some_and(|tid| tid.starts_with(&format!("{id}::")))
                 {
                     self.custom_theme_id = None;
+                    prefs_changed = true;
+                }
+                if self
+                    .icon_theme_id
+                    .as_deref()
+                    .is_some_and(|tid| tid.starts_with(&format!("{id}::")))
+                {
+                    self.icon_theme_id = None;
+                    prefs_changed = true;
+                }
+                if prefs_changed {
                     self.save_shell_preferences();
                 }
                 self.apply_theme_to_cx(cx);
+                self.explorer.update(cx, |_, cx| cx.notify());
+                self.editor.update(cx, |_, cx| cx.notify());
+                self.editor_split.update(cx, |_, cx| cx.notify());
                 self.extensions_notice = Some(("Extension uninstalled.".into(), false));
             }
             Err(err) => self.extensions_notice = Some((err, true)),

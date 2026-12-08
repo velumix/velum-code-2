@@ -1549,6 +1549,40 @@ impl Workspace {
                             })),
                     ),
             )
+            .child(section("ICON THEME"))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child({
+                        let active = self.icon_theme_id.is_none();
+                        let btn = Button::new("settings-icon-default")
+                            .small()
+                            .label("Default Icons");
+                        let btn = if active { btn.primary() } else { btn };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.set_icon_theme(None, cx);
+                        }))
+                    })
+                    .children(
+                        self.installed_extensions
+                            .iter()
+                            .filter(|ext| ext.enabled)
+                            .flat_map(|ext| ext.icon_themes.iter())
+                            .enumerate()
+                            .map(|(ix, theme)| {
+                                let tid = theme.id.clone();
+                                let active = self.icon_theme_id.as_deref() == Some(tid.as_str());
+                                let btn = Button::new(("settings-ext-icon-theme", ix))
+                                    .small()
+                                    .label(theme.name.clone());
+                                let btn = if active { btn.primary() } else { btn };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_icon_theme(Some(tid.clone()), cx);
+                                }))
+                            }),
+                    ),
+            )
             .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
             .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
             .children(provider_rows)
@@ -2079,10 +2113,10 @@ impl Workspace {
                 ];
                 let source_hint = match self.extensions_tab {
                     ExtensionsTab::BrowseZed => {
-                        "Live Zed Extensions Registry (api.zed.dev) — installs Zed themes & language file associations natively."
+                        "Live Zed Extensions Registry (api.zed.dev) — installs Zed color themes, icon themes (Material Icon Theme, Catppuccin Icons, etc.), and language file associations natively."
                     }
                     _ => {
-                        "Live Open VSX Registry (VS Code .vsix marketplace) — converts VS Code color themes & language definitions into VelumCode."
+                        "Live Open VSX Registry (VS Code .vsix marketplace) — installs VS Code color themes, file icon packs, and language file associations natively."
                     }
                 };
                 let cards: Vec<AnyElement> = if self.extensions_loading {
@@ -2112,6 +2146,12 @@ impl Workspace {
                                 .iter()
                                 .find(|e| e.id == item.id && e.enabled)
                                 .map(|e| e.themes.clone())
+                                .unwrap_or_default();
+                            let installed_icon_themes: Vec<extensions::InstalledIconTheme> = self
+                                .installed_extensions
+                                .iter()
+                                .find(|e| e.id == item.id && e.enabled)
+                                .map(|e| e.icon_themes.clone())
                                 .unwrap_or_default();
 
                             v_flex()
@@ -2287,6 +2327,83 @@ impl Workspace {
                                             )),
                                     )
                                 })
+                                .when(!installed_icon_themes.is_empty(), |card| {
+                                    card.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pt_1()
+                                            .children(
+                                                installed_icon_themes.into_iter().enumerate().map(
+                                                    |(iix, itheme)| {
+                                                        let tid = itheme.id.clone();
+                                                        let active = self.icon_theme_id.as_deref()
+                                                            == Some(tid.as_str());
+                                                        h_flex()
+                                                            .id((
+                                                                "ext-apply-icon",
+                                                                ix * 32 + iix,
+                                                            ))
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                c::accent()
+                                                            } else {
+                                                                c::border_strong()
+                                                            })
+                                                            .bg(if active {
+                                                                c::element_selected()
+                                                            } else {
+                                                                c::bg()
+                                                            })
+                                                            .hover(|s| s.bg(c::element_hover()))
+                                                            .child(
+                                                                Icon::new(IconName::FolderOpen)
+                                                                    .xsmall()
+                                                                    .text_color(if active {
+                                                                        c::accent()
+                                                                    } else {
+                                                                        c::text_muted()
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(if active {
+                                                                        c::text()
+                                                                    } else {
+                                                                        c::text_muted()
+                                                                    })
+                                                                    .child(if active {
+                                                                        format!(
+                                                                            "✓ Icons: {}",
+                                                                            itheme.name
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "Apply Icons: {}",
+                                                                            itheme.name
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_icon_theme(
+                                                                        Some(tid.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                })
                                 .into_any_element()
                         })
                         .collect()
@@ -2357,9 +2474,10 @@ impl Workspace {
                 } else {
                     v_flex()
                         .gap_2()
-                        .when(self.custom_theme_id.is_some(), |d| {
+                        .when(self.custom_theme_id.is_some() || self.icon_theme_id.is_some(), |d| {
                             d.child(
                                 h_flex()
+                                    .flex_wrap()
                                     .px_2p5()
                                     .py_1p5()
                                     .rounded_md()
@@ -2373,17 +2491,30 @@ impl Workspace {
                                             .flex_1()
                                             .text_xs()
                                             .text_color(c::text_muted())
-                                            .child("An extension theme is currently active."),
+                                            .child("Extension theme / icon pack active."),
                                     )
-                                    .child(
-                                        Button::new("ext-reset-theme")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Reset to One Dark")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_theme(c::AppTheme::OneDark, cx);
-                                            })),
-                                    ),
+                                    .when(self.custom_theme_id.is_some(), |r| {
+                                        r.child(
+                                            Button::new("ext-reset-theme")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset to One Dark")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_theme(c::AppTheme::OneDark, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(self.icon_theme_id.is_some(), |r| {
+                                        r.child(
+                                            Button::new("ext-reset-icons")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset Icons")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_icon_theme(None, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                         })
                         .children(self.installed_extensions.iter().enumerate().map(|(ix, ext)| {
@@ -2545,6 +2676,78 @@ impl Workspace {
                                                             move |this, _, _, cx| {
                                                                 this.set_custom_theme(
                                                                     tid.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            )),
+                                    )
+                                })
+                                .when(ext.enabled && !ext.icon_themes.is_empty(), |card| {
+                                    card.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pt_0p5()
+                                            .children(ext.icon_themes.iter().enumerate().map(
+                                                |(iix, itheme)| {
+                                                    let tid = itheme.id.clone();
+                                                    let active = self.icon_theme_id.as_deref()
+                                                        == Some(tid.as_str());
+                                                    h_flex()
+                                                        .id(("ext-inst-icon", ix * 32 + iix))
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            c::accent()
+                                                        } else {
+                                                            c::border_strong()
+                                                        })
+                                                        .bg(if active {
+                                                            c::element_selected()
+                                                        } else {
+                                                            c::bg()
+                                                        })
+                                                        .hover(|s| s.bg(c::element_hover()))
+                                                        .child(
+                                                            Icon::new(IconName::FolderOpen)
+                                                                .xsmall()
+                                                                .text_color(if active {
+                                                                    c::accent()
+                                                                } else {
+                                                                    c::text_muted()
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(if active {
+                                                                    c::text()
+                                                                } else {
+                                                                    c::text_muted()
+                                                                })
+                                                                .child(if active {
+                                                                    format!(
+                                                                        "✓ Icons: {}",
+                                                                        itheme.name
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Apply Icons: {}",
+                                                                        itheme.name
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_icon_theme(
+                                                                    Some(tid.clone()),
                                                                     cx,
                                                                 );
                                                             },
@@ -3088,6 +3291,7 @@ impl Workspace {
                 let path = file.path.clone();
                 let rel = file.rel.clone();
                 let lang = crate::languages::detect_for_path(&path, None);
+                let icon_path = crate::extensions::resolve_file_icon(&path);
                 h_flex()
                     .id(("quick-open-row", ix))
                     .gap_2()
@@ -3103,13 +3307,20 @@ impl Workspace {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.open_in_editor(path.clone(), None, None, window, cx);
                     }))
-                    .child(
+                    .child(if let Some(icon_path) = icon_path {
+                        img(icon_path)
+                            .size(px(15.))
+                            .object_fit(ObjectFit::Contain)
+                            .flex_none()
+                            .into_any_element()
+                    } else {
                         div()
                             .size(px(7.))
                             .rounded_full()
                             .bg(lang.hsla())
-                            .flex_none(),
-                    )
+                            .flex_none()
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .flex_1()

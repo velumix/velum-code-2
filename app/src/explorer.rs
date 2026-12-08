@@ -843,14 +843,33 @@ impl Render for FileExplorer {
                                 div().w(px(12.)).flex_none().into_any_element()
                             })
                             .child(if is_dir {
-                                Icon::new(if row.expanded {
-                                    IconName::FolderOpen
+                                if let Some(icon_path) = crate::extensions::resolve_folder_icon(
+                                    &row.entry.name,
+                                    row.expanded,
+                                ) {
+                                    img(icon_path)
+                                        .size(px(15.))
+                                        .object_fit(ObjectFit::Contain)
+                                        .flex_none()
+                                        .into_any_element()
                                 } else {
-                                    IconName::Folder
-                                })
-                                .xsmall()
-                                .text_color(c::accent())
-                                .into_any_element()
+                                    Icon::new(if row.expanded {
+                                        IconName::FolderOpen
+                                    } else {
+                                        IconName::Folder
+                                    })
+                                    .xsmall()
+                                    .text_color(c::accent())
+                                    .into_any_element()
+                                }
+                            } else if let Some(icon_path) =
+                                crate::extensions::resolve_file_icon(&row.entry.path)
+                            {
+                                img(icon_path)
+                                    .size(px(15.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .flex_none()
+                                    .into_any_element()
                             } else {
                                 div()
                                     .size(px(6.))

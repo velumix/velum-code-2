@@ -1763,7 +1763,24 @@ impl EditorPane {
                                     cx.notify();
                                 }),
                             )
-                            .child(div().size(px(7.)).rounded_full().bg(lang_color).flex_none())
+                            .child(
+                                if let Some(icon_path) =
+                                    crate::extensions::resolve_file_icon(&tab.path)
+                                {
+                                    img(icon_path)
+                                        .size(px(14.))
+                                        .object_fit(ObjectFit::Contain)
+                                        .flex_none()
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(lang_color)
+                                        .flex_none()
+                                        .into_any_element()
+                                },
+                            )
                             .child(tab.title.clone())
                             .when(dirty, |d| {
                                 d.child(

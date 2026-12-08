@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -28,8 +29,8 @@ use crate::palette::Palette;
 
 const ZED_API_BASE: &str = "https://api.zed.dev/extensions";
 const OPEN_VSX_API_SEARCH: &str = "https://open-vsx.org/api/-/search";
-const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_EXTRACT_FILES: usize = 512;
+const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXTRACT_FILES: usize = 8192;
 const MAX_SINGLE_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +126,16 @@ impl InstalledTheme {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstalledIconTheme {
+    pub id: String,
+    pub name: String,
+    pub is_light: bool,
+    pub theme_file: String,
+    pub base_dir: String,
+    pub source: ExtensionSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledExtension {
     pub id: String,
     pub name: String,
@@ -139,9 +150,117 @@ pub struct InstalledExtension {
     #[serde(default)]
     pub themes: Vec<InstalledTheme>,
     #[serde(default)]
+    pub icon_themes: Vec<InstalledIconTheme>,
+    #[serde(default)]
     pub file_associations: Vec<(String, String)>,
     #[serde(default)]
     pub snippet_count: usize,
+}
+
+#[derive(Default)]
+struct LoadedIconTheme {
+    default_file: Option<PathBuf>,
+    folder_collapsed: Option<PathBuf>,
+    folder_expanded: Option<PathBuf>,
+    named_folders_collapsed: HashMap<String, PathBuf>,
+    named_folders_expanded: HashMap<String, PathBuf>,
+    file_names: HashMap<String, PathBuf>,
+    file_suffixes: HashMap<String, PathBuf>,
+    language_icons: HashMap<String, PathBuf>,
+}
+
+static ACTIVE_ICON_THEME: LazyLock<RwLock<Option<LoadedIconTheme>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Resolves an SVG/image icon path for a file using the active icon theme, if any.
+pub fn resolve_file_icon(path: &Path) -> Option<PathBuf> {
+    let guard = ACTIVE_ICON_THEME.read().ok()?;
+    let theme = guard.as_ref()?;
+    let file_name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if let Some(p) = theme.file_names.get(&file_name) {
+        return Some(p.clone());
+    }
+    // Check compound suffixes first (e.g. `d.ts`, `test.tsx`, `module.css`).
+    let mut search = file_name.as_str();
+    while let Some(dot) = search.find('.') {
+        let suffix = &search[dot + 1..];
+        if suffix.is_empty() {
+            break;
+        }
+        if let Some(p) = theme.file_suffixes.get(suffix) {
+            return Some(p.clone());
+        }
+        search = suffix;
+    }
+    let lang = crate::languages::detect_for_path(path, None);
+    if lang.id != "plain" {
+        if let Some(p) = theme.language_icons.get(lang.id) {
+            return Some(p.clone());
+        }
+        if let Some(p) = theme.file_suffixes.get(lang.id) {
+            return Some(p.clone());
+        }
+    }
+    theme.default_file.clone()
+}
+
+/// Resolves an SVG/image icon path for a folder using the active icon theme, if any.
+pub fn resolve_folder_icon(name: &str, expanded: bool) -> Option<PathBuf> {
+    let guard = ACTIVE_ICON_THEME.read().ok()?;
+    let theme = guard.as_ref()?;
+    let lower = name.to_ascii_lowercase();
+    if expanded {
+        if let Some(p) = theme.named_folders_expanded.get(&lower) {
+            return Some(p.clone());
+        }
+        if let Some(p) = theme.named_folders_collapsed.get(&lower) {
+            return Some(p.clone());
+        }
+        theme
+            .folder_expanded
+            .clone()
+            .or_else(|| theme.folder_collapsed.clone())
+    } else {
+        if let Some(p) = theme.named_folders_collapsed.get(&lower) {
+            return Some(p.clone());
+        }
+        theme.folder_collapsed.clone()
+    }
+}
+
+pub fn find_installed_icon_theme<'a>(
+    installed: &'a [InstalledExtension],
+    icon_theme_id: &str,
+) -> Option<&'a InstalledIconTheme> {
+    installed
+        .iter()
+        .filter(|ext| ext.enabled)
+        .flat_map(|ext| ext.icon_themes.iter())
+        .find(|t| t.id == icon_theme_id)
+}
+
+/// Activates (or clears when `None`) the global icon theme used by Explorer,
+/// Editor tabs, and Quick Open. Returns how many icons resolved on disk.
+pub fn set_active_icon_theme(theme: Option<&InstalledIconTheme>) -> Result<usize, String> {
+    let loaded = match theme {
+        None => None,
+        Some(spec) => {
+            let parsed = load_icon_theme_from_disk(spec)?;
+            let count = parsed.file_suffixes.len()
+                + parsed.file_names.len()
+                + parsed.named_folders_collapsed.len()
+                + usize::from(parsed.default_file.is_some())
+                + usize::from(parsed.folder_collapsed.is_some());
+            if let Ok(mut guard) = ACTIVE_ICON_THEME.write() {
+                *guard = Some(parsed);
+            }
+            return Ok(count);
+        }
+    };
+    if let Ok(mut guard) = ACTIVE_ICON_THEME.write() {
+        *guard = loaded;
+    }
+    Ok(0)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -180,7 +299,28 @@ pub fn load_installed() -> Vec<InstalledExtension> {
     let Ok(mut reg) = serde_json::from_str::<RegistryFile>(&raw) else {
         return Vec::new();
     };
+    let mut upgraded = false;
+    for ext in &mut reg.extensions {
+        if ext.icon_themes.is_empty() && Path::new(&ext.install_dir).is_dir() {
+            let found = match ext.source {
+                ExtensionSource::Zed => scan_zed_icon_themes(&ext.id, Path::new(&ext.install_dir)),
+                ExtensionSource::OpenVsx => {
+                    scan_vscode_icon_themes(&ext.id, Path::new(&ext.install_dir))
+                }
+            };
+            if !found.is_empty() {
+                ext.icon_themes = found;
+                if !ext.provides.iter().any(|p| p == "icon-themes") {
+                    ext.provides.push("icon-themes".into());
+                }
+                upgraded = true;
+            }
+        }
+    }
     reg.extensions.sort_by(|a, b| a.name.cmp(&b.name));
+    if upgraded {
+        let _ = save_installed(&reg.extensions);
+    }
     reg.extensions
 }
 
@@ -567,7 +707,7 @@ pub fn install_marketplace_item(
     }
     fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create target dir: {e}"))?;
 
-    let (themes, file_associations, snippet_count) = match item.source {
+    let assets = match item.source {
         ExtensionSource::Zed => {
             extract_tar_gz(&archive_bytes, &target_dir)?;
             inspect_zed_extension(&item.id, &target_dir)
@@ -577,10 +717,19 @@ pub fn install_marketplace_item(
             inspect_vscode_extension(&item.id, &target_dir)
         }
     };
+    let ExtensionAssets {
+        themes,
+        icon_themes,
+        file_associations,
+        snippet_count,
+    } = assets;
 
     let mut provides = item.provides.clone();
     if !themes.is_empty() && !provides.iter().any(|p| p == "themes") {
         provides.push("themes".into());
+    }
+    if !icon_themes.is_empty() && !provides.iter().any(|p| p == "icon-themes") {
+        provides.push("icon-themes".into());
     }
     if !file_associations.is_empty() && !provides.iter().any(|p| p == "languages") {
         provides.push("languages".into());
@@ -601,6 +750,7 @@ pub fn install_marketplace_item(
         repository: item.repository.clone(),
         install_dir: target_dir.display().to_string(),
         themes,
+        icon_themes,
         file_associations,
         snippet_count,
     };
@@ -688,10 +838,15 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn inspect_zed_extension(
-    ext_id: &str,
-    dir: &Path,
-) -> (Vec<InstalledTheme>, Vec<(String, String)>, usize) {
+#[derive(Default)]
+struct ExtensionAssets {
+    themes: Vec<InstalledTheme>,
+    icon_themes: Vec<InstalledIconTheme>,
+    file_associations: Vec<(String, String)>,
+    snippet_count: usize,
+}
+
+fn inspect_zed_extension(ext_id: &str, dir: &Path) -> ExtensionAssets {
     let mut themes = Vec::new();
     let themes_dir = dir.join("themes");
     if let Ok(entries) = fs::read_dir(&themes_dir) {
@@ -709,6 +864,8 @@ fn inspect_zed_extension(
         }
     }
 
+    let icon_themes = scan_zed_icon_themes(ext_id, dir);
+
     let mut associations = Vec::new();
     let langs_dir = dir.join("languages");
     if let Ok(entries) = fs::read_dir(&langs_dir) {
@@ -720,13 +877,325 @@ fn inspect_zed_extension(
         }
     }
 
-    (themes, associations, 0)
+    ExtensionAssets {
+        themes,
+        icon_themes,
+        file_associations: associations,
+        snippet_count: 0,
+    }
 }
 
-fn inspect_vscode_extension(
-    ext_id: &str,
-    dir: &Path,
-) -> (Vec<InstalledTheme>, Vec<(String, String)>, usize) {
+fn scan_zed_icon_themes(ext_id: &str, dir: &Path) -> Vec<InstalledIconTheme> {
+    let mut out = Vec::new();
+    let icons_dir = dir.join("icon_themes");
+    let Ok(entries) = fs::read_dir(&icons_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let cleaned = strip_jsonc(&raw);
+        let Ok(doc) = serde_json::from_str::<Value>(&cleaned) else {
+            continue;
+        };
+        if let Some(themes) = doc.get("themes").and_then(Value::as_array) {
+            for t in themes.iter().take(12) {
+                let Some(name) = t.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let is_light = t
+                    .get("appearance")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("light"));
+                out.push(InstalledIconTheme {
+                    id: format!("{ext_id}::icon::{name}"),
+                    name: name.to_owned(),
+                    is_light,
+                    theme_file: path.display().to_string(),
+                    base_dir: dir.display().to_string(),
+                    source: ExtensionSource::Zed,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn scan_vscode_icon_themes(ext_id: &str, dir: &Path) -> Vec<InstalledIconTheme> {
+    let ext_root = if dir.join("extension").join("package.json").is_file() {
+        dir.join("extension")
+    } else {
+        dir.to_path_buf()
+    };
+    let Ok(pkg_raw) = fs::read_to_string(ext_root.join("package.json")) else {
+        return Vec::new();
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&pkg_raw) else {
+        return Vec::new();
+    };
+    let Some(defs) = pkg
+        .get("contributes")
+        .and_then(|c| c.get("iconThemes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for def in defs.iter().take(12) {
+        let label = def
+            .get("label")
+            .or_else(|| def.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("VS Code Icon Theme");
+        let Some(rel_path) = def.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(clean_rel) = sanitize_rel_path(Path::new(rel_path)) else {
+            continue;
+        };
+        let theme_file = ext_root.join(clean_rel);
+        if !theme_file.is_file() {
+            continue;
+        }
+        let base_dir = theme_file
+            .parent()
+            .unwrap_or(&ext_root)
+            .display()
+            .to_string();
+        out.push(InstalledIconTheme {
+            id: format!("{ext_id}::icon::{label}"),
+            name: label.to_owned(),
+            is_light: label.to_ascii_lowercase().contains("light"),
+            theme_file: theme_file.display().to_string(),
+            base_dir,
+            source: ExtensionSource::OpenVsx,
+        });
+    }
+    out
+}
+
+fn resolve_icon_asset(base: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let joined = base.join(trimmed);
+    let canonical = joined.canonicalize().ok()?;
+    let base_canon = base.canonicalize().ok()?;
+    // Allow sibling `../icons/` inside the same extension folder while rejecting escapes above extensions root.
+    let parent_ok = canonical.starts_with(&base_canon)
+        || base_canon
+            .parent()
+            .is_some_and(|p| canonical.starts_with(p));
+    if parent_ok && canonical.is_file() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+fn load_icon_theme_from_disk(spec: &InstalledIconTheme) -> Result<LoadedIconTheme, String> {
+    let raw = fs::read_to_string(&spec.theme_file)
+        .map_err(|e| format!("Could not read icon theme {}: {e}", spec.theme_file))?;
+    let cleaned = strip_jsonc(&raw);
+    let doc: Value =
+        serde_json::from_str(&cleaned).map_err(|e| format!("Invalid icon theme JSON: {e}"))?;
+    let base = Path::new(&spec.base_dir);
+    match spec.source {
+        ExtensionSource::Zed => Ok(parse_zed_icon_theme_doc(&doc, &spec.name, base)),
+        ExtensionSource::OpenVsx => Ok(parse_vscode_icon_theme_doc(&doc, base)),
+    }
+}
+
+fn parse_zed_icon_theme_doc(doc: &Value, theme_name: &str, base: &Path) -> LoadedIconTheme {
+    let mut loaded = LoadedIconTheme::default();
+    let Some(themes) = doc.get("themes").and_then(Value::as_array) else {
+        return loaded;
+    };
+    let Some(theme) = themes
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(theme_name))
+        .or_else(|| themes.first())
+    else {
+        return loaded;
+    };
+
+    // Map icon-id -> resolved file path on disk (checking existence once).
+    let mut file_icon_paths: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(icons) = theme.get("file_icons").and_then(Value::as_object) {
+        for (key, val) in icons {
+            if let Some(p_str) = val.get("path").and_then(Value::as_str) {
+                if let Some(resolved) = resolve_icon_asset(base, p_str) {
+                    file_icon_paths.insert(key.clone(), resolved);
+                }
+            }
+        }
+    }
+    loaded.default_file = file_icon_paths
+        .get("default")
+        .or_else(|| file_icon_paths.get("file"))
+        .cloned();
+    for (lang_key, path) in &file_icon_paths {
+        loaded
+            .language_icons
+            .insert(lang_key.to_ascii_lowercase(), path.clone());
+    }
+
+    if let Some(dir_icons) = theme.get("directory_icons").and_then(Value::as_object) {
+        if let Some(p) = dir_icons
+            .get("collapsed")
+            .and_then(Value::as_str)
+            .and_then(|s| resolve_icon_asset(base, s))
+        {
+            loaded.folder_collapsed = Some(p);
+        }
+        if let Some(p) = dir_icons
+            .get("expanded")
+            .and_then(Value::as_str)
+            .and_then(|s| resolve_icon_asset(base, s))
+        {
+            loaded.folder_expanded = Some(p);
+        }
+    }
+
+    if let Some(named) = theme
+        .get("named_directory_icons")
+        .and_then(Value::as_object)
+    {
+        for (folder_name, val) in named {
+            let lower = folder_name.to_ascii_lowercase();
+            if let Some(p) = val
+                .get("collapsed")
+                .and_then(Value::as_str)
+                .and_then(|s| resolve_icon_asset(base, s))
+            {
+                loaded.named_folders_collapsed.insert(lower.clone(), p);
+            }
+            if let Some(p) = val
+                .get("expanded")
+                .and_then(Value::as_str)
+                .and_then(|s| resolve_icon_asset(base, s))
+            {
+                loaded.named_folders_expanded.insert(lower, p);
+            }
+        }
+    }
+
+    if let Some(suffixes) = theme.get("file_suffixes").and_then(Value::as_object) {
+        for (suffix, icon_key) in suffixes {
+            if let Some(key) = icon_key.as_str() {
+                if let Some(path) = file_icon_paths.get(key) {
+                    loaded.file_suffixes.insert(
+                        suffix.trim_start_matches('.').to_ascii_lowercase(),
+                        path.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(stems) = theme.get("file_stems").and_then(Value::as_object) {
+        for (stem, icon_key) in stems {
+            if let Some(key) = icon_key.as_str() {
+                if let Some(path) = file_icon_paths.get(key) {
+                    loaded
+                        .file_names
+                        .insert(stem.to_ascii_lowercase(), path.clone());
+                }
+            }
+        }
+    }
+
+    loaded
+}
+
+fn parse_vscode_icon_theme_doc(doc: &Value, base: &Path) -> LoadedIconTheme {
+    let mut loaded = LoadedIconTheme::default();
+    let mut defs: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(icon_defs) = doc.get("iconDefinitions").and_then(Value::as_object) {
+        for (key, val) in icon_defs {
+            if let Some(p_str) = val.get("iconPath").and_then(Value::as_str) {
+                if let Some(resolved) = resolve_icon_asset(base, p_str) {
+                    defs.insert(key.clone(), resolved);
+                }
+            }
+        }
+    }
+    loaded.default_file = doc
+        .get("file")
+        .and_then(Value::as_str)
+        .and_then(|k| defs.get(k))
+        .cloned();
+    loaded.folder_collapsed = doc
+        .get("folder")
+        .and_then(Value::as_str)
+        .and_then(|k| defs.get(k))
+        .cloned();
+    loaded.folder_expanded = doc
+        .get("folderExpanded")
+        .and_then(Value::as_str)
+        .and_then(|k| defs.get(k))
+        .cloned();
+
+    if let Some(map) = doc.get("fileNames").and_then(Value::as_object) {
+        for (name, key) in map {
+            if let Some(path) = key.as_str().and_then(|k| defs.get(k)) {
+                loaded
+                    .file_names
+                    .insert(name.to_ascii_lowercase(), path.clone());
+            }
+        }
+    }
+    if let Some(map) = doc.get("fileExtensions").and_then(Value::as_object) {
+        for (ext, key) in map {
+            if let Some(path) = key.as_str().and_then(|k| defs.get(k)) {
+                loaded.file_suffixes.insert(
+                    ext.trim_start_matches('.').to_ascii_lowercase(),
+                    path.clone(),
+                );
+            }
+        }
+    }
+    if let Some(map) = doc.get("folderNames").and_then(Value::as_object) {
+        for (name, key) in map {
+            if let Some(path) = key.as_str().and_then(|k| defs.get(k)) {
+                loaded
+                    .named_folders_collapsed
+                    .insert(name.to_ascii_lowercase(), path.clone());
+            }
+        }
+    }
+    if let Some(map) = doc.get("folderNamesExpanded").and_then(Value::as_object) {
+        for (name, key) in map {
+            if let Some(path) = key.as_str().and_then(|k| defs.get(k)) {
+                loaded
+                    .named_folders_expanded
+                    .insert(name.to_ascii_lowercase(), path.clone());
+            }
+        }
+    }
+    if let Some(map) = doc.get("languageIds").and_then(Value::as_object) {
+        for (lang, key) in map {
+            if let Some(path) = key.as_str().and_then(|k| defs.get(k)) {
+                loaded
+                    .language_icons
+                    .insert(lang.to_ascii_lowercase(), path.clone());
+            }
+        }
+    }
+    loaded
+}
+
+fn inspect_vscode_extension(ext_id: &str, dir: &Path) -> ExtensionAssets {
     let ext_root = if dir.join("extension").join("package.json").is_file() {
         dir.join("extension")
     } else {
@@ -734,13 +1203,13 @@ fn inspect_vscode_extension(
     };
     let pkg_path = ext_root.join("package.json");
     let Ok(pkg_raw) = fs::read_to_string(&pkg_path) else {
-        return (Vec::new(), Vec::new(), 0);
+        return ExtensionAssets::default();
     };
     let Ok(pkg) = serde_json::from_str::<Value>(&pkg_raw) else {
-        return (Vec::new(), Vec::new(), 0);
+        return ExtensionAssets::default();
     };
     let Some(contributes) = pkg.get("contributes") else {
-        return (Vec::new(), Vec::new(), 0);
+        return ExtensionAssets::default();
     };
 
     let mut themes = Vec::new();
@@ -770,6 +1239,8 @@ fn inspect_vscode_extension(
         }
     }
 
+    let icon_themes = scan_vscode_icon_themes(ext_id, dir);
+
     let mut associations = Vec::new();
     if let Some(langs) = contributes.get("languages").and_then(Value::as_array) {
         for lang in langs {
@@ -793,7 +1264,12 @@ fn inspect_vscode_extension(
         .map(Vec::len)
         .unwrap_or(0);
 
-    (themes, associations, snippet_count)
+    ExtensionAssets {
+        themes,
+        icon_themes,
+        file_associations: associations,
+        snippet_count,
+    }
 }
 
 /// Parses `name = "..."` and `path_suffixes = [...]` from a Zed language
@@ -1679,5 +2155,82 @@ mod tests {
                 ("wesl".to_owned(), "wgsl".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn loads_and_resolves_zed_and_vscode_icon_themes() {
+        let tmp = std::env::temp_dir().join(format!("velum-icon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let icons = tmp.join("icons");
+        let icon_themes = tmp.join("icon_themes");
+        std::fs::create_dir_all(&icons).unwrap();
+        std::fs::create_dir_all(&icon_themes).unwrap();
+        for name in [
+            "rust.svg",
+            "cargo.svg",
+            "ts-def.svg",
+            "file.svg",
+            "folder.svg",
+            "folder-open.svg",
+            "folder-src.svg",
+            "folder-src-open.svg",
+        ] {
+            std::fs::write(icons.join(name), "<svg/>").unwrap();
+        }
+        let zed_theme_path = icon_themes.join("material.json");
+        std::fs::write(
+            &zed_theme_path,
+            r#"{
+              "name": "Material Icon Theme",
+              "themes": [{
+                "name": "Material Icon Theme",
+                "appearance": "dark",
+                "file_icons": {
+                  "default": { "path": "./icons/file.svg" },
+                  "rust": { "path": "./icons/rust.svg" },
+                  "cargo": { "path": "./icons/cargo.svg" },
+                  "ts-def": { "path": "./icons/ts-def.svg" }
+                },
+                "directory_icons": {
+                  "collapsed": "./icons/folder.svg",
+                  "expanded": "./icons/folder-open.svg"
+                },
+                "named_directory_icons": {
+                  "src": {
+                    "collapsed": "./icons/folder-src.svg",
+                    "expanded": "./icons/folder-src-open.svg"
+                  }
+                },
+                "file_suffixes": { "rs": "rust", "d.ts": "ts-def" },
+                "file_stems": { "Cargo.toml": "cargo" }
+              }]
+            }"#,
+        )
+        .unwrap();
+
+        let scanned = super::scan_zed_icon_themes("zed:material-icon-theme", &tmp);
+        assert_eq!(scanned.len(), 1);
+        let count = super::set_active_icon_theme(Some(&scanned[0])).unwrap();
+        assert!(count >= 4);
+        assert!(super::resolve_file_icon(std::path::Path::new("main.rs"))
+            .unwrap()
+            .ends_with("rust.svg"));
+        assert!(super::resolve_file_icon(std::path::Path::new("Cargo.toml"))
+            .unwrap()
+            .ends_with("cargo.svg"));
+        assert!(super::resolve_file_icon(std::path::Path::new("types.d.ts"))
+            .unwrap()
+            .ends_with("ts-def.svg"));
+        assert!(super::resolve_folder_icon("src", false)
+            .unwrap()
+            .ends_with("folder-src.svg"));
+        assert!(super::resolve_folder_icon("src", true)
+            .unwrap()
+            .ends_with("folder-src-open.svg"));
+        assert!(super::resolve_folder_icon("other", false)
+            .unwrap()
+            .ends_with("folder.svg"));
+        super::set_active_icon_theme(None).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
