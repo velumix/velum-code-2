@@ -190,6 +190,12 @@ pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
     headless::plugins_remove(app, id)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: String,
+}
+
 /// What the transcript needs from one agent event.
 pub enum Update {
     TurnStart {
@@ -197,11 +203,20 @@ pub enum Update {
     },
     AssistantDelta(String),
     Activity(String),
-    Reasoning,
+    Reasoning(String),
     ToolStart {
         task_id: String,
         name: String,
         detail: Option<String>,
+    },
+    ToolInput {
+        task_id: String,
+        detail: Option<String>,
+        input: String,
+    },
+    ToolDelta {
+        task_id: String,
+        text: String,
     },
     ToolOutput {
         task_id: String,
@@ -210,6 +225,16 @@ pub enum Update {
     ToolEnd {
         task_id: String,
         failed: bool,
+    },
+    Usage {
+        used_tokens: u64,
+        window_tokens: Option<u64>,
+    },
+    UsageReset,
+    Todos(Vec<TodoItem>),
+    QueueState {
+        queued: usize,
+        running: bool,
     },
     TurnEnd {
         error: Option<String>,
@@ -230,13 +255,34 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
         },
         "assistant_delta" => Update::AssistantDelta(text("text")?),
         "activity" => Update::Activity(text("text")?),
-        "reasoning" => Update::Reasoning,
+        "reasoning" => Update::Reasoning(text("text").unwrap_or_default()),
         "tool_start" => Update::ToolStart {
             task_id: text("task_id")?,
             name: text("name")?,
             detail: text("detail"),
         },
-        "tool_delta" | "tool_result" => Update::ToolOutput {
+        "tool_input" => {
+            let formatted = event
+                .get("input")
+                .and_then(|v| {
+                    if v.is_null() {
+                        None
+                    } else {
+                        serde_json::to_string_pretty(v).ok()
+                    }
+                })
+                .unwrap_or_default();
+            Update::ToolInput {
+                task_id: text("task_id")?,
+                detail: text("detail"),
+                input: formatted,
+            }
+        }
+        "tool_delta" => Update::ToolDelta {
+            task_id: text("task_id")?,
+            text: text("text")?,
+        },
+        "tool_result" => Update::ToolOutput {
             task_id: text("task_id")?,
             text: text("text")?,
         },
@@ -247,6 +293,49 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
                 Some("failed" | "blocked" | "cancelled")
             ),
         },
+        "usage" => {
+            let ctx = event.get("context")?;
+            let used_tokens = ctx.get("used_tokens")?.as_u64()?;
+            let window_tokens = ctx.get("window_tokens").and_then(Value::as_u64);
+            Update::Usage {
+                used_tokens,
+                window_tokens,
+            }
+        }
+        "usage_reset" => Update::UsageReset,
+        "todos" => {
+            let items = event
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            Some(TodoItem {
+                                text: item.get("text")?.as_str()?.to_owned(),
+                                status: item
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("pending")
+                                    .to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Update::Todos(items)
+        }
+        "queue_state" => {
+            let queued = event
+                .get("queue")
+                .and_then(|q| q.get("items"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let running = event
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Update::QueueState { queued, running }
+        }
         "turn_end" => {
             // completed | cancelled | failed; a stop is not an error.
             let failed = text("status").as_deref() == Some("failed");
@@ -270,4 +359,53 @@ pub fn decode_interactions(payload: &str) -> Option<(String, Snapshot)> {
     let id = value.get("id")?.as_str()?.to_owned();
     let snapshot = serde_json::from_value(value.get("snapshot")?.clone()).ok()?;
     Some((id, snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, Update};
+
+    #[test]
+    fn decodes_reasoning_usage_todos_and_queue_events() {
+        let (_, r) = decode(r#"{"id":"s1","event":{"kind":"reasoning","text":"checking files"}}"#)
+            .expect("reasoning");
+        assert!(matches!(r, Update::Reasoning(t) if t == "checking files"));
+
+        let (_, u) = decode(
+            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"measured_at":1}}}"#,
+        )
+        .expect("usage");
+        assert!(matches!(
+            u,
+            Update::Usage {
+                used_tokens: 12500,
+                window_tokens: Some(200000)
+            }
+        ));
+
+        let (_, t) = decode(
+            r#"{"id":"s1","event":{"kind":"todos","items":[{"text":"Audit UI","status":"completed"},{"text":"Ship fix","status":"in_progress"}]}}"#,
+        )
+        .expect("todos");
+        match t {
+            Update::Todos(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].status, "completed");
+                assert_eq!(items[1].text, "Ship fix");
+            }
+            _ => panic!("expected Todos"),
+        }
+
+        let (_, q) = decode(
+            r#"{"id":"s1","event":{"kind":"queue_state","queue":{"items":[{"id":"1"}]},"running":true}}"#,
+        )
+        .expect("queue_state");
+        assert!(matches!(
+            q,
+            Update::QueueState {
+                queued: 1,
+                running: true
+            }
+        ));
+    }
 }

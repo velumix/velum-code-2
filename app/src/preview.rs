@@ -281,6 +281,12 @@ impl PreviewPane {
         }
     }
 
+    pub fn reload_if_web(&self) {
+        if matches!(self.content, PreviewContent::Web { .. }) {
+            self.reload_web();
+        }
+    }
+
     fn reload_web(&self) {
         if let Some(host) = self.webview.borrow().as_ref() {
             let _ = host.webview.evaluate_script("window.location.reload();");
@@ -643,7 +649,8 @@ impl Render for PreviewPane {
                 } else {
                     c::editor_dark()
                 };
-                let max_px = (520. * *zoom).max(120.);
+                let max_px = (720. * *zoom).clamp(120., 2400.);
+                let zoomed_in = *zoom > 1.05;
                 div()
                     .id("preview-image-scroll")
                     .flex_1()
@@ -652,8 +659,7 @@ impl Render for PreviewPane {
                     .overflow_scroll()
                     .bg(bg)
                     .flex()
-                    .items_center()
-                    .justify_center()
+                    .when(!zoomed_in, |d| d.items_center().justify_center())
                     .p_6()
                     .child(
                         img(path.clone())

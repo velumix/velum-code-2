@@ -10,9 +10,11 @@ use gpui_component::{
 use gpui_kit_assets::IconName as KitIcon;
 
 use crate::backend::Request;
+use crate::explorer;
 use crate::palette as c;
 use crate::workspace::{
-    icon_button, menu_note, pill, reasoning_description, reasoning_label, request_button, spinner,
+    format_tokens, icon_button, menu_note, pill, reasoning_description, reasoning_label,
+    request_button, spinner,
 };
 use crate::{SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
@@ -23,6 +25,31 @@ impl Workspace {
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Velum Code".into());
         let running = thread.is_some_and(|t| t.running);
+        let queued = thread.map_or(0, |t| t.queued_count);
+        let usage_badge = thread.and_then(|t| {
+            let used = t.context_used?;
+            let (label, color) = match t.context_window {
+                Some(win) if win > 0 => {
+                    let pct = (used as f64 / win as f64) * 100.0;
+                    let color = if pct >= 90.0 {
+                        c::red()
+                    } else if pct >= 75.0 {
+                        c::yellow()
+                    } else {
+                        c::text_placeholder()
+                    };
+                    (
+                        format!("{} / {}", format_tokens(used), format_tokens(win)),
+                        color,
+                    )
+                }
+                _ => (
+                    format!("{} tok", format_tokens(used)),
+                    c::text_placeholder(),
+                ),
+            };
+            Some((label, color))
+        });
         h_flex()
             .h(px(34.))
             .px_3()
@@ -39,6 +66,30 @@ impl Workspace {
                     .font_medium()
                     .child(title),
             )
+            .when_some(usage_badge, |d, (label, color)| {
+                d.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(c::surface())
+                        .text_xs()
+                        .text_color(color)
+                        .child(label),
+                )
+            })
+            .when(queued > 0, |d| {
+                d.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(c::element())
+                        .text_xs()
+                        .text_color(c::yellow())
+                        .child(format!("+{queued} queued")),
+                )
+            })
             .when(running, |d| {
                 d.child(
                     h_flex()
@@ -177,8 +228,11 @@ impl Workspace {
             .justify_center()
             .child(
                 v_flex()
+                    .id("provider-menu-scroll")
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
                     .rounded_lg()
                     .border_1()
                     .border_color(c::border_strong())
@@ -273,8 +327,11 @@ impl Workspace {
             .justify_center()
             .child(
                 v_flex()
+                    .id("model-menu-scroll")
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
                     .rounded_lg()
                     .border_1()
                     .border_color(c::border_strong())
@@ -363,8 +420,11 @@ impl Workspace {
             .justify_center()
             .child(
                 v_flex()
+                    .id("reasoning-menu-scroll")
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
                     .rounded_lg()
                     .border_1()
                     .border_color(c::border_strong())
@@ -417,7 +477,7 @@ impl Workspace {
         request: Request,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let details: String = request.details.chars().take(1500).collect();
+        let details = request.details.clone();
         let mut card = v_flex()
             .rounded_lg()
             .border_1()
@@ -457,8 +517,9 @@ impl Workspace {
             .when(!details.is_empty(), |d| {
                 d.child(
                     div()
-                        .max_h(px(170.))
-                        .overflow_hidden()
+                        .id(("request-details", ix))
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
                         .rounded_md()
                         .bg(c::editor_dark())
                         .p_2()
@@ -521,9 +582,20 @@ impl Workspace {
                         }),
                     ));
                 } else if question.free_text {
-                    card = card.child(div().text_xs().text_color(c::text_placeholder()).child(
-                        "Free-text answers aren't available in this shell yet; decline and ask in the composer.",
-                    ));
+                    card = card.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::editor_dark())
+                            .px_2()
+                            .py_1()
+                            .child(
+                                Textarea::new(&self.question_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                    );
                 }
             }
             card = card.child(
@@ -538,7 +610,9 @@ impl Workspace {
                     )
                     .child(
                         request_button(("answers", ix), "Send answers".into(), true).on_click(
-                            cx.listener(move |this, _, _, cx| this.respond_answers(ix, cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                this.respond_answers(ix, window, cx)
+                            }),
                         ),
                     ),
             );
@@ -546,7 +620,240 @@ impl Workspace {
         card.into_any_element()
     }
 
+    /// Live agent plan/todo checklist strip shown above the composer when reported.
+    pub(crate) fn todos_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let Some(thread) = self.threads.get(self.active) else {
+            return div().into_any_element();
+        };
+        if thread.todos.is_empty() {
+            return div().into_any_element();
+        }
+        let done = thread
+            .todos
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "done" | "completed"))
+            .count();
+        let total = thread.todos.len();
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_1p5()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border())
+                    .bg(c::surface())
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child(Icon::new(IconName::Check).xsmall().text_color(c::accent()))
+                            .child(format!("AGENT PLAN ({done}/{total})")),
+                    )
+                    .children(thread.todos.iter().take(6).enumerate().map(|(ix, item)| {
+                        let is_done = matches!(item.status.as_str(), "done" | "completed");
+                        let is_active = item.status == "in_progress";
+                        h_flex()
+                            .id(("agent-todo", ix))
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(if is_done {
+                                c::text_placeholder()
+                            } else if is_active {
+                                c::text()
+                            } else {
+                                c::text_muted()
+                            })
+                            .child(if is_done {
+                                Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(c::green())
+                                    .into_any_element()
+                            } else if is_active {
+                                spinner(("todo-spin", ix), c::accent()).into_any_element()
+                            } else {
+                                div()
+                                    .size(px(6.))
+                                    .mx_1()
+                                    .rounded_full()
+                                    .bg(c::border_strong())
+                                    .into_any_element()
+                            })
+                            .child(div().flex_1().truncate().child(item.text.clone()))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Live `@file` and `/` slash command suggestions directly above the composer.
+    pub(crate) fn composer_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let raw = self.composer.read(cx).value().to_string();
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('/') && !trimmed.contains(' ') {
+            let needle = trimmed.to_ascii_lowercase();
+            let cmds: [(&str, &str); 7] = [
+                ("/new", "Start a new agent thread"),
+                ("/diff", "Open Source Control & Git Diff"),
+                ("/terminal", "Toggle docked terminal"),
+                ("/search", "Open workspace search"),
+                ("/colab", "Open Google Colab / Jupyter Kernel Picker"),
+                ("/stop", "Stop the active agent turn"),
+                ("/checkpoint", "Restore the latest agent checkpoint"),
+            ];
+            let matches: Vec<(&str, &str)> = cmds
+                .into_iter()
+                .filter(|(cmd, _)| cmd.starts_with(&needle))
+                .collect();
+            if matches.is_empty() {
+                return div().into_any_element();
+            }
+            return div()
+                .flex_none()
+                .bg(c::bg())
+                .px_6()
+                .pb_1p5()
+                .flex()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(CONTENT_WIDTH))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .bg(c::surface())
+                        .shadow_md()
+                        .p_1()
+                        .gap_0p5()
+                        .children(matches.into_iter().enumerate().map(|(ix, (cmd, desc))| {
+                            let run_cmd = cmd.to_owned();
+                            h_flex()
+                                .id(("slash-cmd", ix))
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.composer
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.try_run_slash_command(&run_cmd, window, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(c::accent())
+                                        .child(cmd),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .child(desc),
+                                )
+                        })),
+                )
+                .into_any_element();
+        }
+        let last_token = raw.split_whitespace().last().unwrap_or_default();
+        let Some(query) = last_token.strip_prefix('@') else {
+            return div().into_any_element();
+        };
+        if !raw.ends_with(last_token) {
+            return div().into_any_element();
+        }
+        let hits = explorer::filter_files(&self.workspace_files, query, 8);
+        if hits.is_empty() {
+            return div().into_any_element();
+        }
+        let token_len = last_token.len();
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_1p5()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_md()
+                    .p_1()
+                    .gap_0p5()
+                    .children(hits.into_iter().enumerate().map(|(ix, file)| {
+                        let full = file.path.display().to_string();
+                        let rel = file.rel.clone();
+                        h_flex()
+                            .id(("at-file", ix))
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.attach_context_path(full.clone());
+                                let cur = this.composer.read(cx).value().to_string();
+                                let next = cur
+                                    .len()
+                                    .checked_sub(token_len)
+                                    .map(|end| cur[..end].trim_end().to_owned())
+                                    .unwrap_or_default();
+                                this.composer.update(cx, |s, cx| {
+                                    s.set_value(next, window, cx);
+                                    s.focus(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .xsmall()
+                                    .text_color(c::accent()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(c::text())
+                                    .child(rel),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pending_context = self
+            .threads
+            .get(self.active)
+            .map(|t| t.pending_context.clone())
+            .unwrap_or_default();
+        let running = self.threads.get(self.active).is_some_and(|t| t.running);
+        let composer_empty =
+            self.composer.read(cx).value().trim().is_empty() && pending_context.is_empty();
         div()
             .flex_none()
             .bg(c::bg())
@@ -570,9 +877,9 @@ impl Workspace {
                             .pt_1()
                             .child(Textarea::new(&self.composer).appearance(false)),
                     )
-                    .when(!self.pending_context.is_empty(), |d| {
+                    .when(!pending_context.is_empty(), |d| {
                         d.child(h_flex().flex_wrap().px_2().pb_1().gap_1().children(
-                            self.pending_context.iter().enumerate().map(|(ix, path)| {
+                            pending_context.iter().enumerate().map(|(ix, path)| {
                                 let name = path
                                     .trim_end_matches(['\\', '/'])
                                     .rsplit(['\\', '/'])
@@ -594,7 +901,11 @@ impl Workspace {
                                     .child(name)
                                     .child(Icon::new(KitIcon::X).xsmall())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pending_context.remove(ix);
+                                        if let Some(t) = this.threads.get_mut(this.active) {
+                                            if ix < t.pending_context.len() {
+                                                t.pending_context.remove(ix);
+                                            }
+                                        }
                                         cx.notify();
                                     }))
                             }),
@@ -602,6 +913,7 @@ impl Workspace {
                     })
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .px_2()
                             .pb_2()
                             .gap_1()
@@ -715,16 +1027,23 @@ impl Workspace {
                                         })),
                                 )
                             })
-                            .child(
+                            .child(if running && composer_empty {
+                                Button::new("composer-stop")
+                                    .danger()
+                                    .small()
+                                    .icon(IconName::Square)
+                                    .tooltip("Stop current turn (Esc)")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                            } else {
                                 Button::new("send")
                                     .primary()
                                     .small()
                                     .icon(IconName::ArrowUp)
-                                    .tooltip("Send")
+                                    .tooltip(if running { "Queue message" } else { "Send" })
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.send(window, cx)),
-                                    ),
-                            ),
+                                    )
+                            }),
                     ),
             )
     }
@@ -741,6 +1060,8 @@ impl Workspace {
                     .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
             )
             .child(self.approval_panel(cx))
+            .child(self.todos_panel(cx))
+            .child(self.composer_suggestions(cx))
             .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
             .child(self.reasoning_menu(cx))

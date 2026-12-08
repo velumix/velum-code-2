@@ -5,6 +5,7 @@
 //! inline outputs (stdout/stderr, `text/plain`, base64 `image/png` & `image/svg+xml`,
 //! and Python tracebacks). Connects to either direct Jupyter Servers or
 //! VS Code Extension Host kernel providers such as **Google Colab**.
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use futures::channel::mpsc;
@@ -307,7 +308,7 @@ fn parse_nb_output(val: &Value) -> Option<NotebookOutput> {
 }
 
 fn serialize_mime_bundle(bundle: &MimeBundle) -> Value {
-    let mut map = Map::new();
+    let mut map = bundle.extra.clone();
     if let Some(t) = &bundle.text_plain {
         map.insert("text/plain".into(), split_nb_lines(t));
     }
@@ -321,6 +322,66 @@ fn serialize_mime_bundle(bundle: &MimeBundle) -> Value {
         map.insert("image/svg+xml".into(), split_nb_lines(svg));
     }
     Value::Object(map)
+}
+
+/// Converts HTML outputs (such as Pandas DataFrames) into clean readable text/tabular rows.
+pub fn html_to_readable_text(html: &str) -> String {
+    let mut stripped = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    let mut skip_depth = 0usize;
+    for ch in html.chars() {
+        if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            continue;
+        }
+        if ch == '>' && in_tag {
+            in_tag = false;
+            let tag = tag_buf.trim().to_ascii_lowercase();
+            let name = tag.split_whitespace().next().unwrap_or_default();
+            if name == "style" || name == "script" {
+                skip_depth += 1;
+            } else if name == "/style" || name == "/script" {
+                skip_depth = skip_depth.saturating_sub(1);
+            } else if skip_depth == 0 {
+                match name {
+                    "br" | "br/" | "/p" | "/div" | "/tr" | "/li" | "/h1" | "/h2" | "/h3" => {
+                        if !stripped.ends_with('\n') {
+                            stripped.push('\n');
+                        }
+                    }
+                    "/td" | "/th" => stripped.push('\t'),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if in_tag {
+            tag_buf.push(ch);
+        } else if skip_depth == 0 {
+            stripped.push(ch);
+        }
+    }
+    let decoded = stripped
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    decoded
+        .lines()
+        .map(|l| {
+            l.split('\t')
+                .map(str::trim)
+                .filter(|col| !col.is_empty())
+                .collect::<Vec<_>>()
+                .join("  |  ")
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn serialize_nb_output(out: &NotebookOutput) -> Value {
@@ -503,6 +564,7 @@ pub struct NotebookPanel {
     kernel_state: KernelState,
     connect_bar_open: bool,
     url_input: Entity<TextareaState>,
+    run_queue: VecDeque<String>,
     banner: Option<(String, bool)>,
     _url_sub: Subscription,
 }
@@ -535,6 +597,7 @@ impl NotebookPanel {
             kernel_state: KernelState::Disconnected,
             connect_bar_open: false,
             url_input,
+            run_queue: VecDeque::new(),
             banner: None,
             _url_sub: url_sub,
         }
@@ -542,6 +605,10 @@ impl NotebookPanel {
 
     pub fn current_path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -917,18 +984,71 @@ impl NotebookPanel {
             cx.emit(NotebookEvent::RequestKernelPicker);
             return;
         }
-        let indices: Vec<usize> = self
-            .cells
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (c.kind == CellKind::Code).then_some(i))
-            .collect();
-        for ix in indices {
-            self.run_cell(ix, cx);
+        self.run_queue.clear();
+        for cell in &self.cells {
+            if cell.kind == CellKind::Code {
+                self.run_queue.push_back(cell.id.clone());
+            }
+        }
+        self.run_next_queued(cx);
+    }
+
+    fn run_next_queued(&mut self, cx: &mut Context<Self>) {
+        while let Some(next_id) = self.run_queue.pop_front() {
+            if let Some(ix) = self.cells.iter().position(|c| c.id == next_id) {
+                self.run_cell(ix, cx);
+                return;
+            }
         }
     }
 
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "enter" {
+            return;
+        }
+        let m = event.keystroke.modifiers;
+        let run_advance = m.shift && !m.control && !m.alt;
+        let run_in_place = m.control && !m.shift && !m.alt;
+        let run_insert = m.alt && !m.control && !m.shift;
+        if !run_advance && !run_in_place && !run_insert {
+            return;
+        }
+        let Some(ix) = self.active_cell else {
+            return;
+        };
+        if ix >= self.cells.len() {
+            return;
+        }
+        if self.cells[ix].kind == CellKind::Markdown {
+            self.cells[ix].editing_markdown = false;
+        } else {
+            self.run_cell(ix, cx);
+        }
+        if run_insert {
+            self.add_cell(CellKind::Code, window, cx);
+        } else if run_advance {
+            if ix + 1 < self.cells.len() {
+                self.active_cell = Some(ix + 1);
+                if self.cells[ix + 1].kind == CellKind::Code {
+                    self.cells[ix + 1]
+                        .editor
+                        .update(cx, |s, cx| s.focus(window, cx));
+                }
+            } else {
+                self.add_cell(CellKind::Code, window, cx);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn interrupt_kernel(&mut self, cx: &mut Context<Self>) {
+        self.run_queue.clear();
         let Some(server) = self.active_server.clone() else {
             return;
         };
@@ -1002,6 +1122,7 @@ impl NotebookPanel {
         event: CellExecutionEvent,
         cx: &mut Context<Self>,
     ) {
+        let mut advance_queue = false;
         if let Some(cell) = self.cells.iter_mut().find(|c| c.id == cell_id) {
             match event {
                 CellExecutionEvent::ExecutionCount(count) => {
@@ -1021,6 +1142,7 @@ impl NotebookPanel {
                 CellExecutionEvent::Finished { ok, error } => {
                     cell.running = false;
                     if let Some(err) = error {
+                        self.run_queue.clear();
                         cell.outputs
                             .push(RenderedOutput::from_output(NotebookOutput::Error {
                                 ename: "ExecutionError".into(),
@@ -1029,24 +1151,33 @@ impl NotebookPanel {
                             }));
                         self.banner = Some((err, true));
                     } else if !ok {
+                        self.run_queue.clear();
                         self.kernel_state = KernelState::Idle;
+                    } else {
+                        advance_queue = true;
                     }
                 }
             }
         }
-        if !self.cells.iter().any(|c| c.running) && self.active_server.is_some() {
+        if advance_queue && !self.run_queue.is_empty() {
+            self.run_next_queued(cx);
+        } else if !self.cells.iter().any(|c| c.running) && self.active_server.is_some() {
             self.kernel_state = KernelState::Idle;
         }
         cx.notify();
     }
 
-    fn render_output(&self, out: &RenderedOutput) -> AnyElement {
+    fn render_output(&self, cell_ix: usize, out_ix: usize, out: &RenderedOutput) -> AnyElement {
+        let scroll_id = ("nb-out-scroll", cell_ix * 1000 + out_ix);
         match &out.raw {
             NotebookOutput::Stream { name, text } => {
                 let is_err = name == "stderr";
                 let clean = strip_ansi(text);
                 div()
+                    .id(scroll_id)
                     .w_full()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
                     .px_2p5()
                     .py_1()
                     .rounded_sm()
@@ -1073,10 +1204,33 @@ impl NotebookPanel {
                         ),
                     );
                 }
-                if let Some(plain) = &data.text_plain {
-                    if out.image_path.is_none() {
+                let html_text = data
+                    .text_html
+                    .as_deref()
+                    .map(html_to_readable_text)
+                    .filter(|s| !s.is_empty());
+                if out.image_path.is_none() {
+                    if let Some(rendered_html) = html_text {
                         box_el = box_el.child(
                             div()
+                                .id(scroll_id)
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_sm()
+                                .bg(c::bg())
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(c::text())
+                                .child(rendered_html),
+                        );
+                    } else if let Some(plain) = &data.text_plain {
+                        box_el = box_el.child(
+                            div()
+                                .id(scroll_id)
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
                                 .px_2p5()
                                 .py_1()
                                 .rounded_sm()
@@ -1101,7 +1255,10 @@ impl NotebookPanel {
                     strip_ansi(&traceback.join("\n"))
                 };
                 div()
+                    .id(scroll_id)
                     .w_full()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
                     .px_2p5()
                     .py_1p5()
                     .rounded_sm()
@@ -1144,6 +1301,7 @@ impl Render for NotebookPanel {
         v_flex()
             .size_full()
             .bg(c::editor_dark())
+            .capture_key_down(cx.listener(Self::handle_key_down))
             .child(
                 h_flex()
                     .h(px(36.))
@@ -1379,8 +1537,12 @@ impl Render for NotebookPanel {
                         } else {
                             None
                         };
-                        let outputs: Vec<AnyElement> =
-                            cell.outputs.iter().map(|o| self.render_output(o)).collect();
+                        let outputs: Vec<AnyElement> = cell
+                            .outputs
+                            .iter()
+                            .enumerate()
+                            .map(|(oix, o)| self.render_output(ix, oix, o))
+                            .collect();
 
                         v_flex()
                             .id(("nb-cell", ix))
@@ -1488,9 +1650,19 @@ impl Render for NotebookPanel {
                             .child(
                                 if cell.kind == CellKind::Markdown && !cell.editing_markdown {
                                     div()
+                                        .id(("nb-md-click", ix))
                                         .p_3()
                                         .bg(c::bg())
                                         .text_sm()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.active_cell = Some(ix);
+                                            if let Some(cell) = this.cells.get_mut(ix) {
+                                                cell.editing_markdown = true;
+                                                cell.editor.update(cx, |s, cx| s.focus(window, cx));
+                                            }
+                                            cx.notify();
+                                        }))
                                         .child(
                                             TextView::markdown(
                                                 ("nb-md-view", ix),
@@ -1609,5 +1781,35 @@ mod tests {
         );
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(decode_base64("YWJj\nZA==").unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn converts_html_tables_and_preserves_extra_mimes() {
+        let html = "<style>td{color:red}</style><table><tr><th>Name</th><th>Score</th></tr><tr><td>A100</td><td>99 &amp; up</td></tr></table>";
+        assert_eq!(
+            super::html_to_readable_text(html),
+            "Name  |  Score\nA100  |  99 & up"
+        );
+        let raw = r##"{
+            "cells": [{
+                "id": "c1",
+                "cell_type": "code",
+                "execution_count": 1,
+                "metadata": {},
+                "source": ["x"],
+                "outputs": [{
+                    "output_type": "display_data",
+                    "data": { "text/plain": ["ok"], "text/latex": ["$E=mc^2$"] },
+                    "metadata": {}
+                }]
+            }],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        }"##;
+        let doc = NotebookDoc::from_json_str(raw).unwrap();
+        let saved = doc.to_json_pretty().unwrap();
+        assert!(saved.contains("text/latex"));
+        assert!(saved.contains("$E=mc^2$"));
     }
 }

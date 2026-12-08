@@ -73,6 +73,10 @@ pub struct MimeBundle {
     pub image_png: Option<String>,
     #[serde(default)]
     pub image_svg: Option<String>,
+    /// Preserves all additional MIME entries (`text/latex`, `text/markdown`,
+    /// `application/json`, `image/jpeg`, widget views, etc.) losslessly.
+    #[serde(default)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,17 +198,27 @@ pub fn join_json_text(val: &Value) -> String {
     }
 }
 
-/// Parses a Jupyter MIME `data` map into a typed [`MimeBundle`].
+/// Parses a Jupyter MIME `data` map into a typed [`MimeBundle`], preserving all unknown MIME keys.
 pub fn parse_mime_bundle(data: &Value) -> MimeBundle {
     let Some(obj) = data.as_object() else {
         return MimeBundle::default();
     };
     let get_str = |key: &str| obj.get(key).map(join_json_text).filter(|s| !s.is_empty());
+    let mut extra = serde_json::Map::new();
+    for (k, v) in obj {
+        if !matches!(
+            k.as_str(),
+            "text/plain" | "text/html" | "image/png" | "image/svg+xml"
+        ) {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
     MimeBundle {
         text_plain: get_str("text/plain"),
         text_html: get_str("text/html"),
         image_png: get_str("image/png"),
         image_svg: get_str("image/svg+xml"),
+        extra,
     }
 }
 

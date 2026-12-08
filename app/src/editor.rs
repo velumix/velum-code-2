@@ -212,6 +212,8 @@ pub struct EditorPane {
     /// On-demand git blame summary for the active cursor line.
     active_blame: Option<(PathBuf, u32, String)>,
     blame_loading: bool,
+    /// Tracks the most recently added `Ctrl+D` multi-cursor range so 3+ cursors advance cleanly.
+    last_occurrence: Option<(u64, std::ops::Range<usize>)>,
 }
 
 impl EditorPane {
@@ -260,6 +262,7 @@ impl EditorPane {
             tab_context_menu: None,
             active_blame: None,
             blame_loading: false,
+            last_occurrence: None,
         }
     }
 
@@ -752,6 +755,12 @@ impl EditorPane {
         cx.notify();
     }
 
+    pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) {
+            tab.state.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
     pub fn active_line_count(&self, cx: &App) -> Option<usize> {
         let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
         Some(tab.state.read(cx).value().lines().count().max(1))
@@ -764,6 +773,7 @@ impl EditorPane {
         self.active = Some(ix);
         self.language_picker_open = false;
         self.tab_context_menu = None;
+        self.last_occurrence = None;
         let path = self.tabs[ix].path.clone();
         self.tabs[ix]
             .state
@@ -939,9 +949,15 @@ impl EditorPane {
         if updated == text {
             return;
         }
+        let multi = start_line != end_line;
+        let sel_range = line_range_byte_offsets(&updated, start_line, end_line);
         tab.state.update(cx, |s, cx| {
             s.set_value(updated, window, cx);
-            s.set_cursor_position(Position::new(start_line as u32, col as u32), window, cx);
+            if multi {
+                s.set_selected_range(sel_range, cx);
+            } else {
+                s.set_cursor_position(Position::new(start_line as u32, col as u32), window, cx);
+            }
         });
         cx.notify();
     }
@@ -955,13 +971,19 @@ impl EditorPane {
             return;
         };
         let text = tab.state.read(cx).value().to_string();
-        let Some((updated, new_start, _new_end)) = move_lines(&text, start_line, end_line, up)
+        let Some((updated, new_start, new_end)) = move_lines(&text, start_line, end_line, up)
         else {
             return;
         };
+        let multi = start_line != end_line;
+        let sel_range = line_range_byte_offsets(&updated, new_start, new_end);
         tab.state.update(cx, |s, cx| {
             s.set_value(updated, window, cx);
-            s.set_cursor_position(Position::new(new_start as u32, col as u32), window, cx);
+            if multi {
+                s.set_selected_range(sel_range, cx);
+            } else {
+                s.set_cursor_position(Position::new(new_start as u32, col as u32), window, cx);
+            }
         });
         cx.notify();
     }
@@ -993,9 +1015,16 @@ impl EditorPane {
         };
         let text = tab.state.read(cx).value().to_string();
         let (updated, new_start) = duplicate_lines(&text, start_line, end_line);
+        let multi = start_line != end_line;
+        let new_end = new_start + (end_line - start_line);
+        let sel_range = line_range_byte_offsets(&updated, new_start, new_end);
         tab.state.update(cx, |s, cx| {
             s.set_value(updated, window, cx);
-            s.set_cursor_position(Position::new(new_start as u32, col as u32), window, cx);
+            if multi {
+                s.set_selected_range(sel_range, cx);
+            } else {
+                s.set_cursor_position(Position::new(new_start as u32, col as u32), window, cx);
+            }
         });
         cx.notify();
     }
@@ -1005,15 +1034,27 @@ impl EditorPane {
         let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
             return;
         };
+        let tab_id = tab.id;
         let (text, range) = {
             let state = tab.state.read(cx);
             (state.value().to_string(), state.selected_range())
         };
+        let search_range = match &self.last_occurrence {
+            Some((id, prev))
+                if *id == tab_id
+                    && range.start < range.end
+                    && text.get(range.clone()) == text.get(prev.clone()) =>
+            {
+                prev.clone()
+            }
+            _ => range.clone(),
+        };
         let Some((next_start, next_end, is_initial)) =
-            find_next_occurrence(&text, range.start, range.end)
+            find_next_occurrence(&text, search_range.start, search_range.end)
         else {
             return;
         };
+        self.last_occurrence = Some((tab_id, next_start..next_end));
         tab.state.update(cx, |s, cx| {
             if is_initial {
                 s.set_selected_range(next_start..next_end, cx);
@@ -1561,6 +1602,57 @@ impl EditorPane {
         .detach();
     }
 
+    fn save_and_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+        let lang_id = tab.language.id.to_owned();
+        let line_ending = tab.line_ending;
+        let lf_text = tab.state.read(cx).value().to_string();
+        let disk_text = line_ending.apply(&lf_text);
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let save_path = path.clone();
+        std::thread::spawn(move || {
+            let res = std::fs::write(&save_path, disk_text.as_bytes())
+                .map_err(|e| format!("Couldn't save {}: {e}", save_path.display()));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(cur_ix) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        let tab = &mut this.tabs[cur_ix];
+                        tab.saved_text = lf_text.clone();
+                        tab.dirty = false;
+                        tab.banner = None;
+                        this.lsp.did_save(path.clone(), lang_id, lf_text);
+                        cx.emit(EditorEvent::SavedFile(path));
+                        this.close_tab(cur_ix, window, cx);
+                    }
+                    Err(error) => {
+                        this.pending_close_tab = None;
+                        this.tabs[cur_ix].banner = Some((error.clone(), true));
+                        cx.emit(EditorEvent::Notice {
+                            text: error,
+                            error: true,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             return;
@@ -1708,6 +1800,10 @@ impl EditorPane {
             .active
             .and_then(|ix| self.tabs.get(ix))
             .is_some_and(|t| t.dirty);
+        let mut title_counts: HashMap<&str, usize> = HashMap::new();
+        for tab in &self.tabs {
+            *title_counts.entry(tab.title.as_ref()).or_insert(0) += 1;
+        }
         h_flex()
             .h(px(34.))
             .flex_none()
@@ -1725,8 +1821,19 @@ impl EditorPane {
                         let is_active = self.active == Some(ix);
                         let lang_color = tab.language.hsla();
                         let dirty = tab.dirty;
+                        let duplicate_title =
+                            title_counts.get(tab.title.as_ref()).copied().unwrap_or(0) > 1;
+                        let disambig_parent = duplicate_title.then(|| {
+                            tab.path
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_owned()
+                        });
                         h_flex()
                             .id(("editor-tab", tab.id))
+                            .relative()
                             .h_full()
                             .px_2p5()
                             .gap_1p5()
@@ -1736,10 +1843,15 @@ impl EditorPane {
                             .cursor_pointer()
                             .text_xs()
                             .when(is_active, |d| {
-                                d.bg(c::editor_dark())
-                                    .text_color(c::text())
-                                    .border_t_2()
-                                    .border_color(c::accent())
+                                d.bg(c::editor_dark()).text_color(c::text()).child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.))
+                                        .bg(c::accent()),
+                                )
                             })
                             .when(!is_active, |d| {
                                 d.bg(c::surface())
@@ -1782,6 +1894,9 @@ impl EditorPane {
                                 },
                             )
                             .child(tab.title.clone())
+                            .when_some(disambig_parent.filter(|s| !s.is_empty()), |d, parent| {
+                                d.child(div().text_color(c::text_placeholder()).child(parent))
+                            })
                             .when(dirty, |d| {
                                 d.child(
                                     div()
@@ -2176,7 +2291,10 @@ impl EditorPane {
                         div()
                             .text_xs()
                             .text_color(c::text_placeholder())
-                            .child("Tree-sitter syntax highlighting across 36 languages · Zed One Dark"),
+                            .child(format!(
+                                "Tree-sitter syntax highlighting across 36 languages · {}",
+                                c::active().label()
+                            )),
                     ),
             )
             .child(
@@ -2290,8 +2408,7 @@ impl Render for EditorPane {
                                 .xsmall()
                                 .label("Save & Close")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_tab(ix, cx);
-                                    this.close_tab(ix, window, cx);
+                                    this.save_and_close_tab(ix, window, cx);
                                 })),
                         )
                         .child(
@@ -2785,6 +2902,29 @@ pub fn duplicate_lines(text: &str, start_line: usize, end_line: usize) -> (Strin
         out.push('\n');
     }
     (out, insert_at)
+}
+
+/// Computes the UTF-8 byte range spanning 0-based `start_line..=end_line` (inclusive).
+pub fn line_range_byte_offsets(
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+) -> std::ops::Range<usize> {
+    let mut start_byte = 0usize;
+    let mut end_byte = text.len();
+    let mut offset = 0usize;
+    for (idx, segment) in text.split_inclusive('\n').enumerate() {
+        if idx == start_line {
+            start_byte = offset;
+        }
+        let line_end = offset + segment.trim_end_matches(['\r', '\n']).len();
+        if idx == end_line {
+            end_byte = line_end;
+            break;
+        }
+        offset += segment.len();
+    }
+    start_byte..end_byte.max(start_byte)
 }
 
 /// Finds the word under cursor (when `sel_start == sel_end`) or the next

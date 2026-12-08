@@ -116,6 +116,7 @@ pub struct DiffPanel {
     selected_commit: Option<String>,
     loading: bool,
     busy: bool,
+    confirm_discard: Option<String>,
     notice: Option<(String, bool)>,
     error: Option<String>,
 }
@@ -142,6 +143,7 @@ impl DiffPanel {
             selected_commit: None,
             loading: false,
             busy: false,
+            confirm_discard: None,
             notice: None,
             error: None,
         };
@@ -159,6 +161,7 @@ impl DiffPanel {
         self.selected_file = None;
         self.selected_commit = None;
         self.left_tab = LeftTab::Changes;
+        self.confirm_discard = None;
         self.notice = None;
         self.refresh(cx);
     }
@@ -278,7 +281,52 @@ impl DiffPanel {
         );
     }
 
+    fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["reset".into(), "HEAD".into(), "--".into()],
+            Some("Unstaged all changes.".into()),
+            false,
+            cx,
+        );
+    }
+
+    fn render_discard_btn(
+        &self,
+        ix: usize,
+        discard_path: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let armed = self.confirm_discard.as_deref() == Some(discard_path.as_str());
+        div()
+            .id(("discard-btn", ix))
+            .px_1()
+            .py_0p5()
+            .rounded_sm()
+            .when(armed, |d| {
+                d.bg(c::red().opacity(0.18))
+                    .text_color(c::red())
+                    .font_semibold()
+            })
+            .when(!armed, |d| {
+                d.text_color(c::text_placeholder())
+                    .hover(|s| s.bg(c::element()).text_color(c::red()))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if this.confirm_discard.as_deref() == Some(discard_path.as_str()) {
+                    this.discard_file(discard_path.clone(), cx);
+                } else {
+                    this.confirm_discard = Some(discard_path.clone());
+                    cx.notify();
+                }
+            }))
+            .when(armed, |d| d.child("Discard?"))
+            .when(!armed, |d| d.child(Icon::new(IconName::Undo).xsmall()))
+            .into_any_element()
+    }
+
     fn discard_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.confirm_discard = None;
         self.run_git_action(
             vec!["restore".into(), "--".into(), path.clone()],
             Some(format!("Discarded changes in {path}.")),
@@ -288,6 +336,9 @@ impl DiffPanel {
     }
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let message = self.commit_input.read(cx).value().trim().to_owned();
         if message.is_empty() {
             self.notice = Some(("Enter a commit message first.".into(), true));
@@ -303,14 +354,38 @@ impl DiffPanel {
             cx.notify();
             return;
         }
-        self.commit_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.run_git_action(
-            vec!["commit".into(), "-m".into(), message],
-            Some("Committed staged changes.".into()),
-            true,
-            cx,
-        );
+        self.busy = true;
+        self.notice = None;
+        cx.notify();
+
+        let workspace = self.workspace.clone();
+        let args = vec!["commit".into(), "-m".into(), message];
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(exec_git(&workspace, &args));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => {
+                        this.commit_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.notice = Some(("Committed staged changes.".into(), false));
+                        cx.emit(DiffPanelEvent::Committed);
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
@@ -841,16 +916,33 @@ impl Render for DiffPanel {
                                             .when(!staged.is_empty(), |d| {
                                                 let ws = workspace.clone();
                                                 d.child(
-                                                    div()
+                                                    h_flex()
                                                         .px_2()
                                                         .pt_1p5()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(c::text_placeholder())
-                                                        .child(format!(
-                                                            "STAGED ({})",
-                                                            staged.len()
-                                                        )),
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(c::text_placeholder())
+                                                                .child(format!(
+                                                                    "STAGED ({})",
+                                                                    staged.len()
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("unstage-all-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Unstage All")
+                                                                .disabled(self.busy)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.unstage_all(cx);
+                                                                    },
+                                                                )),
+                                                        ),
                                                 )
                                                 .children(staged.into_iter().enumerate().map(
                                                     |(ix, entry)| {
@@ -1072,30 +1164,11 @@ impl Render for DiffPanel {
                                                                     .child(badge),
                                                             )
                                                             .when(!untracked, |row| {
-                                                                row.child(
-                                                            div()
-                                                                .id(("discard-btn", ix))
-                                                                .p_0p5()
-                                                                .rounded_sm()
-                                                                .text_color(c::text_placeholder())
-                                                                .hover(|s| {
-                                                                    s.bg(c::element())
-                                                                        .text_color(c::red())
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.discard_file(
-                                                                            discard_path.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    },
+                                                                row.child(self.render_discard_btn(
+                                                                    ix,
+                                                                    discard_path.clone(),
+                                                                    cx,
                                                                 ))
-                                                                .child(
-                                                                    Icon::new(IconName::Undo)
-                                                                        .xsmall(),
-                                                                ),
-                                                        )
                                                             })
                                                             .child(
                                                                 div()
@@ -1316,12 +1389,22 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
 
     let diff_args: Vec<String> = scope.git_args().iter().map(|s| (*s).to_owned()).collect();
     let patch = exec_git(workspace, &diff_args).unwrap_or_default();
-    let files = if patch.trim().is_empty() {
+    let mut files = if patch.trim().is_empty() {
         Vec::new()
     } else {
         DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
             .map_err(|e| format!("Couldn't parse diff patch: {e}"))?
     };
+
+    if scope != DiffScope::Staged {
+        for entry in &status {
+            if entry.is_untracked() {
+                if let Some(synth) = synthesize_untracked_diff(workspace, &entry.path) {
+                    files.push(synth);
+                }
+            }
+        }
+    }
 
     let commits = exec_git(
         workspace,
@@ -1340,6 +1423,58 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
         status,
         commits,
     })
+}
+
+pub fn workspace_git_status_map(workspace: &str) -> std::collections::HashMap<String, char> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(out) = exec_git(
+        workspace,
+        &["status".into(), "--porcelain=v1".into(), "-uall".into()],
+    ) else {
+        return map;
+    };
+    for entry in parse_porcelain_status(&out) {
+        let code = if entry.is_untracked() {
+            'U'
+        } else if entry.worktree != ' ' {
+            entry.worktree
+        } else {
+            entry.index
+        };
+        map.insert(entry.path.replace('\\', "/"), code);
+    }
+    map
+}
+
+pub fn synthesize_untracked_diff(workspace: &str, rel_path: &str) -> Option<DiffFile> {
+    let full = Path::new(workspace).join(rel_path);
+    let meta = std::fs::metadata(&full).ok()?;
+    if !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&full).ok()?;
+    if bytes[..bytes.len().min(4096)].contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rel = rel_path.replace('\\', "/");
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len().max(1);
+    let mut patch = format!(
+        "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{count} @@\n"
+    );
+    if lines.is_empty() {
+        patch.push_str("+\n");
+    } else {
+        for line in lines {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
+        .ok()
+        .and_then(|mut parsed| parsed.drain(..).next())
 }
 
 pub fn list_branches(workspace: &str) -> Result<Vec<GitBranch>, String> {

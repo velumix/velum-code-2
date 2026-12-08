@@ -15,14 +15,17 @@ use crate::{Backend, SidebarMode, ViewKind, Workspace};
 impl Workspace {
     pub(crate) fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title: SharedString = if self.view == ViewKind::Notebook {
-            self.notebook
-                .read(cx)
+            let nb = self.notebook.read(cx);
+            let name = nb
                 .current_path()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
-                .unwrap_or("Notebook")
-                .to_owned()
-                .into()
+                .unwrap_or("Notebook");
+            if nb.is_dirty() {
+                format!("{name} •").into()
+            } else {
+                name.to_owned().into()
+            }
         } else if self.view == ViewKind::Editor {
             if let Some(status) = self.active_editor().read(cx).active_status(cx) {
                 let name = status

@@ -10,7 +10,7 @@ use crate::sample::{self, Entry, ToolState};
 use crate::terminal::{TerminalDock, TerminalEvent};
 use crate::tray;
 use crate::workspace::{relative_time, restored_entries, save_catalog_entry};
-use crate::{tail_lines, title_from, Backend, Notification, ViewKind, Workspace};
+use crate::{title_from, Backend, Notification, ViewKind, Workspace};
 
 impl Workspace {
     /// Shows a panel, or returns to the editor if it is already open.
@@ -249,9 +249,69 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn attach_context_path(&mut self, path: String) {
+        if let Some(thread) = self.threads.get_mut(self.active) {
+            if !thread.pending_context.contains(&path) {
+                thread.pending_context.push(path);
+            }
+        }
+    }
+
+    pub(crate) fn try_run_slash_command(
+        &mut self,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd.trim().to_ascii_lowercase().as_str() {
+            "/new" => {
+                self.new_thread(cx);
+                true
+            }
+            "/diff" => {
+                self.show_view(ViewKind::Diff, cx);
+                true
+            }
+            "/terminal" => {
+                self.toggle_terminal(window, cx);
+                true
+            }
+            "/search" => {
+                self.open_workspace_search(window, cx);
+                true
+            }
+            "/colab" | "/kernel" => {
+                self.open_kernel_picker(window, cx);
+                true
+            }
+            "/stop" => {
+                self.stop(cx);
+                true
+            }
+            "/checkpoint" => {
+                self.restore_last_checkpoint(Some(window), cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
-        if (text.is_empty() && self.pending_context.is_empty()) || self.threads.is_empty() {
+        if text.starts_with('/')
+            && !text.contains(' ')
+            && self.try_run_slash_command(&text, window, cx)
+        {
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
+        let has_context = self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| !t.pending_context.is_empty());
+        if (text.is_empty() && !has_context) || self.threads.is_empty() {
             return;
         }
         let thread = &self.threads[self.active];
@@ -265,12 +325,12 @@ impl Workspace {
             return;
         };
         // Attached paths ride at the top of the prompt as @references.
-        let text = if self.pending_context.is_empty() {
+        let pending = std::mem::take(&mut self.threads[self.active].pending_context);
+        let text = if pending.is_empty() {
             text
         } else {
-            let refs = self
-                .pending_context
-                .drain(..)
+            let refs = pending
+                .into_iter()
                 .map(|path| format!("@{path}"))
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -292,15 +352,21 @@ impl Workspace {
         let yolo = self.yolo;
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
+        let already_running = self.threads[active_ix].running;
         self.threads[active_ix].running = true;
         self.checkpoint_banner_dismissed = true;
-        if !matches!(
-            self.threads[active_ix].entries.last(),
-            Some(Entry::Thinking(_))
-        ) {
+        if !already_running
+            && !matches!(
+                self.threads[active_ix].entries.last(),
+                Some(Entry::Thinking { .. })
+            )
+        {
             self.push(
                 active_ix,
-                Entry::Thinking(format!("Connecting to {provider_label}…").into()),
+                Entry::Thinking {
+                    label: format!("Connecting to {provider_label}…").into(),
+                    body: SharedString::default(),
+                },
                 cx,
             );
         }
@@ -351,10 +417,7 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 for path in chosen {
-                    let path = path.display().to_string();
-                    if !this.pending_context.contains(&path) {
-                        this.pending_context.push(path);
-                    }
+                    this.attach_context_path(path.display().to_string());
                 }
                 cx.notify();
             });
@@ -413,6 +476,24 @@ impl Workspace {
                                     this.open_in_editor(path.clone(), *row, *column, window, cx);
                                 } else if let Some(app) = this.app_handle() {
                                     let _ = backend::open_terminal_path(&app, path, *row, *column);
+                                }
+                            }
+                            TerminalEvent::OpenUrl(url) => {
+                                let lower = url.to_ascii_lowercase();
+                                let is_local = lower.starts_with("http://localhost")
+                                    || lower.starts_with("http://127.0.0.1")
+                                    || lower.starts_with("http://0.0.0.0")
+                                    || lower.starts_with("https://localhost")
+                                    || lower.starts_with("https://127.0.0.1");
+                                if is_local {
+                                    this.view = ViewKind::Editor;
+                                    this.preview_open = true;
+                                    this.preview.update(cx, |p, cx| {
+                                        p.open_web(url.clone(), window, cx);
+                                    });
+                                    cx.notify();
+                                } else {
+                                    crate::workspace::colab::open_external_url(url);
                                 }
                             }
                         },
@@ -497,7 +578,7 @@ impl Workspace {
                 // Replace the optimistic pre-turn "Connecting…" placeholder cleanly.
                 if matches!(
                     self.threads[ix].entries.last(),
-                    Some(Entry::Thinking(t)) if t.starts_with("Connecting to ")
+                    Some(Entry::Thinking { label, .. }) if label.starts_with("Connecting to ")
                 ) {
                     let last = self.threads[ix].entries.len() - 1;
                     self.replace(ix, last, Entry::User(prompt.into()), cx);
@@ -520,16 +601,65 @@ impl Workspace {
                 if label.is_empty() {
                     return;
                 }
-                if matches!(self.threads[ix].entries.last(), Some(Entry::Thinking(_))) {
+                if let Some(Entry::Thinking { body, .. }) = self.threads[ix].entries.last().cloned()
+                {
                     let last = self.threads[ix].entries.len() - 1;
-                    self.replace(ix, last, Entry::Thinking(label.to_owned().into()), cx);
+                    self.replace(
+                        ix,
+                        last,
+                        Entry::Thinking {
+                            label: label.to_owned().into(),
+                            body,
+                        },
+                        cx,
+                    );
                 } else {
-                    self.push(ix, Entry::Thinking(label.to_owned().into()), cx);
+                    self.push(
+                        ix,
+                        Entry::Thinking {
+                            label: label.to_owned().into(),
+                            body: SharedString::default(),
+                        },
+                        cx,
+                    );
                 }
             }
-            Update::Reasoning => {
-                if !matches!(self.threads[ix].entries.last(), Some(Entry::Thinking(_))) {
-                    self.push(ix, Entry::Thinking("Thinking".into()), cx);
+            Update::Reasoning(text) => {
+                if let Some(Entry::Thinking { label, body }) =
+                    self.threads[ix].entries.last().cloned()
+                {
+                    let last = self.threads[ix].entries.len() - 1;
+                    let next_body: SharedString = if text.is_empty() {
+                        body
+                    } else {
+                        let mut joined = String::with_capacity(body.len() + text.len());
+                        joined.push_str(&body);
+                        joined.push_str(&text);
+                        joined.into()
+                    };
+                    let next_label = if label.starts_with("Connecting to ") {
+                        "Thinking".into()
+                    } else {
+                        label
+                    };
+                    self.replace(
+                        ix,
+                        last,
+                        Entry::Thinking {
+                            label: next_label,
+                            body: next_body,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.push(
+                        ix,
+                        Entry::Thinking {
+                            label: "Thinking".into(),
+                            body: text.into(),
+                        },
+                        cx,
+                    );
                 }
             }
             Update::ToolStart {
@@ -546,21 +676,89 @@ impl Workspace {
                 let entry = Entry::Tool {
                     icon: sample::tool_icon(&name),
                     title: title.into(),
+                    input: SharedString::default(),
                     detail: SharedString::default(),
                     state: ToolState::Running,
                 };
                 self.push(ix, entry, cx);
             }
+            Update::ToolInput {
+                task_id,
+                detail,
+                input,
+            } => {
+                if let Some(&row) = self.threads[ix].tools.get(&task_id) {
+                    if let Some(Entry::Tool {
+                        icon,
+                        mut title,
+                        detail: out,
+                        state,
+                        ..
+                    }) = self.threads[ix].entries.get(row).cloned()
+                    {
+                        if let Some(d) = detail {
+                            if !d.is_empty() && !title.contains("  ") {
+                                title = format!("{title}  {d}").into();
+                            }
+                        }
+                        self.replace(
+                            ix,
+                            row,
+                            Entry::Tool {
+                                icon,
+                                title,
+                                input: input.into(),
+                                detail: out,
+                                state,
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
+            Update::ToolDelta { task_id, text } => {
+                if let Some(&row) = self.threads[ix].tools.get(&task_id) {
+                    if let Some(Entry::Tool {
+                        icon,
+                        title,
+                        input,
+                        detail,
+                        state,
+                    }) = self.threads[ix].entries.get(row).cloned()
+                    {
+                        let mut joined = String::with_capacity(detail.len() + text.len());
+                        joined.push_str(&detail);
+                        joined.push_str(&text);
+                        self.replace(
+                            ix,
+                            row,
+                            Entry::Tool {
+                                icon,
+                                title,
+                                input,
+                                detail: crate::workspace::cap_tool_output(&joined).into(),
+                                state,
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
             Update::ToolOutput { task_id, text } => {
                 if let Some(&row) = self.threads[ix].tools.get(&task_id) {
                     if let Some(Entry::Tool {
-                        icon, title, state, ..
+                        icon,
+                        title,
+                        input,
+                        state,
+                        ..
                     }) = self.threads[ix].entries.get(row).cloned()
                     {
                         let entry = Entry::Tool {
                             icon,
                             title,
-                            detail: tail_lines(&text, 6).into(),
+                            input,
+                            detail: crate::workspace::cap_tool_output(&text).into(),
                             state,
                         };
                         self.replace(ix, row, entry, cx);
@@ -572,6 +770,7 @@ impl Workspace {
                     if let Some(Entry::Tool {
                         icon,
                         title,
+                        input,
                         detail,
                         ..
                     }) = self.threads[ix].entries.get(row).cloned()
@@ -587,6 +786,7 @@ impl Workspace {
                             Entry::Tool {
                                 icon,
                                 title,
+                                input,
                                 detail,
                                 state,
                             },
@@ -594,6 +794,30 @@ impl Workspace {
                         );
                     }
                 }
+            }
+            Update::Usage {
+                used_tokens,
+                window_tokens,
+            } => {
+                self.threads[ix].context_used = Some(used_tokens);
+                if window_tokens.is_some() {
+                    self.threads[ix].context_window = window_tokens;
+                }
+                cx.notify();
+            }
+            Update::UsageReset => {
+                self.threads[ix].context_used = None;
+                self.threads[ix].context_window = None;
+                cx.notify();
+            }
+            Update::Todos(items) => {
+                self.threads[ix].todos = items;
+                cx.notify();
+            }
+            Update::QueueState { queued, running } => {
+                self.threads[ix].queued_count = queued;
+                self.threads[ix].running = running;
+                cx.notify();
             }
             Update::TurnEnd { error } => {
                 self.threads[ix].running = false;
@@ -678,8 +902,13 @@ impl Workspace {
         self.respond(request, Some(choice), Vec::new(), false, cx);
     }
 
-    /// Sends the selected options for every question of a request.
-    pub(crate) fn respond_answers(&mut self, request_ix: usize, cx: &mut Context<Self>) {
+    /// Sends the selected options or free-text response for every question of a request.
+    pub(crate) fn respond_answers(
+        &mut self,
+        request_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(request) = self
             .threads
             .get(self.active)
@@ -687,24 +916,40 @@ impl Workspace {
         else {
             return;
         };
+        let free_text = self.question_input.read(cx).value().trim().to_owned();
         let questions = request.questions.clone();
         let answers: Vec<Answer> = questions
             .iter()
-            .map(|question| Answer {
-                question_id: question.id.clone(),
-                selected: self.threads[self.active]
+            .map(|question| {
+                let selected = self.threads[self.active]
                     .selections
                     .get(&question.id)
                     .cloned()
-                    .unwrap_or_default(),
-                text: None,
+                    .unwrap_or_default();
+                let text =
+                    if question.options.is_empty() && question.free_text && !free_text.is_empty() {
+                        Some(free_text.clone())
+                    } else {
+                        None
+                    };
+                Answer {
+                    question_id: question.id.clone(),
+                    selected,
+                    text,
+                }
             })
             .collect();
         let ready = questions.iter().zip(&answers).all(|(question, answer)| {
-            let count = answer.selected.len();
-            count >= question.min && count <= question.max && (question.multiple || count == 1)
+            if question.options.is_empty() && question.free_text {
+                answer.text.as_deref().is_some_and(|t| !t.is_empty())
+            } else {
+                let count = answer.selected.len();
+                count >= question.min && count <= question.max && (question.multiple || count == 1)
+            }
         });
         if ready {
+            self.question_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
             self.respond(request_ix, None, answers, false, cx);
         }
     }
@@ -1050,7 +1295,9 @@ impl Workspace {
             .update(cx, |t, cx| t.set_entries(entries, cx));
         let provider = self.active_provider();
         self.ensure_catalog(provider, cx);
-        self.sync_workspace_views(cx);
+        if self.workspace_path() != self.synced_workspace {
+            self.sync_workspace_views(cx);
+        }
         cx.notify();
     }
 

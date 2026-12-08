@@ -82,12 +82,17 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(46.))
-            .left_0()
-            .right_0()
+            .inset_0()
+            .pt(px(46.))
             .flex()
+            .items_start()
             .justify_center()
             .px_6()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_quick_open(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(580.))
@@ -98,6 +103,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1p5()
                     .child(
@@ -144,7 +150,14 @@ impl Workspace {
                                 .child("No matching files in this workspace."),
                         )
                     })
-                    .children(rows),
+                    .child(
+                        v_flex()
+                            .id("quick-open-scroll")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .children(rows),
+                    ),
             )
             .into_any_element()
     }
@@ -257,12 +270,17 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(46.))
-            .left_0()
-            .right_0()
+            .inset_0()
+            .pt(px(46.))
             .flex()
+            .items_start()
             .justify_center()
             .px_6()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_symbol_picker(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(620.))
@@ -273,6 +291,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1p5()
                     .child(
@@ -391,12 +410,17 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(46.))
-            .left_0()
-            .right_0()
+            .inset_0()
+            .pt(px(46.))
             .flex()
+            .items_start()
             .justify_center()
             .px_6()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_inline_edit(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(640.))
@@ -406,6 +430,8 @@ impl Workspace {
                     .border_color(c::accent())
                     .bg(c::surface())
                     .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2p5()
                     .gap_2()
                     .child(
@@ -518,12 +544,17 @@ impl Workspace {
         };
         div()
             .absolute()
-            .top(px(46.))
-            .left_0()
-            .right_0()
+            .inset_0()
+            .pt(px(46.))
             .flex()
+            .items_start()
             .justify_center()
             .px_6()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_goto_line(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(420.))
@@ -534,6 +565,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1p5()
                     .child(
@@ -658,11 +690,16 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(58.))
-            .left_0()
-            .right_0()
+            .inset_0()
+            .pt(px(58.))
             .flex()
+            .items_start()
             .justify_center()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(520.))
@@ -673,6 +710,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1p5()
                     .child(

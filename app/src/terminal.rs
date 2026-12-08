@@ -90,18 +90,26 @@ struct Layout {
     cell: Size<Pixels>,
 }
 
-/// A Ctrl+hovered file reference: its grid row, columns and target.
+#[derive(Clone, PartialEq)]
+enum LinkTarget {
+    File {
+        path: PathBuf,
+        row: Option<u32>,
+        column: Option<u32>,
+    },
+    Url(String),
+}
+
+/// A Ctrl+hovered file or URL reference: its grid row, columns and target.
 #[derive(Clone, PartialEq)]
 struct Link {
     line: i32,
     start: usize,
     end: usize,
-    path: PathBuf,
-    row: Option<u32>,
-    column: Option<u32>,
+    target: LinkTarget,
 }
 
-/// Raised when the user closes the terminal or Ctrl+clicks a file reference.
+/// Raised when the user closes the terminal or Ctrl+clicks a file or URL reference.
 pub enum TerminalEvent {
     Close,
     OpenLocation {
@@ -109,6 +117,7 @@ pub enum TerminalEvent {
         row: Option<u32>,
         column: Option<u32>,
     },
+    OpenUrl(String),
 }
 
 impl EventEmitter<TerminalEvent> for TerminalPanel {}
@@ -536,7 +545,7 @@ impl TerminalPanel {
         cx.notify();
     }
 
-    /// The existing file referenced under `point`, if any.
+    /// The existing file or HTTP/HTTPS URL referenced under `point`, if any.
     fn link_at(&self, point: GridPoint) -> Option<Link> {
         let (text, base) = self.with_term(|term| {
             let text = row_text(term, point.line);
@@ -546,6 +555,17 @@ impl TerminalPanel {
                 .find_map(|line| prompt_directory(&row_text(term, Line(line))));
             (text, base)
         })?;
+        if let Some((start, end, url)) = find_url_candidates(&text)
+            .into_iter()
+            .find(|(s, e, _)| (*s..*e).contains(&point.column.0))
+        {
+            return Some(Link {
+                line: point.line.0,
+                start,
+                end,
+                target: LinkTarget::Url(url),
+            });
+        }
         let candidate = find_path_candidates(&text)
             .into_iter()
             .find(|c| (c.start..c.end).contains(&point.column.0))?;
@@ -557,18 +577,27 @@ impl TerminalPanel {
             line: point.line.0,
             start: candidate.start,
             end: candidate.end,
-            path,
-            row: candidate.line,
-            column: candidate.column,
+            target: LinkTarget::File {
+                path,
+                row: candidate.line,
+                column: candidate.column,
+            },
         })
     }
 
     fn open_link(&self, link: &Link, cx: &mut Context<Self>) {
-        cx.emit(TerminalEvent::OpenLocation {
-            path: link.path.clone(),
-            row: link.row,
-            column: link.column,
-        });
+        match &link.target {
+            LinkTarget::File { path, row, column } => {
+                cx.emit(TerminalEvent::OpenLocation {
+                    path: path.clone(),
+                    row: *row,
+                    column: *column,
+                });
+            }
+            LinkTarget::Url(url) => {
+                cx.emit(TerminalEvent::OpenUrl(url.clone()));
+            }
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -695,7 +724,12 @@ impl Render for TerminalPanel {
         )
         .size_full();
 
+        let scrolled_up = self
+            .with_term(|term| term.grid().display_offset() > 0)
+            .unwrap_or(false);
+
         v_flex()
+            .relative()
             .size_full()
             .bg(rgb(palette.background))
             .when(self.show_header, |d| d.child(self.header(cx)))
@@ -720,6 +754,33 @@ impl Render for TerminalPanel {
                     })
                     .when(self.error.is_none(), |d| d.child(grid)),
             )
+            .when(scrolled_up, |d| {
+                d.child(
+                    h_flex()
+                        .id("terminal-jump-bottom")
+                        .absolute()
+                        .right_3()
+                        .bottom_2()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .bg(c::surface())
+                        .shadow_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(c::text())
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.with_term(|term| term.scroll_display(Scroll::Bottom));
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::ArrowDown).xsmall())
+                        .child("Bottom"),
+                )
+            })
     }
 }
 
@@ -1113,15 +1174,16 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         _ => {}
     }
     // Ctrl+letter → C0 control (AltGr arrives as Ctrl+Alt and types text).
+    // Leave Ctrl+Shift+<letter> unhandled so IDE shortcuts (Palette, Search, etc.) fire.
     if m.control && !m.alt {
         let mut chars = keystroke.key.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             let byte = match ch.to_ascii_lowercase() {
-                c @ 'a'..='z' => c as u8 & 0x1f,
+                c @ 'a'..='z' if !m.shift => c as u8 & 0x1f,
                 '@' | '2' => 0,
-                '[' => 0x1b,
-                '\\' => 0x1c,
-                ']' => 0x1d,
+                '[' if !m.shift => 0x1b,
+                '\\' if !m.shift => 0x1c,
+                ']' if !m.shift => 0x1d,
                 '^' | '6' => 0x1e,
                 '_' | '-' => 0x1f,
                 _ => return None,
@@ -1140,6 +1202,35 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     }
     bytes.extend(text.into_bytes());
     Some(bytes)
+}
+
+/// Finds `http://` and `https://` URLs on a terminal line as `(start_col, end_col, url)`.
+pub(crate) fn find_url_candidates(line: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < line.len() {
+        let rest = &line[offset..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        let start_byte = offset + rel;
+        let tail = &line[start_byte..];
+        let end_rel = tail
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(tail.len());
+        let raw = tail[..end_rel].trim_end_matches(['.', ',', ';', ')', ']', '}']);
+        if raw.len() > "https://".len() {
+            let start_col = line[..start_byte].chars().count();
+            let end_col = start_col + raw.chars().count();
+            out.push((start_col, end_col, raw.to_owned()));
+        }
+        offset = start_byte + end_rel.max(1);
+    }
+    out
 }
 
 /// A file reference printed in terminal output, e.g. `src/app.ts:12:4`.
@@ -1307,6 +1398,9 @@ impl TerminalDock {
                         column: *column,
                     });
                 }
+                TerminalEvent::OpenUrl(url) => {
+                    cx.emit(TerminalEvent::OpenUrl(url.clone()));
+                }
             },
         );
         self.tabs.push(TerminalTab {
@@ -1325,6 +1419,16 @@ impl TerminalDock {
         if let Some(tab) = self.tabs.get(self.active) {
             tab.panel.read(cx).focus_handle().focus(window, cx);
         }
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.panel.read(cx).focus_handle().is_focused(window))
+    }
+
+    pub fn set_workspace(&mut self, workspace: String) {
+        self.workspace = workspace;
     }
 
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1559,6 +1663,7 @@ mod tests {
             key_bytes(&key("c", true, false, false, None), false),
             Some(vec![3])
         );
+        assert_eq!(key_bytes(&key("p", true, false, true, None), false), None);
         assert_eq!(
             key_bytes(&key("left", true, false, false, None), false),
             Some(b"\x1b[1;5D".to_vec())
@@ -1624,5 +1729,14 @@ mod tests {
             resolve(AnsiColor::Indexed(1), &colors, &palette),
             Hsla::from(rgb(0x123456))
         );
+    }
+
+    #[test]
+    fn detects_http_and_https_urls_in_terminal_lines() {
+        let urls =
+            super::find_url_candidates("Local: http://localhost:5173/ (docs: https://zed.dev).");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].2, "http://localhost:5173/");
+        assert_eq!(urls[1].2, "https://zed.dev");
     }
 }

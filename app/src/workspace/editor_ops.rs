@@ -93,9 +93,7 @@ impl Workspace {
                 cx.notify();
             }
             EditorEvent::AttachToAgent(path) => {
-                if !self.pending_context.contains(path) {
-                    self.pending_context.push(path.clone());
-                }
+                self.attach_context_path(path.clone());
                 if self.view != ViewKind::Chat {
                     self.agent_dock_open = true;
                 }
@@ -111,6 +109,28 @@ impl Workspace {
                     EditorGroup::Secondary => self.editor.clone(),
                 };
                 sibling.update(cx, |e, cx| e.sync_external_save(path, window, cx));
+                if self.preview_open {
+                    let is_web_asset =
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "html"
+                                        | "htm"
+                                        | "css"
+                                        | "js"
+                                        | "jsx"
+                                        | "ts"
+                                        | "tsx"
+                                        | "svelte"
+                                        | "vue"
+                                )
+                            });
+                    if is_web_asset {
+                        self.preview.read(cx).reload_if_web();
+                    }
+                }
                 self.refresh_outline(cx);
             }
             EditorEvent::OpenPreview { path, content } => {
@@ -244,6 +264,7 @@ impl Workspace {
     /// Keeps Explorer, Editor breadcrumbs, Quick Open index, and git branch aligned.
     pub(crate) fn sync_workspace_views(&mut self, cx: &mut Context<Self>) {
         let ws = self.workspace_path();
+        self.synced_workspace = ws.clone();
         record_recent_workspace(&mut self.recent_workspaces, &ws);
         self.fs_watcher = Some(watcher::WorkspaceWatcher::start(
             PathBuf::from(&ws),
@@ -251,6 +272,9 @@ impl Workspace {
         ));
         self.lsp.set_workspace(PathBuf::from(&ws));
         self.ext_host.set_workspace(PathBuf::from(&ws));
+        if let Some(dock) = &self.terminal {
+            dock.update(cx, |d, _| d.set_workspace(ws.clone()));
+        }
         self.checkpoints.clear();
         self.checkpoint_banner_dismissed = false;
         self.lsp_errors = 0;
@@ -570,14 +594,9 @@ impl Workspace {
             cx.notify();
             return;
         };
+        self.close_all_overlays(window, cx);
         self.inline_edit_target = Some(target);
         self.inline_edit_open = true;
-        self.quick_open_open = false;
-        self.symbol_picker_open = false;
-        self.branch_menu_open = false;
-        self.gojo_menu_open = false;
-        self.palette_open = false;
-        self.notifications_open = false;
         self.inline_edit_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -590,6 +609,7 @@ impl Workspace {
         self.inline_edit_target = None;
         self.inline_edit_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_primary_focus(window, cx);
         cx.notify();
     }
 
@@ -623,22 +643,64 @@ impl Workspace {
             return;
         };
         let prompt = editor::build_inline_edit_prompt(&target, &instruction);
+        let mut open_paths = self.editor.read(cx).open_tab_paths();
+        open_paths.extend(self.editor_split.read(cx).open_tab_paths());
+        let workspace_dir = PathBuf::from(self.workspace_path());
+        let cp_label = format!("Inline Edit: {}", target.display_ref);
+        let app = app.clone();
+        let yolo = self.yolo;
+        let active_ix = self.active;
+        let provider_label = self.threads[active_ix].provider.label();
+        self.threads[active_ix].running = true;
+        self.checkpoint_banner_dismissed = true;
         self.inline_edit_pending_ref = Some(target.display_ref.clone());
         self.inline_edit_diff_ready = None;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
         }
-        if let Err(error) = backend::send(app, &session, &prompt, self.yolo) {
-            self.inline_edit_pending_ref = None;
+        if !matches!(
+            self.threads[active_ix].entries.last(),
+            Some(Entry::Thinking { .. })
+        ) {
             self.push(
-                self.active,
-                Entry::Notice {
-                    text: error.into(),
-                    error: true,
+                active_ix,
+                Entry::Thinking {
+                    label: format!("Connecting to {provider_label}…").into(),
+                    body: SharedString::default(),
                 },
                 cx,
             );
         }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let cp = checkpoints::capture_checkpoint(&workspace_dir, cp_label, &open_paths);
+            let res = backend::send(&app, &session, &prompt, yolo);
+            let _ = tx.send((cp, res));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((cp, res)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.checkpoints.push(cp);
+                if let Err(error) = res {
+                    this.inline_edit_pending_ref = None;
+                    if let Some(thread) = this.threads.get_mut(active_ix) {
+                        thread.running = false;
+                    }
+                    this.push(
+                        active_ix,
+                        Entry::Notice {
+                            text: error.into(),
+                            error: true,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

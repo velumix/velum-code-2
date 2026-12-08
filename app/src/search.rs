@@ -1,6 +1,7 @@
 //! Workspace-wide literal and regex search (`Ctrl+Shift+F`) for the left dock.
 //! Runs off the UI thread, groups hits by file, and jumps straight to the
 //! matching `line:col` inside `EditorPane`.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -33,6 +34,8 @@ pub struct SearchHit {
     pub line: u32,
     pub column: u32,
     pub preview: String,
+    pub match_start: usize,
+    pub match_end: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -70,10 +73,13 @@ pub struct SearchPanel {
     use_regex: bool,
     whole_word: bool,
     searching: bool,
+    has_searched: bool,
     replacing: bool,
+    confirm_replace_all: bool,
     truncated: bool,
     total_hits: usize,
     results: Vec<FileMatches>,
+    collapsed_files: HashSet<PathBuf>,
     notice: Option<String>,
     error: Option<String>,
     generation: u64,
@@ -107,7 +113,10 @@ impl SearchPanel {
             window,
             |this, _, event: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.replace_all(cx);
+                    if !this.results.is_empty() && !this.replacing {
+                        this.confirm_replace_all = true;
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -131,10 +140,13 @@ impl SearchPanel {
             use_regex: false,
             whole_word: false,
             searching: false,
+            has_searched: false,
             replacing: false,
+            confirm_replace_all: false,
             truncated: false,
             total_hits: 0,
             results: Vec::new(),
+            collapsed_files: HashSet::new(),
             notice: None,
             error: None,
             generation: 0,
@@ -156,8 +168,11 @@ impl SearchPanel {
         }
         self.workspace = workspace;
         self.results.clear();
+        self.collapsed_files.clear();
+        self.has_searched = false;
         self.total_hits = 0;
         self.truncated = false;
+        self.confirm_replace_all = false;
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -185,6 +200,7 @@ impl SearchPanel {
         let replacement = self.replace_input.read(cx).value().to_string();
         let options = self.search_options();
         self.replacing = true;
+        self.confirm_replace_all = false;
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -209,7 +225,7 @@ impl SearchPanel {
                         if !changed_paths.is_empty() {
                             cx.emit(SearchEvent::FilesReplaced(changed_paths));
                         }
-                        this.run_search(cx);
+                        this.run_search_keep_notice(cx);
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -227,12 +243,20 @@ impl SearchPanel {
     }
 
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.run_search_keep_notice(cx);
+    }
+
+    fn run_search_keep_notice(&mut self, cx: &mut Context<Self>) {
+        self.confirm_replace_all = false;
         let raw = self.query.read(cx).value().trim().to_owned();
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
         if raw.is_empty() {
             self.searching = false;
+            self.has_searched = false;
             self.results.clear();
+            self.collapsed_files.clear();
             self.total_hits = 0;
             self.truncated = false;
             self.error = None;
@@ -242,8 +266,13 @@ impl SearchPanel {
 
         let workspace = self.workspace.clone();
         let options = self.search_options();
-        let filter_raw = self.files_filter.read(cx).value().trim().to_owned();
+        let filter_raw = if self.filter_open {
+            self.files_filter.read(cx).value().trim().to_owned()
+        } else {
+            String::new()
+        };
         self.searching = true;
+        self.has_searched = true;
         self.error = None;
         cx.notify();
 
@@ -356,7 +385,56 @@ impl Render for SearchPanel {
                                         .tooltip("Replace in all matching files")
                                         .disabled(self.replacing || self.results.is_empty())
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.results.is_empty() && !this.replacing {
+                                                this.confirm_replace_all = true;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.confirm_replace_all && !self.results.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::yellow())
+                                .bg(c::editor_dark())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(c::text())
+                                        .child(format!(
+                                            "Replace {} match{} in {} file{}?",
+                                            self.total_hits,
+                                            if self.total_hits == 1 { "" } else { "es" },
+                                            self.results.len(),
+                                            if self.results.len() == 1 { "" } else { "s" },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("search-replace-confirm")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Replace")
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             this.replace_all(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("search-replace-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_replace_all = false;
+                                            cx.notify();
                                         })),
                                 ),
                         )
@@ -384,7 +462,7 @@ impl Render for SearchPanel {
                                 toggle_chip("search-case", "Aa", self.case_sensitive).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.case_sensitive = !this.case_sensitive;
-                                        this.run_search(cx);
+                                        this.run_search_keep_notice(cx);
                                     }),
                                 ),
                             )
@@ -392,14 +470,14 @@ impl Render for SearchPanel {
                                 toggle_chip("search-whole-word", r"\b", self.whole_word).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.whole_word = !this.whole_word;
-                                        this.run_search(cx);
+                                        this.run_search_keep_notice(cx);
                                     }),
                                 ),
                             )
                             .child(toggle_chip("search-regex", ".*", self.use_regex).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.use_regex = !this.use_regex;
-                                    this.run_search(cx);
+                                    this.run_search_keep_notice(cx);
                                 }),
                             ))
                             .child(
@@ -475,19 +553,56 @@ impl Render for SearchPanel {
                     .overflow_y_scroll()
                     .p_1()
                     .gap_1()
+                    .when(
+                        self.has_searched
+                            && !self.searching
+                            && self.results.is_empty()
+                            && self.error.is_none(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_3()
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child("No matches found."),
+                            )
+                        },
+                    )
                     .children(self.results.iter().enumerate().map(|(file_ix, group)| {
                         let lang_color = languages::detect_for_path(&group.path, None).hsla();
+                        let collapsed = self.collapsed_files.contains(&group.path);
+                        let toggle_path = group.path.clone();
                         v_flex()
                             .id(("search-file", file_ix))
                             .gap_0p5()
                             .child(
                                 h_flex()
+                                    .id(("search-file-hdr", file_ix))
                                     .px_1p5()
                                     .py_0p5()
-                                    .gap_1p5()
+                                    .gap_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.collapsed_files.remove(&toggle_path) {
+                                            this.collapsed_files.insert(toggle_path.clone());
+                                        }
+                                        cx.notify();
+                                    }))
                                     .text_xs()
                                     .font_medium()
                                     .text_color(c::text())
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall()
+                                        .text_color(c::text_placeholder()),
+                                    )
                                     .child(
                                         div()
                                             .size(px(6.))
@@ -523,51 +638,72 @@ impl Render for SearchPanel {
                                                     s.bg(c::element()).text_color(c::accent())
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.replace_files(vec![file_path.clone()], cx);
                                                 }))
                                                 .child(Icon::new(IconName::Replace).xsmall()),
                                         )
                                     }),
                             )
-                            .children(group.hits.iter().enumerate().map(|(hit_ix, hit)| {
-                                let path = group.path.clone();
-                                let row = hit.line;
-                                let col = hit.column;
-                                h_flex()
-                                    .id(("search-hit", file_ix * 1000 + hit_ix))
-                                    .pl_4()
-                                    .pr_1p5()
-                                    .py_0p5()
-                                    .gap_1p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SearchEvent::OpenLocation {
-                                            path: path.clone(),
-                                            row,
-                                            column: col,
-                                        });
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(46.))
-                                            .flex_none()
-                                            .font_family(MONO)
-                                            .text_color(c::text_placeholder())
-                                            .child(format!("{row}:{col}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(MONO)
-                                            .text_color(c::text_muted())
-                                            .child(hit.preview.clone()),
-                                    )
-                            }))
+                            .when(!collapsed, |d| {
+                                d.children(group.hits.iter().enumerate().map(|(hit_ix, hit)| {
+                                    let path = group.path.clone();
+                                    let row = hit.line;
+                                    let col = hit.column;
+                                    let (before, matched, after) = split_highlight(
+                                        &hit.preview,
+                                        hit.match_start,
+                                        hit.match_end,
+                                    );
+                                    h_flex()
+                                        .id(("search-hit", file_ix * 10_000 + hit_ix))
+                                        .pl_4()
+                                        .pr_1p5()
+                                        .py_0p5()
+                                        .gap_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .hover(|s| s.bg(c::element_hover()))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(SearchEvent::OpenLocation {
+                                                path: path.clone(),
+                                                row,
+                                                column: col,
+                                            });
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(46.))
+                                                .flex_none()
+                                                .font_family(MONO)
+                                                .text_color(c::text_placeholder())
+                                                .child(format!("{row}:{col}")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .font_family(MONO)
+                                                .text_color(c::text_muted())
+                                                .when(!before.is_empty(), |r| r.child(before))
+                                                .when(!matched.is_empty(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px_0p5()
+                                                            .rounded_sm()
+                                                            .bg(c::accent().opacity(0.24))
+                                                            .text_color(c::text())
+                                                            .child(matched),
+                                                    )
+                                                })
+                                                .when(!after.is_empty(), |r| {
+                                                    r.child(div().truncate().child(after))
+                                                }),
+                                        )
+                                }))
+                            })
                     })),
             )
     }
@@ -713,25 +849,70 @@ fn search_workspace(
     })
 }
 
+fn split_highlight(preview: &str, start: usize, end: usize) -> (String, String, String) {
+    if start < end
+        && end <= preview.len()
+        && preview.is_char_boundary(start)
+        && preview.is_char_boundary(end)
+    {
+        (
+            preview[..start].to_owned(),
+            preview[start..end].to_owned(),
+            preview[end..].to_owned(),
+        )
+    } else {
+        (preview.to_owned(), String::new(), String::new())
+    }
+}
+
+fn build_match_snippet(line: &str, m_start: usize, m_end: usize) -> (String, usize, usize) {
+    let lead_trim = line.len() - line.trim_start().len();
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    let rel_start = m_start.saturating_sub(lead_trim).min(trimmed.len());
+    let rel_end = m_end.saturating_sub(lead_trim).min(trimmed.len());
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    if chars.len() <= MAX_SNIPPET_CHARS {
+        return (trimmed.to_owned(), rel_start, rel_end);
+    }
+    let match_char = chars.partition_point(|&(b, _)| b < rel_start);
+    let win_start_char = match_char.saturating_sub(36);
+    let win_end_char = (win_start_char + MAX_SNIPPET_CHARS).min(chars.len());
+    let byte_start = chars[win_start_char].0;
+    let byte_end = if win_end_char < chars.len() {
+        chars[win_end_char].0
+    } else {
+        trimmed.len()
+    };
+    let mut out = String::new();
+    let mut prefix_len = 0usize;
+    if win_start_char > 0 {
+        out.push('…');
+        prefix_len = '…'.len_utf8();
+    }
+    out.push_str(&trimmed[byte_start..byte_end]);
+    if win_end_char < chars.len() {
+        out.push('…');
+    }
+    let adj_start = prefix_len + rel_start.saturating_sub(byte_start);
+    let adj_end = (prefix_len + rel_end.saturating_sub(byte_start)).min(out.len());
+    (out, adj_start, adj_end)
+}
+
 fn search_text(text: &str, regex: &regex::Regex, max_hits: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     for (line_ix, line) in text.lines().enumerate() {
-        let mut preview_cache: Option<String> = None;
         for m in regex.find_iter(line) {
             let column = line[..m.start()].chars().count() as u32 + 1;
-            let preview = preview_cache
-                .get_or_insert_with(|| {
-                    let trimmed = line.trim();
-                    match trimmed.char_indices().nth(MAX_SNIPPET_CHARS) {
-                        Some((cut, _)) => format!("{}…", &trimmed[..cut]),
-                        None => trimmed.to_owned(),
-                    }
-                })
-                .clone();
+            let (preview, match_start, match_end) = build_match_snippet(line, m.start(), m.end());
             hits.push(SearchHit {
                 line: line_ix as u32 + 1,
                 column,
                 preview,
+                match_start,
+                match_end,
             });
             if hits.len() >= max_hits || m.is_empty() {
                 break;
@@ -900,5 +1081,17 @@ mod tests {
         let (out_re, n_re) = replace_in_text("fn foo_1() {}", r"foo_(\d+)", "bar_$1", re).unwrap();
         assert_eq!(n_re, 1);
         assert_eq!(out_re, "fn bar_1() {}");
+    }
+
+    #[test]
+    fn windows_long_lines_around_match_with_exact_highlight_bounds() {
+        let prefix = "a".repeat(160);
+        let sample = format!("{prefix}NEEDLE_TOKEN suffix");
+        let re = RegexBuilder::new("NEEDLE_TOKEN").build().unwrap();
+        let hits = search_text(&sample, &re, 10);
+        assert_eq!(hits.len(), 1);
+        let h = &hits[0];
+        assert!(h.preview.starts_with('…'));
+        assert_eq!(&h.preview[h.match_start..h.match_end], "NEEDLE_TOKEN");
     }
 }
