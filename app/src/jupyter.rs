@@ -547,10 +547,7 @@ fn execute_direct_ws_inner(
 
     let mut saw_error = false;
     let mut saw_busy = false;
-    loop {
-        let Some((opcode, data)) = read_ws_server_frame(&mut reader)? else {
-            break;
-        };
+    while let Some((opcode, data)) = read_ws_server_frame(&mut reader)? {
         match opcode {
             0x8 => break,
             0x9 => {

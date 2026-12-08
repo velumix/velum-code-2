@@ -772,7 +772,7 @@ pub(crate) fn parse_host_event(
 mod tests {
     use serde_json::json;
 
-    use super::{parse_host_event, ExtHostEvent, HOST_SCRIPT};
+    use super::{parse_host_event, resolve_node_binary, ExtHostEvent, ExtHostManager, HOST_SCRIPT};
     use crate::jupyter::{CellExecutionEvent, NotebookOutput};
 
     #[test]
@@ -845,5 +845,71 @@ mod tests {
             }
             other => panic!("unexpected cell event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn node_sidecar_runs_jupyter_shim_end_to_end() {
+        if resolve_node_binary().is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("velum-ext-host-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp ext dir");
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"name":"mock-colab","publisher":"Google","version":"0.1.0","main":"./index.js"}"#,
+        )
+        .expect("write package.json");
+        std::fs::write(
+            tmp.join("index.js"),
+            r#"
+const vscode = require('vscode');
+async function activate(context) {
+  const jupyterExt = vscode.extensions.getExtension('ms-toolsai.jupyter');
+  if (!jupyterExt) throw new Error('ms-toolsai.jupyter missing');
+  const api = await jupyterExt.activate();
+  const col = api.createJupyterServerCollection('colab', 'Colab', {
+    provideJupyterServers: async () => [{ id: 'srv-1', label: 'Colab T4 GPU' }],
+    resolveJupyterServer: async (s) => s,
+  });
+  col.commandProvider = {
+    provideCommands: async () => [{ label: 'New Colab Server', description: 'Connect GPU' }],
+    handleCommand: async () => ({ id: 'srv-2', label: 'Colab A100 GPU' }),
+  };
+  context.subscriptions.push(col);
+}
+module.exports = { activate };
+"#,
+        )
+        .expect("write index.js");
+
+        let (mgr, _rx) = ExtHostManager::new(tmp.clone());
+        let act_rx = mgr.activate_extension(
+            "Google.mock-colab".to_owned(),
+            tmp.display().to_string(),
+            Some("./index.js".to_owned()),
+        );
+        let act = futures::executor::block_on(act_rx)
+            .expect("activate channel")
+            .expect("activate mock colab");
+        assert_eq!(act.get("active").and_then(|v| v.as_bool()), Some(true));
+
+        let listing = futures::executor::block_on(mgr.list_jupyter())
+            .expect("list channel")
+            .expect("list jupyter");
+        assert_eq!(listing.servers.len(), 1);
+        assert_eq!(listing.servers[0].label, "Colab T4 GPU");
+        assert_eq!(listing.commands.len(), 1);
+        assert_eq!(listing.commands[0].clean_label, "New Colab Server");
+
+        let cmd_rx = mgr.run_jupyter_command("colab".to_owned(), "New Colab Server".to_owned());
+        let created = futures::executor::block_on(cmd_rx)
+            .expect("run command channel")
+            .expect("run command")
+            .expect("created server");
+        assert_eq!(created.label, "Colab A100 GPU");
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

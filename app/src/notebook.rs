@@ -1051,7 +1051,7 @@ impl NotebookPanel {
                     .py_1()
                     .rounded_sm()
                     .bg(if is_err {
-                        Hsla::from(c::red()).opacity(0.08)
+                        c::red().opacity(0.08)
                     } else {
                         c::bg()
                     })
@@ -1107,7 +1107,7 @@ impl NotebookPanel {
                     .rounded_sm()
                     .border_1()
                     .border_color(c::red())
-                    .bg(Hsla::from(c::red()).opacity(0.08))
+                    .bg(c::red().opacity(0.08))
                     .font_family(MONO)
                     .text_xs()
                     .text_color(c::red())

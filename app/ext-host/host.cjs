@@ -1312,7 +1312,7 @@ async function executeExtensionCell({ collectionId, serverId, cellId, code }) {
       throw new Error('No WebSocket constructor available (upgrade Node.js to v22+ or use extension WebSocket).');
     }
 
-    await new Promise((resolve, reject) => {
+    const ok = await new Promise((resolve, reject) => {
       const ws = new WsCtor(wsUrl);
       let sawBusy = false;
       let sawError = false;
@@ -1431,7 +1431,7 @@ async function executeExtensionCell({ collectionId, serverId, cellId, code }) {
 
     sendNotify('jupyter/cellEvent', {
       cellId,
-      event: { kind: 'finished', ok: true, error: null },
+      event: { kind: 'finished', ok, error: null },
     });
   } catch (err) {
     // Drop cached kernel so next run refreshes connection / token.

@@ -610,7 +610,7 @@ impl Workspace {
                                     div()
                                         .p_2()
                                         .rounded_md()
-                                        .bg(Hsla::from(c::red()).opacity(0.08))
+                                        .bg(c::red().opacity(0.08))
                                         .text_xs()
                                         .text_color(c::red())
                                         .child(msg),
