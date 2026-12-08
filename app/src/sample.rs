@@ -6,10 +6,14 @@ use velum_code_lib::headless::{Provider, RunOptions, Snapshot};
 #[derive(Clone)]
 pub enum Entry {
     User(SharedString),
-    Thinking(SharedString),
+    Thinking {
+        label: SharedString,
+        body: SharedString,
+    },
     Tool {
         icon: IconName,
         title: SharedString,
+        input: SharedString,
         detail: SharedString,
         state: ToolState,
     },
@@ -51,6 +55,15 @@ pub struct Thread {
     pub workspace: String,
     /// The bot identity this conversation runs as, if any.
     pub bot_id: Option<String>,
+    /// Latest reported context window occupancy for this conversation.
+    pub context_used: Option<u64>,
+    pub context_window: Option<u64>,
+    /// Live agent plan/todo items reported by the backend.
+    pub todos: Vec<crate::backend::TodoItem>,
+    /// Number of queued user turns waiting behind the active turn.
+    pub queued_count: usize,
+    /// File/folder paths attached to the next message in this thread.
+    pub pending_context: Vec<String>,
 }
 
 /// A thread bound to a live backend session.
@@ -82,6 +95,11 @@ pub fn live_thread(
         provider,
         workspace: String::new(),
         bot_id: None,
+        context_used: None,
+        context_window: None,
+        todos: Vec::new(),
+        queued_count: 0,
+        pending_context: Vec::new(),
     }
 }
 

@@ -30,7 +30,6 @@ use gpui_component::{
 use crate::backend::{AgentEvent, Catalog, Provider};
 use crate::palette as c;
 use crate::sample::{self, Entry, ToolState};
-use crate::tail_lines;
 
 pub(crate) fn icon_button(id: &'static str, icon: IconName, tip: &'static str) -> Button {
     Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
@@ -91,11 +90,17 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                 }
                 _ => entries.push(Entry::Assistant(text.clone().into())),
             },
-            AgentEvent::Reasoning { .. } => {
-                if !matches!(entries.last(), Some(Entry::Thinking(_))) {
-                    entries.push(Entry::Thinking("Thinking".into()));
+            AgentEvent::Reasoning { text, .. } => match entries.last_mut() {
+                Some(Entry::Thinking { body, .. }) => {
+                    if !text.is_empty() {
+                        *body = format!("{body}{text}").into();
+                    }
                 }
-            }
+                _ => entries.push(Entry::Thinking {
+                    label: "Thinking".into(),
+                    body: text.clone().into(),
+                }),
+            },
             AgentEvent::ToolStart {
                 task_id,
                 name,
@@ -109,25 +114,84 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                 entries.push(Entry::Tool {
                     icon: sample::tool_icon(name),
                     title: title.into(),
+                    input: SharedString::default(),
                     detail: SharedString::default(),
                     state: ToolState::Running,
                 });
             }
-            AgentEvent::ToolDelta { task_id, text }
-            | AgentEvent::ToolResult {
+            AgentEvent::ToolInput {
+                task_id,
+                detail,
+                input,
+                ..
+            } => {
+                if let Some(&row) = tools.get(task_id) {
+                    if let Some(Entry::Tool {
+                        icon,
+                        mut title,
+                        detail: out,
+                        state,
+                        ..
+                    }) = entries.get(row).cloned()
+                    {
+                        if let Some(d) = detail {
+                            if !d.is_empty() && !title.contains("  ") {
+                                title = format!("{title}  {d}").into();
+                            }
+                        }
+                        let formatted = serde_json::to_string_pretty(input).unwrap_or_default();
+                        entries[row] = Entry::Tool {
+                            icon,
+                            title,
+                            input: formatted.into(),
+                            detail: out,
+                            state,
+                        };
+                    }
+                }
+            }
+            AgentEvent::ToolDelta { task_id, text } => {
+                if let Some(&row) = tools.get(task_id) {
+                    if let Some(Entry::Tool {
+                        icon,
+                        title,
+                        input,
+                        detail,
+                        state,
+                    }) = entries.get(row).cloned()
+                    {
+                        let mut joined = String::with_capacity(detail.len() + text.len());
+                        joined.push_str(&detail);
+                        joined.push_str(text);
+                        entries[row] = Entry::Tool {
+                            icon,
+                            title,
+                            input,
+                            detail: cap_tool_output(&joined).into(),
+                            state,
+                        };
+                    }
+                }
+            }
+            AgentEvent::ToolResult {
                 task_id: Some(task_id),
                 text,
                 ..
             } => {
                 if let Some(&row) = tools.get(task_id) {
                     if let Some(Entry::Tool {
-                        icon, title, state, ..
+                        icon,
+                        title,
+                        input,
+                        state,
+                        ..
                     }) = entries.get(row).cloned()
                     {
                         entries[row] = Entry::Tool {
                             icon,
                             title,
-                            detail: tail_lines(text, 6).into(),
+                            input,
+                            detail: cap_tool_output(text).into(),
                             state,
                         };
                     }
@@ -140,6 +204,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                     if let Some(Entry::Tool {
                         icon,
                         title,
+                        input,
                         detail,
                         ..
                     }) = entries.get(row).cloned()
@@ -153,6 +218,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                         entries[row] = Entry::Tool {
                             icon,
                             title,
+                            input,
                             detail,
                             state,
                         };
@@ -457,6 +523,27 @@ pub(crate) fn reasoning_description(effort: &str) -> &'static str {
         "xhigh" => "Extended reasoning budget for tough architecture & edge cases.",
         "max" | "ultra" => "Maximum reasoning depth before answering.",
         _ => "Provider-defined reasoning effort level.",
+    }
+}
+
+pub(crate) fn cap_tool_output(text: &str) -> String {
+    const MAX_CHARS: usize = 12_000;
+    let total = text.chars().count();
+    if total <= MAX_CHARS {
+        return text.to_owned();
+    }
+    let skip = total - MAX_CHARS;
+    let byte_start = text.char_indices().nth(skip).map_or(0, |(idx, _)| idx);
+    format!("…[earlier output truncated]\n{}", &text[byte_start..])
+}
+
+pub(crate) fn format_tokens(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
     }
 }
 

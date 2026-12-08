@@ -93,9 +93,7 @@ impl Workspace {
                 cx.notify();
             }
             EditorEvent::AttachToAgent(path) => {
-                if !self.pending_context.contains(path) {
-                    self.pending_context.push(path.clone());
-                }
+                self.attach_context_path(path.clone());
                 if self.view != ViewKind::Chat {
                     self.agent_dock_open = true;
                 }
@@ -623,22 +621,64 @@ impl Workspace {
             return;
         };
         let prompt = editor::build_inline_edit_prompt(&target, &instruction);
+        let mut open_paths = self.editor.read(cx).open_tab_paths();
+        open_paths.extend(self.editor_split.read(cx).open_tab_paths());
+        let workspace_dir = PathBuf::from(self.workspace_path());
+        let cp_label = format!("Inline Edit: {}", target.display_ref);
+        let app = app.clone();
+        let yolo = self.yolo;
+        let active_ix = self.active;
+        let provider_label = self.threads[active_ix].provider.label();
+        self.threads[active_ix].running = true;
+        self.checkpoint_banner_dismissed = true;
         self.inline_edit_pending_ref = Some(target.display_ref.clone());
         self.inline_edit_diff_ready = None;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
         }
-        if let Err(error) = backend::send(app, &session, &prompt, self.yolo) {
-            self.inline_edit_pending_ref = None;
+        if !matches!(
+            self.threads[active_ix].entries.last(),
+            Some(Entry::Thinking { .. })
+        ) {
             self.push(
-                self.active,
-                Entry::Notice {
-                    text: error.into(),
-                    error: true,
+                active_ix,
+                Entry::Thinking {
+                    label: format!("Connecting to {provider_label}…").into(),
+                    body: SharedString::default(),
                 },
                 cx,
             );
         }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let cp = checkpoints::capture_checkpoint(&workspace_dir, cp_label, &open_paths);
+            let res = backend::send(&app, &session, &prompt, yolo);
+            let _ = tx.send((cp, res));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((cp, res)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.checkpoints.push(cp);
+                if let Err(error) = res {
+                    this.inline_edit_pending_ref = None;
+                    if let Some(thread) = this.threads.get_mut(active_ix) {
+                        thread.running = false;
+                    }
+                    this.push(
+                        active_ix,
+                        Entry::Notice {
+                            text: error.into(),
+                            error: true,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

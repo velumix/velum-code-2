@@ -326,9 +326,8 @@ struct Workspace {
     memory_title: Entity<TextareaState>,
     memory_body: Entity<TextareaState>,
     palette_query: Entity<TextareaState>,
+    question_input: Entity<TextareaState>,
     selected_note: Option<String>,
-    /// File/folder paths attached to the next message.
-    pending_context: Vec<String>,
     notifications: Vec<Notification>,
     palette_open: bool,
     notifications_open: bool,
@@ -376,6 +375,14 @@ impl Workspace {
                 TranscriptEvent::OpenDiff => {
                     this.show_view(ViewKind::Diff, cx);
                 }
+                TranscriptEvent::Notice(text) => {
+                    this.notifications.push(Notification {
+                        tab: None,
+                        text: text.clone(),
+                        error: false,
+                    });
+                    cx.notify();
+                }
             },
         );
         let composer = cx.new(|cx| {
@@ -383,16 +390,21 @@ impl Workspace {
                 .auto_grow(2, 10)
                 .placeholder("Message the Velum agent — @ to add context, / for commands")
         });
-        // Enter sends, Shift+Enter keeps the newline.
+        // Enter sends, Shift+Enter keeps the newline; Change refreshes @// popups.
         let send_on_enter = cx.subscribe_in(
             &composer,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.send(window, cx);
-                }
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
             },
         );
+        let question_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .placeholder("Type your answer…")
+        });
 
         // Inputs owned by the Kanban/Memory panels and the command palette.
         let input = |placeholder: &str, max, window: &mut Window, cx: &mut Context<Self>| {
@@ -730,10 +742,7 @@ impl Workspace {
                     this.open_to_side(path.clone(), EditorGroup::Primary, window, cx);
                 }
                 ExplorerEvent::AttachToAgent(path) => {
-                    let s = path.display().to_string();
-                    if !this.pending_context.contains(&s) {
-                        this.pending_context.push(s);
-                    }
+                    this.attach_context_path(path.display().to_string());
                     if this.view != ViewKind::Chat {
                         this.agent_dock_open = true;
                     }
@@ -982,8 +991,8 @@ impl Workspace {
             memory_title,
             memory_body,
             palette_query,
+            question_input,
             selected_note: None,
-            pending_context: Vec::new(),
             notifications: Vec::new(),
             palette_open: false,
             notifications_open: false,
@@ -1370,32 +1379,101 @@ impl Render for Workspace {
 pub(crate) fn render_entry(
     ix: usize,
     entry: &Entry,
+    expanded: bool,
     md_style: &TextViewStyle,
     transcript: WeakEntity<Transcript>,
 ) -> AnyElement {
     match entry {
-        Entry::User(text) => div()
-            .pt_5()
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::surface())
-                    .text_sm()
-                    .child(text.clone()),
-            )
-            .into_any_element(),
-        Entry::Thinking(label) => h_flex()
-            .pt_3()
-            .gap_1p5()
-            .text_xs()
-            .text_color(c::text_placeholder())
-            .child(Icon::new(IconName::ChevronRight).xsmall())
-            .child(label.clone())
-            .into_any_element(),
+        Entry::User(text) => {
+            let copy_text = text.to_string();
+            let copy_tx = transcript.clone();
+            v_flex()
+                .pt_5()
+                .gap_1()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .bg(c::surface())
+                        .text_sm()
+                        .child(text.clone()),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        div()
+                            .id(("user-copy", ix))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(c::text_placeholder())
+                            .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                            .on_click(move |_, _, cx| {
+                                if let Some(t) = copy_tx.upgrade() {
+                                    t.update(cx, |t, cx| {
+                                        t.copy_text(copy_text.clone(), "prompt", cx)
+                                    });
+                                }
+                            })
+                            .child("Copy"),
+                    ),
+                )
+                .into_any_element()
+        }
+        Entry::Thinking { label, body } => {
+            let has_body = !body.trim().is_empty();
+            let toggle_tx = transcript.clone();
+            v_flex()
+                .pt_3()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .id(("thinking-toggle", ix))
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(c::text_placeholder())
+                        .when(has_body, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(c::text_muted()))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(t) = toggle_tx.upgrade() {
+                                        t.update(cx, |t, cx| t.toggle_row(ix, cx));
+                                    }
+                                })
+                        })
+                        .child(
+                            Icon::new(if has_body && expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall(),
+                        )
+                        .child(label.clone()),
+                )
+                .when(has_body && expanded, |d| {
+                    d.child(
+                        div()
+                            .id(("thinking-body", ix))
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .text_xs()
+                            .text_color(c::text_muted())
+                            .child(body.clone()),
+                    )
+                })
+                .into_any_element()
+        }
         Entry::Notice { text, error } => h_flex()
             .pt_3()
             .gap_1p5()
@@ -1418,10 +1496,20 @@ pub(crate) fn render_entry(
         Entry::Tool {
             icon,
             title,
+            input,
             detail,
             state,
         } => {
             let target = transcript::extract_tool_target(title);
+            let has_body = !input.is_empty() || !detail.is_empty();
+            let show_preview = !expanded && *state == ToolState::Running && !detail.is_empty();
+            let toggle_tx = transcript.clone();
+            let copy_tx = transcript.clone();
+            let copy_payload = if detail.is_empty() {
+                input.to_string()
+            } else {
+                detail.to_string()
+            };
             div()
                 .pt_2()
                 .child(
@@ -1432,11 +1520,32 @@ pub(crate) fn render_entry(
                         .overflow_hidden()
                         .child(
                             h_flex()
+                                .id(("tool-header", ix))
                                 .px_2()
                                 .h(px(28.))
                                 .gap_1p5()
                                 .bg(c::surface())
                                 .text_xs()
+                                .when(has_body, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(c::element_hover()))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(t) = toggle_tx.upgrade() {
+                                                t.update(cx, |t, cx| t.toggle_row(ix, cx));
+                                            }
+                                        })
+                                })
+                                .when(has_body, |d| {
+                                    d.child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(c::text_placeholder()),
+                                    )
+                                })
                                 .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
                                 .child(
                                     div()
@@ -1460,6 +1569,7 @@ pub(crate) fn render_entry(
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(c::element_selected()))
                                                 .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
                                                     if let Some(t) = diff_tx.upgrade() {
                                                         t.update(cx, |t, cx| t.emit_open_diff(cx));
                                                     }
@@ -1480,6 +1590,7 @@ pub(crate) fn render_entry(
                                                 s.bg(c::element_selected()).text_color(c::text())
                                             })
                                             .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
                                                 if let Some(t) = open_tx.upgrade() {
                                                     t.update(cx, |t, cx| {
                                                         t.emit_open_file(file_path.clone(), cx);
@@ -1487,6 +1598,34 @@ pub(crate) fn render_entry(
                                                 }
                                             })
                                             .child("Open"),
+                                    )
+                                })
+                                .when(!copy_payload.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .id(("tool-copy", ix))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(c::element())
+                                            .text_color(c::text_placeholder())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(c::element_selected()).text_color(c::text())
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(t) = copy_tx.upgrade() {
+                                                    t.update(cx, |t, cx| {
+                                                        t.copy_text(
+                                                            copy_payload.clone(),
+                                                            "tool output",
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
+                                            })
+                                            .child("Copy"),
                                     )
                                 })
                                 .child(match state {
@@ -1503,7 +1642,7 @@ pub(crate) fn render_entry(
                                     }
                                 }),
                         )
-                        .when(!detail.is_empty(), |d| {
+                        .when(show_preview, |d| {
                             d.child(
                                 div()
                                     .px_2()
@@ -1514,21 +1653,107 @@ pub(crate) fn render_entry(
                                     .font_family(MONO)
                                     .text_xs()
                                     .text_color(c::text_muted())
-                                    .child(detail.clone()),
+                                    .child(tail_lines(detail, 4)),
+                            )
+                        })
+                        .when(expanded && has_body, |d| {
+                            d.child(
+                                v_flex()
+                                    .id(("tool-body-scroll", ix))
+                                    .max_h(px(300.))
+                                    .overflow_y_scroll()
+                                    .px_2()
+                                    .py_1p5()
+                                    .gap_1p5()
+                                    .bg(c::editor_dark())
+                                    .border_t_1()
+                                    .border_color(c::border())
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .when(!input.is_empty(), |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .text_color(c::accent())
+                                                .child(format!("Input:\n{input}")),
+                                        )
+                                    })
+                                    .when(!detail.is_empty(), |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .text_color(c::text_muted())
+                                                .child(detail.clone()),
+                                        )
+                                    }),
                             )
                         }),
                 )
                 .into_any_element()
         }
-        Entry::Assistant(md) => div()
-            .pt_3()
-            .text_sm()
-            .child(
-                TextView::markdown(("assistant", ix), md.clone())
-                    .style(md_style.clone())
-                    .selectable(true),
-            )
-            .into_any_element(),
+        Entry::Assistant(md) => {
+            let copy_md = md.to_string();
+            let copy_md_tx = transcript.clone();
+            let code_block = transcript::extract_first_code_block(md);
+            v_flex()
+                .pt_3()
+                .gap_1()
+                .text_sm()
+                .child(
+                    TextView::markdown(("assistant", ix), md.clone())
+                        .style(md_style.clone())
+                        .selectable(true),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id(("asst-copy", ix))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(t) = copy_md_tx.upgrade() {
+                                        t.update(cx, |t, cx| {
+                                            t.copy_text(copy_md.clone(), "reply", cx)
+                                        });
+                                    }
+                                })
+                                .child("Copy"),
+                        )
+                        .when_some(code_block, |row, (lang, code)| {
+                            let code_tx = transcript.clone();
+                            let label = if lang.is_empty() {
+                                "Copy Code".to_owned()
+                            } else {
+                                format!("Copy {lang}")
+                            };
+                            row.child(
+                                div()
+                                    .id(("asst-copy-code", ix))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(c::accent())
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(t) = code_tx.upgrade() {
+                                            t.update(cx, |t, cx| {
+                                                t.copy_text(code.clone(), "code block", cx)
+                                            });
+                                        }
+                                    })
+                                    .child(label),
+                            )
+                        }),
+                )
+                .into_any_element()
+        }
     }
 }
 

@@ -434,6 +434,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.has_any_overlay_open() {
+            if event.keystroke.key == "escape"
+                && self.view == ViewKind::Chat
+                && self.threads.get(self.active).is_some_and(|t| t.running)
+            {
+                self.stop(cx);
+                cx.stop_propagation();
+            }
             return;
         }
         let key = event.keystroke.key.as_str();
