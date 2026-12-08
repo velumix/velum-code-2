@@ -618,11 +618,7 @@ mod tests {
     }
     #[test]
     fn opencode_launch_carries_saved_subq_key() {
-        // Serializes against other tests that read SUBQ_API_KEY.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
-        let previous = std::env::var_os("SUBQ_API_KEY");
-        std::env::set_var("SUBQ_API_KEY", "test-key-for-opencode-env");
+        let _key = crate::subq::with_test_key(Some("test-key-for-opencode-env"));
         let prompt =
             std::env::temp_dir().join(format!("velum-oc-env-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&prompt, "probe").unwrap();
@@ -655,10 +651,6 @@ mod tests {
             Some("test-key-for-opencode-env".into())
         )));
         std::fs::remove_file(prompt).unwrap();
-        match previous {
-            Some(value) => std::env::set_var("SUBQ_API_KEY", value),
-            None => std::env::remove_var("SUBQ_API_KEY"),
-        }
     }
     #[test]
     fn mimo_builds_run_json_with_model_session_and_yolo() {

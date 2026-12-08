@@ -169,8 +169,15 @@ pub struct Browser {
 impl Browser {
     /// Dedicated persistent Velum profile: logins/cookies survive across
     /// turns and restarts, never the user's daily browser profile.
-    /// `VELUM_BROWSER_PROFILE` overrides it for hermetic tests.
+    /// `VELUM_BROWSER_PROFILE` (and the test-only thread-local override)
+    /// overrides it for hermetic tests.
     fn browser_profile() -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Some(profile) = TEST_BROWSER_PROFILE.with(|cell| cell.borrow().clone()) {
+            std::fs::create_dir_all(&profile)
+                .map_err(|_| "Cannot create the test browser profile.")?;
+            return Ok(profile);
+        }
         if let Ok(override_dir) = std::env::var("VELUM_BROWSER_PROFILE") {
             let profile = PathBuf::from(override_dir);
             std::fs::create_dir_all(&profile)
@@ -382,23 +389,33 @@ pub fn native(name: &str, args: &Value) -> Result<Value, String> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TEST_BROWSER_PROFILE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     /// Real-browser tests share one headed browser; run them serially with
-    /// isolated profiles so they never contend on a profile lock.
+    /// isolated thread-local profiles (no global env mutation).
     static BROWSER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn test_profile_env() -> ProfileGuard {
         let dir = std::env::temp_dir().join(format!("velum-test-browser-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("VELUM_BROWSER_PROFILE", &dir);
-        ProfileGuard { dir }
+        let previous = TEST_BROWSER_PROFILE.with(|cell| cell.borrow_mut().replace(dir.clone()));
+        ProfileGuard { dir, previous }
     }
     struct ProfileGuard {
         dir: PathBuf,
+        previous: Option<PathBuf>,
     }
     impl Drop for ProfileGuard {
         fn drop(&mut self) {
-            std::env::remove_var("VELUM_BROWSER_PROFILE");
+            let previous = self.previous.take();
+            TEST_BROWSER_PROFILE.with(|cell| {
+                *cell.borrow_mut() = previous;
+            });
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }

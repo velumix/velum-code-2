@@ -58,6 +58,12 @@ fn read_saved_key(path: &PathBuf) -> Option<String> {
 
 /// Effective key for a bridge launch: environment wins, then Velum's file.
 pub fn effective_key() -> Option<String> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_SUBQ_API_KEY.with(|cell| cell.borrow().clone()) {
+        return overridden
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+    }
     if let Ok(key) = std::env::var("SUBQ_API_KEY") {
         let key = key.trim().to_string();
         if !key.is_empty() {
@@ -68,6 +74,20 @@ pub fn effective_key() -> Option<String> {
 }
 
 pub fn key_status() -> KeyStatus {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_SUBQ_API_KEY.with(|cell| cell.borrow().clone()) {
+        if overridden.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+            return KeyStatus {
+                configured: true,
+                source: "env",
+            };
+        }
+        let configured = key_file().and_then(|path| read_saved_key(&path)).is_some();
+        return KeyStatus {
+            configured,
+            source: if configured { "settings" } else { "none" },
+        };
+    }
     if std::env::var("SUBQ_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
         return KeyStatus {
             configured: true,
@@ -79,6 +99,35 @@ pub fn key_status() -> KeyStatus {
         configured,
         source: if configured { "settings" } else { "none" },
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SUBQ_API_KEY: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub struct TestKeyGuard {
+    previous: Option<Option<String>>,
+}
+
+#[cfg(test)]
+impl Drop for TestKeyGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        TEST_SUBQ_API_KEY.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+/// Thread-local SubQ API key override for parallel tests (avoids mutating
+/// process-wide `SUBQ_API_KEY`).
+#[cfg(test)]
+pub fn with_test_key(key: Option<&str>) -> TestKeyGuard {
+    let previous = TEST_SUBQ_API_KEY.with(|cell| cell.borrow_mut().replace(key.map(str::to_owned)));
+    TestKeyGuard { previous }
 }
 
 fn valid_key(key: &str) -> Result<String, String> {

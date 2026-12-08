@@ -1,34 +1,47 @@
 use super::{home_dir, resolve_workspace, safe_fragment};
+
+fn test_session(
+    workspace: std::path::PathBuf,
+    provider: super::Provider,
+    tab_id: &str,
+    registration: u64,
+    access: super::AccessState,
+) -> std::sync::Arc<super::AgentSession> {
+    use super::*;
+    Arc::new(AgentSession {
+        measurement_clock: Mutex::new(None),
+        measurement: Mutex::new(None),
+        tool_scope: Mutex::new(None),
+        registration,
+        interactions: Mutex::new(None),
+        access: Mutex::new(access),
+        bot_id: None,
+        bot_identity: Mutex::new(None),
+        task_id: None,
+        shared_memory: Mutex::new(Default::default()),
+        tab_id: tab_id.into(),
+        session_id: Mutex::new(String::new()),
+        provider,
+        options: Mutex::new(RunOptions::default()),
+        skill_ids: Mutex::new(Vec::new()),
+        memory: Mutex::new(Default::default()),
+        context_pack: Mutex::new(Default::default()),
+        prompt_reuse: Mutex::new(Default::default()),
+        workspace,
+        child: Mutex::new(None),
+        running: Mutex::new(false),
+        queue: Mutex::new(crate::message_queue::Snapshot::default()),
+        prompt: Mutex::new(None),
+    })
+}
+
 #[test]
 fn configuration_targets_latest_tab_owner_after_reload_and_preserves_exact_ids() {
     use super::*;
     let session = |tab: &str, registration| {
         let workspace = std::path::PathBuf::from("project");
-        Arc::new(AgentSession {
-            measurement_clock: Mutex::new(None),
-            measurement: Mutex::new(None),
-            tool_scope: Mutex::new(None),
-            registration,
-            interactions: Mutex::new(None),
-            access: Mutex::new(AccessState::new(&workspace, Provider::Codex, Some(false))),
-            bot_id: None,
-            bot_identity: Mutex::new(None),
-            task_id: None,
-            shared_memory: Mutex::new(Default::default()),
-            tab_id: tab.into(),
-            session_id: Mutex::new(String::new()),
-            provider: Provider::Codex,
-            options: Mutex::new(RunOptions::default()),
-            skill_ids: Mutex::new(Vec::new()),
-            memory: Mutex::new(Default::default()),
-            context_pack: Mutex::new(Default::default()),
-            prompt_reuse: Mutex::new(Default::default()),
-            workspace,
-            child: Mutex::new(None),
-            running: Mutex::new(false),
-            queue: Mutex::new(crate::message_queue::Snapshot::default()),
-            prompt: Mutex::new(None),
-        })
+        let access = AccessState::new(&workspace, Provider::Codex, Some(false));
+        test_session(workspace, Provider::Codex, tab, registration, access)
     };
     let sessions = HashMap::from([
         ("old-native-z".into(), session("desktop-tab", 1)),
@@ -59,31 +72,7 @@ fn session_context_reports_actual_provider_and_requested_mode() {
     let state = AgentState::default();
     state.sessions.lock().unwrap().insert(
         "native-1".into(),
-        Arc::new(AgentSession {
-            measurement_clock: Mutex::new(None),
-            measurement: Mutex::new(None),
-            tool_scope: Mutex::new(None),
-            registration: 0,
-            interactions: Mutex::new(None),
-            access: Mutex::new(access),
-            bot_id: None,
-            bot_identity: Mutex::new(None),
-            task_id: None,
-            shared_memory: Mutex::new(Default::default()),
-            tab_id: "tab".into(),
-            session_id: Mutex::new(String::new()),
-            provider: Provider::Muse,
-            options: Mutex::new(RunOptions::default()),
-            skill_ids: Mutex::new(Vec::new()),
-            memory: Mutex::new(Default::default()),
-            context_pack: Mutex::new(Default::default()),
-            prompt_reuse: Mutex::new(Default::default()),
-            workspace: workspace.clone(),
-            child: Mutex::new(None),
-            running: Mutex::new(false),
-            queue: Mutex::new(crate::message_queue::Snapshot::default()),
-            prompt: Mutex::new(None),
-        }),
+        test_session(workspace.clone(), Provider::Muse, "tab", 0, access),
     );
     assert_eq!(
         state.session_context("native-1", &workspace),
