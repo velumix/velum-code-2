@@ -155,6 +155,8 @@ pub struct InstalledExtension {
     pub file_associations: Vec<(String, String)>,
     #[serde(default)]
     pub snippet_count: usize,
+    #[serde(default)]
+    pub main_entry: Option<String>,
 }
 
 #[derive(Default)]
@@ -312,6 +314,18 @@ pub fn load_installed() -> Vec<InstalledExtension> {
                 ext.icon_themes = found;
                 if !ext.provides.iter().any(|p| p == "icon-themes") {
                     ext.provides.push("icon-themes".into());
+                }
+                upgraded = true;
+            }
+        }
+        if ext.source == ExtensionSource::OpenVsx
+            && ext.main_entry.is_none()
+            && Path::new(&ext.install_dir).is_dir()
+        {
+            if let Some(main) = scan_vscode_main_entry(Path::new(&ext.install_dir)) {
+                ext.main_entry = Some(main);
+                if !ext.provides.iter().any(|p| p == "runtime") {
+                    ext.provides.push("runtime".into());
                 }
                 upgraded = true;
             }
@@ -722,6 +736,7 @@ pub fn install_marketplace_item(
         icon_themes,
         file_associations,
         snippet_count,
+        main_entry,
     } = assets;
 
     let mut provides = item.provides.clone();
@@ -736,6 +751,9 @@ pub fn install_marketplace_item(
     }
     if snippet_count > 0 && !provides.iter().any(|p| p == "snippets") {
         provides.push("snippets".into());
+    }
+    if main_entry.is_some() && !provides.iter().any(|p| p == "runtime") {
+        provides.push("runtime".into());
     }
 
     let installed = InstalledExtension {
@@ -753,6 +771,7 @@ pub fn install_marketplace_item(
         icon_themes,
         file_associations,
         snippet_count,
+        main_entry,
     };
 
     let mut list = load_installed();
@@ -844,6 +863,7 @@ struct ExtensionAssets {
     icon_themes: Vec<InstalledIconTheme>,
     file_associations: Vec<(String, String)>,
     snippet_count: usize,
+    main_entry: Option<String>,
 }
 
 fn inspect_zed_extension(ext_id: &str, dir: &Path) -> ExtensionAssets {
@@ -882,6 +902,7 @@ fn inspect_zed_extension(ext_id: &str, dir: &Path) -> ExtensionAssets {
         icon_themes,
         file_associations: associations,
         snippet_count: 0,
+        main_entry: None,
     }
 }
 
@@ -1208,8 +1229,17 @@ fn inspect_vscode_extension(ext_id: &str, dir: &Path) -> ExtensionAssets {
     let Ok(pkg) = serde_json::from_str::<Value>(&pkg_raw) else {
         return ExtensionAssets::default();
     };
+    let main_entry = pkg
+        .get("main")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let Some(contributes) = pkg.get("contributes") else {
-        return ExtensionAssets::default();
+        return ExtensionAssets {
+            main_entry,
+            ..ExtensionAssets::default()
+        };
     };
 
     let mut themes = Vec::new();
@@ -1269,7 +1299,79 @@ fn inspect_vscode_extension(ext_id: &str, dir: &Path) -> ExtensionAssets {
         icon_themes,
         file_associations: associations,
         snippet_count,
+        main_entry,
     }
+}
+
+fn scan_vscode_main_entry(dir: &Path) -> Option<String> {
+    let ext_root = if dir.join("extension").join("package.json").is_file() {
+        dir.join("extension")
+    } else {
+        dir.to_path_buf()
+    };
+    let pkg_raw = fs::read_to_string(ext_root.join("package.json")).ok()?;
+    let pkg = serde_json::from_str::<Value>(&pkg_raw).ok()?;
+    pkg.get("main")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Fetches the latest `Google.colab` `.vsix` metadata directly from Open VSX
+/// for one-click installation from the Notebook Kernel Picker.
+pub fn fetch_google_colab_item() -> Result<MarketplaceItem, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("VelumCode/2.0")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get("https://open-vsx.org/api/Google/colab")
+        .send()
+        .map_err(|e| format!("Could not reach Open VSX: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Open VSX returned HTTP {}", resp.status()));
+    }
+    let raw = resp
+        .text()
+        .map_err(|e| format!("Failed to read Open VSX response: {e}"))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid Open VSX response: {e}"))?;
+    let version = val
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("0.9.7")
+        .to_owned();
+    let download_url = val
+        .get("files")
+        .and_then(|f| f.get("download"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Open VSX response missing .vsix download URL".to_owned())?
+        .to_owned();
+    Ok(MarketplaceItem {
+        id: "google.colab".into(),
+        name: val
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("Google Colab")
+            .to_owned(),
+        version,
+        description: val
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("Connect notebooks to Google Colab GPU/TPU servers.")
+            .to_owned(),
+        author: "Google".into(),
+        source: ExtensionSource::OpenVsx,
+        downloads: val
+            .get("downloadCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        provides: vec!["runtime".into(), "notebooks".into()],
+        repository: "https://github.com/googlecolab/colab-vscode".into(),
+        download_url,
+    })
 }
 
 /// Parses `name = "..."` and `path_suffixes = [...]` from a Zed language

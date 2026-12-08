@@ -9,6 +9,7 @@ use crate::diff_view;
 use crate::editor;
 use crate::explorer::{self, OutlineSymbol};
 use crate::lsp;
+use crate::notebook;
 use crate::preview;
 use crate::workspace::record_recent_workspace;
 use crate::{Notification, SidebarMode, SymbolMode, ViewKind, Workspace};
@@ -41,6 +42,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.view = ViewKind::Editor;
+        if notebook::is_notebook_path(&path) {
+            self.view = ViewKind::Notebook;
+            self.notebook
+                .update(cx, |nb, cx| nb.open_file(path, window, cx));
+            cx.notify();
+            return;
+        }
         if preview::is_image_path(&path) {
             self.preview_open = true;
             self.preview.update(cx, |p, cx| {
@@ -202,6 +210,10 @@ impl Workspace {
     }
 
     pub(crate) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == ViewKind::Notebook {
+            self.notebook.update(cx, |nb, cx| nb.save(cx));
+            return;
+        }
         let format_on_save = self.format_on_save;
         self.active_editor().update(cx, |e, cx| {
             e.save_active_with_format(format_on_save, window, cx)
@@ -365,6 +377,7 @@ impl Workspace {
         self.workspace_menu_open = false;
         self.notifications_open = false;
         self.more_menu = false;
+        self.cancel_ext_host_modals(cx);
         self.provider_menu = false;
         self.model_menu = false;
         self.reasoning_menu = false;

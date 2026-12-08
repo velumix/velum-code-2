@@ -28,9 +28,12 @@ impl Workspace {
             .update(cx, |e, cx| e.set_font_size(font_size, cx));
         self.editor_split
             .update(cx, |e, cx| e.set_font_size(font_size, cx));
+        self.notebook
+            .update(cx, |n, cx| n.set_font_size(font_size, cx));
         if let Some(dock) = &self.terminal {
             dock.update(cx, |d, cx| d.set_font_size(font_size, cx));
         }
+        self.activate_runtime_extensions(cx);
         self.backend = Backend::Ready { app, sessions: 0 };
         self.new_thread(cx);
         self.sync_workspace_views(cx);

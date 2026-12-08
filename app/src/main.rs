@@ -5,9 +5,12 @@ mod checkpoints;
 mod diff_view;
 mod editor;
 mod explorer;
+mod ext_host;
 mod extensions;
+mod jupyter;
 mod languages;
 mod lsp;
+mod notebook;
 mod palette;
 mod panels;
 mod preview;
@@ -117,6 +120,7 @@ fn tail_lines(text: &str, n: usize) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum ViewKind {
     Editor,
+    Notebook,
     Diff,
     Chat,
     Kanban,
@@ -174,6 +178,22 @@ struct Workspace {
     lsp: Arc<lsp::LspManager>,
     /// Primary multi-tab syntax-highlighted code editor.
     editor: Entity<EditorPane>,
+    /// Native GPUI `.ipynb` Jupyter / Google Colab notebook editor.
+    notebook: Entity<notebook::NotebookPanel>,
+    /// Scoped Node.js VS Code Extension Host sidecar (runs `Google.colab` & `.vsix` plugins).
+    ext_host: Arc<ext_host::ExtHostManager>,
+    _ext_host_pump: Task<()>,
+    ext_status_items: Vec<ext_host::ExtStatusBarItem>,
+    ext_progress: Option<String>,
+    ext_commands: Vec<String>,
+    kernel_picker_open: bool,
+    kernel_picker_loading: bool,
+    kernel_listing: ext_host::JupyterListing,
+    kernel_picker_error: Option<String>,
+    ext_quick_pick: Option<workspace::ExtQuickPickState>,
+    ext_input_box: Option<workspace::ExtInputBoxState>,
+    ext_input_field: Entity<TextareaState>,
+    ext_message: Option<workspace::ExtMessageState>,
     /// Secondary side-by-side split code editor (`Ctrl+\`).
     editor_split: Entity<EditorPane>,
     editor_split_open: bool,
@@ -553,6 +573,36 @@ impl Workspace {
             .unwrap_or_else(|| ".".into());
 
         let (lsp_manager, mut diag_rx) = lsp::LspManager::new(PathBuf::from(&initial_workspace));
+        let (ext_host, mut ext_host_rx) =
+            ext_host::ExtHostManager::new(PathBuf::from(&initial_workspace));
+        let ext_host_pump = cx.spawn_in(window, async move |this, cx| {
+            while let Some(ev) = futures::StreamExt::next(&mut ext_host_rx).await {
+                let alive = this.update_in(cx, |this, window, cx| {
+                    this.handle_ext_host_event(ev, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let ext_input_field = input("Enter value — Enter confirms", 1, window, cx);
+        let ext_input_events = cx.subscribe_in(
+            &ext_input_field,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit_ext_input_box(window, cx);
+                }
+            },
+        );
+        let notebook = cx.new(|cx| notebook::NotebookPanel::new(13., window, cx));
+        let notebook_events = cx.subscribe_in(
+            &notebook,
+            window,
+            |this, _, event: &notebook::NotebookEvent, window, cx| {
+                this.handle_notebook_event(event, window, cx);
+            },
+        );
         let (fs_tx, mut fs_rx) = futures::channel::mpsc::unbounded::<()>();
         let fs_watcher = Some(watcher::WorkspaceWatcher::start(
             PathBuf::from(&initial_workspace),
@@ -821,6 +871,20 @@ impl Workspace {
             workspace_override: None,
             lsp: lsp_manager,
             editor,
+            notebook,
+            ext_host,
+            _ext_host_pump: ext_host_pump,
+            ext_status_items: Vec::new(),
+            ext_progress: None,
+            ext_commands: Vec::new(),
+            kernel_picker_open: false,
+            kernel_picker_loading: false,
+            kernel_listing: ext_host::JupyterListing::default(),
+            kernel_picker_error: None,
+            ext_quick_pick: None,
+            ext_input_box: None,
+            ext_input_field,
+            ext_message: None,
             editor_split,
             editor_split_open: false,
             focused_editor: EditorGroup::Primary,
@@ -943,6 +1007,8 @@ impl Workspace {
                 extensions_query_events,
                 plugin_repo_events,
                 editor_events,
+                notebook_events,
+                ext_input_events,
                 editor_split_events,
                 preview_events,
                 diff_events,
@@ -970,7 +1036,11 @@ impl Render for Workspace {
             || self.goto_line_open
             || self.quick_fix_open
             || self.workspace_menu_open
-            || self.notifications_open;
+            || self.notifications_open
+            || self.kernel_picker_open
+            || self.ext_quick_pick.is_some()
+            || self.ext_input_box.is_some()
+            || self.ext_message.is_some();
         self.preview
             .update(cx, |p, cx| p.set_obscured(preview_obscured, cx));
 
@@ -1011,6 +1081,10 @@ impl Render for Workspace {
                     split.into_any_element()
                 }
             }
+            ViewKind::Notebook => div()
+                .size_full()
+                .child(self.notebook.clone())
+                .into_any_element(),
             ViewKind::Diff => div()
                 .size_full()
                 .child(self.diff_panel.clone())
@@ -1255,6 +1329,7 @@ impl Render for Workspace {
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))
             .child(self.workspace_menu_panel(cx))
+            .child(self.render_ext_host_overlays(cx))
             .when(self.palette_open, |d| {
                 d.child(
                     div()
