@@ -272,9 +272,16 @@ impl Workspace {
         if !self.branch_menu_open {
             return div().into_any_element();
         }
+        let filter = self
+            .branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let rows: Vec<AnyElement> = self
             .branches
             .iter()
+            .filter(|br| filter.is_empty() || br.name.to_ascii_lowercase().contains(&filter))
             .enumerate()
             .map(|(ix, br)| {
                 let name = br.name.clone();

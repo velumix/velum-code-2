@@ -19,7 +19,14 @@ impl Workspace {
             return div().into_any_element();
         }
         let query = self.quick_open_query.read(cx).value().to_string();
-        let matches = crate::explorer::filter_files(&self.workspace_files, &query, 18);
+        let mut matches = crate::explorer::filter_files(&self.workspace_files, &query, 18);
+        if query.trim().is_empty() {
+            let mut open_tabs = self.editor.read(cx).open_tab_paths();
+            open_tabs.extend(self.editor_split.read(cx).open_tab_paths());
+            if !open_tabs.is_empty() {
+                matches.sort_by_key(|f| !open_tabs.iter().any(|p| p == &f.path));
+            }
+        }
         let selected = if matches.is_empty() {
             0
         } else {
@@ -31,6 +38,10 @@ impl Workspace {
             .map(|(ix, file)| {
                 let path = file.path.clone();
                 let rel = file.rel.clone();
+                let (dir_part, file_name) = match rel.rsplit_once('/') {
+                    Some((dir, name)) => (Some(dir.to_owned()), name.to_owned()),
+                    None => (None, rel.clone()),
+                };
                 let lang = crate::languages::detect_for_path(&path, None);
                 let icon_path = crate::extensions::resolve_file_icon(&path);
                 h_flex()
@@ -63,12 +74,29 @@ impl Workspace {
                             .into_any_element()
                     })
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .text_color(c::text())
-                            .child(rel),
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(c::text())
+                                    .child(file_name),
+                            )
+                            .when_some(dir_part, |row, dir| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(dir),
+                                )
+                            }),
                     )
                     .child(
                         div()

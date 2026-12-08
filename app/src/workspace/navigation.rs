@@ -733,7 +733,14 @@ impl Workspace {
 
     pub(crate) fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.quick_open_query.read(cx).value().to_string();
-        let matches = explorer::filter_files(&self.workspace_files, &query, 18);
+        let mut matches = explorer::filter_files(&self.workspace_files, &query, 18);
+        if query.trim().is_empty() {
+            let mut open_tabs = self.editor.read(cx).open_tab_paths();
+            open_tabs.extend(self.editor_split.read(cx).open_tab_paths());
+            if !open_tabs.is_empty() {
+                matches.sort_by_key(|f| !open_tabs.iter().any(|p| p == &f.path));
+            }
+        }
         let chosen = if matches.is_empty() {
             None
         } else {
