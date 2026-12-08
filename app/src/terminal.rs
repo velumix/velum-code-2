@@ -1113,15 +1113,16 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         _ => {}
     }
     // Ctrl+letter → C0 control (AltGr arrives as Ctrl+Alt and types text).
+    // Leave Ctrl+Shift+<letter> unhandled so IDE shortcuts (Palette, Search, etc.) fire.
     if m.control && !m.alt {
         let mut chars = keystroke.key.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             let byte = match ch.to_ascii_lowercase() {
-                c @ 'a'..='z' => c as u8 & 0x1f,
+                c @ 'a'..='z' if !m.shift => c as u8 & 0x1f,
                 '@' | '2' => 0,
-                '[' => 0x1b,
-                '\\' => 0x1c,
-                ']' => 0x1d,
+                '[' if !m.shift => 0x1b,
+                '\\' if !m.shift => 0x1c,
+                ']' if !m.shift => 0x1d,
                 '^' | '6' => 0x1e,
                 '_' | '-' => 0x1f,
                 _ => return None,
@@ -1325,6 +1326,16 @@ impl TerminalDock {
         if let Some(tab) = self.tabs.get(self.active) {
             tab.panel.read(cx).focus_handle().focus(window, cx);
         }
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.panel.read(cx).focus_handle().is_focused(window))
+    }
+
+    pub fn set_workspace(&mut self, workspace: String) {
+        self.workspace = workspace;
     }
 
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1559,6 +1570,7 @@ mod tests {
             key_bytes(&key("c", true, false, false, None), false),
             Some(vec![3])
         );
+        assert_eq!(key_bytes(&key("p", true, false, true, None), false), None);
         assert_eq!(
             key_bytes(&key("left", true, false, false, None), false),
             Some(b"\x1b[1;5D".to_vec())

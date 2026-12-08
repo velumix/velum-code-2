@@ -18,7 +18,19 @@ impl Workspace {
         if !self.notifications_open {
             return div().into_any_element();
         }
-        let problems = self.editor.read(cx).problems();
+        let mut problems = self.editor.read(cx).problems();
+        if self.editor_split_open {
+            for p in self.editor_split.read(cx).problems() {
+                if !problems.iter().any(|existing| {
+                    existing.path == p.path
+                        && existing.line == p.line
+                        && existing.column == p.column
+                        && existing.message == p.message
+                }) {
+                    problems.push(p);
+                }
+            }
+        }
         let problem_rows: Vec<AnyElement> = problems
             .into_iter()
             .take(25)
@@ -120,12 +132,18 @@ impl Workspace {
             .collect();
         let has_problems = !problem_rows.is_empty();
         div()
-            .flex_none()
-            .bg(c::bg())
+            .absolute()
+            .inset_0()
+            .pt(px(46.))
             .px_6()
-            .pb_2()
             .flex()
+            .items_start()
             .justify_center()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
             .child(
                 v_flex()
                     .id("problems-and-notifications")
@@ -137,8 +155,10 @@ impl Workspace {
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
-                    .shadow_md()
-                    .p_1()
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .p_1p5()
                     .gap_0p5()
                     .when(has_problems, |d| {
                         d.child(
@@ -239,6 +259,7 @@ impl Workspace {
                     )))
                     .child(row("more-close", "Close this thread").on_click(cx.listener(
                         |this, _, _, cx| {
+                            this.more_menu = false;
                             this.close_thread(cx);
                         },
                     ))),
@@ -304,8 +325,15 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(38.))
-            .left(px(160.))
+            .inset_0()
+            .pt(px(38.))
+            .pl(px(160.))
+            .flex()
+            .items_start()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_branch_menu(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(340.))
@@ -315,6 +343,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1p5()
                     .child(
@@ -428,8 +457,15 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(38.))
-            .left(px(250.))
+            .inset_0()
+            .pt(px(38.))
+            .pl(px(250.))
+            .flex()
+            .items_start()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(340.))
@@ -439,6 +475,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1()
                     .child(
@@ -602,8 +639,15 @@ impl Workspace {
 
         div()
             .absolute()
-            .top(px(38.))
-            .left(px(96.))
+            .inset_0()
+            .pt(px(38.))
+            .pl(px(96.))
+            .flex()
+            .items_start()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
             .child(
                 v_flex()
                     .w(px(380.))
@@ -613,6 +657,7 @@ impl Workspace {
                     .bg(c::surface())
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_2()
                     .gap_1p5()
                     .child(

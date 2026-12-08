@@ -71,6 +71,7 @@ pub struct SearchPanel {
     whole_word: bool,
     searching: bool,
     replacing: bool,
+    confirm_replace_all: bool,
     truncated: bool,
     total_hits: usize,
     results: Vec<FileMatches>,
@@ -107,7 +108,10 @@ impl SearchPanel {
             window,
             |this, _, event: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.replace_all(cx);
+                    if !this.results.is_empty() && !this.replacing {
+                        this.confirm_replace_all = true;
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -132,6 +136,7 @@ impl SearchPanel {
             whole_word: false,
             searching: false,
             replacing: false,
+            confirm_replace_all: false,
             truncated: false,
             total_hits: 0,
             results: Vec::new(),
@@ -158,6 +163,7 @@ impl SearchPanel {
         self.results.clear();
         self.total_hits = 0;
         self.truncated = false;
+        self.confirm_replace_all = false;
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -185,6 +191,7 @@ impl SearchPanel {
         let replacement = self.replace_input.read(cx).value().to_string();
         let options = self.search_options();
         self.replacing = true;
+        self.confirm_replace_all = false;
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -209,7 +216,7 @@ impl SearchPanel {
                         if !changed_paths.is_empty() {
                             cx.emit(SearchEvent::FilesReplaced(changed_paths));
                         }
-                        this.run_search(cx);
+                        this.run_search_keep_notice(cx);
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -227,6 +234,12 @@ impl SearchPanel {
     }
 
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.run_search_keep_notice(cx);
+    }
+
+    fn run_search_keep_notice(&mut self, cx: &mut Context<Self>) {
+        self.confirm_replace_all = false;
         let raw = self.query.read(cx).value().trim().to_owned();
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
@@ -356,7 +369,56 @@ impl Render for SearchPanel {
                                         .tooltip("Replace in all matching files")
                                         .disabled(self.replacing || self.results.is_empty())
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.results.is_empty() && !this.replacing {
+                                                this.confirm_replace_all = true;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.confirm_replace_all && !self.results.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::yellow())
+                                .bg(c::editor_dark())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(c::text())
+                                        .child(format!(
+                                            "Replace {} match{} in {} file{}?",
+                                            self.total_hits,
+                                            if self.total_hits == 1 { "" } else { "es" },
+                                            self.results.len(),
+                                            if self.results.len() == 1 { "" } else { "s" },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("search-replace-confirm")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Replace")
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             this.replace_all(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("search-replace-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_replace_all = false;
+                                            cx.notify();
                                         })),
                                 ),
                         )
@@ -384,7 +446,7 @@ impl Render for SearchPanel {
                                 toggle_chip("search-case", "Aa", self.case_sensitive).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.case_sensitive = !this.case_sensitive;
-                                        this.run_search(cx);
+                                        this.run_search_keep_notice(cx);
                                     }),
                                 ),
                             )
@@ -392,14 +454,14 @@ impl Render for SearchPanel {
                                 toggle_chip("search-whole-word", r"\b", self.whole_word).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.whole_word = !this.whole_word;
-                                        this.run_search(cx);
+                                        this.run_search_keep_notice(cx);
                                     }),
                                 ),
                             )
                             .child(toggle_chip("search-regex", ".*", self.use_regex).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.use_regex = !this.use_regex;
-                                    this.run_search(cx);
+                                    this.run_search_keep_notice(cx);
                                 }),
                             ))
                             .child(

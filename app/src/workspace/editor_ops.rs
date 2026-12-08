@@ -244,6 +244,7 @@ impl Workspace {
     /// Keeps Explorer, Editor breadcrumbs, Quick Open index, and git branch aligned.
     pub(crate) fn sync_workspace_views(&mut self, cx: &mut Context<Self>) {
         let ws = self.workspace_path();
+        self.synced_workspace = ws.clone();
         record_recent_workspace(&mut self.recent_workspaces, &ws);
         self.fs_watcher = Some(watcher::WorkspaceWatcher::start(
             PathBuf::from(&ws),
@@ -251,6 +252,9 @@ impl Workspace {
         ));
         self.lsp.set_workspace(PathBuf::from(&ws));
         self.ext_host.set_workspace(PathBuf::from(&ws));
+        if let Some(dock) = &self.terminal {
+            dock.update(cx, |d, _| d.set_workspace(ws.clone()));
+        }
         self.checkpoints.clear();
         self.checkpoint_banner_dismissed = false;
         self.lsp_errors = 0;
@@ -570,14 +574,9 @@ impl Workspace {
             cx.notify();
             return;
         };
+        self.close_all_overlays(window, cx);
         self.inline_edit_target = Some(target);
         self.inline_edit_open = true;
-        self.quick_open_open = false;
-        self.symbol_picker_open = false;
-        self.branch_menu_open = false;
-        self.gojo_menu_open = false;
-        self.palette_open = false;
-        self.notifications_open = false;
         self.inline_edit_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -590,6 +589,7 @@ impl Workspace {
         self.inline_edit_target = None;
         self.inline_edit_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_primary_focus(window, cx);
         cx.notify();
     }
 

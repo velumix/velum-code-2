@@ -1050,7 +1050,9 @@ impl Workspace {
             .update(cx, |t, cx| t.set_entries(entries, cx));
         let provider = self.active_provider();
         self.ensure_catalog(provider, cx);
-        self.sync_workspace_views(cx);
+        if self.workspace_path() != self.synced_workspace {
+            self.sync_workspace_views(cx);
+        }
         cx.notify();
     }
 

@@ -410,14 +410,14 @@ impl Workspace {
         if items.is_empty() {
             return;
         }
-        let max_visible = items.len().min(14);
+        let max_visible = items.len().min(40);
         let ix = self.modal_selected_index.min(max_visible - 1);
         let (_, _, item) = items.remove(ix);
         self.palette_run(item, window, cx);
     }
 
     pub(crate) fn palette_visible_count(&self, cx: &App) -> usize {
-        self.palette_items(cx).len().min(14)
+        self.palette_items(cx).len().min(40)
     }
 
     fn palette_run(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -522,7 +522,7 @@ impl Workspace {
         }
         let items = self.palette_items(cx);
         let total = items.len();
-        let visible_len = total.min(14);
+        let visible_len = total.min(40);
         let selected = if visible_len == 0 {
             0
         } else {
@@ -530,7 +530,7 @@ impl Workspace {
         };
         let rows: Vec<AnyElement> = items
             .into_iter()
-            .take(14)
+            .take(40)
             .enumerate()
             .map(|(ix, (label, hint, item))| {
                 h_flex()
@@ -556,12 +556,18 @@ impl Workspace {
             })
             .collect();
         div()
-            .flex_none()
-            .bg(c::bg())
+            .absolute()
+            .inset_0()
+            .pt(px(46.))
             .px_6()
-            .pb_2()
             .flex()
+            .items_start()
             .justify_center()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
             .child(
                 v_flex()
                     .w_full()
@@ -570,17 +576,23 @@ impl Workspace {
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
-                    .shadow_md()
-                    .p_1()
-                    .gap_0p5()
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .p_1p5()
+                    .gap_1()
                     .child(
                         div()
                             .rounded_md()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
-                            .px_1()
-                            .child(Textarea::new(&self.palette_query).appearance(false)),
+                            .px_1p5()
+                            .child(
+                                Textarea::new(&self.palette_query)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
                     )
                     .when(rows.is_empty(), |d| {
                         d.child(
@@ -592,15 +604,22 @@ impl Workspace {
                                 .child("Nothing matches."),
                         )
                     })
-                    .children(rows)
-                    .when(total > 14, |d| {
+                    .child(
+                        v_flex()
+                            .id("palette-scroll")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .gap_0p5()
+                            .children(rows),
+                    )
+                    .when(total > 40, |d| {
                         d.child(
                             div()
                                 .px_2()
                                 .py_1()
                                 .text_xs()
                                 .text_color(c::text_placeholder())
-                                .child(format!("…and {} more — keep typing", total - 14)),
+                                .child(format!("…and {} more — keep typing", total - 40)),
                         )
                     }),
             )

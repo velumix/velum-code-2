@@ -752,6 +752,12 @@ impl EditorPane {
         cx.notify();
     }
 
+    pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) {
+            tab.state.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
     pub fn active_line_count(&self, cx: &App) -> Option<usize> {
         let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
         Some(tab.state.read(cx).value().lines().count().max(1))
@@ -1561,6 +1567,57 @@ impl EditorPane {
         .detach();
     }
 
+    fn save_and_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+        let lang_id = tab.language.id.to_owned();
+        let line_ending = tab.line_ending;
+        let lf_text = tab.state.read(cx).value().to_string();
+        let disk_text = line_ending.apply(&lf_text);
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let save_path = path.clone();
+        std::thread::spawn(move || {
+            let res = std::fs::write(&save_path, disk_text.as_bytes())
+                .map_err(|e| format!("Couldn't save {}: {e}", save_path.display()));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(cur_ix) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        let tab = &mut this.tabs[cur_ix];
+                        tab.saved_text = lf_text.clone();
+                        tab.dirty = false;
+                        tab.banner = None;
+                        this.lsp.did_save(path.clone(), lang_id, lf_text);
+                        cx.emit(EditorEvent::SavedFile(path));
+                        this.close_tab(cur_ix, window, cx);
+                    }
+                    Err(error) => {
+                        this.pending_close_tab = None;
+                        this.tabs[cur_ix].banner = Some((error.clone(), true));
+                        cx.emit(EditorEvent::Notice {
+                            text: error,
+                            error: true,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             return;
@@ -2290,8 +2347,7 @@ impl Render for EditorPane {
                                 .xsmall()
                                 .label("Save & Close")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_tab(ix, cx);
-                                    this.close_tab(ix, window, cx);
+                                    this.save_and_close_tab(ix, window, cx);
                                 })),
                         )
                         .child(

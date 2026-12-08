@@ -276,6 +276,7 @@ struct Workspace {
     modal_selected_index: usize,
     /// MRU recent workspace folders persisted under `settings.gpui.recent_workspaces`.
     recent_workspaces: Vec<String>,
+    synced_workspace: String,
     workspace_menu_open: bool,
     /// Debounced OS filesystem watcher for the active workspace.
     fs_tx: futures::channel::mpsc::UnboundedSender<()>,
@@ -430,7 +431,7 @@ impl Workspace {
         });
         let palette_query = input(
             "Type a command, thread or saved conversation…",
-            3,
+            1,
             window,
             cx,
         );
@@ -946,6 +947,7 @@ impl Workspace {
             goto_line_query,
             modal_selected_index: 0,
             recent_workspaces: vec![initial_workspace.clone()],
+            synced_workspace: initial_workspace,
             workspace_menu_open: false,
             fs_tx,
             fs_watcher,
@@ -1037,6 +1039,10 @@ impl Render for Workspace {
             || self.quick_fix_open
             || self.workspace_menu_open
             || self.notifications_open
+            || self.more_menu
+            || self.provider_menu
+            || self.model_menu
+            || self.reasoning_menu
             || self.kernel_picker_open
             || self.ext_quick_pick.is_some()
             || self.ext_input_box.is_some()
@@ -1228,9 +1234,14 @@ impl Render for Workspace {
                 this.toggle_soft_wrap(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SendSelectionToAgent, window, cx| {
-                this.send_selection_to_agent(window, cx);
+                if !this.is_terminal_focused(window, cx) {
+                    this.send_selection_to_agent(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenInlineEdit, window, cx| {
+                if this.is_terminal_focused(window, cx) {
+                    return;
+                }
                 if this.inline_edit_open {
                     this.close_inline_edit(window, cx);
                 } else {
@@ -1250,42 +1261,62 @@ impl Render for Workspace {
                 this.format_active_file(window, cx);
             }))
             .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| {
-                this.rename_symbol(window, cx);
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.rename_symbol(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &QuickFix, window, cx| {
-                this.open_quick_fix(window, cx);
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.open_quick_fix(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.toggle_line_comment(window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.toggle_line_comment(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.move_lines_active(true, window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.move_lines_active(true, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.move_lines_active(false, window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.move_lines_active(false, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.delete_lines_active(window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.delete_lines_active(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.duplicate_lines_active(window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.duplicate_lines_active(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.select_next_occurrence(window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.select_next_occurrence(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &NextHunk, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.jump_hunk(true, window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.jump_hunk(true, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &PrevHunk, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.jump_hunk(false, window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.jump_hunk(false, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
                 this.save_active_file(window, cx);
@@ -1294,8 +1325,10 @@ impl Render for Workspace {
                 this.save_all_files(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseEditorTab, window, cx| {
-                this.active_editor()
-                    .update(cx, |e, cx| e.close_active(window, cx));
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.close_active(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &NextEditorTab, window, cx| {
                 this.active_editor()
@@ -1330,26 +1363,8 @@ impl Render for Workspace {
             .child(self.quick_fix_panel(cx))
             .child(self.workspace_menu_panel(cx))
             .child(self.render_ext_host_overlays(cx))
-            .when(self.palette_open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(46.))
-                        .left_0()
-                        .right_0()
-                        .child(self.palette_panel(cx)),
-                )
-            })
-            .when(self.notifications_open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(46.))
-                        .left_0()
-                        .right_0()
-                        .child(self.notifications_panel(cx)),
-                )
-            })
+            .child(self.palette_panel(cx))
+            .child(self.notifications_panel(cx))
     }
 }
 
@@ -1535,7 +1550,7 @@ pub(crate) fn markdown_style(cx: &App) -> TextViewStyle {
     };
     TextViewStyle {
         highlight_theme: cx.theme().highlight_theme.clone(),
-        is_dark: palette::active().mode() == ThemeMode::Dark,
+        is_dark: palette::is_dark(),
         code_block,
         table,
         table_head,

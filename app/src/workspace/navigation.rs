@@ -332,6 +332,7 @@ impl Workspace {
         self.goto_line_open = false;
         self.goto_line_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_primary_focus(window, cx);
         cx.notify();
     }
 
@@ -345,6 +346,27 @@ impl Workspace {
         self.active_editor()
             .update(cx, |e, cx| e.jump_active(line, col, window, cx));
         cx.notify();
+    }
+
+    pub(crate) fn is_terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        self.terminal_open
+            && self
+                .terminal
+                .as_ref()
+                .is_some_and(|dock| dock.read(cx).is_focused(window, cx))
+    }
+
+    pub(crate) fn restore_primary_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.view {
+            ViewKind::Editor => {
+                self.active_editor()
+                    .update(cx, |e, cx| e.focus_active(window, cx));
+            }
+            ViewKind::Chat => {
+                self.composer.update(cx, |s, cx| s.focus(window, cx));
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn has_any_overlay_open(&self) -> bool {
@@ -362,9 +384,14 @@ impl Workspace {
             || self.provider_menu
             || self.model_menu
             || self.reasoning_menu
+            || self.kernel_picker_open
+            || self.ext_quick_pick.is_some()
+            || self.ext_input_box.is_some()
+            || self.ext_message.is_some()
     }
 
     pub(crate) fn close_all_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.has_any_overlay_open();
         self.quick_open_open = false;
         self.symbol_picker_open = false;
         self.palette_open = false;
@@ -394,6 +421,9 @@ impl Workspace {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.goto_line_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        if was_open {
+            self.restore_primary_focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -422,6 +452,29 @@ impl Workspace {
             }
             return;
         }
+        if key == "enter" && self.ext_quick_pick.is_some() {
+            if let Some(qp) = self.ext_quick_pick.clone() {
+                let selectable: Vec<usize> = qp
+                    .items
+                    .iter()
+                    .filter(|item| !item.separator)
+                    .map(|item| item.index)
+                    .collect();
+                if !selectable.is_empty() {
+                    let chosen = selectable[self.modal_selected_index.min(selectable.len() - 1)];
+                    self.ext_quick_pick = None;
+                    self.modal_selected_index = 0;
+                    self.ext_host.reply_ui(
+                        qp.id,
+                        serde_json::json!({ "cancelled": false, "index": chosen }),
+                    );
+                    self.restore_primary_focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if key != "up" && key != "down" {
             return;
         }
@@ -435,6 +488,8 @@ impl Workspace {
             self.palette_visible_count(cx)
         } else if self.quick_fix_open {
             self.quick_fix_items.len()
+        } else if let Some(qp) = &self.ext_quick_pick {
+            qp.items.iter().filter(|item| !item.separator).count()
         } else {
             return;
         };
@@ -490,6 +545,7 @@ impl Workspace {
         self.symbol_picker_open = false;
         self.symbol_picker_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_primary_focus(window, cx);
         cx.notify();
     }
 
@@ -559,14 +615,13 @@ impl Workspace {
             self.close_branch_menu(window, cx);
             return;
         }
+        self.close_all_overlays(window, cx);
         self.branch_menu_open = true;
-        self.quick_open_open = false;
-        self.symbol_picker_open = false;
-        self.palette_open = false;
-        self.notifications_open = false;
         self.branch_error = None;
-        self.branch_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.branch_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         let workspace = self.workspace_path();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
@@ -593,6 +648,7 @@ impl Workspace {
         self.branch_error = None;
         self.branch_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_primary_focus(window, cx);
         cx.notify();
     }
 
@@ -661,6 +717,7 @@ impl Workspace {
         self.quick_open_open = false;
         self.quick_open_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.restore_primary_focus(window, cx);
         cx.notify();
     }
 

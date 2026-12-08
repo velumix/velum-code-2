@@ -116,6 +116,7 @@ pub struct DiffPanel {
     selected_commit: Option<String>,
     loading: bool,
     busy: bool,
+    confirm_discard: Option<String>,
     notice: Option<(String, bool)>,
     error: Option<String>,
 }
@@ -142,6 +143,7 @@ impl DiffPanel {
             selected_commit: None,
             loading: false,
             busy: false,
+            confirm_discard: None,
             notice: None,
             error: None,
         };
@@ -159,6 +161,7 @@ impl DiffPanel {
         self.selected_file = None;
         self.selected_commit = None;
         self.left_tab = LeftTab::Changes;
+        self.confirm_discard = None;
         self.notice = None;
         self.refresh(cx);
     }
@@ -278,7 +281,43 @@ impl DiffPanel {
         );
     }
 
+    fn render_discard_btn(
+        &self,
+        ix: usize,
+        discard_path: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let armed = self.confirm_discard.as_deref() == Some(discard_path.as_str());
+        div()
+            .id(("discard-btn", ix))
+            .px_1()
+            .py_0p5()
+            .rounded_sm()
+            .when(armed, |d| {
+                d.bg(c::red().opacity(0.18))
+                    .text_color(c::red())
+                    .font_semibold()
+            })
+            .when(!armed, |d| {
+                d.text_color(c::text_placeholder())
+                    .hover(|s| s.bg(c::element()).text_color(c::red()))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if this.confirm_discard.as_deref() == Some(discard_path.as_str()) {
+                    this.discard_file(discard_path.clone(), cx);
+                } else {
+                    this.confirm_discard = Some(discard_path.clone());
+                    cx.notify();
+                }
+            }))
+            .when(armed, |d| d.child("Discard?"))
+            .when(!armed, |d| d.child(Icon::new(IconName::Undo).xsmall()))
+            .into_any_element()
+    }
+
     fn discard_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.confirm_discard = None;
         self.run_git_action(
             vec!["restore".into(), "--".into(), path.clone()],
             Some(format!("Discarded changes in {path}.")),
@@ -288,6 +327,9 @@ impl DiffPanel {
     }
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let message = self.commit_input.read(cx).value().trim().to_owned();
         if message.is_empty() {
             self.notice = Some(("Enter a commit message first.".into(), true));
@@ -303,14 +345,38 @@ impl DiffPanel {
             cx.notify();
             return;
         }
-        self.commit_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.run_git_action(
-            vec!["commit".into(), "-m".into(), message],
-            Some("Committed staged changes.".into()),
-            true,
-            cx,
-        );
+        self.busy = true;
+        self.notice = None;
+        cx.notify();
+
+        let workspace = self.workspace.clone();
+        let args = vec!["commit".into(), "-m".into(), message];
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(exec_git(&workspace, &args));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => {
+                        this.commit_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.notice = Some(("Committed staged changes.".into(), false));
+                        cx.emit(DiffPanelEvent::Committed);
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
@@ -1072,30 +1138,11 @@ impl Render for DiffPanel {
                                                                     .child(badge),
                                                             )
                                                             .when(!untracked, |row| {
-                                                                row.child(
-                                                            div()
-                                                                .id(("discard-btn", ix))
-                                                                .p_0p5()
-                                                                .rounded_sm()
-                                                                .text_color(c::text_placeholder())
-                                                                .hover(|s| {
-                                                                    s.bg(c::element())
-                                                                        .text_color(c::red())
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.discard_file(
-                                                                            discard_path.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    },
+                                                                row.child(self.render_discard_btn(
+                                                                    ix,
+                                                                    discard_path.clone(),
+                                                                    cx,
                                                                 ))
-                                                                .child(
-                                                                    Icon::new(IconName::Undo)
-                                                                        .xsmall(),
-                                                                ),
-                                                        )
                                                             })
                                                             .child(
                                                                 div()

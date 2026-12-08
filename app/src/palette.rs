@@ -101,7 +101,7 @@ const PALETTES: [Palette; 4] = [
         surface: 0x2f343e,
         editor_dark: 0x23272e,
         element: 0x3b414d,
-        element_hover: 0x363c46,
+        element_hover: 0x434a58,
         element_selected: 0x454a56,
         border: 0x363c46,
         border_strong: 0x464b57,
@@ -139,7 +139,7 @@ const PALETTES: [Palette; 4] = [
         surface: 0x1f2335,
         editor_dark: 0x16161e,
         element: 0x292e42,
-        element_hover: 0x262a3d,
+        element_hover: 0x333952,
         element_selected: 0x364a82,
         border: 0x292e42,
         border_strong: 0x3b4261,
@@ -158,7 +158,7 @@ const PALETTES: [Palette; 4] = [
         surface: 0x181825,
         editor_dark: 0x11111b,
         element: 0x313244,
-        element_hover: 0x2a2b3d,
+        element_hover: 0x3b3d52,
         element_selected: 0x45475a,
         border: 0x313244,
         border_strong: 0x45475a,
@@ -333,6 +333,21 @@ pub fn active() -> AppTheme {
     }
 }
 
+/// Returns `true` when the currently active palette (including custom themes) is dark.
+pub fn is_dark() -> bool {
+    if let Ok(guard) = CUSTOM_PALETTE.read() {
+        if let Some(custom) = *guard {
+            let bg = custom.bg;
+            let r = ((bg >> 16) & 0xff) as f32;
+            let g = ((bg >> 8) & 0xff) as f32;
+            let b = (bg & 0xff) as f32;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            return luma < 128.0;
+        }
+    }
+    active().mode() == ThemeMode::Dark
+}
+
 fn current() -> Palette {
     if let Ok(guard) = CUSTOM_PALETTE.read() {
         if let Some(custom) = *guard {
@@ -439,5 +454,27 @@ mod tests {
             PALETTES[AppTheme::OneLight as usize].text
         );
         assert_ne!(light_custom.ansi[0], light_custom.background);
+    }
+
+    #[test]
+    fn dark_themes_have_lighter_hover_than_element() {
+        let luma = |hex: u32| {
+            let r = ((hex >> 16) & 0xff) as f32;
+            let g = ((hex >> 8) & 0xff) as f32;
+            let b = (hex & 0xff) as f32;
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for theme in [
+            AppTheme::OneDark,
+            AppTheme::TokyoNight,
+            AppTheme::CatppuccinMocha,
+        ] {
+            let p = PALETTES[theme as usize];
+            assert!(
+                luma(p.element_hover) > luma(p.element),
+                "dark theme {} element_hover should be lighter than element",
+                theme.id()
+            );
+        }
     }
 }

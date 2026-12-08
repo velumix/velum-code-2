@@ -725,6 +725,71 @@ impl Workspace {
         };
         let placeholder = qp.placeholder.clone();
         let items = qp.items.clone();
+        let selectable_count = items.iter().filter(|item| !item.separator).count();
+        let selected_pos = if selectable_count == 0 {
+            0
+        } else {
+            self.modal_selected_index.min(selectable_count - 1)
+        };
+        let mut cursor = 0usize;
+        let rows: Vec<AnyElement> = items
+            .into_iter()
+            .map(|item| {
+                if item.separator {
+                    return div()
+                        .px_2()
+                        .pt_1p5()
+                        .pb_0p5()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(c::text_placeholder())
+                        .child(item.label)
+                        .into_any_element();
+                }
+                let is_sel = cursor == selected_pos;
+                cursor += 1;
+                let idx = item.index;
+                h_flex()
+                    .id(("ext-qp-item", idx))
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(is_sel, |d| d.bg(c::element_selected()))
+                    .when(!is_sel, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.ext_quick_pick = None;
+                        this.modal_selected_index = 0;
+                        this.ext_host
+                            .reply_ui(req_id, json!({ "cancelled": false, "index": idx }));
+                        this.restore_primary_focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .child(div().text_xs().text_color(c::text()).child(item.label))
+                            .when(!item.detail.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(item.detail),
+                                )
+                            }),
+                    )
+                    .when(!item.description.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child(item.description),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
 
         div()
             .absolute()
@@ -737,7 +802,10 @@ impl Workspace {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel_ext_host_modals(cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_ext_host_modals(cx);
+                    this.restore_primary_focus(window, cx);
+                }),
             )
             .child(
                 v_flex()
@@ -781,8 +849,9 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.cancel_ext_host_modals(cx);
+                                        this.restore_primary_focus(window, cx);
                                     })),
                             ),
                     )
@@ -794,63 +863,7 @@ impl Workspace {
                             .overflow_y_scroll()
                             .p_1p5()
                             .gap_0p5()
-                            .children(items.into_iter().map(|item| {
-                                if item.separator {
-                                    return div()
-                                        .px_2()
-                                        .pt_1p5()
-                                        .pb_0p5()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(c::text_placeholder())
-                                        .child(item.label)
-                                        .into_any_element();
-                                }
-                                let idx = item.index;
-                                h_flex()
-                                    .id(("ext-qp-item", idx))
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .gap_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ext_quick_pick = None;
-                                        this.ext_host.reply_ui(
-                                            req_id,
-                                            json!({ "cancelled": false, "index": idx }),
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c::text())
-                                                    .child(item.label),
-                                            )
-                                            .when(!item.detail.is_empty(), |col| {
-                                                col.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(c::text_placeholder())
-                                                        .child(item.detail),
-                                                )
-                                            }),
-                                    )
-                                    .when(!item.description.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(c::text_muted())
-                                                .child(item.description),
-                                        )
-                                    })
-                                    .into_any_element()
-                            })),
+                            .children(rows),
                     ),
             )
             .into_any_element()
