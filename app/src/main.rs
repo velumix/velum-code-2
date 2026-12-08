@@ -1691,6 +1691,17 @@ mod tests {
         assert!(stale.contains(&Provider::Muse));
         assert!(!stale.contains(&Provider::Claude));
 
+        // Legacy flat-map entries survive a post-upgrade single-provider save as stale.
+        let legacy_path = dir.join("legacy-cache.json");
+        let legacy = serde_json::json!({ "opencode": Catalog::default() });
+        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
+        save_catalog_entry_at(&legacy_path, Provider::Muse, Catalog::default(), 25_000);
+        let (migrated, migrated_stale) = load_catalog_cache_from(&legacy_path, 26_000);
+        assert!(migrated.contains_key(&Provider::OpenCode));
+        assert!(migrated.contains_key(&Provider::Muse));
+        assert!(migrated_stale.contains(&Provider::OpenCode));
+        assert!(!migrated_stale.contains(&Provider::Muse));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

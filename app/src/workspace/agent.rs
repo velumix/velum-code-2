@@ -90,10 +90,15 @@ impl Workspace {
                 };
                 let _ = this.update(cx, |this, cx| {
                     this.catalog_loading.remove(&provider);
-                    this.catalog_stale.remove(&provider);
-                    if !catalog.models.is_empty() || !this.catalogs.contains_key(&provider) {
+                    if !catalog.models.is_empty() {
+                        this.catalog_stale.remove(&provider);
                         this.catalogs.insert(provider, catalog.clone());
                         std::thread::spawn(move || save_catalog_entry(provider, catalog));
+                    } else if !this.catalogs.contains_key(&provider) {
+                        // Surface the notice in memory, but keep stale so transient
+                        // CLI failures aren't pinned for the 6h cache TTL.
+                        this.catalog_stale.insert(provider);
+                        this.catalogs.insert(provider, catalog);
                     }
                     cx.notify();
                 });
@@ -120,10 +125,13 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 this.catalog_loading.remove(&provider);
-                this.catalog_stale.remove(&provider);
-                if !catalog.models.is_empty() || !this.catalogs.contains_key(&provider) {
+                if !catalog.models.is_empty() {
+                    this.catalog_stale.remove(&provider);
                     this.catalogs.insert(provider, catalog.clone());
                     std::thread::spawn(move || save_catalog_entry(provider, catalog));
+                } else if !this.catalogs.contains_key(&provider) {
+                    this.catalog_stale.insert(provider);
+                    this.catalogs.insert(provider, catalog);
                 }
                 cx.notify();
             });

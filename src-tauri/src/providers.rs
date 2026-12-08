@@ -442,10 +442,7 @@ fn is_valid_muse_version(version: &str) -> bool {
 /// directly (~27ms).
 fn resolve_native_muse_binary(shim: &Path) -> Option<PathBuf> {
     let ext = shim.extension().and_then(|e| e.to_str())?;
-    if !matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "cmd" | "bat" | "ps1"
-    ) {
+    if !matches!(ext.to_ascii_lowercase().as_str(), "cmd" | "bat" | "ps1") {
         return None;
     }
     let dir = shim.parent()?;
@@ -808,7 +805,14 @@ mod tests {
         assert_eq!(resolve_native_muse_binary(&shim), Some(native));
 
         // Reject traversal and malformed version strings.
-        for bad in ["../evil", "---", "1..2", "1.4.25", "1.4.25-R", "1.4.25-R9361."] {
+        for bad in [
+            "../evil",
+            "---",
+            "1..2",
+            "1.4.25",
+            "1.4.25-R",
+            "1.4.25-R9361.",
+        ] {
             assert!(!is_valid_muse_version(bad), "should reject {bad}");
         }
         assert!(is_valid_muse_version("1.4.25-R9361"));

@@ -379,8 +379,32 @@ pub(crate) fn save_catalog_entry_at(
     }
     let mut cache = std::fs::read_to_string(path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<CatalogCacheFile>(&raw).ok())
-        .filter(|f| f.version >= 1)
+        .and_then(|raw| {
+            serde_json::from_str::<CatalogCacheFile>(&raw)
+                .ok()
+                .filter(|f| f.version >= 1)
+                .or_else(|| {
+                    // Preserve any other providers from a legacy flat-map cache
+                    // as stale (`saved_at_unix = 0`) rather than dropping them.
+                    serde_json::from_str::<HashMap<Provider, Catalog>>(&raw)
+                        .ok()
+                        .map(|legacy| CatalogCacheFile {
+                            version: 1,
+                            entries: legacy
+                                .into_iter()
+                                .map(|(p, c)| {
+                                    (
+                                        p,
+                                        CachedCatalogEntry {
+                                            catalog: c,
+                                            saved_at_unix: 0,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        })
+                })
+        })
         .unwrap_or_else(|| CatalogCacheFile {
             version: 1,
             entries: HashMap::new(),
