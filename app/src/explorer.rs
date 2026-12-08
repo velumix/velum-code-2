@@ -106,6 +106,8 @@ pub struct FileExplorer {
     outline_open: bool,
     /// Open right-click context menu `(path, is_dir)`.
     context_menu: Option<(PathBuf, bool)>,
+    /// Live workspace git status badges keyed by forward-slash relative path.
+    git_status: HashMap<String, char>,
     error: Option<String>,
     _sub: Subscription,
     _rename_sub: Subscription,
@@ -159,11 +161,13 @@ impl FileExplorer {
             outline: Vec::new(),
             outline_open: true,
             context_menu: None,
+            git_status: HashMap::new(),
             error: None,
             _sub: sub,
             _rename_sub: rename_sub,
         };
         this.load_dir(root, cx);
+        this.refresh_git_status(cx);
         this
     }
 
@@ -414,13 +418,85 @@ impl FileExplorer {
         });
     }
 
-    /// `F2` renames and `Delete` trashes the selected row while the tree has
-    /// focus; the inline editors keep their own keys.
+    /// Keyboard tree navigation (`Up`/`Down`/`Left`/`Right`/`Enter`/`F2`/`Delete`/`Esc`).
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if self.creating.is_some() {
+                self.cancel_create(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.renaming.is_some() {
+                self.cancel_rename(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.deleting.is_some() {
+                self.cancel_delete(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         if self.creating.is_some() || self.renaming.is_some() {
             return;
         }
-        match event.keystroke.key.as_str() {
+        match key {
+            "up" | "down" => {
+                let rows = self.flatten_rows();
+                if rows.is_empty() {
+                    return;
+                }
+                let cur = self
+                    .selected
+                    .as_ref()
+                    .and_then(|sel| rows.iter().position(|r| r.entry.path == *sel));
+                let next = match (cur, key == "down") {
+                    (Some(i), true) => (i + 1).min(rows.len() - 1),
+                    (Some(i), false) => i.saturating_sub(1),
+                    (None, _) => 0,
+                };
+                self.selected = Some(rows[next].entry.path.clone());
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" => {
+                if let Some(sel) = self.selected.clone() {
+                    if sel.is_dir() && !self.expanded.contains(&sel) {
+                        self.toggle_dir(sel, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }
+            "left" => {
+                if let Some(sel) = self.selected.clone() {
+                    if sel.is_dir() && self.expanded.contains(&sel) {
+                        self.toggle_dir(sel, cx);
+                    } else if let Some(parent) = sel.parent() {
+                        if parent.starts_with(&self.root) && parent != self.root {
+                            self.selected = Some(parent.to_path_buf());
+                            cx.notify();
+                        }
+                    }
+                    cx.stop_propagation();
+                }
+            }
+            "enter" => {
+                if let Some(sel) = self.selected.clone() {
+                    if sel.is_dir() {
+                        self.toggle_dir(sel, cx);
+                    } else {
+                        cx.emit(ExplorerEvent::OpenFile(sel));
+                    }
+                    cx.stop_propagation();
+                }
+            }
             "f2" => {
                 self.begin_rename(window, cx);
                 cx.stop_propagation();
@@ -429,12 +505,31 @@ impl FileExplorer {
                 self.begin_delete(cx);
                 cx.stop_propagation();
             }
-            "escape" if self.deleting.is_some() => {
-                self.cancel_delete(cx);
-                cx.stop_propagation();
-            }
             _ => {}
         }
+    }
+
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        cx.notify();
+    }
+
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.display().to_string();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::diff_view::workspace_git_status_map(&root));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(map) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.git_status = map;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -445,8 +540,10 @@ impl FileExplorer {
         self.expanded.clear();
         self.cache.clear();
         self.loading.clear();
+        self.git_status.clear();
         self.error = None;
         self.load_dir(root, cx);
+        self.refresh_git_status(cx);
         cx.notify();
     }
 
@@ -463,6 +560,7 @@ impl FileExplorer {
         for dir in dirs {
             self.load_dir(dir, cx);
         }
+        self.refresh_git_status(cx);
         cx.notify();
     }
 
@@ -615,6 +713,14 @@ impl Render for FileExplorer {
                                 this.show_hidden = !this.show_hidden;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        Button::new("explorer-collapse-all")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minimize)
+                            .tooltip("Collapse all folders")
+                            .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
                     )
                     .child(
                         Button::new("explorer-refresh")
@@ -792,7 +898,18 @@ impl Render for FileExplorer {
                         } else {
                             languages::detect_for_path(&path, None).hsla()
                         };
-                        let name_color = if is_active {
+                        let git_code = self.git_status.get(&rel_copy).copied();
+                        let git_badge = git_code.map(|code| {
+                            let color = match code {
+                                'A' | 'U' => c::green(),
+                                'D' => c::red(),
+                                _ => c::yellow(),
+                            };
+                            (code.to_string(), color)
+                        });
+                        let name_color = if let Some((_, badge_color)) = &git_badge {
+                            *badge_color
+                        } else if is_active {
                             c::text()
                         } else if row.entry.ignored {
                             c::text_placeholder()
@@ -887,63 +1004,76 @@ impl Render for FileExplorer {
                                     .text_color(name_color)
                                     .child(row.entry.name),
                             )
-                            .child(
-                                div()
-                                    .id(("tree-copy", ix))
-                                    .p_0p5()
-                                    .rounded_sm()
-                                    .text_color(c::text_placeholder())
-                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            rel_copy.clone(),
-                                        ));
-                                    }))
-                                    .child(Icon::new(IconName::Copy).xsmall()),
-                            )
-                            .child(
-                                div()
-                                    .id(("tree-rename", ix))
-                                    .p_0p5()
-                                    .rounded_sm()
-                                    .text_color(c::text_placeholder())
-                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.selected = Some(rename_path.clone());
-                                        this.begin_rename(window, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Replace).xsmall()),
-                            )
-                            .child(
-                                div()
-                                    .id(("tree-delete", ix))
-                                    .p_0p5()
-                                    .rounded_sm()
-                                    .text_color(c::text_placeholder())
-                                    .hover(|s| s.bg(c::element()).text_color(c::red()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.selected = Some(delete_path.clone());
-                                        this.begin_delete(cx);
-                                    }))
-                                    .child(Icon::new(IconName::Delete).xsmall()),
-                            )
-                            .child(
-                                div()
-                                    .id(("tree-attach", ix))
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
-                                    .hover(|s| s.bg(c::element()).text_color(c::accent()))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(ExplorerEvent::AttachToAgent(attach_path.clone()));
-                                    }))
-                                    .child("@"),
-                            )
+                            .when_some(git_badge, |d, (code, color)| {
+                                d.child(
+                                    div()
+                                        .px_0p5()
+                                        .font_semibold()
+                                        .text_color(color)
+                                        .child(code),
+                                )
+                            })
+                            .when(is_selected, |d| {
+                                d.child(
+                                    div()
+                                        .id(("tree-copy", ix))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .text_color(c::text_placeholder())
+                                        .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                rel_copy.clone(),
+                                            ));
+                                        }))
+                                        .child(Icon::new(IconName::Copy).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("tree-rename", ix))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .text_color(c::text_placeholder())
+                                        .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.selected = Some(rename_path.clone());
+                                            this.begin_rename(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Replace).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("tree-delete", ix))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .text_color(c::text_placeholder())
+                                        .hover(|s| s.bg(c::element()).text_color(c::red()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.selected = Some(delete_path.clone());
+                                            this.begin_delete(cx);
+                                        }))
+                                        .child(Icon::new(IconName::Delete).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("tree-attach", ix))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .hover(|s| s.bg(c::element()).text_color(c::accent()))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(ExplorerEvent::AttachToAgent(
+                                                attach_path.clone(),
+                                            ));
+                                        }))
+                                        .child("@"),
+                                )
+                            })
                     })),
             )
             .child(

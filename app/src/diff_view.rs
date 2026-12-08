@@ -281,6 +281,15 @@ impl DiffPanel {
         );
     }
 
+    fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["reset".into(), "HEAD".into(), "--".into()],
+            Some("Unstaged all changes.".into()),
+            false,
+            cx,
+        );
+    }
+
     fn render_discard_btn(
         &self,
         ix: usize,
@@ -907,16 +916,33 @@ impl Render for DiffPanel {
                                             .when(!staged.is_empty(), |d| {
                                                 let ws = workspace.clone();
                                                 d.child(
-                                                    div()
+                                                    h_flex()
                                                         .px_2()
                                                         .pt_1p5()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(c::text_placeholder())
-                                                        .child(format!(
-                                                            "STAGED ({})",
-                                                            staged.len()
-                                                        )),
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(c::text_placeholder())
+                                                                .child(format!(
+                                                                    "STAGED ({})",
+                                                                    staged.len()
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("unstage-all-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Unstage All")
+                                                                .disabled(self.busy)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.unstage_all(cx);
+                                                                    },
+                                                                )),
+                                                        ),
                                                 )
                                                 .children(staged.into_iter().enumerate().map(
                                                     |(ix, entry)| {
@@ -1363,12 +1389,22 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
 
     let diff_args: Vec<String> = scope.git_args().iter().map(|s| (*s).to_owned()).collect();
     let patch = exec_git(workspace, &diff_args).unwrap_or_default();
-    let files = if patch.trim().is_empty() {
+    let mut files = if patch.trim().is_empty() {
         Vec::new()
     } else {
         DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
             .map_err(|e| format!("Couldn't parse diff patch: {e}"))?
     };
+
+    if scope != DiffScope::Staged {
+        for entry in &status {
+            if entry.is_untracked() {
+                if let Some(synth) = synthesize_untracked_diff(workspace, &entry.path) {
+                    files.push(synth);
+                }
+            }
+        }
+    }
 
     let commits = exec_git(
         workspace,
@@ -1387,6 +1423,58 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
         status,
         commits,
     })
+}
+
+pub fn workspace_git_status_map(workspace: &str) -> std::collections::HashMap<String, char> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(out) = exec_git(
+        workspace,
+        &["status".into(), "--porcelain=v1".into(), "-uall".into()],
+    ) else {
+        return map;
+    };
+    for entry in parse_porcelain_status(&out) {
+        let code = if entry.is_untracked() {
+            'U'
+        } else if entry.worktree != ' ' {
+            entry.worktree
+        } else {
+            entry.index
+        };
+        map.insert(entry.path.replace('\\', "/"), code);
+    }
+    map
+}
+
+pub fn synthesize_untracked_diff(workspace: &str, rel_path: &str) -> Option<DiffFile> {
+    let full = Path::new(workspace).join(rel_path);
+    let meta = std::fs::metadata(&full).ok()?;
+    if !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&full).ok()?;
+    if bytes[..bytes.len().min(4096)].contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rel = rel_path.replace('\\', "/");
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len().max(1);
+    let mut patch = format!(
+        "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{count} @@\n"
+    );
+    if lines.is_empty() {
+        patch.push_str("+\n");
+    } else {
+        for line in lines {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
+        .ok()
+        .and_then(|mut parsed| parsed.drain(..).next())
 }
 
 pub fn list_branches(workspace: &str) -> Result<Vec<GitBranch>, String> {
