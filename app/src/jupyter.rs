@@ -325,9 +325,11 @@ pub fn fetch_kernelspecs_http(
     if !resp.status().is_success() {
         return Err(format!("Jupyter server returned HTTP {}", resp.status()));
     }
-    let body: Value = resp
-        .json()
-        .map_err(|e| format!("Invalid kernelspecs JSON: {e}"))?;
+    let raw = resp
+        .text()
+        .map_err(|e| format!("Failed to read kernelspecs response: {e}"))?;
+    let body: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid kernelspecs JSON: {e}"))?;
     let mut specs = Vec::new();
     if let Some(map) = body.get("kernelspecs").and_then(Value::as_object) {
         for (key, entry) in map {
@@ -360,15 +362,21 @@ pub fn start_kernel_http(
         Some(name) if !name.is_empty() => json!({ "name": name }),
         _ => json!({}),
     };
-    let resp = apply_auth(client.post(&url).json(&body), token, headers)
+    let req = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string());
+    let resp = apply_auth(req, token, headers)
         .send()
         .map_err(|e| format!("Failed to start Jupyter kernel: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Start kernel failed with HTTP {}", resp.status()));
     }
-    let val: Value = resp
-        .json()
-        .map_err(|e| format!("Invalid kernel start response: {e}"))?;
+    let raw = resp
+        .text()
+        .map_err(|e| format!("Failed to read kernel start response: {e}"))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid kernel start response: {e}"))?;
     val.get("id")
         .and_then(Value::as_str)
         .map(str::to_owned)

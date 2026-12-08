@@ -1333,9 +1333,11 @@ pub fn fetch_google_colab_item() -> Result<MarketplaceItem, String> {
     if !resp.status().is_success() {
         return Err(format!("Open VSX returned HTTP {}", resp.status()));
     }
-    let val: Value = resp
-        .json()
-        .map_err(|e| format!("Invalid Open VSX response: {e}"))?;
+    let raw = resp
+        .text()
+        .map_err(|e| format!("Failed to read Open VSX response: {e}"))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid Open VSX response: {e}"))?;
     let version = val
         .get("version")
         .and_then(Value::as_str)

@@ -354,7 +354,7 @@ impl Workspace {
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let res = extensions::fetch_google_colab_item()
-                .and_then(|item| extensions::install_extension(&item));
+                .and_then(|item| extensions::install_marketplace_item(&item));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
