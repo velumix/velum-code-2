@@ -32,20 +32,11 @@ use crate::backend::{self, AppHandle};
 use crate::palette as c;
 use crate::MONO;
 
-const FONT_SIZE: f32 = 13.;
+const DEFAULT_FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.35;
 const SCROLLBACK: usize = 10_000;
 /// How far above a link to look for the prompt that names its directory.
 const PROMPT_SCAN_ROWS: i32 = 2_000;
-
-/// Zed One Dark's terminal palette: the 16 ANSI colors, then foreground,
-/// background and dim foreground.
-const ANSI: [u32; 16] = [
-    0x282c33, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdcdfe4, //
-    0x636d83, 0xea858b, 0xaad581, 0xffd885, 0x85c1ff, 0xd398eb, 0x6ed5de, 0xfafafa,
-];
-const FOREGROUND: u32 = 0xdcdfe4;
-const BACKGROUND: u32 = 0x282c33;
 
 /// Output from the session's threads, coalesced on the UI thread.
 enum Msg {
@@ -134,6 +125,7 @@ pub struct TerminalPanel {
     title: String,
     exited: bool,
     error: Option<String>,
+    font_size: f32,
     size: (usize, usize),
     layout: Rc<RefCell<Option<Layout>>>,
     selecting: bool,
@@ -148,6 +140,7 @@ impl TerminalPanel {
         app: Option<AppHandle>,
         profile: &str,
         show_header: bool,
+        font_size: f32,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
@@ -161,6 +154,7 @@ impl TerminalPanel {
             title: String::new(),
             exited: false,
             error: None,
+            font_size: clamp_font_size(font_size),
             size: (80, 24),
             layout: Rc::new(RefCell::new(None)),
             selecting: false,
@@ -170,6 +164,14 @@ impl TerminalPanel {
         };
         this.start(cx);
         this
+    }
+
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = clamp_font_size(size);
+        if (self.font_size - clamped).abs() > 0.01 {
+            self.font_size = clamped;
+            cx.notify();
+        }
     }
 
     pub fn tab_label(&self) -> String {
@@ -507,7 +509,7 @@ impl TerminalPanel {
             .layout
             .borrow()
             .map(|l| l.cell.height)
-            .unwrap_or(px(FONT_SIZE * LINE_HEIGHT));
+            .unwrap_or(px(self.font_size * LINE_HEIGHT));
         self.scroll_lines +=
             f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height);
         let lines = self.scroll_lines.trunc() as i32;
@@ -635,16 +637,18 @@ impl Render for TerminalPanel {
         let layout = self.layout.clone();
         let link = self.link.clone();
         let focused = self.focus.is_focused(window);
+        let font_size_val = self.font_size;
+        let palette = c::terminal_palette();
         let grid = canvas(
             move |bounds, window, cx| {
-                let font_size = px(FONT_SIZE);
+                let font_size = px(font_size_val);
                 let text_system = window.text_system().clone();
                 let font_id = text_system.resolve_font(&font(MONO));
                 let cell_width = text_system
                     .advance(font_id, font_size, 'm')
                     .map(|s| s.width)
                     .unwrap_or(px(8.));
-                let line_height = px((FONT_SIZE * LINE_HEIGHT).round());
+                let line_height = px((font_size_val * LINE_HEIGHT).round());
                 let cols = ((f32::from(bounds.size.width) / f32::from(cell_width)) as usize).max(2);
                 let rows =
                     ((f32::from(bounds.size.height) / f32::from(line_height)) as usize).max(1);
@@ -656,22 +660,24 @@ impl Render for TerminalPanel {
                 let Some(term) = term else {
                     return Frame::default();
                 };
-                let Ok(term) = term.lock() else {
-                    return Frame::default();
-                };
-                build_frame(
-                    &term,
+                let metrics = GridMetrics {
                     cols,
                     rows,
                     cell_width,
                     line_height,
-                    focused,
-                    link.as_ref(),
-                    window,
-                )
+                };
+                // Hold the PTY mutex only while copying grid cells; perform
+                // DirectWrite text shaping outside the lock.
+                let snapshot = {
+                    let Ok(term) = term.lock() else {
+                        return Frame::default();
+                    };
+                    snapshot_grid(&term, metrics, focused, link.as_ref(), &palette)
+                };
+                shape_snapshot(snapshot, font_size, cell_width, window)
             },
             move |bounds, frame, window, cx| {
-                let line_height = px((FONT_SIZE * LINE_HEIGHT).round());
+                let line_height = px((font_size_val * LINE_HEIGHT).round());
                 for quad in frame.backgrounds {
                     window.paint_quad(fill(quad.0, quad.1));
                 }
@@ -691,7 +697,7 @@ impl Render for TerminalPanel {
 
         v_flex()
             .size_full()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(palette.background))
             .when(self.show_header, |d| d.child(self.header(cx)))
             .child(
                 div()
@@ -717,7 +723,33 @@ impl Render for TerminalPanel {
     }
 }
 
-/// One frame's worth of shaped rows and quads, built under the grid lock.
+fn clamp_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(9., 28.)
+    } else {
+        DEFAULT_FONT_SIZE
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GridMetrics {
+    cols: usize,
+    rows: usize,
+    cell_width: Pixels,
+    line_height: Pixels,
+}
+
+/// Unshaped row text, text runs, background quads, and cursor captured under
+/// the PTY mutex so text shaping runs lock-free on the UI thread.
+struct GridSnapshot {
+    texts: Vec<String>,
+    runs: Vec<Vec<TextRun>>,
+    backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
+    cursor: Option<(Bounds<Pixels>, Hsla)>,
+    hollow_cursor: Option<(Bounds<Pixels>, Hsla)>,
+}
+
+/// One frame's worth of shaped rows and quads ready to paint.
 #[derive(Default)]
 struct Frame {
     lines: Vec<ShapedLine>,
@@ -726,26 +758,32 @@ struct Frame {
     hollow_cursor: Option<(Bounds<Pixels>, Hsla)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_frame(
+fn snapshot_grid(
     term: &Term<Listener>,
-    cols: usize,
-    rows: usize,
-    cell_width: Pixels,
-    line_height: Pixels,
+    metrics: GridMetrics,
     focused: bool,
     link: Option<&Link>,
-    window: &mut Window,
-) -> Frame {
+    palette: &c::TerminalPalette,
+) -> GridSnapshot {
+    let GridMetrics {
+        cols,
+        rows,
+        cell_width,
+        line_height,
+    } = metrics;
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let colors = content.colors;
     let cursor_point = content.cursor.point;
     let show_cursor = content.cursor.shape != CursorShape::Hidden && offset == 0;
-    let mut frame = Frame::default();
+    let mut backgrounds: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
+    let mut cursor = None;
+    let mut hollow_cursor = None;
     let mut texts: Vec<String> = vec![String::new(); rows];
     let mut runs: Vec<Vec<TextRun>> = vec![Vec::new(); rows];
-    let selection_bg: Hsla = Hsla::from(rgb(0x74ade8)).opacity(0.3);
+    let default_bg: Hsla = rgb(palette.background).into();
+    let selection_bg: Hsla = Hsla::from(rgb(palette.selection)).opacity(0.3);
+    let cursor_color: Hsla = rgb(palette.cursor).into();
 
     for indexed in content.display_iter {
         let row = (indexed.point.line.0 + offset) as usize;
@@ -755,8 +793,8 @@ fn build_frame(
         }
         let cell = indexed.cell;
         let flags = cell.flags;
-        let mut fg = resolve(cell.fg, colors);
-        let mut bg = resolve(cell.bg, colors);
+        let mut fg = resolve(cell.fg, colors, palette);
+        let mut bg = resolve(cell.bg, colors, palette);
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
@@ -771,35 +809,33 @@ fn build_frame(
             && indexed.point == cursor_point
             && content.cursor.shape == CursorShape::Block;
         if is_cursor {
-            fg = rgb(BACKGROUND).into();
+            fg = default_bg;
         }
         let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
         let linked =
             link.is_some_and(|l| l.line == indexed.point.line.0 && (l.start..l.end).contains(&col));
         if linked {
-            fg = c::accent();
+            fg = cursor_color;
         }
         let x = cell_width * col as f32;
         let y = line_height * row as f32;
         let background = if selected {
             Some(selection_bg)
-        } else if bg != Hsla::from(rgb(BACKGROUND)) {
+        } else if bg != default_bg {
             Some(bg)
         } else {
             None
         };
         if let Some(color) = background {
             let origin = point(x, y);
-            match frame.backgrounds.last_mut() {
+            match backgrounds.last_mut() {
                 // Extend the previous run of the same color on this row.
                 Some((bounds, last))
                     if *last == color && bounds.origin.y == y && bounds.right() == x =>
                 {
                     bounds.size.width += cell_width;
                 }
-                _ => frame
-                    .backgrounds
-                    .push((Bounds::new(origin, size(cell_width, line_height)), color)),
+                _ => backgrounds.push((Bounds::new(origin, size(cell_width, line_height)), color)),
             }
         }
 
@@ -864,10 +900,11 @@ fn build_frame(
         let col = cursor_point.column.0;
         if row < rows && col < cols {
             let origin = point(cell_width * col as f32, line_height * row as f32);
-            let accent = c::accent();
             if !focused {
-                frame.hollow_cursor =
-                    Some((Bounds::new(origin, size(cell_width, line_height)), accent));
+                hollow_cursor = Some((
+                    Bounds::new(origin, size(cell_width, line_height)),
+                    cursor_color,
+                ));
             } else {
                 let bounds = match content.cursor.shape {
                     CursorShape::Beam => Bounds::new(origin, size(px(2.), line_height)),
@@ -876,62 +913,88 @@ fn build_frame(
                         size(cell_width, px(2.)),
                     ),
                     CursorShape::HollowBlock => {
-                        frame.hollow_cursor =
-                            Some((Bounds::new(origin, size(cell_width, line_height)), accent));
+                        hollow_cursor = Some((
+                            Bounds::new(origin, size(cell_width, line_height)),
+                            cursor_color,
+                        ));
                         Bounds::default()
                     }
                     _ => Bounds::new(origin, size(cell_width, line_height)),
                 };
-                frame.cursor = Some((bounds, accent));
+                cursor = Some((bounds, cursor_color));
             }
         }
     }
 
-    let font_size = px(FONT_SIZE);
-    let text_system = window.text_system().clone();
-    frame.lines = texts
-        .into_iter()
-        .zip(runs)
-        .map(|(text, runs)| text_system.shape_line(text.into(), font_size, &runs, Some(cell_width)))
-        .collect();
-    // Painted relative to the grid's origin.
-    frame
+    GridSnapshot {
+        texts,
+        runs,
+        backgrounds,
+        cursor,
+        hollow_cursor,
+    }
 }
 
-/// A cell color in the One Dark palette, honoring colors the program set.
-fn resolve(color: AnsiColor, colors: &Colors) -> Hsla {
+fn shape_snapshot(
+    snapshot: GridSnapshot,
+    font_size: Pixels,
+    cell_width: Pixels,
+    window: &mut Window,
+) -> Frame {
+    let text_system = window.text_system().clone();
+    let lines = snapshot
+        .texts
+        .into_iter()
+        .zip(snapshot.runs)
+        .map(|(text, runs)| text_system.shape_line(text.into(), font_size, &runs, Some(cell_width)))
+        .collect();
+    Frame {
+        lines,
+        backgrounds: snapshot.backgrounds,
+        cursor: snapshot.cursor,
+        hollow_cursor: snapshot.hollow_cursor,
+    }
+}
+
+/// Resolves a terminal cell color against the active theme's ANSI palette,
+/// honoring explicit program overrides.
+fn resolve(color: AnsiColor, colors: &Colors, palette: &c::TerminalPalette) -> Hsla {
     let rgb_of =
         |c: Rgb| -> Hsla { rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into() };
     match color {
         AnsiColor::Spec(c) => rgb_of(c),
-        AnsiColor::Indexed(i) => colors[i as usize].map(rgb_of).unwrap_or_else(|| indexed(i)),
+        AnsiColor::Indexed(i) => colors[i as usize]
+            .map(rgb_of)
+            .unwrap_or_else(|| indexed(i, palette)),
         AnsiColor::Named(name) => {
             if let Some(c) = colors[name] {
                 return rgb_of(c);
             }
             match name {
-                NamedColor::Foreground | NamedColor::BrightForeground => rgb(FOREGROUND).into(),
-                NamedColor::Background => rgb(BACKGROUND).into(),
-                NamedColor::DimForeground => Hsla::from(rgb(FOREGROUND)).opacity(0.7),
-                NamedColor::Cursor => c::accent(),
-                n if (n as usize) < 16 => rgb(ANSI[n as usize]).into(),
+                NamedColor::Foreground | NamedColor::BrightForeground => {
+                    rgb(palette.foreground).into()
+                }
+                NamedColor::Background => rgb(palette.background).into(),
+                NamedColor::DimForeground => Hsla::from(rgb(palette.foreground)).opacity(0.7),
+                NamedColor::Cursor => rgb(palette.cursor).into(),
+                n if (n as usize) < 16 => rgb(palette.ansi[n as usize]).into(),
                 // Dim variants of the 8 base colors.
                 n => {
                     let base = (n as usize)
                         .saturating_sub(NamedColor::DimBlack as usize)
                         .min(7);
-                    Hsla::from(rgb(ANSI[base])).opacity(0.7)
+                    Hsla::from(rgb(palette.ansi[base])).opacity(0.7)
                 }
             }
         }
     }
 }
 
-/// xterm's 256-color table: 16 ANSI, a 6×6×6 cube, then 24 grays.
-fn indexed(i: u8) -> Hsla {
+/// xterm's 256-color table: 16 theme ANSI colors, a 6×6×6 cube, then 24 grays.
+fn indexed(i: u8, palette: &c::TerminalPalette) -> Hsla {
     let i = i as u32;
     let value = if i < 16 {
-        ANSI[i as usize]
+        palette.ansi[i as usize]
     } else if i < 232 {
         let n = i - 16;
         let level = |v: u32| if v == 0 { 0 } else { 55 + v * 40 };
@@ -1174,6 +1237,7 @@ struct TerminalTab {
 pub struct TerminalDock {
     workspace: String,
     app: Option<AppHandle>,
+    font_size: f32,
     tabs: Vec<TerminalTab>,
     active: usize,
     next_id: u64,
@@ -1182,10 +1246,16 @@ pub struct TerminalDock {
 impl EventEmitter<TerminalEvent> for TerminalDock {}
 
 impl TerminalDock {
-    pub fn new(workspace: String, app: Option<AppHandle>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace: String,
+        app: Option<AppHandle>,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             workspace,
             app,
+            font_size: clamp_font_size(font_size),
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -1194,13 +1264,34 @@ impl TerminalDock {
         this
     }
 
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = clamp_font_size(size);
+        if (self.font_size - clamped).abs() <= 0.01 {
+            return;
+        }
+        self.font_size = clamped;
+        for tab in &self.tabs {
+            tab.panel.update(cx, |p, cx| p.set_font_size(clamped, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn notify_theme_changed(&self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.panel.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
     pub fn add_tab(&mut self, profile: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let id = self.next_id;
         self.next_id += 1;
         let workspace = self.workspace.clone();
         let app = self.app.clone();
         let prof = profile.to_owned();
-        let panel = cx.new(|cx| TerminalPanel::with_profile(workspace, app, &prof, false, cx));
+        let font_size = self.font_size;
+        let panel =
+            cx.new(|cx| TerminalPanel::with_profile(workspace, app, &prof, false, font_size, cx));
         let sub = cx.subscribe(
             &panel,
             move |this, _, event: &TerminalEvent, cx| match event {
@@ -1398,8 +1489,13 @@ impl Render for TerminalDock {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui's `test` macro would shadow the built-in `#[test]`.
-    use super::{find_path_candidates, key_bytes, prompt_directory};
-    use gpui::{Keystroke, Modifiers};
+    use super::{
+        clamp_font_size, find_path_candidates, key_bytes, prompt_directory, resolve,
+        DEFAULT_FONT_SIZE,
+    };
+    use alacritty_terminal::term::color::Colors;
+    use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
+    use gpui::{rgb, Hsla, Keystroke, Modifiers};
 
     #[test]
     fn finds_paths_with_positions() {
@@ -1482,6 +1578,51 @@ mod tests {
         assert_eq!(
             key_bytes(&key("enter", false, false, false, None), false),
             Some(b"\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn clamps_terminal_font_size_bounds_and_non_finite() {
+        assert_eq!(clamp_font_size(4.), 9.);
+        assert_eq!(clamp_font_size(16.), 16.);
+        assert_eq!(clamp_font_size(64.), 28.);
+        assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+        assert_eq!(clamp_font_size(f32::INFINITY), DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn resolves_colors_from_active_terminal_palette_and_overrides() {
+        let palette = crate::palette::TerminalPalette {
+            ansi: [
+                0x111111, 0xaa0000, 0x00aa00, 0xaaaa00, 0x0000aa, 0xaa00aa, 0x00aaaa, 0xcccccc,
+                0x555555, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+            ],
+            foreground: 0x383a42,
+            background: 0xfafafa,
+            selection: 0x4078f2,
+            cursor: 0x4078f2,
+        };
+        let mut colors = Colors::default();
+        assert_eq!(
+            resolve(AnsiColor::Named(NamedColor::Background), &colors, &palette),
+            Hsla::from(rgb(0xfafafa))
+        );
+        assert_eq!(
+            resolve(AnsiColor::Named(NamedColor::Foreground), &colors, &palette),
+            Hsla::from(rgb(0x383a42))
+        );
+        assert_eq!(
+            resolve(AnsiColor::Indexed(1), &colors, &palette),
+            Hsla::from(rgb(0xaa0000))
+        );
+        colors[1] = Some(Rgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        });
+        assert_eq!(
+            resolve(AnsiColor::Indexed(1), &colors, &palette),
+            Hsla::from(rgb(0x123456))
         );
     }
 }
