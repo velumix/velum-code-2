@@ -14,7 +14,7 @@ use crate::languages;
 use crate::palette as c;
 
 /// Cap for Quick Open indexing so massive monorepos stay instant.
-const MAX_INDEXED_FILES: usize = 8_000;
+const MAX_INDEXED_FILES: usize = 25_000;
 
 /// Directories skipped by default in the explorer (unless "Show hidden" is toggled)
 /// and skipped during Ctrl+P indexing.
@@ -480,10 +480,11 @@ impl FileExplorer {
         if !self.loading.insert(dir.clone()) {
             return;
         }
+        let root = self.root.clone();
         let target = dir.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(read_dir_sorted(&target));
+            let _ = tx.send(read_dir_sorted(&root, &target));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -1320,14 +1321,179 @@ fn is_ignored_entry(name: &str, is_dir: bool) -> bool {
     is_dir && IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
 }
 
-fn read_dir_sorted(dir: &Path) -> Result<Vec<DirEntry>, String> {
+/// Converts a gitignore / file-filter glob (`**`, `*`, `?`) into a regex fragment.
+pub(crate) fn glob_to_regex(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() * 2);
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        out.push_str("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        out.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\' => {
+                out.push('\\');
+                out.push(chars[i]);
+                i += 1;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct GitIgnoreRule {
+    /// Trailing-slash relative prefix of the `.gitignore` directory, or empty for root.
+    base_prefix: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    regex: regex::Regex,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct GitIgnoreRules {
+    rules: Vec<GitIgnoreRule>,
+}
+
+impl GitIgnoreRules {
+    pub(crate) fn push_gitignore_str(&mut self, base_rel: &str, contents: &str) {
+        let base_prefix = if base_rel.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", base_rel.trim_matches('/'))
+        };
+        for raw_line in contents.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (negated, mut pat) = if let Some(rest) = trimmed.strip_prefix('!') {
+                (true, rest)
+            } else if let Some(rest) = trimmed.strip_prefix(r"\#") {
+                (false, rest)
+            } else if let Some(rest) = trimmed.strip_prefix(r"\!") {
+                (false, rest)
+            } else {
+                (false, trimmed)
+            };
+            let dir_only = pat.ends_with('/');
+            if dir_only {
+                pat = pat.trim_end_matches('/');
+            }
+            let leading_slash = pat.starts_with('/');
+            if leading_slash {
+                pat = pat.trim_start_matches('/');
+            }
+            if pat.is_empty() {
+                continue;
+            }
+            let anchored = leading_slash || pat.contains('/');
+            let expr = format!("^{}$", glob_to_regex(pat));
+            if let Ok(regex) = regex::RegexBuilder::new(&expr)
+                .case_insensitive(cfg!(windows))
+                .build()
+            {
+                self.rules.push(GitIgnoreRule {
+                    base_prefix: base_prefix.clone(),
+                    negated,
+                    dir_only,
+                    anchored,
+                    regex,
+                });
+            }
+        }
+    }
+
+    fn push_dir_file(&mut self, root: &Path, dir: &Path) {
+        let gi = dir.join(".gitignore");
+        let Ok(contents) = std::fs::read_to_string(&gi) else {
+            return;
+        };
+        let base_rel = dir
+            .strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        self.push_gitignore_str(&base_rel, &contents);
+    }
+
+    /// Loads `.gitignore` rules from `root` down through every ancestor directory of `dir`.
+    fn load_for_dir(root: &Path, dir: &Path) -> Self {
+        let mut rules = Self::default();
+        let Ok(rel) = dir.strip_prefix(root) else {
+            rules.push_dir_file(root, root);
+            return rules;
+        };
+        let mut cur = root.to_path_buf();
+        rules.push_dir_file(root, &cur);
+        for comp in rel.components() {
+            cur.push(comp);
+            rules.push_dir_file(root, &cur);
+        }
+        rules
+    }
+
+    pub(crate) fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let sub = if rule.base_prefix.is_empty() {
+                rel_path
+            } else if let Some(rest) = rel_path.strip_prefix(&rule.base_prefix) {
+                rest
+            } else {
+                continue;
+            };
+            let target = if rule.anchored {
+                sub
+            } else {
+                sub.rsplit('/').next().unwrap_or(sub)
+            };
+            if rule.regex.is_match(target) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn read_dir_sorted(root: &Path, dir: &Path) -> Result<Vec<DirEntry>, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("Couldn't list {}: {e}", dir.display()))?;
+    let gitignore = GitIgnoreRules::load_for_dir(root, dir);
     let mut entries = Vec::new();
     for item in rd.flatten() {
         let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
         let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let ignored = is_ignored_entry(&name, is_dir);
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ignored = is_ignored_entry(&name, is_dir) || gitignore.is_ignored(&rel, is_dir);
         entries.push(DirEntry {
             name: name.into(),
             path,
@@ -1361,11 +1527,13 @@ pub struct IndexedFile {
 }
 
 /// Recursively collects workspace source files off the UI thread, skipping
-/// `.git`, `target`, `node_modules`, and other build directories.
+/// `.git`, build directories, and paths matched by `.gitignore` files.
 pub fn index_workspace_files(root: &Path) -> Vec<IndexedFile> {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut root_rules = GitIgnoreRules::default();
+    root_rules.push_dir_file(root, root);
+    let mut stack = vec![(root.to_path_buf(), root_rules)];
+    while let Some((dir, rules)) = stack.pop() {
         if out.len() >= MAX_INDEXED_FILES {
             break;
         }
@@ -1377,16 +1545,19 @@ pub fn index_workspace_files(root: &Path) -> Vec<IndexedFile> {
             let name = item.file_name().to_string_lossy().into_owned();
             let path = item.path();
             let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_ignored_entry(&name, is_dir) || rules.is_ignored(&rel, is_dir) {
+                continue;
+            }
             if is_dir {
-                if !is_ignored_entry(&name, true) {
-                    subdirs.push(path);
-                }
+                let mut child_rules = rules.clone();
+                child_rules.push_dir_file(root, &path);
+                subdirs.push((path, child_rules));
             } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
                 out.push(IndexedFile { rel, path });
                 if out.len() >= MAX_INDEXED_FILES {
                     break;
@@ -1465,7 +1636,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        filter_files, is_ignored_entry, sort_entries, validate_rename_name, DirEntry, IndexedFile,
+        filter_files, is_ignored_entry, sort_entries, validate_rename_name, DirEntry,
+        GitIgnoreRules, IndexedFile,
     };
 
     #[test]
@@ -1542,5 +1714,24 @@ mod tests {
         );
         assert!(validate_rename_name("src/b.rs", "a.rs").is_err());
         assert!(validate_rename_name("..", "a.rs").is_err());
+    }
+
+    #[test]
+    fn gitignore_rules_handle_globs_negation_dirs_and_nested_scopes() {
+        let mut rules = GitIgnoreRules::default();
+        rules.push_gitignore_str(
+            "",
+            "# build outputs\ndist/\n*.log\n!important.log\n/root-only.txt\n",
+        );
+        rules.push_gitignore_str("app", "generated/**\n");
+
+        assert!(rules.is_ignored("dist", true));
+        assert!(!rules.is_ignored("dist", false));
+        assert!(rules.is_ignored("logs/app.log", false));
+        assert!(!rules.is_ignored("logs/important.log", false));
+        assert!(rules.is_ignored("root-only.txt", false));
+        assert!(!rules.is_ignored("sub/root-only.txt", false));
+        assert!(rules.is_ignored("app/generated/schema.rs", false));
+        assert!(!rules.is_ignored("other/generated/schema.rs", false));
     }
 }
