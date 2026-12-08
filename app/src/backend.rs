@@ -84,6 +84,11 @@ pub fn models(provider: Provider) -> Catalog {
     headless::models(provider)
 }
 
+/// Pre-warms a provider CLI and fills its model catalog cache; call from a worker thread.
+pub fn warmup(provider: Provider) -> Catalog {
+    headless::warmup(provider)
+}
+
 /// Every provider with its CLI presence; scans PATH, so call it from a worker.
 pub fn providers() -> Vec<ProviderInfo> {
     headless::providers()
@@ -191,6 +196,7 @@ pub enum Update {
         prompt: String,
     },
     AssistantDelta(String),
+    Activity(String),
     Reasoning,
     ToolStart {
         task_id: String,
@@ -223,6 +229,7 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             prompt: text("prompt")?,
         },
         "assistant_delta" => Update::AssistantDelta(text("text")?),
+        "activity" => Update::Activity(text("text")?),
         "reasoning" => Update::Reasoning,
         "tool_start" => Update::ToolStart {
             task_id: text("task_id")?,

@@ -741,6 +741,7 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 this.provider_list = Some(list);
+                this.preload_installed_providers(cx);
                 cx.notify();
             });
         })
@@ -762,15 +763,126 @@ impl Workspace {
             {
                 return;
             }
-            while let Some(event) = futures::StreamExt::next(&mut events).await {
-                let updated = match event {
-                    BackendEvent::Agent(payload) => {
-                        this.update(cx, |this, cx| this.agent_event(&payload, cx))
+            let mut last_delta_flush = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut pending_deltas: Vec<(String, String)> = Vec::new();
+            while let Some(first) = futures::StreamExt::next(&mut events).await {
+                let mut batch = vec![first];
+                while batch.len() < 256 {
+                    match events.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
                     }
-                    BackendEvent::Interactions(payload) => {
-                        this.update(cx, |this, cx| this.interactions_event(&payload, cx))
+                }
+                let mut immediate: Vec<CoalescedEvent> = Vec::new();
+                for ev in batch {
+                    match ev {
+                        BackendEvent::Agent(payload) => {
+                            if let Some((session, update)) = backend::decode(&payload) {
+                                match update {
+                                    Update::AssistantDelta(text) => {
+                                        if let Some((_, buf)) =
+                                            pending_deltas.iter_mut().find(|(s, _)| s == &session)
+                                        {
+                                            buf.push_str(&text);
+                                        } else {
+                                            pending_deltas.push((session, text));
+                                        }
+                                    }
+                                    other => {
+                                        for (s, buf) in pending_deltas.drain(..) {
+                                            immediate.push(CoalescedEvent::Agent(
+                                                s,
+                                                Update::AssistantDelta(buf),
+                                            ));
+                                        }
+                                        immediate.push(CoalescedEvent::Agent(session, other));
+                                    }
+                                }
+                            }
+                        }
+                        BackendEvent::Interactions(payload) => {
+                            for (s, buf) in pending_deltas.drain(..) {
+                                immediate
+                                    .push(CoalescedEvent::Agent(s, Update::AssistantDelta(buf)));
+                            }
+                            immediate.push(CoalescedEvent::Interactions(payload));
+                        }
                     }
-                };
+                }
+                if !pending_deltas.is_empty() && immediate.is_empty() {
+                    let elapsed = last_delta_flush.elapsed();
+                    let min_interval = std::time::Duration::from_millis(28);
+                    if elapsed < min_interval {
+                        cx.background_executor().timer(min_interval - elapsed).await;
+                        // Drain any extra deltas that arrived during the coalesce window.
+                        for _ in 0..256 {
+                            match events.try_recv() {
+                                Ok(BackendEvent::Agent(payload)) => {
+                                    if let Some((session, update)) = backend::decode(&payload) {
+                                        match update {
+                                            Update::AssistantDelta(text) => {
+                                                if let Some((_, buf)) = pending_deltas
+                                                    .iter_mut()
+                                                    .find(|(s, _)| s == &session)
+                                                {
+                                                    buf.push_str(&text);
+                                                } else {
+                                                    pending_deltas.push((session, text));
+                                                }
+                                            }
+                                            other => {
+                                                for (s, buf) in pending_deltas.drain(..) {
+                                                    immediate.push(CoalescedEvent::Agent(
+                                                        s,
+                                                        Update::AssistantDelta(buf),
+                                                    ));
+                                                }
+                                                immediate
+                                                    .push(CoalescedEvent::Agent(session, other));
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(BackendEvent::Interactions(payload)) => {
+                                    for (s, buf) in pending_deltas.drain(..) {
+                                        immediate.push(CoalescedEvent::Agent(
+                                            s,
+                                            Update::AssistantDelta(buf),
+                                        ));
+                                    }
+                                    immediate.push(CoalescedEvent::Interactions(payload));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    for (s, buf) in pending_deltas.drain(..) {
+                        immediate.push(CoalescedEvent::Agent(s, Update::AssistantDelta(buf)));
+                    }
+                    last_delta_flush = std::time::Instant::now();
+                } else if !pending_deltas.is_empty() {
+                    for (s, buf) in pending_deltas.drain(..) {
+                        immediate.push(CoalescedEvent::Agent(s, Update::AssistantDelta(buf)));
+                    }
+                    last_delta_flush = std::time::Instant::now();
+                }
+                if immediate.is_empty() {
+                    continue;
+                }
+                let updated = this.update(cx, |this, cx| {
+                    for ev in immediate {
+                        match ev {
+                            CoalescedEvent::Agent(session, update) => {
+                                this.apply_agent_update(session, update, cx);
+                            }
+                            CoalescedEvent::Interactions(payload) => {
+                                this.interactions_event(&payload, cx);
+                            }
+                        }
+                    }
+                });
                 if updated.is_err() {
                     break;
                 }
@@ -866,7 +978,7 @@ impl Workspace {
             yolo: false,
             provider: Provider::default(),
             options: RunOptions::default(),
-            catalogs: HashMap::new(),
+            catalogs: load_catalog_cache(),
             catalog_loading: HashSet::new(),
             provider_list: None,
             model_menu: false,
@@ -3240,6 +3352,50 @@ impl Workspace {
             .unwrap_or(self.provider)
     }
 
+    /// Pre-warms installed core providers (Muse, Antigravity, Claude, Codex,
+    /// Bonsai, SubQ) in parallel background threads at startup so switching to
+    /// Muse or opening its model/reasoning picker has zero cold-start lag.
+    fn preload_installed_providers(&mut self, cx: &mut Context<Self>) {
+        let providers: Vec<Provider> = self
+            .provider_list
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|info| {
+                info.installed
+                    && !matches!(
+                        info.id,
+                        Provider::SillyTavern | Provider::OpenCode | Provider::MiMo
+                    )
+            })
+            .map(|info| info.id)
+            .collect();
+        for provider in providers {
+            if !self.catalog_loading.insert(provider) {
+                continue;
+            }
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(backend::warmup(provider));
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(catalog) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.catalog_loading.remove(&provider);
+                    if !catalog.models.is_empty() || !this.catalogs.contains_key(&provider) {
+                        this.catalogs.insert(provider, catalog);
+                        let snapshot = this.catalogs.clone();
+                        std::thread::spawn(move || save_catalog_cache(&snapshot));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// Starts model discovery for a provider if its catalog isn't loaded.
     /// Discovery spawns the provider CLI, so it runs off the UI thread.
     fn ensure_catalog(&mut self, provider: Provider, cx: &mut Context<Self>) {
@@ -3257,6 +3413,8 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.catalog_loading.remove(&provider);
                 this.catalogs.insert(provider, catalog);
+                let snapshot = this.catalogs.clone();
+                std::thread::spawn(move || save_catalog_cache(&snapshot));
                 cx.notify();
             });
         })
@@ -3406,26 +3564,57 @@ impl Workspace {
         };
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
-        // Capture a pre-turn workspace checkpoint before the agent can edit files.
+        // Capture the pre-turn checkpoint and submit the prompt off the UI thread
+        // so pressing Enter never stalls on git status/diff or CLI setup.
         let mut open_paths = self.editor.read(cx).open_tab_paths();
         open_paths.extend(self.editor_split.read(cx).open_tab_paths());
-        let cp = checkpoints::capture_checkpoint(
-            Path::new(&self.workspace_path()),
-            title_from(&text),
-            &open_paths,
-        );
-        self.checkpoints.push(cp);
+        let workspace_dir = PathBuf::from(self.workspace_path());
+        let cp_label = title_from(&text);
+        let app = app.clone();
+        let yolo = self.yolo;
+        let active_ix = self.active;
+        let provider_label = self.threads[active_ix].provider.label();
+        self.threads[active_ix].running = true;
         self.checkpoint_banner_dismissed = true;
-        if let Err(error) = backend::send(app, &session, &text, self.yolo) {
+        if !matches!(
+            self.threads[active_ix].entries.last(),
+            Some(Entry::Thinking(_))
+        ) {
             self.push(
-                self.active,
-                Entry::Notice {
-                    text: error.into(),
-                    error: true,
-                },
+                active_ix,
+                Entry::Thinking(format!("Connecting to {provider_label}…").into()),
                 cx,
             );
         }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let cp = checkpoints::capture_checkpoint(&workspace_dir, cp_label, &open_paths);
+            let res = backend::send(&app, &session, &text, yolo);
+            let _ = tx.send((cp, res));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((cp, res)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.checkpoints.push(cp);
+                if let Err(error) = res {
+                    if let Some(thread) = this.threads.get_mut(active_ix) {
+                        thread.running = false;
+                    }
+                    this.push(
+                        active_ix,
+                        Entry::Notice {
+                            text: error.into(),
+                            error: true,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         // The user message arrives as the runner's turn_start event.
     }
 
@@ -3562,10 +3751,7 @@ impl Workspace {
         }
     }
 
-    fn agent_event(&mut self, payload: &str, cx: &mut Context<Self>) {
-        let Some((session, update)) = backend::decode(payload) else {
-            return;
-        };
+    fn apply_agent_update(&mut self, session: String, update: Update, cx: &mut Context<Self>) {
         let Some(ix) = self
             .threads
             .iter()
@@ -3579,16 +3765,39 @@ impl Workspace {
                 if self.threads[ix].title.as_ref() == "New conversation" {
                     self.threads[ix].title = title_from(&prompt).into();
                 }
-                self.push(ix, Entry::User(prompt.into()), cx);
+                // Replace the optimistic pre-turn "Connecting…" placeholder cleanly.
+                if matches!(
+                    self.threads[ix].entries.last(),
+                    Some(Entry::Thinking(t)) if t.starts_with("Connecting to ")
+                ) {
+                    let last = self.threads[ix].entries.len() - 1;
+                    self.replace(ix, last, Entry::User(prompt.into()), cx);
+                } else {
+                    self.push(ix, Entry::User(prompt.into()), cx);
+                }
             }
             Update::AssistantDelta(text) => match self.threads[ix].entries.last() {
                 Some(Entry::Assistant(previous)) => {
                     let last = self.threads[ix].entries.len() - 1;
-                    let joined = format!("{previous}{text}");
+                    let mut joined = String::with_capacity(previous.len() + text.len());
+                    joined.push_str(previous);
+                    joined.push_str(&text);
                     self.replace(ix, last, Entry::Assistant(joined.into()), cx);
                 }
                 _ => self.push(ix, Entry::Assistant(text.into()), cx),
             },
+            Update::Activity(text) => {
+                let label = text.trim();
+                if label.is_empty() {
+                    return;
+                }
+                if matches!(self.threads[ix].entries.last(), Some(Entry::Thinking(_))) {
+                    let last = self.threads[ix].entries.len() - 1;
+                    self.replace(ix, last, Entry::Thinking(label.to_owned().into()), cx);
+                } else {
+                    self.push(ix, Entry::Thinking(label.to_owned().into()), cx);
+                }
+            }
             Update::Reasoning => {
                 if !matches!(self.threads[ix].entries.last(), Some(Entry::Thinking(_))) {
                     self.push(ix, Entry::Thinking("Thinking".into()), cx);
@@ -6485,6 +6694,48 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+}
+
+enum CoalescedEvent {
+    Agent(String, Update),
+    Interactions(String),
+}
+
+fn catalog_cache_path() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("Velum Code GPUI")
+            .join("catalog-cache.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("velum-code-gpui")
+            .join("catalog-cache.json");
+    }
+    std::env::temp_dir().join("velum-code-gpui-catalog-cache.json")
+}
+
+fn load_catalog_cache() -> HashMap<Provider, Catalog> {
+    let Ok(raw) = std::fs::read_to_string(catalog_cache_path()) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<Provider, Catalog>>(&raw).unwrap_or_default()
+}
+
+fn save_catalog_cache(catalogs: &HashMap<Provider, Catalog>) {
+    let path = catalog_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(payload) = serde_json::to_string(catalogs) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, payload).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 fn reasoning_label(effort: &str) -> SharedString {

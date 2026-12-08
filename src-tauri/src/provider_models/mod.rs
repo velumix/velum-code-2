@@ -90,7 +90,7 @@ impl RunOptions {
         args
     }
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub label: String,
@@ -99,7 +99,7 @@ pub struct Model {
     pub default_effort: String,
     pub is_default: bool,
 }
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub models: Vec<Model>,
     pub notice: Option<String>,

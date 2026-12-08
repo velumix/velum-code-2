@@ -135,6 +135,12 @@ pub fn models(provider: Provider) -> Catalog {
     crate::provider_models::catalog(provider, false)
 }
 
+/// Pre-warms a provider CLI and populates the model catalog cache. Blocking: call from a worker.
+pub fn warmup(provider: Provider) -> Catalog {
+    let _ = crate::provider_models::warmup(provider);
+    crate::provider_models::catalog(provider, false)
+}
+
 /// One provider's identity and CLI presence, for a provider picker.
 pub struct ProviderInfo {
     pub id: Provider,

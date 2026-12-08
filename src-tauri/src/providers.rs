@@ -90,6 +90,11 @@ impl Provider {
             for extension in &extensions {
                 let path = dir.join(format!("{}{extension}", self.command()));
                 if path.is_file() {
+                    if self == Self::Muse {
+                        if let Some(native) = resolve_native_muse_binary(&path) {
+                            return Some(native);
+                        }
+                    }
                     return Some(path);
                 }
             }
@@ -400,6 +405,37 @@ pub fn exec_command(
         cmd.creation_flags(0x08000000);
     }
     Ok(cmd)
+}
+
+/// On Windows, Muse's `muse.cmd` wrapper invokes PowerShell + a 768-line
+/// `.muse-launcher.ps1` updater script on every launch (~600ms overhead) before
+/// calling `muse-bin-<version>.exe`. When `.muse-version` and the matching
+/// native binary already sit beside `muse.cmd`, launch the native `.exe`
+/// directly (~27ms).
+fn resolve_native_muse_binary(shim: &Path) -> Option<PathBuf> {
+    let ext = shim.extension().and_then(|e| e.to_str())?;
+    if !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "cmd" | "bat" | "ps1"
+    ) {
+        return None;
+    }
+    let dir = shim.parent()?;
+    let version = std::fs::read_to_string(dir.join(".muse-version")).ok()?;
+    let version = version.trim();
+    // Strict allowlist matching `.muse-launcher.ps1`'s `$version_pattern`
+    // (`^[0-9]+\.[0-9]+\.[0-9]+-R[0-9]+(\.[0-9]+)?$`).
+    if version.is_empty()
+        || version.len() > 64
+        || version.contains("..")
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'R')
+    {
+        return None;
+    }
+    let candidate = dir.join(format!("muse-bin-{version}.exe"));
+    candidate.is_file().then_some(candidate)
 }
 
 #[cfg(test)]
@@ -738,5 +774,22 @@ mod tests {
         assert_eq!(args[ses_at + 1], "ses_stfixture");
         assert!(!args.contains(&"--auto".into()));
         std::fs::remove_file(prompt).unwrap();
+    }
+
+    #[test]
+    fn resolves_native_muse_binary_beside_cmd_shim() {
+        let dir = std::env::temp_dir().join(format!("velum-muse-shim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("muse.cmd");
+        let native = dir.join("muse-bin-1.4.25-R9361.1.exe");
+        std::fs::write(&shim, "@echo off").unwrap();
+        std::fs::write(&native, "stub").unwrap();
+        std::fs::write(dir.join(".muse-version"), "1.4.25-R9361.1\n").unwrap();
+        assert_eq!(resolve_native_muse_binary(&shim), Some(native));
+
+        // Reject traversal or invalid version strings.
+        std::fs::write(dir.join(".muse-version"), "../evil").unwrap();
+        assert_eq!(resolve_native_muse_binary(&shim), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
