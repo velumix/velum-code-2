@@ -42,8 +42,7 @@ use gpui_component::{
     input::{InputEvent, TextareaState},
     resizable::{h_resizable, resizable_panel, v_resizable},
     text::{TextView, TextViewStyle},
-    v_flex, ActiveTheme as _, Icon, IconName, Root, Sizable as _, Theme, ThemeConfig, ThemeMode,
-    TitleBar,
+    v_flex, ActiveTheme as _, Icon, IconName, Root, Sizable as _, Theme, ThemeConfig, TitleBar,
 };
 use palette as c;
 use preview::{PreviewEvent, PreviewPane};
