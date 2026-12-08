@@ -908,14 +908,12 @@ impl Workspace {
                     .get(&question.id)
                     .cloned()
                     .unwrap_or_default();
-                let text = if question.options.is_empty()
-                    && question.free_text
-                    && !free_text.is_empty()
-                {
-                    Some(free_text.clone())
-                } else {
-                    None
-                };
+                let text =
+                    if question.options.is_empty() && question.free_text && !free_text.is_empty() {
+                        Some(free_text.clone())
+                    } else {
+                        None
+                    };
                 Answer {
                     question_id: question.id.clone(),
                     selected,

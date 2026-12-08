@@ -43,7 +43,10 @@ impl Workspace {
                         color,
                     )
                 }
-                _ => (format!("{} tok", format_tokens(used)), c::text_placeholder()),
+                _ => (
+                    format!("{} tok", format_tokens(used)),
+                    c::text_placeholder(),
+                ),
             };
             Some((label, color))
         });
@@ -824,7 +827,11 @@ impl Workspace {
                                 });
                                 cx.notify();
                             }))
-                            .child(Icon::new(IconName::FileText).xsmall().text_color(c::accent()))
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .xsmall()
+                                    .text_color(c::accent()),
+                            )
                             .child(
                                 div()
                                     .flex_1()

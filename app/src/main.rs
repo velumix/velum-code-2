@@ -1679,9 +1679,7 @@ pub(crate) fn render_entry(
                                     })
                                     .when(!detail.is_empty(), |box_el| {
                                         box_el.child(
-                                            div()
-                                                .text_color(c::text_muted())
-                                                .child(detail.clone()),
+                                            div().text_color(c::text_muted()).child(detail.clone()),
                                         )
                                     }),
                             )
