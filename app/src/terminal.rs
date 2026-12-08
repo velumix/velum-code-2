@@ -1733,9 +1733,8 @@ mod tests {
 
     #[test]
     fn detects_http_and_https_urls_in_terminal_lines() {
-        let urls = super::find_url_candidates(
-            "Local: http://localhost:5173/ (docs: https://zed.dev).",
-        );
+        let urls =
+            super::find_url_candidates("Local: http://localhost:5173/ (docs: https://zed.dev).");
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0].2, "http://localhost:5173/");
         assert_eq!(urls[1].2, "https://zed.dev");
