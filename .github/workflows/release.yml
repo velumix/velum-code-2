@@ -150,7 +150,9 @@ jobs:
       - name: Cache Cargo dependencies and target
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "app -> target"
+          workspaces: |
+            app -> target
+            src-tauri -> target
 
       - name: Sync Cargo.lock version if bumped
         if: steps.version.outputs.bumped == 'true'
@@ -170,6 +172,11 @@ jobs:
         shell: pwsh
         working-directory: app
         run: cargo test
+
+      - name: Run backend harness tests (src-tauri)
+        shell: pwsh
+        working-directory: app
+        run: cargo test --manifest-path ../src-tauri/Cargo.toml
 
       - name: Build release binary & Windows installer
         shell: pwsh

@@ -1,6 +1,12 @@
 name: CI Checks
 
 on:
+  push:
+    branches: ["main"]
+    paths:
+      - "app/**"
+      - "src-tauri/**"
+      - ".github/workflows/ci.yml"
   pull_request:
     branches: ["main"]
     paths:
@@ -17,6 +23,10 @@ jobs:
   check-windows:
     name: Format, Clippy & Unit Tests (Windows x64)
     runs-on: windows-latest
+    if: >
+      github.event_name != 'push' ||
+      (!startsWith(github.event.head_commit.message, 'chore(release):') &&
+       !contains(github.event.head_commit.message, '[skip ci]'))
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,7 +42,9 @@ jobs:
       - name: Cache Cargo dependencies and target
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "app -> target"
+          workspaces: |
+            app -> target
+            src-tauri -> target
 
       - name: Prepare frontendDist placeholder
         shell: pwsh
@@ -42,17 +54,32 @@ jobs:
             Set-Content -Path "dist/index.html" -Value "<!doctype html><title>VelumCode 2.0</title>" -Encoding UTF8
           }
 
-      - name: Check formatting (cargo fmt --check)
+      - name: Check formatting (app)
         shell: pwsh
         working-directory: app
         run: cargo fmt --check
 
-      - name: Lint with Clippy (-D warnings)
+      - name: Check formatting (src-tauri)
+        shell: pwsh
+        working-directory: app
+        run: cargo fmt --manifest-path ../src-tauri/Cargo.toml --check
+
+      - name: Lint with Clippy (-D warnings, app)
         shell: pwsh
         working-directory: app
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run unit tests (cargo test)
+      - name: Lint with Clippy (-D warnings, src-tauri)
+        shell: pwsh
+        working-directory: app
+        run: cargo clippy --manifest-path ../src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run GPUI unit tests (app)
         shell: pwsh
         working-directory: app
         run: cargo test
+
+      - name: Run backend harness tests (src-tauri)
+        shell: pwsh
+        working-directory: app
+        run: cargo test --manifest-path ../src-tauri/Cargo.toml

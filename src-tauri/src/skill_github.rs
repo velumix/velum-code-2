@@ -448,6 +448,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires public GitHub access; run explicitly for release verification"]
     fn live_github_search() {
         let results = search("velum-skill-review-checklist").unwrap();
         assert!(!results.is_empty());
