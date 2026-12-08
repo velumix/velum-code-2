@@ -9,7 +9,7 @@ use crate::checkpoints;
 use crate::sample::{self, Entry, ToolState};
 use crate::terminal::{TerminalDock, TerminalEvent};
 use crate::tray;
-use crate::workspace::{relative_time, restored_entries, save_catalog_cache};
+use crate::workspace::{relative_time, restored_entries, save_catalog_entry};
 use crate::{tail_lines, title_from, Backend, Notification, ViewKind, Workspace};
 
 impl Workspace {
@@ -90,10 +90,10 @@ impl Workspace {
                 };
                 let _ = this.update(cx, |this, cx| {
                     this.catalog_loading.remove(&provider);
+                    this.catalog_stale.remove(&provider);
                     if !catalog.models.is_empty() || !this.catalogs.contains_key(&provider) {
-                        this.catalogs.insert(provider, catalog);
-                        let snapshot = this.catalogs.clone();
-                        std::thread::spawn(move || save_catalog_cache(&snapshot));
+                        this.catalogs.insert(provider, catalog.clone());
+                        std::thread::spawn(move || save_catalog_entry(provider, catalog));
                     }
                     cx.notify();
                 });
@@ -102,10 +102,12 @@ impl Workspace {
         }
     }
 
-    /// Starts model discovery for a provider if its catalog isn't loaded.
+    /// Starts model discovery for a provider if its catalog is missing or stale.
     /// Discovery spawns the provider CLI, so it runs off the UI thread.
     pub(crate) fn ensure_catalog(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        if self.catalogs.contains_key(&provider) || !self.catalog_loading.insert(provider) {
+        let fresh =
+            self.catalogs.contains_key(&provider) && !self.catalog_stale.contains(&provider);
+        if fresh || !self.catalog_loading.insert(provider) {
             return;
         }
         let (catalog_tx, catalog_rx) = futures::channel::oneshot::channel();
@@ -118,9 +120,11 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 this.catalog_loading.remove(&provider);
-                this.catalogs.insert(provider, catalog);
-                let snapshot = this.catalogs.clone();
-                std::thread::spawn(move || save_catalog_cache(&snapshot));
+                this.catalog_stale.remove(&provider);
+                if !catalog.models.is_empty() || !this.catalogs.contains_key(&provider) {
+                    this.catalogs.insert(provider, catalog.clone());
+                    std::thread::spawn(move || save_catalog_entry(provider, catalog));
+                }
                 cx.notify();
             });
         })

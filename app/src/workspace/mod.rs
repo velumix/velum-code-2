@@ -8,8 +8,15 @@ mod extensions;
 mod navigation;
 mod preferences;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    LazyLock, Mutex,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
@@ -276,6 +283,29 @@ pub(crate) fn spinner(id: impl Into<ElementId>, color: Hsla) -> AnimationElement
         )
 }
 
+const CATALOG_CACHE_TTL_SECS: u64 = 6 * 3600;
+static CATALOG_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static CATALOG_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedCatalogEntry {
+    catalog: Catalog,
+    saved_at_unix: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct CatalogCacheFile {
+    version: u32,
+    entries: HashMap<Provider, CachedCatalogEntry>,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub(crate) fn catalog_cache_path() -> PathBuf {
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -293,22 +323,84 @@ pub(crate) fn catalog_cache_path() -> PathBuf {
     std::env::temp_dir().join("velum-code-gpui-catalog-cache.json")
 }
 
-pub(crate) fn load_catalog_cache() -> HashMap<Provider, Catalog> {
-    let Ok(raw) = std::fs::read_to_string(catalog_cache_path()) else {
-        return HashMap::new();
-    };
-    serde_json::from_str::<HashMap<Provider, Catalog>>(&raw).unwrap_or_default()
+/// Loads cached provider catalogs for instant 0ms startup rendering and reports
+/// which entries have exceeded `CATALOG_CACHE_TTL_SECS` (or came from the legacy
+/// un-timestamped format) so `ensure_catalog` refreshes them in the background.
+pub(crate) fn load_catalog_cache() -> (HashMap<Provider, Catalog>, HashSet<Provider>) {
+    load_catalog_cache_from(&catalog_cache_path(), unix_now_secs())
 }
 
-pub(crate) fn save_catalog_cache(catalogs: &HashMap<Provider, Catalog>) {
-    let path = catalog_cache_path();
+pub(crate) fn load_catalog_cache_from(
+    path: &std::path::Path,
+    now_unix: u64,
+) -> (HashMap<Provider, Catalog>, HashSet<Provider>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (HashMap::new(), HashSet::new());
+    };
+    if let Ok(file) = serde_json::from_str::<CatalogCacheFile>(&raw) {
+        if file.version >= 1 {
+            let mut catalogs = HashMap::with_capacity(file.entries.len());
+            let mut stale = HashSet::new();
+            for (provider, entry) in file.entries {
+                if now_unix.saturating_sub(entry.saved_at_unix) >= CATALOG_CACHE_TTL_SECS {
+                    stale.insert(provider);
+                }
+                catalogs.insert(provider, entry.catalog);
+            }
+            return (catalogs, stale);
+        }
+    }
+    // Legacy flat map fallback: keep for immediate display but mark stale for refresh.
+    if let Ok(legacy) = serde_json::from_str::<HashMap<Provider, Catalog>>(&raw) {
+        let stale: HashSet<Provider> = legacy.keys().copied().collect();
+        return (legacy, stale);
+    }
+    (HashMap::new(), HashSet::new())
+}
+
+/// Atomically merges a single provider's refreshed catalog into `catalog-cache.json`
+/// under a process-wide mutex with a unique temp file per write, preventing
+/// concurrent warmup threads from interleaving or clobbering newer updates.
+pub(crate) fn save_catalog_entry(provider: Provider, catalog: Catalog) {
+    save_catalog_entry_at(&catalog_cache_path(), provider, catalog, unix_now_secs());
+}
+
+pub(crate) fn save_catalog_entry_at(
+    path: &std::path::Path,
+    provider: Provider,
+    catalog: Catalog,
+    now_unix: u64,
+) {
+    let _guard = CATALOG_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(payload) = serde_json::to_string(catalogs) {
-        let tmp = path.with_extension("json.tmp");
+    let mut cache = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CatalogCacheFile>(&raw).ok())
+        .filter(|f| f.version >= 1)
+        .unwrap_or_else(|| CatalogCacheFile {
+            version: 1,
+            entries: HashMap::new(),
+        });
+    cache.entries.insert(
+        provider,
+        CachedCatalogEntry {
+            catalog,
+            saved_at_unix: now_unix,
+        },
+    );
+    if let Ok(payload) = serde_json::to_string(&cache) {
+        let seq = CATALOG_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         if std::fs::write(&tmp, payload).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

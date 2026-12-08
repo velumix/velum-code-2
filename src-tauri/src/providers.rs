@@ -407,6 +407,34 @@ pub fn exec_command(
     Ok(cmd)
 }
 
+/// Strictly validates `.muse-launcher.ps1`'s `$version_pattern`:
+/// `^[0-9]+\.[0-9]+\.[0-9]+-R[0-9]+(\.[0-9]+)?$`
+fn is_valid_muse_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 64 {
+        return false;
+    }
+    let Some((semver, rev)) = version.split_once("-R") else {
+        return false;
+    };
+    let mut sv = semver.split('.');
+    let parts_ok = (0..3).all(|_| {
+        sv.next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    }) && sv.next().is_none();
+    if !parts_ok {
+        return false;
+    }
+    let mut rv = rev.split('.');
+    let major_rev_ok = rv
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let minor_rev_ok = match rv.next() {
+        None => true,
+        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && rv.next().is_none(),
+    };
+    major_rev_ok && minor_rev_ok
+}
+
 /// On Windows, Muse's `muse.cmd` wrapper invokes PowerShell + a 768-line
 /// `.muse-launcher.ps1` updater script on every launch (~600ms overhead) before
 /// calling `muse-bin-<version>.exe`. When `.muse-version` and the matching
@@ -423,15 +451,7 @@ fn resolve_native_muse_binary(shim: &Path) -> Option<PathBuf> {
     let dir = shim.parent()?;
     let version = std::fs::read_to_string(dir.join(".muse-version")).ok()?;
     let version = version.trim();
-    // Strict allowlist matching `.muse-launcher.ps1`'s `$version_pattern`
-    // (`^[0-9]+\.[0-9]+\.[0-9]+-R[0-9]+(\.[0-9]+)?$`).
-    if version.is_empty()
-        || version.len() > 64
-        || version.contains("..")
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'R')
-    {
+    if !is_valid_muse_version(version) {
         return None;
     }
     let candidate = dir.join(format!("muse-bin-{version}.exe"));
@@ -787,7 +807,12 @@ mod tests {
         std::fs::write(dir.join(".muse-version"), "1.4.25-R9361.1\n").unwrap();
         assert_eq!(resolve_native_muse_binary(&shim), Some(native));
 
-        // Reject traversal or invalid version strings.
+        // Reject traversal and malformed version strings.
+        for bad in ["../evil", "---", "1..2", "1.4.25", "1.4.25-R", "1.4.25-R9361."] {
+            assert!(!is_valid_muse_version(bad), "should reject {bad}");
+        }
+        assert!(is_valid_muse_version("1.4.25-R9361"));
+        assert!(is_valid_muse_version("1.4.25-R9361.1"));
         std::fs::write(dir.join(".muse-version"), "../evil").unwrap();
         assert_eq!(resolve_native_muse_binary(&shim), None);
         let _ = std::fs::remove_dir_all(&dir);

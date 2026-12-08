@@ -20,6 +20,11 @@ pub(super) fn read_bounded(mut reader: impl Read, cap: usize) -> Result<(Vec<u8>
     Ok((bytes, truncated))
 }
 
+/// Upper bound on line/entry reads per page so medium repos (including large
+/// lockfiles) return real matches on page 1 instead of stalling empty after a
+/// handful of files, while massive monorepos still paginate cleanly.
+const MAX_PAGE_WORK: usize = 200_000;
+
 /// A cursor retains directory iterators and an open file position, not a giant
 /// list of results. Every page bounds work and output independently.
 pub struct Search {
@@ -96,7 +101,7 @@ impl Search {
         }
     }
     fn next_file(&mut self, work: &mut usize) -> Option<PathBuf> {
-        while *work < 1500 {
+        while *work < MAX_PAGE_WORK {
             if let Some(path) = self.pending.pop_front() {
                 return Some(path);
             }
@@ -138,7 +143,7 @@ impl Search {
         let mut matches = vec![];
         let mut work = 0;
         let mut bytes = 0;
-        while matches.len() < limit.clamp(1, 50) && work < 1500 && bytes < 18000 {
+        while matches.len() < limit.clamp(1, 50) && work < MAX_PAGE_WORK && bytes < 18000 {
             if self.reader.is_none() {
                 let Some(file) = self.next_file(&mut work) else {
                     break;

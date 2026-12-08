@@ -318,3 +318,16 @@ fn large_trees_have_continuation_without_generated_noise() {
         1
     );
 }
+
+#[test]
+fn large_lockfile_does_not_starve_matches_on_first_page() {
+    let f = Fixture::new();
+    let filler = "version = \"0.1.0\"\n".repeat(5_000);
+    fs::write(f.0.join("00-Cargo.lock"), filler).unwrap();
+    fs::write(f.0.join("zz-target.rs"), "fn ensure_catalog() {}\n").unwrap();
+    let mut search = Search::new(&f.0, ".", "ensure_catalog", "text", false, false).unwrap();
+    let page = search.page(20);
+    let matches = page["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["path"], "zz-target.rs");
+}

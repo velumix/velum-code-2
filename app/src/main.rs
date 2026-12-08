@@ -281,6 +281,7 @@ struct Workspace {
     options: RunOptions,
     /// Model catalogs by provider, loaded on demand; discovery is slow.
     catalogs: HashMap<Provider, Catalog>,
+    catalog_stale: HashSet<Provider>,
     catalog_loading: HashSet<Provider>,
     /// Every provider with its CLI presence, once the scan lands.
     provider_list: Option<Vec<ProviderInfo>>,
@@ -767,104 +768,24 @@ impl Workspace {
                 .unwrap_or_else(std::time::Instant::now);
             let mut pending_deltas: Vec<(String, String)> = Vec::new();
             while let Some(first) = futures::StreamExt::next(&mut events).await {
-                let mut batch = vec![first];
-                while batch.len() < 256 {
-                    match events.try_recv() {
-                        Ok(ev) => batch.push(ev),
-                        Err(_) => break,
-                    }
-                }
                 let mut immediate: Vec<CoalescedEvent> = Vec::new();
-                for ev in batch {
-                    match ev {
-                        BackendEvent::Agent(payload) => {
-                            if let Some((session, update)) = backend::decode(&payload) {
-                                match update {
-                                    Update::AssistantDelta(text) => {
-                                        if let Some((_, buf)) =
-                                            pending_deltas.iter_mut().find(|(s, _)| s == &session)
-                                        {
-                                            buf.push_str(&text);
-                                        } else {
-                                            pending_deltas.push((session, text));
-                                        }
-                                    }
-                                    other => {
-                                        for (s, buf) in pending_deltas.drain(..) {
-                                            immediate.push(CoalescedEvent::Agent(
-                                                s,
-                                                Update::AssistantDelta(buf),
-                                            ));
-                                        }
-                                        immediate.push(CoalescedEvent::Agent(session, other));
-                                    }
-                                }
-                            }
-                        }
-                        BackendEvent::Interactions(payload) => {
-                            for (s, buf) in pending_deltas.drain(..) {
-                                immediate
-                                    .push(CoalescedEvent::Agent(s, Update::AssistantDelta(buf)));
-                            }
-                            immediate.push(CoalescedEvent::Interactions(payload));
-                        }
-                    }
-                }
+                coalesce_event(first, &mut pending_deltas, &mut immediate);
+                drain_coalesced_events(&mut events, 255, &mut pending_deltas, &mut immediate);
                 if !pending_deltas.is_empty() && immediate.is_empty() {
                     let elapsed = last_delta_flush.elapsed();
                     let min_interval = std::time::Duration::from_millis(28);
                     if elapsed < min_interval {
                         cx.background_executor().timer(min_interval - elapsed).await;
-                        // Drain any extra deltas that arrived during the coalesce window.
-                        for _ in 0..256 {
-                            match events.try_recv() {
-                                Ok(BackendEvent::Agent(payload)) => {
-                                    if let Some((session, update)) = backend::decode(&payload) {
-                                        match update {
-                                            Update::AssistantDelta(text) => {
-                                                if let Some((_, buf)) = pending_deltas
-                                                    .iter_mut()
-                                                    .find(|(s, _)| s == &session)
-                                                {
-                                                    buf.push_str(&text);
-                                                } else {
-                                                    pending_deltas.push((session, text));
-                                                }
-                                            }
-                                            other => {
-                                                for (s, buf) in pending_deltas.drain(..) {
-                                                    immediate.push(CoalescedEvent::Agent(
-                                                        s,
-                                                        Update::AssistantDelta(buf),
-                                                    ));
-                                                }
-                                                immediate
-                                                    .push(CoalescedEvent::Agent(session, other));
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(BackendEvent::Interactions(payload)) => {
-                                    for (s, buf) in pending_deltas.drain(..) {
-                                        immediate.push(CoalescedEvent::Agent(
-                                            s,
-                                            Update::AssistantDelta(buf),
-                                        ));
-                                    }
-                                    immediate.push(CoalescedEvent::Interactions(payload));
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                        drain_coalesced_events(
+                            &mut events,
+                            256,
+                            &mut pending_deltas,
+                            &mut immediate,
+                        );
                     }
-                    for (s, buf) in pending_deltas.drain(..) {
-                        immediate.push(CoalescedEvent::Agent(s, Update::AssistantDelta(buf)));
-                    }
-                    last_delta_flush = std::time::Instant::now();
-                } else if !pending_deltas.is_empty() {
-                    for (s, buf) in pending_deltas.drain(..) {
-                        immediate.push(CoalescedEvent::Agent(s, Update::AssistantDelta(buf)));
-                    }
+                }
+                if !pending_deltas.is_empty() {
+                    flush_pending_deltas(&mut pending_deltas, &mut immediate);
                     last_delta_flush = std::time::Instant::now();
                 }
                 if immediate.is_empty() {
@@ -889,6 +810,7 @@ impl Workspace {
         })
         .detach();
 
+        let (cached_catalogs, catalog_stale) = load_catalog_cache();
         let mut this = Self {
             threads: Vec::new(),
             active: 0,
@@ -977,7 +899,8 @@ impl Workspace {
             yolo: false,
             provider: Provider::default(),
             options: RunOptions::default(),
-            catalogs: load_catalog_cache(),
+            catalogs: cached_catalogs,
+            catalog_stale,
             catalog_loading: HashSet::new(),
             provider_list: None,
             model_menu: false,
@@ -1666,9 +1589,67 @@ enum CoalescedEvent {
     Interactions(String),
 }
 
+fn flush_pending_deltas(
+    pending_deltas: &mut Vec<(String, String)>,
+    immediate: &mut Vec<CoalescedEvent>,
+) {
+    for (session, buf) in pending_deltas.drain(..) {
+        immediate.push(CoalescedEvent::Agent(session, Update::AssistantDelta(buf)));
+    }
+}
+
+fn coalesce_event(
+    event: BackendEvent,
+    pending_deltas: &mut Vec<(String, String)>,
+    immediate: &mut Vec<CoalescedEvent>,
+) {
+    match event {
+        BackendEvent::Agent(payload) => {
+            let Some((session, update)) = backend::decode(&payload) else {
+                return;
+            };
+            match update {
+                Update::AssistantDelta(text) => {
+                    if let Some((_, buf)) = pending_deltas.iter_mut().find(|(s, _)| s == &session) {
+                        buf.push_str(&text);
+                    } else {
+                        pending_deltas.push((session, text));
+                    }
+                }
+                other => {
+                    flush_pending_deltas(pending_deltas, immediate);
+                    immediate.push(CoalescedEvent::Agent(session, other));
+                }
+            }
+        }
+        BackendEvent::Interactions(payload) => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::Interactions(payload));
+        }
+    }
+}
+
+fn drain_coalesced_events(
+    events: &mut futures::channel::mpsc::UnboundedReceiver<BackendEvent>,
+    limit: usize,
+    pending_deltas: &mut Vec<(String, String)>,
+    immediate: &mut Vec<CoalescedEvent>,
+) {
+    for _ in 0..limit {
+        match events.try_recv() {
+            Ok(ev) => coalesce_event(ev, pending_deltas, immediate),
+            Err(_) => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::workspace::{reasoning_description, reasoning_label, record_recent_workspace};
+    use super::backend::{Catalog, Provider};
+    use super::workspace::{
+        load_catalog_cache_from, reasoning_description, reasoning_label, record_recent_workspace,
+        save_catalog_entry_at,
+    };
 
     #[test]
     fn records_mru_workspaces_deduplicated_and_capped() {
@@ -1692,5 +1673,24 @@ mod tests {
         assert_eq!(reasoning_label("xhigh").as_ref(), "Extra High");
         assert_eq!(reasoning_label("max").as_ref(), "Max");
         assert!(!reasoning_description("high").is_empty());
+    }
+
+    #[test]
+    fn catalog_cache_merges_atomically_and_tracks_ttl_staleness() {
+        let dir = std::env::temp_dir().join(format!("velum-cat-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("catalog-cache.json");
+
+        save_catalog_entry_at(&path, Provider::Muse, Catalog::default(), 1_000);
+        save_catalog_entry_at(&path, Provider::Claude, Catalog::default(), 25_000);
+
+        let (catalogs, stale) = load_catalog_cache_from(&path, 26_000);
+        assert!(catalogs.contains_key(&Provider::Muse));
+        assert!(catalogs.contains_key(&Provider::Claude));
+        // Muse saved at 1_000 is > 6h (21_600s) old at 26_000; Claude at 25_000 is fresh.
+        assert!(stale.contains(&Provider::Muse));
+        assert!(!stale.contains(&Provider::Claude));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
