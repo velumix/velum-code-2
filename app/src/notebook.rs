@@ -1565,7 +1565,7 @@ mod tests {
 
     #[test]
     fn round_trips_ipynb_v4_cells_and_outputs() {
-        let raw = r#"{
+        let raw = r##"{
             "cells": [
                 {
                     "id": "c1",
@@ -1595,7 +1595,7 @@ mod tests {
             },
             "nbformat": 4,
             "nbformat_minor": 5
-        }"#;
+        }"##;
         let doc = NotebookDoc::from_json_str(raw).unwrap();
         assert_eq!(doc.language_id(), "python");
         assert_eq!(doc.cells.len(), 2);
