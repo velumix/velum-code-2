@@ -233,6 +233,9 @@ impl Workspace {
         self.editor.update(cx, |e, cx| e.set_font_size(size, cx));
         self.editor_split
             .update(cx, |e, cx| e.set_font_size(size, cx));
+        if let Some(dock) = &self.terminal {
+            dock.update(cx, |d, cx| d.set_font_size(size, cx));
+        }
         self.save_shell_preferences();
         cx.notify();
     }

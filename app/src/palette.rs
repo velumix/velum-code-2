@@ -173,6 +173,141 @@ const PALETTES: [Palette; 4] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalPalette {
+    pub ansi: [u32; 16],
+    pub foreground: u32,
+    pub background: u32,
+    pub selection: u32,
+    pub cursor: u32,
+}
+
+const TERMINAL_PALETTES: [TerminalPalette; 4] = [
+    // One Dark
+    TerminalPalette {
+        ansi: [
+            0x282c33, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdcdfe4,
+            0x636d83, 0xea858b, 0xaad581, 0xffd885, 0x85c1ff, 0xd398eb, 0x6ed5de, 0xfafafa,
+        ],
+        foreground: 0xdcdfe4,
+        background: 0x282c33,
+        selection: 0x74ade8,
+        cursor: 0x74ade8,
+    },
+    // One Light
+    TerminalPalette {
+        ansi: [
+            0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0xa0a1a7,
+            0x4f525e, 0xe06c75, 0x5ea85d, 0xd19a66, 0x528bff, 0xc678dd, 0x1b9cd2, 0x1e1e1e,
+        ],
+        foreground: 0x383a42,
+        background: 0xfafafa,
+        selection: 0x4078f2,
+        cursor: 0x4078f2,
+    },
+    // Tokyo Night
+    TerminalPalette {
+        ansi: [
+            0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+            0x414868, 0xff899d, 0xb2df7c, 0xf0c078, 0x8db6ff, 0xcaabff, 0x96d9ff, 0xc0caf5,
+        ],
+        foreground: 0xc0caf5,
+        background: 0x1a1b26,
+        selection: 0x7aa2f7,
+        cursor: 0x7aa2f7,
+    },
+    // Catppuccin Mocha
+    TerminalPalette {
+        ansi: [
+            0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+            0x585b70, 0xf6a1b8, 0xb9ebb5, 0xfcebc2, 0xa2c5fc, 0xf8d2ee, 0xaae9de, 0xcdd6f4,
+        ],
+        foreground: 0xcdd6f4,
+        background: 0x1e1e2e,
+        selection: 0x89b4fa,
+        cursor: 0x89b4fa,
+    },
+];
+
+fn is_light_color(hex: u32) -> bool {
+    let r = (hex >> 16) & 0xff;
+    let g = (hex >> 8) & 0xff;
+    let b = hex & 0xff;
+    (299 * r + 587 * g + 114 * b) > 140_000
+}
+
+fn mix_rgb(a: u32, b: u32, weight_b_pct: u32) -> u32 {
+    let w = weight_b_pct.min(100);
+    let inv = 100 - w;
+    let ch = |shift: u32| {
+        let ca = (a >> shift) & 0xff;
+        let cb = (b >> shift) & 0xff;
+        ((ca * inv + cb * w) / 100).min(255)
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+pub fn terminal_palette_for_custom(p: Palette) -> TerminalPalette {
+    let bg = p.editor_dark;
+    let light = is_light_color(bg);
+    let cyan = mix_rgb(p.green, p.accent, 55);
+    let boost = |col: u32| {
+        if light {
+            mix_rgb(col, 0x000000, 18)
+        } else {
+            mix_rgb(col, 0xffffff, 22)
+        }
+    };
+    let (black, white, bright_black, bright_white) = if light {
+        (
+            p.text,
+            p.text_placeholder,
+            p.text_muted,
+            mix_rgb(p.text, 0x000000, 35),
+        )
+    } else {
+        (
+            p.bg,
+            p.text,
+            p.text_placeholder,
+            mix_rgb(p.text, 0xffffff, 40),
+        )
+    };
+    TerminalPalette {
+        ansi: [
+            black,
+            p.red,
+            p.green,
+            p.yellow,
+            p.accent,
+            p.purple,
+            cyan,
+            white,
+            bright_black,
+            boost(p.red),
+            boost(p.green),
+            boost(p.yellow),
+            boost(p.accent),
+            boost(p.purple),
+            boost(cyan),
+            bright_white,
+        ],
+        foreground: p.text,
+        background: bg,
+        selection: p.accent,
+        cursor: p.accent,
+    }
+}
+
+pub fn terminal_palette() -> TerminalPalette {
+    if let Ok(guard) = CUSTOM_PALETTE.read() {
+        if let Some(custom) = *guard {
+            return terminal_palette_for_custom(custom);
+        }
+    }
+    TERMINAL_PALETTES[active() as usize]
+}
+
 static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(AppTheme::OneDark as usize);
 static CUSTOM_PALETTE: RwLock<Option<Palette>> = RwLock::new(None);
 
@@ -260,7 +395,7 @@ pub fn yellow() -> Hsla {
 mod tests {
     use gpui_component::ThemeConfig;
 
-    use super::AppTheme;
+    use super::{terminal_palette_for_custom, AppTheme, PALETTES, TERMINAL_PALETTES};
 
     #[test]
     fn all_builtin_theme_jsons_deserialize() {
@@ -274,5 +409,23 @@ mod tests {
                 theme.id()
             );
         }
+    }
+
+    #[test]
+    fn builtin_and_custom_terminal_palettes_have_distinct_fg_bg() {
+        for theme in AppTheme::ALL {
+            let tp = TERMINAL_PALETTES[*theme as usize];
+            assert_ne!(tp.foreground, tp.background);
+            assert_ne!(tp.ansi[0], tp.ansi[15]);
+        }
+        let dark_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneDark as usize]);
+        assert_eq!(dark_custom.background, PALETTES[AppTheme::OneDark as usize].editor_dark);
+        assert_eq!(dark_custom.foreground, PALETTES[AppTheme::OneDark as usize].text);
+        assert_ne!(dark_custom.ansi[1], dark_custom.ansi[9]);
+
+        let light_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneLight as usize]);
+        assert_eq!(light_custom.background, PALETTES[AppTheme::OneLight as usize].editor_dark);
+        assert_eq!(light_custom.foreground, PALETTES[AppTheme::OneLight as usize].text);
+        assert_ne!(light_custom.ansi[0], light_custom.background);
     }
 }
