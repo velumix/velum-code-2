@@ -9,6 +9,7 @@ use gpui_component::{
 use crate::palette as c;
 use crate::sample::Entry;
 use crate::updater;
+use crate::workspace::agent_ui::{phase_color, phase_indicator};
 use crate::workspace::{chip, chip_button, dot, icon_button, nav_row, pulse_dot, relative_time};
 use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
@@ -376,7 +377,7 @@ impl Workspace {
                                 h_flex()
                                     .gap_2()
                                     .child(if t.running {
-                                        pulse_dot(("thread-dot", ix), c::accent())
+                                        pulse_dot(("thread-dot", ix), phase_color(t.monitor.phase))
                                             .into_any_element()
                                     } else {
                                         dot(c::text_placeholder()).into_any_element()
@@ -399,10 +400,18 @@ impl Workspace {
                                     .pl(px(15.))
                                     .gap_1()
                                     .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_color(if t.running {
+                                        phase_color(t.monitor.phase)
+                                    } else {
+                                        c::text_placeholder()
+                                    })
                                     .child(t.bot.clone())
                                     .child("·")
-                                    .child(t.when.clone()),
+                                    .child(if t.running {
+                                        t.monitor.compact_label().into()
+                                    } else {
+                                        t.when.clone()
+                                    }),
                             )
                     }))
                     .children(self.history_section(cx))
@@ -738,6 +747,51 @@ impl Workspace {
                         .child(status.language.label),
                 )
             })
+            .when_some(
+                {
+                    let running_count = self.threads.iter().filter(|t| t.running).count();
+                    let target_ix = self
+                        .threads
+                        .get(self.active)
+                        .filter(|t| t.running)
+                        .map(|_| self.active)
+                        .or_else(|| self.threads.iter().position(|t| t.running));
+                    target_ix.map(|ix| {
+                        let t = &self.threads[ix];
+                        let label = if running_count > 1 {
+                            format!("{running_count} running · {}", t.monitor.compact_label())
+                        } else {
+                            t.monitor.compact_label()
+                        };
+                        (ix, t.monitor.phase, label, phase_color(t.monitor.phase))
+                    })
+                },
+                |d, (ix, phase, label, color)| {
+                    d.child(
+                        h_flex()
+                            .id("status-model-monitor")
+                            .gap_1p5()
+                            .px_1p5()
+                            .h(px(20.))
+                            .rounded_sm()
+                            .bg(c::element())
+                            .cursor_pointer()
+                            .text_color(color)
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.active != ix {
+                                    this.select(ix, cx);
+                                }
+                                if this.view != ViewKind::Chat {
+                                    this.agent_dock_open = true;
+                                }
+                                cx.notify();
+                            }))
+                            .child(phase_indicator("status-bar-model-spin", phase))
+                            .child(div().font_family(crate::MONO).child(label)),
+                    )
+                },
+            )
             .child(match &self.backend {
                 Backend::Starting => h_flex()
                     .gap_1p5()

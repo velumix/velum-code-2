@@ -7,6 +7,7 @@ use gpui::*;
 use crate::backend::{self, Answer, Decision, Provider, RunOptions, Snapshot, Update};
 use crate::checkpoints;
 use crate::sample::{self, Entry, ToolState};
+use crate::status_monitor;
 use crate::terminal::{TerminalDock, TerminalEvent};
 use crate::tray;
 use crate::workspace::{relative_time, restored_entries, save_catalog_entry};
@@ -355,21 +356,12 @@ impl Workspace {
         let already_running = self.threads[active_ix].running;
         self.threads[active_ix].running = true;
         self.checkpoint_banner_dismissed = true;
-        if !already_running
-            && !matches!(
-                self.threads[active_ix].entries.last(),
-                Some(Entry::Thinking { .. })
-            )
-        {
-            self.push(
-                active_ix,
-                Entry::Thinking {
-                    label: format!("Connecting to {provider_label}…").into(),
-                    body: SharedString::default(),
-                },
-                cx,
-            );
+        if !already_running {
+            self.threads[active_ix]
+                .monitor
+                .begin_connecting(provider_label);
         }
+        self.ensure_status_timer(cx);
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let cp = checkpoints::capture_checkpoint(&workspace_dir, cp_label, &open_paths);
@@ -385,6 +377,7 @@ impl Workspace {
                 if let Err(error) = res {
                     if let Some(thread) = this.threads.get_mut(active_ix) {
                         thread.running = false;
+                        thread.monitor.on_turn_end("failed", Some(&error));
                     }
                     this.push(
                         active_ix,
@@ -399,6 +392,7 @@ impl Workspace {
             });
         })
         .detach();
+        cx.notify();
         // The user message arrives as the runner's turn_start event.
     }
 
@@ -556,6 +550,69 @@ impl Workspace {
         }
     }
 
+    /// Starts a lightweight 250ms tick loop whenever at least one thread is
+    /// running so live elapsed timers, per-tool timers, and retry countdowns
+    /// advance smoothly; exits cleanly when every thread returns to idle.
+    pub(crate) fn ensure_status_timer(&mut self, cx: &mut Context<Self>) {
+        if self._status_timer.is_some() || !self.threads.iter().any(|t| t.running) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let keep_going = this.update(cx, |this, cx| {
+                let any_running = this.threads.iter().any(|t| t.running);
+                if !any_running {
+                    this._status_timer = None;
+                    return false;
+                }
+                cx.notify();
+                true
+            });
+            match keep_going {
+                Ok(true) => continue,
+                _ => break,
+            }
+        });
+        self._status_timer = Some(task);
+    }
+
+    /// Stamps the elapsed duration on an open `Entry::Thinking` row when the
+    /// model transitions from reasoning into a tool call, reply, or turn end.
+    fn finalize_open_thinking(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(Entry::Thinking {
+            body,
+            duration_ms: None,
+            ..
+        }) = self.threads[ix].entries.last().cloned()
+        else {
+            return;
+        };
+        let dur = self.threads[ix]
+            .monitor
+            .thinking_started_at
+            .map(|started| started.elapsed())
+            .unwrap_or_else(|| self.threads[ix].monitor.thinking_duration());
+        let ms = dur.as_millis().min(u64::MAX as u128) as u64;
+        let label: SharedString = if ms >= 100 {
+            format!("Thought for {}", status_monitor::format_duration_ms(ms)).into()
+        } else {
+            "Thought".into()
+        };
+        let last = self.threads[ix].entries.len() - 1;
+        self.replace(
+            ix,
+            last,
+            Entry::Thinking {
+                label,
+                body,
+                duration_ms: Some(ms),
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn apply_agent_update(
         &mut self,
         session: String,
@@ -569,39 +626,63 @@ impl Workspace {
         else {
             return;
         };
+        let provider_label = self.threads[ix].provider.label();
         match update {
             Update::TurnStart { prompt } => {
                 self.threads[ix].running = true;
+                self.threads[ix].monitor.on_turn_start(provider_label);
+                self.ensure_status_timer(cx);
                 if self.threads[ix].title.as_ref() == "New conversation" {
                     self.threads[ix].title = title_from(&prompt).into();
                 }
-                // Replace the optimistic pre-turn "Connecting…" placeholder cleanly.
-                if matches!(
-                    self.threads[ix].entries.last(),
-                    Some(Entry::Thinking { label, .. }) if label.starts_with("Connecting to ")
-                ) {
-                    let last = self.threads[ix].entries.len() - 1;
-                    self.replace(ix, last, Entry::User(prompt.into()), cx);
-                } else {
-                    self.push(ix, Entry::User(prompt.into()), cx);
+                self.push(ix, Entry::User(prompt.into()), cx);
+            }
+            Update::ProviderProgress {
+                phase,
+                attempt,
+                max_attempts,
+                http_status,
+                retry_at_ms,
+            } => {
+                self.threads[ix].monitor.on_provider_progress(
+                    provider_label,
+                    &phase,
+                    attempt,
+                    max_attempts,
+                    http_status,
+                    retry_at_ms,
+                );
+                self.ensure_status_timer(cx);
+            }
+            Update::AssistantDelta(text) => {
+                self.finalize_open_thinking(ix, cx);
+                self.threads[ix].monitor.on_assistant_delta(&text);
+                self.ensure_status_timer(cx);
+                match self.threads[ix].entries.last() {
+                    Some(Entry::Assistant(previous)) => {
+                        let last = self.threads[ix].entries.len() - 1;
+                        let mut joined = String::with_capacity(previous.len() + text.len());
+                        joined.push_str(previous);
+                        joined.push_str(&text);
+                        self.replace(ix, last, Entry::Assistant(joined.into()), cx);
+                    }
+                    _ => self.push(ix, Entry::Assistant(text.into()), cx),
                 }
             }
-            Update::AssistantDelta(text) => match self.threads[ix].entries.last() {
-                Some(Entry::Assistant(previous)) => {
-                    let last = self.threads[ix].entries.len() - 1;
-                    let mut joined = String::with_capacity(previous.len() + text.len());
-                    joined.push_str(previous);
-                    joined.push_str(&text);
-                    self.replace(ix, last, Entry::Assistant(joined.into()), cx);
-                }
-                _ => self.push(ix, Entry::Assistant(text.into()), cx),
-            },
             Update::Activity(text) => {
                 let label = text.trim();
                 if label.is_empty() {
                     return;
                 }
-                if let Some(Entry::Thinking { body, .. }) = self.threads[ix].entries.last().cloned()
+                self.threads[ix].monitor.on_activity(label);
+                self.ensure_status_timer(cx);
+                // Only update an already-open thinking row; fleeting activity
+                // lives in the live status monitor instead of cluttering chat.
+                if let Some(Entry::Thinking {
+                    body,
+                    duration_ms: None,
+                    ..
+                }) = self.threads[ix].entries.last().cloned()
                 {
                     let last = self.threads[ix].entries.len() - 1;
                     self.replace(
@@ -610,23 +691,20 @@ impl Workspace {
                         Entry::Thinking {
                             label: label.to_owned().into(),
                             body,
-                        },
-                        cx,
-                    );
-                } else {
-                    self.push(
-                        ix,
-                        Entry::Thinking {
-                            label: label.to_owned().into(),
-                            body: SharedString::default(),
+                            duration_ms: None,
                         },
                         cx,
                     );
                 }
             }
             Update::Reasoning(text) => {
-                if let Some(Entry::Thinking { label, body }) =
-                    self.threads[ix].entries.last().cloned()
+                self.threads[ix].monitor.on_reasoning(&text);
+                self.ensure_status_timer(cx);
+                if let Some(Entry::Thinking {
+                    label,
+                    body,
+                    duration_ms: None,
+                }) = self.threads[ix].entries.last().cloned()
                 {
                     let last = self.threads[ix].entries.len() - 1;
                     let next_body: SharedString = if text.is_empty() {
@@ -638,7 +716,7 @@ impl Workspace {
                         joined.into()
                     };
                     let next_label = if label.starts_with("Connecting to ") {
-                        "Thinking".into()
+                        "Thinking…".into()
                     } else {
                         label
                     };
@@ -648,6 +726,7 @@ impl Workspace {
                         Entry::Thinking {
                             label: next_label,
                             body: next_body,
+                            duration_ms: None,
                         },
                         cx,
                     );
@@ -655,8 +734,9 @@ impl Workspace {
                     self.push(
                         ix,
                         Entry::Thinking {
-                            label: "Thinking".into(),
+                            label: "Thinking…".into(),
                             body: text.into(),
+                            duration_ms: None,
                         },
                         cx,
                     );
@@ -667,6 +747,13 @@ impl Workspace {
                 name,
                 detail,
             } => {
+                self.finalize_open_thinking(ix, cx);
+                self.threads[ix].monitor.on_tool_start(
+                    task_id.clone(),
+                    name.clone(),
+                    detail.clone(),
+                );
+                self.ensure_status_timer(cx);
                 let title = match detail {
                     Some(detail) if !detail.is_empty() => format!("{name}  {detail}"),
                     _ => name.clone(),
@@ -679,6 +766,7 @@ impl Workspace {
                     input: SharedString::default(),
                     detail: SharedString::default(),
                     state: ToolState::Running,
+                    elapsed_ms: None,
                 };
                 self.push(ix, entry, cx);
             }
@@ -687,12 +775,16 @@ impl Workspace {
                 detail,
                 input,
             } => {
+                self.threads[ix]
+                    .monitor
+                    .on_tool_input(&task_id, detail.as_deref());
                 if let Some(&row) = self.threads[ix].tools.get(&task_id) {
                     if let Some(Entry::Tool {
                         icon,
                         mut title,
                         detail: out,
                         state,
+                        elapsed_ms,
                         ..
                     }) = self.threads[ix].entries.get(row).cloned()
                     {
@@ -710,6 +802,7 @@ impl Workspace {
                                 input: input.into(),
                                 detail: out,
                                 state,
+                                elapsed_ms,
                             },
                             cx,
                         );
@@ -717,6 +810,7 @@ impl Workspace {
                 }
             }
             Update::ToolDelta { task_id, text } => {
+                self.threads[ix].monitor.on_tool_delta(&task_id, &text);
                 if let Some(&row) = self.threads[ix].tools.get(&task_id) {
                     if let Some(Entry::Tool {
                         icon,
@@ -724,6 +818,7 @@ impl Workspace {
                         input,
                         detail,
                         state,
+                        elapsed_ms,
                     }) = self.threads[ix].entries.get(row).cloned()
                     {
                         let mut joined = String::with_capacity(detail.len() + text.len());
@@ -738,6 +833,7 @@ impl Workspace {
                                 input,
                                 detail: crate::workspace::cap_tool_output(&joined).into(),
                                 state,
+                                elapsed_ms,
                             },
                             cx,
                         );
@@ -751,6 +847,7 @@ impl Workspace {
                         title,
                         input,
                         state,
+                        elapsed_ms,
                         ..
                     }) = self.threads[ix].entries.get(row).cloned()
                     {
@@ -760,12 +857,17 @@ impl Workspace {
                             input,
                             detail: crate::workspace::cap_tool_output(&text).into(),
                             state,
+                            elapsed_ms,
                         };
                         self.replace(ix, row, entry, cx);
                     }
                 }
             }
             Update::ToolEnd { task_id, failed } => {
+                let elapsed_ms = self.threads[ix]
+                    .monitor
+                    .on_tool_end(&task_id, failed)
+                    .map(|d| d.as_millis().min(u64::MAX as u128) as u64);
                 if let Some(row) = self.threads[ix].tools.remove(&task_id) {
                     if let Some(Entry::Tool {
                         icon,
@@ -789,6 +891,7 @@ impl Workspace {
                                 input,
                                 detail,
                                 state,
+                                elapsed_ms,
                             },
                             cx,
                         );
@@ -798,11 +901,19 @@ impl Workspace {
             Update::Usage {
                 used_tokens,
                 window_tokens,
+                output_tokens,
+                reasoning_tokens,
+                elapsed_ms,
             } => {
-                self.threads[ix].context_used = Some(used_tokens);
+                if let Some(used) = used_tokens {
+                    self.threads[ix].context_used = Some(used);
+                }
                 if window_tokens.is_some() {
                     self.threads[ix].context_window = window_tokens;
                 }
+                self.threads[ix]
+                    .monitor
+                    .on_usage(output_tokens, reasoning_tokens, elapsed_ms);
                 cx.notify();
             }
             Update::UsageReset => {
@@ -817,11 +928,18 @@ impl Workspace {
             Update::QueueState { queued, running } => {
                 self.threads[ix].queued_count = queued;
                 self.threads[ix].running = running;
+                if running {
+                    self.ensure_status_timer(cx);
+                }
                 cx.notify();
             }
-            Update::TurnEnd { error } => {
+            Update::TurnEnd { status, error } => {
+                self.finalize_open_thinking(ix, cx);
                 self.threads[ix].running = false;
                 self.threads[ix].tools.clear();
+                self.threads[ix]
+                    .monitor
+                    .on_turn_end(&status, error.as_deref());
                 // Nothing can still be pending once the turn is over.
                 self.threads[ix].approvals = Snapshot::default();
                 if let Some(error) = error {
@@ -889,6 +1007,8 @@ impl Workspace {
             return;
         };
         self.threads[ix].approvals = snapshot;
+        let approvals = self.threads[ix].approvals.clone();
+        self.threads[ix].monitor.on_interactions(&approvals);
         cx.notify();
     }
 
@@ -980,7 +1100,10 @@ impl Workspace {
             return;
         };
         match backend::respond(app, &session, decision) {
-            Ok(snapshot) => self.threads[self.active].approvals = snapshot,
+            Ok(snapshot) => {
+                self.threads[self.active].monitor.on_interactions(&snapshot);
+                self.threads[self.active].approvals = snapshot;
+            }
             Err(error) => {
                 let note = Entry::Notice {
                     text: error.into(),

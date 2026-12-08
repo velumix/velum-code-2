@@ -12,11 +12,48 @@ use gpui_kit_assets::IconName as KitIcon;
 use crate::backend::Request;
 use crate::explorer;
 use crate::palette as c;
+use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelPhase};
 use crate::workspace::{
-    format_tokens, icon_button, menu_note, pill, reasoning_description, reasoning_label,
+    format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description, reasoning_label,
     request_button, spinner,
 };
 use crate::{SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
+
+pub(crate) fn phase_color(phase: ModelPhase) -> Hsla {
+    match phase {
+        ModelPhase::Idle => c::text_placeholder(),
+        ModelPhase::Connecting | ModelPhase::RunningTools => c::accent(),
+        ModelPhase::Thinking => c::purple(),
+        ModelPhase::Responding | ModelPhase::Completed => c::green(),
+        ModelPhase::Retrying
+        | ModelPhase::WaitingApproval
+        | ModelPhase::WaitingQuestion
+        | ModelPhase::Cancelled => c::yellow(),
+        ModelPhase::Failed => c::red(),
+    }
+}
+
+pub(crate) fn phase_indicator(id: impl Into<ElementId>, phase: ModelPhase) -> AnyElement {
+    let color = phase_color(phase);
+    match phase {
+        ModelPhase::Responding
+        | ModelPhase::WaitingApproval
+        | ModelPhase::WaitingQuestion => pulse_dot(id, color).into_any_element(),
+        ModelPhase::Completed => Icon::new(IconName::CircleCheck)
+            .xsmall()
+            .text_color(color)
+            .into_any_element(),
+        ModelPhase::Cancelled => Icon::new(IconName::Square)
+            .xsmall()
+            .text_color(color)
+            .into_any_element(),
+        ModelPhase::Failed => Icon::new(IconName::CircleX)
+            .xsmall()
+            .text_color(color)
+            .into_any_element(),
+        _ => spinner(id, color).into_any_element(),
+    }
+}
 
 impl Workspace {
     pub(crate) fn agent_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -25,6 +62,13 @@ impl Workspace {
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Velum Code".into());
         let running = thread.is_some_and(|t| t.running);
+        let running_badge = thread.filter(|t| t.running).map(|t| {
+            (
+                t.monitor.phase,
+                t.monitor.compact_label(),
+                phase_color(t.monitor.phase),
+            )
+        });
         let queued = thread.map_or(0, |t| t.queued_count);
         let usage_badge = thread.and_then(|t| {
             let used = t.context_used?;
@@ -90,16 +134,24 @@ impl Workspace {
                         .child(format!("+{queued} queued")),
                 )
             })
-            .when(running, |d| {
+            .when_some(running_badge, |d, (phase, label, color)| {
                 d.child(
                     h_flex()
-                        .gap_1()
+                        .gap_1p5()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(c::border())
                         .text_xs()
-                        .text_color(c::accent())
-                        .child(spinner("toolbar-working", c::accent()))
-                        .child("Working"),
+                        .text_color(color)
+                        .child(phase_indicator("toolbar-working", phase))
+                        .child(div().font_family(MONO).child(label)),
                 )
-                .child(
+            })
+            .when(running, |d| {
+                d.child(
                     Button::new("stop")
                         .ghost()
                         .xsmall()
@@ -696,6 +748,286 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Antigravity-style live model status monitor and elapsed timer bar shown
+    /// directly above the composer while a model is working (and a dismissible
+    /// completion summary pill once the turn finishes).
+    pub(crate) fn status_monitor_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(thread) = self.threads.get(self.active) else {
+            return div().into_any_element();
+        };
+        let monitor = &thread.monitor;
+        let active = thread.running || monitor.phase.is_active();
+        if !active && !monitor.show_summary() {
+            return div().into_any_element();
+        }
+        let color = phase_color(monitor.phase);
+        if !active {
+            let summary = monitor.completion_summary();
+            return div()
+                .flex_none()
+                .bg(c::bg())
+                .px_6()
+                .pb_1p5()
+                .flex()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(CONTENT_WIDTH))
+                        .px_2p5()
+                        .py_1()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(c::border())
+                        .bg(c::surface())
+                        .text_xs()
+                        .child(phase_indicator("monitor-done-icon", monitor.phase))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(c::text_muted())
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .id("monitor-summary-dismiss")
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(c::text_placeholder())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(t) = this.threads.get_mut(this.active) {
+                                        t.monitor.dismissed = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(KitIcon::X).xsmall()),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let headline = monitor.live_headline();
+        let elapsed_str = format_elapsed_live(monitor.elapsed());
+        let subline = (!monitor.expanded)
+            .then(|| monitor.live_subline())
+            .flatten();
+        let expanded = monitor.expanded;
+        let phase = monitor.phase;
+        let badge = phase.badge();
+        let thinking_dur = monitor.thinking_duration();
+        let active_tools = monitor.active_tools.clone();
+        let completed_tools = monitor.completed_tools;
+        let failed_tools = monitor.failed_tools;
+        let output_tokens = monitor.output_tokens;
+        let reasoning_tokens = monitor.reasoning_tokens;
+        let streamed_chars = monitor.streamed_chars;
+        let quiet_secs = monitor.quiet_seconds();
+        let provider_label = thread.provider.label();
+        let model_label = self.model_label();
+        let effort = self.active_reasoning();
+        let model_line = if effort.is_empty() {
+            format!("{provider_label} · {model_label}")
+        } else {
+            format!(
+                "{provider_label} · {model_label} · {}",
+                reasoning_label(&effort)
+            )
+        };
+
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_1p5()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(color.opacity(0.45))
+                    .bg(c::surface())
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("status-monitor-header")
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(t) = this.threads.get_mut(this.active) {
+                                    t.monitor.expanded = !t.monitor.expanded;
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(phase_indicator("monitor-live-icon", phase))
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(c::element())
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(color)
+                                            .child(badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(c::text())
+                                            .child(headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(c::element())
+                                            .font_family(MONO)
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(color)
+                                            .child(elapsed_str.clone()),
+                                    )
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(c::text_placeholder()),
+                                    ),
+                            )
+                            .when_some(subline, |card, line| {
+                                card.child(
+                                    div()
+                                        .pl(px(20.))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(line),
+                                )
+                            }),
+                    )
+                    .when(expanded, |card| {
+                        let mut stats: Vec<String> = vec![format!("Elapsed {elapsed_str}")];
+                        if thinking_dur >= std::time::Duration::from_millis(100) {
+                            stats.push(format!(
+                                "Thinking {}",
+                                format_duration_compact(thinking_dur)
+                            ));
+                        }
+                        if !active_tools.is_empty() || completed_tools > 0 || failed_tools > 0 {
+                            let mut tool_summary = format!(
+                                "Tools: {} active · {} done",
+                                active_tools.len(),
+                                completed_tools
+                            );
+                            if failed_tools > 0 {
+                                tool_summary.push_str(&format!(" · {failed_tools} failed"));
+                            }
+                            stats.push(tool_summary);
+                        }
+                        if let Some(out) = output_tokens.filter(|n| *n > 0) {
+                            stats.push(format!("Output {} tok", format_tokens(out)));
+                        } else if streamed_chars >= 40 {
+                            stats.push(format!(
+                                "Streamed ~{} tok",
+                                format_tokens((streamed_chars / 4) as u64)
+                            ));
+                        }
+                        if let Some(rtok) = reasoning_tokens.filter(|n| *n > 0) {
+                            stats.push(format!("Reasoning {} tok", format_tokens(rtok)));
+                        }
+                        if let Some(quiet) = quiet_secs {
+                            let hb = if quiet < 2 {
+                                "Updated just now".to_owned()
+                            } else {
+                                format!("Updated {quiet}s ago")
+                            };
+                            stats.push(hb);
+                        }
+                        card.child(
+                            v_flex()
+                                .px_2p5()
+                                .py_2()
+                                .gap_1p5()
+                                .bg(c::editor_dark())
+                                .border_t_1()
+                                .border_color(c::border())
+                                .text_xs()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .text_color(c::text_muted())
+                                        .child(Icon::new(IconName::Cpu).xsmall().text_color(color))
+                                        .child(div().flex_1().truncate().child(model_line)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::text_placeholder())
+                                        .child(stats.join(" · ")),
+                                )
+                                .when(!active_tools.is_empty(), |tray| {
+                                    tray.child(
+                                        v_flex().gap_1().pt_0p5().children(
+                                            active_tools.iter().enumerate().map(|(ix, tool)| {
+                                                h_flex()
+                                                    .id(("monitor-active-tool", ix))
+                                                    .gap_1p5()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(c::surface())
+                                                    .child(spinner(
+                                                        ("monitor-tool-spin", ix),
+                                                        c::accent(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(c::text())
+                                                            .child(tool.label()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO)
+                                                            .text_color(c::accent())
+                                                            .child(format_elapsed_live(
+                                                                tool.elapsed(),
+                                                            )),
+                                                    )
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// Live `@file` and `/` slash command suggestions directly above the composer.
     pub(crate) fn composer_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
         let raw = self.composer.read(cx).value().to_string();
@@ -1061,6 +1393,7 @@ impl Workspace {
             )
             .child(self.approval_panel(cx))
             .child(self.todos_panel(cx))
+            .child(self.status_monitor_panel(cx))
             .child(self.composer_suggestions(cx))
             .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
