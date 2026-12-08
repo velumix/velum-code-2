@@ -419,13 +419,25 @@ mod tests {
             assert_ne!(tp.ansi[0], tp.ansi[15]);
         }
         let dark_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneDark as usize]);
-        assert_eq!(dark_custom.background, PALETTES[AppTheme::OneDark as usize].editor_dark);
-        assert_eq!(dark_custom.foreground, PALETTES[AppTheme::OneDark as usize].text);
+        assert_eq!(
+            dark_custom.background,
+            PALETTES[AppTheme::OneDark as usize].editor_dark
+        );
+        assert_eq!(
+            dark_custom.foreground,
+            PALETTES[AppTheme::OneDark as usize].text
+        );
         assert_ne!(dark_custom.ansi[1], dark_custom.ansi[9]);
 
         let light_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneLight as usize]);
-        assert_eq!(light_custom.background, PALETTES[AppTheme::OneLight as usize].editor_dark);
-        assert_eq!(light_custom.foreground, PALETTES[AppTheme::OneLight as usize].text);
+        assert_eq!(
+            light_custom.background,
+            PALETTES[AppTheme::OneLight as usize].editor_dark
+        );
+        assert_eq!(
+            light_custom.foreground,
+            PALETTES[AppTheme::OneLight as usize].text
+        );
         assert_ne!(light_custom.ansi[0], light_custom.background);
     }
 }
