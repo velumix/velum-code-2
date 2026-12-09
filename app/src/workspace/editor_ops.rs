@@ -651,25 +651,19 @@ impl Workspace {
         let yolo = self.yolo;
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
+        let already_running = self.threads[active_ix].running;
         self.threads[active_ix].running = true;
+        if !already_running {
+            self.threads[active_ix]
+                .monitor
+                .begin_connecting(provider_label);
+        }
+        self.ensure_status_timer(cx);
         self.checkpoint_banner_dismissed = true;
         self.inline_edit_pending_ref = Some(target.display_ref.clone());
         self.inline_edit_diff_ready = None;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
-        }
-        if !matches!(
-            self.threads[active_ix].entries.last(),
-            Some(Entry::Thinking { .. })
-        ) {
-            self.push(
-                active_ix,
-                Entry::Thinking {
-                    label: format!("Connecting to {provider_label}…").into(),
-                    body: SharedString::default(),
-                },
-                cx,
-            );
         }
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
@@ -687,6 +681,7 @@ impl Workspace {
                     this.inline_edit_pending_ref = None;
                     if let Some(thread) = this.threads.get_mut(active_ix) {
                         thread.running = false;
+                        thread.monitor.on_turn_end("failed", Some(&error));
                     }
                     this.push(
                         active_ix,

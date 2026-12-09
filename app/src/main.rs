@@ -16,6 +16,7 @@ mod panels;
 mod preview;
 mod sample;
 mod search;
+mod status_monitor;
 mod terminal;
 mod toolchains;
 mod transcript;
@@ -339,6 +340,8 @@ struct Workspace {
     terminal: Option<Entity<TerminalDock>>,
     terminal_open: bool,
     _terminal_events: Option<Subscription>,
+    /// Lightweight 250ms tick loop active only while at least one thread is running.
+    _status_timer: Option<Task<()>>,
     /// The shell window, for restoring it from the tray.
     window_handle: AnyWindowHandle,
     /// Kept alive so the tray icon lives as long as the app.
@@ -1002,6 +1005,7 @@ impl Workspace {
             terminal: None,
             terminal_open: false,
             _terminal_events: None,
+            _status_timer: None,
             window_handle: window.window_handle(),
             _tray: tray,
             _subscriptions: vec![
@@ -1429,8 +1433,13 @@ pub(crate) fn render_entry(
                 )
                 .into_any_element()
         }
-        Entry::Thinking { label, body } => {
+        Entry::Thinking {
+            label,
+            body,
+            duration_ms,
+        } => {
             let has_body = !body.trim().is_empty();
+            let in_progress = duration_ms.is_none();
             let toggle_tx = transcript.clone();
             v_flex()
                 .pt_3()
@@ -1440,7 +1449,11 @@ pub(crate) fn render_entry(
                         .id(("thinking-toggle", ix))
                         .gap_1p5()
                         .text_xs()
-                        .text_color(c::text_placeholder())
+                        .text_color(if in_progress {
+                            c::purple()
+                        } else {
+                            c::text_placeholder()
+                        })
                         .when(has_body, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.text_color(c::text_muted()))
@@ -1450,14 +1463,17 @@ pub(crate) fn render_entry(
                                     }
                                 })
                         })
-                        .child(
+                        .child(if in_progress {
+                            spinner(("thinking-row-spin", ix), c::purple()).into_any_element()
+                        } else {
                             Icon::new(if has_body && expanded {
                                 IconName::ChevronDown
                             } else {
                                 IconName::ChevronRight
                             })
-                            .xsmall(),
-                        )
+                            .xsmall()
+                            .into_any_element()
+                        })
                         .child(label.clone()),
                 )
                 .when(has_body && expanded, |d| {
@@ -1504,6 +1520,7 @@ pub(crate) fn render_entry(
             input,
             detail,
             state,
+            elapsed_ms,
         } => {
             let target = transcript::extract_tool_target(title);
             let has_body = !input.is_empty() || !detail.is_empty();
@@ -1631,6 +1648,15 @@ pub(crate) fn render_entry(
                                                 }
                                             })
                                             .child("Copy"),
+                                    )
+                                })
+                                .when_some(*elapsed_ms, |r, ms| {
+                                    r.child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_xs()
+                                            .text_color(c::text_placeholder())
+                                            .child(status_monitor::format_duration_ms(ms)),
                                     )
                                 })
                                 .child(match state {

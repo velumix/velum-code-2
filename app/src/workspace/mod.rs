@@ -9,7 +9,7 @@ mod extensions;
 mod navigation;
 mod preferences;
 
-pub(crate) use colab::{ExtInputBoxState, ExtMessageState, ExtQuickPickState};
+pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -97,8 +97,9 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                     }
                 }
                 _ => entries.push(Entry::Thinking {
-                    label: "Thinking".into(),
+                    label: "Thought".into(),
                     body: text.clone().into(),
+                    duration_ms: None,
                 }),
             },
             AgentEvent::ToolStart {
@@ -117,6 +118,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                     input: SharedString::default(),
                     detail: SharedString::default(),
                     state: ToolState::Running,
+                    elapsed_ms: None,
                 });
             }
             AgentEvent::ToolInput {
@@ -131,6 +133,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                         mut title,
                         detail: out,
                         state,
+                        elapsed_ms,
                         ..
                     }) = entries.get(row).cloned()
                     {
@@ -146,6 +149,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                             input: formatted.into(),
                             detail: out,
                             state,
+                            elapsed_ms,
                         };
                     }
                 }
@@ -158,6 +162,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                         input,
                         detail,
                         state,
+                        elapsed_ms,
                     }) = entries.get(row).cloned()
                     {
                         let mut joined = String::with_capacity(detail.len() + text.len());
@@ -169,6 +174,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                             input,
                             detail: cap_tool_output(&joined).into(),
                             state,
+                            elapsed_ms,
                         };
                     }
                 }
@@ -184,6 +190,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                         title,
                         input,
                         state,
+                        elapsed_ms,
                         ..
                     }) = entries.get(row).cloned()
                     {
@@ -193,6 +200,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                             input,
                             detail: cap_tool_output(text).into(),
                             state,
+                            elapsed_ms,
                         };
                     }
                 }
@@ -206,6 +214,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                         title,
                         input,
                         detail,
+                        elapsed_ms,
                         ..
                     }) = entries.get(row).cloned()
                     {
@@ -221,6 +230,7 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                             input,
                             detail,
                             state,
+                            elapsed_ms,
                         };
                     }
                 }

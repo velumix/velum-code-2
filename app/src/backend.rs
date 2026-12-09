@@ -227,16 +227,27 @@ pub enum Update {
         failed: bool,
     },
     Usage {
-        used_tokens: u64,
+        used_tokens: Option<u64>,
         window_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+        elapsed_ms: Option<u64>,
     },
     UsageReset,
+    ProviderProgress {
+        phase: String,
+        attempt: Option<u64>,
+        max_attempts: Option<u64>,
+        http_status: Option<u64>,
+        retry_at_ms: Option<u64>,
+    },
     Todos(Vec<TodoItem>),
     QueueState {
         queued: usize,
         running: bool,
     },
     TurnEnd {
+        status: String,
         error: Option<String>,
     },
     Notice(String),
@@ -294,15 +305,48 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             ),
         },
         "usage" => {
-            let ctx = event.get("context")?;
-            let used_tokens = ctx.get("used_tokens")?.as_u64()?;
-            let window_tokens = ctx.get("window_tokens").and_then(Value::as_u64);
+            let ctx = event.get("context").filter(|v| v.is_object());
+            let turn = event.get("turn").filter(|v| v.is_object());
+            let used_tokens = ctx.and_then(|c| c.get("used_tokens")).and_then(Value::as_u64);
+            let window_tokens = ctx
+                .and_then(|c| c.get("window_tokens"))
+                .and_then(Value::as_u64);
+            let output_tokens = turn
+                .and_then(|t| t.get("output_tokens"))
+                .and_then(Value::as_u64);
+            let reasoning_tokens = turn
+                .and_then(|t| t.get("reasoning_output_tokens"))
+                .and_then(Value::as_u64);
+            let elapsed_ms = turn
+                .and_then(|t| t.get("elapsed_ms"))
+                .and_then(Value::as_u64);
+            if used_tokens.is_none()
+                && output_tokens.is_none()
+                && reasoning_tokens.is_none()
+                && elapsed_ms.is_none()
+            {
+                return None;
+            }
             Update::Usage {
                 used_tokens,
                 window_tokens,
+                output_tokens,
+                reasoning_tokens,
+                elapsed_ms,
             }
         }
         "usage_reset" => Update::UsageReset,
+        "provider_progress" => {
+            let progress = event.get("progress")?;
+            let phase = progress.get("phase")?.as_str()?.to_owned();
+            Update::ProviderProgress {
+                phase,
+                attempt: progress.get("attempt").and_then(Value::as_u64),
+                max_attempts: progress.get("max_attempts").and_then(Value::as_u64),
+                http_status: progress.get("http_status").and_then(Value::as_u64),
+                retry_at_ms: progress.get("retry_at_ms").and_then(Value::as_u64),
+            }
+        }
         "todos" => {
             let items = event
                 .get("items")
@@ -338,8 +382,10 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
         }
         "turn_end" => {
             // completed | cancelled | failed; a stop is not an error.
-            let failed = text("status").as_deref() == Some("failed");
+            let status = text("status").unwrap_or_else(|| "completed".into());
+            let failed = status == "failed";
             Update::TurnEnd {
+                status,
                 error: failed.then(|| {
                     text("reason")
                         .or_else(|| text("text"))
@@ -372,15 +418,33 @@ mod tests {
         assert!(matches!(r, Update::Reasoning(t) if t == "checking files"));
 
         let (_, u) = decode(
-            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"measured_at":1}}}"#,
+            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"measured_at":1},"turn":{"output_tokens":420,"reasoning_output_tokens":110,"elapsed_ms":3500}}}"#,
         )
         .expect("usage");
         assert!(matches!(
             u,
             Update::Usage {
-                used_tokens: 12500,
-                window_tokens: Some(200000)
+                used_tokens: Some(12500),
+                window_tokens: Some(200000),
+                output_tokens: Some(420),
+                reasoning_tokens: Some(110),
+                elapsed_ms: Some(3500),
             }
+        ));
+
+        let (_, pp) = decode(
+            r#"{"id":"s1","event":{"kind":"provider_progress","progress":{"phase":"retrying","checked_at_ms":1000,"attempt":2,"max_attempts":10,"http_status":429,"retry_at_ms":6000}}}"#,
+        )
+        .expect("provider_progress");
+        assert!(matches!(
+            pp,
+            Update::ProviderProgress {
+                ref phase,
+                attempt: Some(2),
+                max_attempts: Some(10),
+                http_status: Some(429),
+                retry_at_ms: Some(6000),
+            } if phase == "retrying"
         ));
 
         let (_, t) = decode(

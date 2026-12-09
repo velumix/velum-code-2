@@ -478,18 +478,7 @@ pub fn open_releases_page(url: &str) {
     } else {
         RELEASES_PAGE_URL
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("xdg-open").arg(target).spawn();
-    }
+    crate::workspace::open_external_url(target);
 }
 
 #[cfg(test)]
