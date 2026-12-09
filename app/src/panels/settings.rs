@@ -590,13 +590,14 @@ impl Workspace {
                             })),
                     )
                     .child({
-                        let btn = Button::new("settings-auto-save").small().label(
-                            if self.auto_save {
-                                "Auto-Save: On"
-                            } else {
-                                "Auto-Save: Off"
-                            },
-                        );
+                        let btn =
+                            Button::new("settings-auto-save")
+                                .small()
+                                .label(if self.auto_save {
+                                    "Auto-Save: On"
+                                } else {
+                                    "Auto-Save: Off"
+                                });
                         let btn = if self.auto_save { btn.primary() } else { btn };
                         btn.on_click(cx.listener(|this, _, _, cx| {
                             this.auto_save = !this.auto_save;

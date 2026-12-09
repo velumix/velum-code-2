@@ -751,13 +751,7 @@ impl Workspace {
                                 .text_color(c::text_muted())
                                 .hover(|s| s.text_color(c::accent()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_in_editor(
-                                        open_path.clone(),
-                                        None,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
+                                    this.open_in_editor(open_path.clone(), None, None, window, cx);
                                 }))
                                 .child(rel),
                         )
@@ -817,7 +811,11 @@ impl Workspace {
                             Button::new("checkpoint-toggle-files")
                                 .ghost()
                                 .xsmall()
-                                .label(if expanded { "Hide Files" } else { "Review Files" })
+                                .label(if expanded {
+                                    "Hide Files"
+                                } else {
+                                    "Review Files"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.checkpoint_review_expanded =
                                         !this.checkpoint_review_expanded;

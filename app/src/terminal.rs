@@ -1676,12 +1676,10 @@ impl TerminalDock {
 
 impl Render for TerminalDock {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_panes = self.tabs.get(self.active).map(|t| {
-            (
-                t.panel.clone(),
-                t.split.as_ref().map(|(p, _)| p.clone()),
-            )
-        });
+        let active_panes = self
+            .tabs
+            .get(self.active)
+            .map(|t| (t.panel.clone(), t.split.as_ref().map(|(p, _)| p.clone())));
         let has_split = active_panes.as_ref().is_some_and(|(_, s)| s.is_some());
         let profile_btn = |id: &'static str, label: &'static str| {
             h_flex()
