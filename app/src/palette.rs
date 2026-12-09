@@ -1,18 +1,30 @@
-//! Dynamic workspace color palette + built-in themes (One Dark, One Light,
-//! Tokyo Night, Catppuccin Mocha). Chrome reads these directly so live theme
-//! switching updates every dock, toolbar, modal, and editor highlight together.
+//! Live workspace colors.
+//!
+//! Every theme — the four built-ins and any imported Zed or VS Code theme — is
+//! converted by `crate::themes` into a [`ThemeColors`]: the 16 base colors the
+//! chrome was first built on, plus named [`Roles`] (title bar, status bar,
+//! tabs, panels, popovers, focus, status, git, terminal, …) that carry what the
+//! source theme says about each part of the UI. Built-ins are Zed-format theme
+//! files (`assets/themes/*.json`) loaded through the same converter as
+//! imported themes, so the two paths cannot drift apart.
+//!
+//! Chrome reads these getters directly, so a theme switch updates every dock,
+//! toolbar, modal and editor highlight together.
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    RwLock,
+    LazyLock, RwLock,
 };
 
-use gpui::{rgb, Hsla};
+use gpui::{rgb, rgba, Hsla};
 use gpui_component::ThemeMode;
+use serde::{Deserialize, Serialize};
 
-const ONE_DARK_JSON: &str = include_str!("../assets/one-dark.json");
-const ONE_LIGHT_JSON: &str = include_str!("../assets/one-light.json");
-const TOKYO_NIGHT_JSON: &str = include_str!("../assets/tokyo-night.json");
-const CATPPUCCIN_MOCHA_JSON: &str = include_str!("../assets/catppuccin-mocha.json");
+use crate::themes::{self, InstalledTheme};
+
+const ONE_DARK_JSON: &str = include_str!("../assets/themes/one-dark.json");
+const ONE_LIGHT_JSON: &str = include_str!("../assets/themes/one-light.json");
+const TOKYO_NIGHT_JSON: &str = include_str!("../assets/themes/tokyo-night.json");
+const CATPPUCCIN_MOCHA_JSON: &str = include_str!("../assets/themes/catppuccin-mocha.json");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppTheme {
@@ -64,7 +76,8 @@ impl AppTheme {
         }
     }
 
-    pub fn json(self) -> &'static str {
+    /// The built-in theme's source file, in Zed's theme-family format.
+    pub fn source_json(self) -> &'static str {
         match self {
             Self::OneDark => ONE_DARK_JSON,
             Self::OneLight => ONE_LIGHT_JSON,
@@ -72,9 +85,36 @@ impl AppTheme {
             Self::CatppuccinMocha => CATPPUCCIN_MOCHA_JSON,
         }
     }
+
+    /// The built-in theme as converted by `crate::themes`.
+    pub fn builtin(self) -> &'static InstalledTheme {
+        &BUILTINS[self as usize]
+    }
+
+    /// The `gpui_component::ThemeConfig` JSON for this built-in theme.
+    pub fn config_json(self) -> &'static str {
+        &self.builtin().theme_config_json
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+static BUILTINS: LazyLock<Vec<InstalledTheme>> = LazyLock::new(|| {
+    AppTheme::ALL
+        .iter()
+        .map(|theme| {
+            themes::convert_zed_theme_family("builtin", theme.source_json())
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("built-in theme {} failed to convert", theme.id()))
+        })
+        .collect()
+});
+
+static BUILTIN_COLORS: LazyLock<Vec<ThemeColors>> =
+    LazyLock::new(|| BUILTINS.iter().map(InstalledTheme::colors).collect());
+
+/// The 16 base colors every theme resolves to. Persisted as-is in the
+/// extensions registry (`InstalledTheme::palette`), so field names are stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Palette {
     pub bg: u32,
     pub surface: u32,
@@ -94,86 +134,7 @@ pub struct Palette {
     pub yellow: u32,
 }
 
-const PALETTES: [Palette; 4] = [
-    // One Dark
-    Palette {
-        bg: 0x282c33,
-        surface: 0x2f343e,
-        editor_dark: 0x23272e,
-        element: 0x3b414d,
-        element_hover: 0x434a58,
-        element_selected: 0x454a56,
-        border: 0x363c46,
-        border_strong: 0x464b57,
-        text: 0xdce0e5,
-        text_muted: 0xa9afbc,
-        text_placeholder: 0x878a98,
-        accent: 0x74ade8,
-        green: 0xa1c181,
-        purple: 0xb477cf,
-        red: 0xd07277,
-        yellow: 0xdec184,
-    },
-    // One Light
-    Palette {
-        bg: 0xfafafa,
-        surface: 0xf0f0f1,
-        editor_dark: 0xffffff,
-        element: 0xe2e2e4,
-        element_hover: 0xe5e5e6,
-        element_selected: 0xd6e2fb,
-        border: 0xdbdbdc,
-        border_strong: 0xc5c5c7,
-        text: 0x383a42,
-        text_muted: 0x696c77,
-        text_placeholder: 0x8e9099,
-        accent: 0x4078f2,
-        green: 0x50a14f,
-        purple: 0xa626a4,
-        red: 0xe45649,
-        yellow: 0xc18401,
-    },
-    // Tokyo Night
-    Palette {
-        bg: 0x1a1b26,
-        surface: 0x1f2335,
-        editor_dark: 0x16161e,
-        element: 0x292e42,
-        element_hover: 0x333952,
-        element_selected: 0x364a82,
-        border: 0x292e42,
-        border_strong: 0x3b4261,
-        text: 0xc0caf5,
-        text_muted: 0x9aa5ce,
-        text_placeholder: 0x565f89,
-        accent: 0x7aa2f7,
-        green: 0x9ece6a,
-        purple: 0xbb9af7,
-        red: 0xf7768e,
-        yellow: 0xe0af68,
-    },
-    // Catppuccin Mocha
-    Palette {
-        bg: 0x1e1e2e,
-        surface: 0x181825,
-        editor_dark: 0x11111b,
-        element: 0x313244,
-        element_hover: 0x3b3d52,
-        element_selected: 0x45475a,
-        border: 0x313244,
-        border_strong: 0x45475a,
-        text: 0xcdd6f4,
-        text_muted: 0xa6adc8,
-        text_placeholder: 0x6c7086,
-        accent: 0x89b4fa,
-        green: 0xa6e3a1,
-        purple: 0xcba6f7,
-        red: 0xf38ba8,
-        yellow: 0xf9e2af,
-    },
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPalette {
     pub ansi: [u32; 16],
     pub foreground: u32,
@@ -182,58 +143,155 @@ pub struct TerminalPalette {
     pub cursor: u32,
 }
 
-const TERMINAL_PALETTES: [TerminalPalette; 4] = [
-    // One Dark
-    TerminalPalette {
-        ansi: [
-            0x282c33, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdcdfe4,
-            0x636d83, 0xea858b, 0xaad581, 0xffd885, 0x85c1ff, 0xd398eb, 0x6ed5de, 0xfafafa,
-        ],
-        foreground: 0xdcdfe4,
-        background: 0x282c33,
-        selection: 0x74ade8,
-        cursor: 0x74ade8,
-    },
-    // One Light
-    TerminalPalette {
-        ansi: [
-            0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0xa0a1a7,
-            0x4f525e, 0xe06c75, 0x5ea85d, 0xd19a66, 0x528bff, 0xc678dd, 0x1b9cd2, 0x1e1e1e,
-        ],
-        foreground: 0x383a42,
-        background: 0xfafafa,
-        selection: 0x4078f2,
-        cursor: 0x4078f2,
-    },
-    // Tokyo Night
-    TerminalPalette {
-        ansi: [
-            0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
-            0x414868, 0xff899d, 0xb2df7c, 0xf0c078, 0x8db6ff, 0xcaabff, 0x96d9ff, 0xc0caf5,
-        ],
-        foreground: 0xc0caf5,
-        background: 0x1a1b26,
-        selection: 0x7aa2f7,
-        cursor: 0x7aa2f7,
-    },
-    // Catppuccin Mocha
-    TerminalPalette {
-        ansi: [
-            0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
-            0x585b70, 0xf6a1b8, 0xb9ebb5, 0xfcebc2, 0xa2c5fc, 0xf8d2ee, 0xaae9de, 0xcdd6f4,
-        ],
-        foreground: 0xcdd6f4,
-        background: 0x1e1e2e,
-        selection: 0x89b4fa,
-        cursor: 0x89b4fa,
-    },
-];
+/// What a theme says about each named part of the UI. Colors are `0xRRGGBB`
+/// (translucent source colors are composited over the surface beneath them),
+/// except the `_rgba` fields, which keep alpha as `0xRRGGBBAA`.
+///
+/// Each role maps to a Zed theme key and a VS Code `colors` key (see
+/// `crate::themes`); a theme that leaves one out gets [`Roles::derive`]'s value,
+/// which reproduces how the chrome looked before roles existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Roles {
+    // Chrome surfaces.
+    pub title_bar: u32,
+    pub title_bar_fg: u32,
+    pub status_bar: u32,
+    pub status_bar_fg: u32,
+    pub activity_bar: u32,
+    pub activity_bar_fg: u32,
+    pub activity_bar_inactive_fg: u32,
+    pub panel: u32,
+    pub panel_fg: u32,
+    /// Popovers, menus, modals and other floating surfaces.
+    pub elevated: u32,
+    pub tab_bar: u32,
+    pub tab_active: u32,
+    pub tab_active_fg: u32,
+    pub tab_inactive: u32,
+    pub tab_inactive_fg: u32,
+    /// The accent line marking the active tab.
+    pub tab_indicator: u32,
+    // Focus, text and icons.
+    pub border_focused: u32,
+    pub text_accent: u32,
+    pub icon: u32,
+    pub icon_muted: u32,
+    // Controls.
+    pub button: u32,
+    pub button_fg: u32,
+    pub button_hover: u32,
+    pub badge: u32,
+    pub badge_fg: u32,
+    // Diagnostics and status.
+    pub error: u32,
+    pub warning: u32,
+    pub info: u32,
+    pub success: u32,
+    pub hint: u32,
+    // Git decorations.
+    pub git_added: u32,
+    pub git_modified: u32,
+    pub git_deleted: u32,
+    pub git_ignored: u32,
+    // Editor.
+    pub line_number: u32,
+    pub active_line_number: u32,
+    pub active_line: u32,
+    pub cursor: u32,
+    pub selection_rgba: u32,
+    pub scrollbar_thumb_rgba: u32,
+    pub scrollbar_thumb_hover_rgba: u32,
+    /// Backdrop behind modal dialogs.
+    pub overlay_rgba: u32,
+    pub terminal: TerminalPalette,
+}
 
-fn is_light_color(hex: u32) -> bool {
+impl Roles {
+    /// Role values for a theme that only defines the 16 base colors. These
+    /// match what the chrome drew before roles existed, so a sparse theme looks
+    /// exactly as it always did.
+    pub fn derive(p: &Palette, is_light: bool) -> Self {
+        let button_fg = readable_on(p.accent);
+        Self {
+            title_bar: p.surface,
+            title_bar_fg: p.text,
+            status_bar: p.surface,
+            status_bar_fg: p.text_muted,
+            activity_bar: p.surface,
+            activity_bar_fg: p.text,
+            activity_bar_inactive_fg: p.text_muted,
+            panel: p.surface,
+            panel_fg: p.text,
+            elevated: p.surface,
+            tab_bar: p.surface,
+            tab_active: p.editor_dark,
+            tab_active_fg: p.text,
+            tab_inactive: p.surface,
+            tab_inactive_fg: p.text_muted,
+            tab_indicator: p.accent,
+            border_focused: p.accent,
+            text_accent: p.accent,
+            icon: p.text_muted,
+            icon_muted: p.text_placeholder,
+            button: p.accent,
+            button_fg,
+            button_hover: shift(p.accent, if is_light { -12 } else { 14 }),
+            badge: p.accent,
+            badge_fg: button_fg,
+            error: p.red,
+            warning: p.yellow,
+            info: p.accent,
+            success: p.green,
+            hint: p.text_muted,
+            git_added: p.green,
+            git_modified: p.yellow,
+            git_deleted: p.red,
+            git_ignored: p.text_placeholder,
+            line_number: p.text_placeholder,
+            active_line_number: p.text,
+            active_line: p.surface,
+            cursor: p.accent,
+            selection_rgba: (p.accent << 8) | 0x3d,
+            scrollbar_thumb_rgba: if is_light { 0x383a_4244 } else { 0xc8cc_d44d },
+            scrollbar_thumb_hover_rgba: if is_light { 0x383a_4280 } else { 0xc8cc_d480 },
+            overlay_rgba: 0x0000_0047,
+            terminal: terminal_palette_for_custom(*p),
+        }
+    }
+}
+
+/// A fully resolved theme: what the getters below read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub base: Palette,
+    pub roles: Roles,
+    pub is_light: bool,
+}
+
+fn luma(hex: u32) -> u32 {
     let r = (hex >> 16) & 0xff;
     let g = (hex >> 8) & 0xff;
     let b = hex & 0xff;
-    (299 * r + 587 * g + 114 * b) > 140_000
+    (299 * r + 587 * g + 114 * b) / 1000
+}
+
+fn is_light_color(hex: u32) -> bool {
+    luma(hex) > 140
+}
+
+/// Near-black or white, whichever reads on `bg`.
+pub fn readable_on(bg: u32) -> u32 {
+    if luma(bg) > 150 {
+        0x151821
+    } else {
+        0xffffff
+    }
+}
+
+/// Adds `delta` to each channel, clamped.
+pub fn shift(color: u32, delta: i16) -> u32 {
+    let ch = |s: u32| (((color >> s) & 0xff) as i16 + delta).clamp(0, 255) as u32;
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
 fn mix_rgb(a: u32, b: u32, weight_b_pct: u32) -> u32 {
@@ -247,6 +305,8 @@ fn mix_rgb(a: u32, b: u32, weight_b_pct: u32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+/// A terminal palette built from the 16 base colors, for themes that define
+/// no terminal colors of their own.
 pub fn terminal_palette_for_custom(p: Palette) -> TerminalPalette {
     let bg = p.editor_dark;
     let light = is_light_color(bg);
@@ -299,33 +359,25 @@ pub fn terminal_palette_for_custom(p: Palette) -> TerminalPalette {
     }
 }
 
-pub fn terminal_palette() -> TerminalPalette {
-    if let Ok(guard) = CUSTOM_PALETTE.read() {
-        if let Some(custom) = *guard {
-            return terminal_palette_for_custom(custom);
-        }
-    }
-    TERMINAL_PALETTES[active() as usize]
-}
-
 static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(AppTheme::OneDark as usize);
-static CUSTOM_PALETTE: RwLock<Option<Palette>> = RwLock::new(None);
+static CUSTOM_COLORS: RwLock<Option<ThemeColors>> = RwLock::new(None);
 
 pub fn set_active(theme: AppTheme) {
-    if let Ok(mut guard) = CUSTOM_PALETTE.write() {
+    if let Ok(mut guard) = CUSTOM_COLORS.write() {
         *guard = None;
     }
     ACTIVE_THEME.store(theme as usize, Ordering::Relaxed);
 }
 
-pub fn set_custom_palette(palette: Option<Palette>) {
-    if let Ok(mut guard) = CUSTOM_PALETTE.write() {
-        *guard = palette;
+/// Switches to an imported theme's colors (or back to the built-in, on `None`).
+pub fn set_custom_colors(colors: Option<ThemeColors>) {
+    if let Ok(mut guard) = CUSTOM_COLORS.write() {
+        *guard = colors;
     }
 }
 
 pub fn preview_swatches(theme: AppTheme) -> [u32; 4] {
-    let p = PALETTES[theme as usize];
+    let p = BUILTIN_COLORS[theme as usize].base;
     [p.bg, p.surface, p.accent, p.green]
 }
 
@@ -338,126 +390,276 @@ pub fn active() -> AppTheme {
     }
 }
 
-/// Returns `true` when the currently active palette (including custom themes) is dark.
-pub fn is_dark() -> bool {
-    if let Ok(guard) = CUSTOM_PALETTE.read() {
-        if let Some(custom) = *guard {
-            let bg = custom.bg;
-            let r = ((bg >> 16) & 0xff) as f32;
-            let g = ((bg >> 8) & 0xff) as f32;
-            let b = (bg & 0xff) as f32;
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            return luma < 128.0;
-        }
-    }
-    active().mode() == ThemeMode::Dark
-}
-
-fn current() -> Palette {
-    if let Ok(guard) = CUSTOM_PALETTE.read() {
+fn current() -> ThemeColors {
+    if let Ok(guard) = CUSTOM_COLORS.read() {
         if let Some(custom) = *guard {
             return custom;
         }
     }
-    PALETTES[active() as usize]
+    BUILTIN_COLORS[active() as usize]
 }
 
-pub fn bg() -> Hsla {
-    rgb(current().bg).into()
+/// Returns `true` when the active theme (built-in or imported) is dark.
+pub fn is_dark() -> bool {
+    !current().is_light
 }
-pub fn surface() -> Hsla {
-    rgb(current().surface).into()
+
+pub fn terminal_palette() -> TerminalPalette {
+    current().roles.terminal
 }
-pub fn editor_dark() -> Hsla {
-    rgb(current().editor_dark).into()
+
+macro_rules! base_getters {
+    ($($name:ident),* $(,)?) => {
+        $(pub fn $name() -> Hsla { rgb(current().base.$name).into() })*
+    };
 }
-pub fn element() -> Hsla {
-    rgb(current().element).into()
+
+base_getters!(
+    bg,
+    surface,
+    editor_dark,
+    element,
+    element_hover,
+    element_selected,
+    border,
+    border_strong,
+    text,
+    text_muted,
+    text_placeholder,
+    accent,
+    green,
+    purple,
+    red,
+    yellow,
+);
+
+/// Role getters. The chrome adopts these view by view; until a view does, it
+/// keeps reading the base colors above, which is why some are not called yet.
+macro_rules! role_getters {
+    ($($name:ident),* $(,)?) => {
+        $(#[allow(dead_code)] pub fn $name() -> Hsla { rgb(current().roles.$name).into() })*
+    };
 }
-pub fn element_hover() -> Hsla {
-    rgb(current().element_hover).into()
+
+role_getters!(
+    title_bar,
+    title_bar_fg,
+    status_bar,
+    status_bar_fg,
+    activity_bar,
+    activity_bar_fg,
+    activity_bar_inactive_fg,
+    panel,
+    panel_fg,
+    elevated,
+    tab_bar,
+    tab_active,
+    tab_active_fg,
+    tab_inactive,
+    tab_inactive_fg,
+    tab_indicator,
+    border_focused,
+    text_accent,
+    icon,
+    icon_muted,
+    button,
+    button_fg,
+    button_hover,
+    badge,
+    badge_fg,
+    error,
+    warning,
+    info,
+    success,
+    hint,
+    git_added,
+    git_modified,
+    git_deleted,
+    git_ignored,
+    cursor,
+);
+
+#[allow(dead_code)]
+pub fn selection() -> Hsla {
+    rgba(current().roles.selection_rgba).into()
 }
-pub fn element_selected() -> Hsla {
-    rgb(current().element_selected).into()
-}
-pub fn border() -> Hsla {
-    rgb(current().border).into()
-}
-pub fn border_strong() -> Hsla {
-    rgb(current().border_strong).into()
-}
-pub fn text() -> Hsla {
-    rgb(current().text).into()
-}
-pub fn text_muted() -> Hsla {
-    rgb(current().text_muted).into()
-}
-pub fn text_placeholder() -> Hsla {
-    rgb(current().text_placeholder).into()
-}
-pub fn accent() -> Hsla {
-    rgb(current().accent).into()
-}
-pub fn green() -> Hsla {
-    rgb(current().green).into()
-}
-pub fn purple() -> Hsla {
-    rgb(current().purple).into()
-}
-pub fn red() -> Hsla {
-    rgb(current().red).into()
-}
-pub fn yellow() -> Hsla {
-    rgb(current().yellow).into()
+
+#[allow(dead_code)]
+pub fn overlay() -> Hsla {
+    rgba(current().roles.overlay_rgba).into()
 }
 
 #[cfg(test)]
 mod tests {
     use gpui_component::ThemeConfig;
 
-    use super::{terminal_palette_for_custom, AppTheme, PALETTES, TERMINAL_PALETTES};
+    use super::{terminal_palette_for_custom, AppTheme, Palette, TerminalPalette, BUILTIN_COLORS};
+
+    /// The 16 base colors and terminal palettes the built-ins had before they
+    /// became Zed-format files. Converting the files must reproduce them, so
+    /// moving built-ins onto the shared converter changes nothing on screen.
+    /// (One exception: `purple` now follows the theme's terminal magenta, the
+    /// same rule imported themes use.)
+    const LEGACY: [(Palette, [u32; 16], u32, u32); 4] = [
+        (
+            Palette {
+                bg: 0x282c33,
+                surface: 0x2f343e,
+                editor_dark: 0x23272e,
+                element: 0x3b414d,
+                element_hover: 0x434a58,
+                element_selected: 0x454a56,
+                border: 0x363c46,
+                border_strong: 0x464b57,
+                text: 0xdce0e5,
+                text_muted: 0xa9afbc,
+                text_placeholder: 0x878a98,
+                accent: 0x74ade8,
+                green: 0xa1c181,
+                purple: 0xc678dd,
+                red: 0xd07277,
+                yellow: 0xdec184,
+            },
+            [
+                0x282c33, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdcdfe4,
+                0x636d83, 0xea858b, 0xaad581, 0xffd885, 0x85c1ff, 0xd398eb, 0x6ed5de, 0xfafafa,
+            ],
+            0xdcdfe4,
+            0x282c33,
+        ),
+        (
+            Palette {
+                bg: 0xfafafa,
+                surface: 0xf0f0f1,
+                editor_dark: 0xffffff,
+                element: 0xe2e2e4,
+                element_hover: 0xe5e5e6,
+                element_selected: 0xd6e2fb,
+                border: 0xdbdbdc,
+                border_strong: 0xc5c5c7,
+                text: 0x383a42,
+                text_muted: 0x696c77,
+                text_placeholder: 0x8e9099,
+                accent: 0x4078f2,
+                green: 0x50a14f,
+                purple: 0xa626a4,
+                red: 0xe45649,
+                yellow: 0xc18401,
+            },
+            [
+                0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0xa0a1a7,
+                0x4f525e, 0xe06c75, 0x5ea85d, 0xd19a66, 0x528bff, 0xc678dd, 0x1b9cd2, 0x1e1e1e,
+            ],
+            0x383a42,
+            0xfafafa,
+        ),
+        (
+            Palette {
+                bg: 0x1a1b26,
+                surface: 0x1f2335,
+                editor_dark: 0x16161e,
+                element: 0x292e42,
+                element_hover: 0x333952,
+                element_selected: 0x364a82,
+                border: 0x292e42,
+                border_strong: 0x3b4261,
+                text: 0xc0caf5,
+                text_muted: 0x9aa5ce,
+                text_placeholder: 0x565f89,
+                accent: 0x7aa2f7,
+                green: 0x9ece6a,
+                purple: 0xbb9af7,
+                red: 0xf7768e,
+                yellow: 0xe0af68,
+            },
+            [
+                0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+                0x414868, 0xff899d, 0xb2df7c, 0xf0c078, 0x8db6ff, 0xcaabff, 0x96d9ff, 0xc0caf5,
+            ],
+            0xc0caf5,
+            0x1a1b26,
+        ),
+        (
+            Palette {
+                bg: 0x1e1e2e,
+                surface: 0x181825,
+                editor_dark: 0x11111b,
+                element: 0x313244,
+                element_hover: 0x3b3d52,
+                element_selected: 0x45475a,
+                border: 0x313244,
+                border_strong: 0x45475a,
+                text: 0xcdd6f4,
+                text_muted: 0xa6adc8,
+                text_placeholder: 0x6c7086,
+                accent: 0x89b4fa,
+                green: 0xa6e3a1,
+                purple: 0xf5c2e7,
+                red: 0xf38ba8,
+                yellow: 0xf9e2af,
+            },
+            [
+                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                0x585b70, 0xf6a1b8, 0xb9ebb5, 0xfcebc2, 0xa2c5fc, 0xf8d2ee, 0xaae9de, 0xcdd6f4,
+            ],
+            0xcdd6f4,
+            0x1e1e2e,
+        ),
+    ];
 
     #[test]
-    fn all_builtin_theme_jsons_deserialize() {
+    fn builtins_convert_to_their_legacy_colors() {
         for theme in AppTheme::ALL {
-            let cfg: ThemeConfig = serde_json::from_str(theme.json())
-                .unwrap_or_else(|e| panic!("failed to parse theme {}: {e}", theme.id()));
-            assert_eq!(AppTheme::from_id(theme.id()), *theme);
-            assert!(
-                cfg.highlight.is_some(),
-                "theme {} missing highlight table",
-                theme.id()
-            );
+            let colors = BUILTIN_COLORS[*theme as usize];
+            let (base, ansi, fg, bg) = LEGACY[*theme as usize];
+            assert_eq!(colors.base, base, "base palette drifted for {}", theme.id());
+            assert_eq!(colors.is_light, *theme == AppTheme::OneLight);
+            let term = colors.roles.terminal;
+            assert_eq!(term.ansi, ansi, "terminal ansi drifted for {}", theme.id());
+            assert_eq!((term.foreground, term.background), (fg, bg));
+            assert_eq!((term.selection, term.cursor), (base.accent, base.accent));
+            // Chrome roles reproduce what the views drew from base colors.
+            let r = colors.roles;
+            assert_eq!(r.title_bar, base.surface);
+            assert_eq!(r.status_bar, base.surface);
+            assert_eq!(r.tab_active, base.editor_dark);
+            assert_eq!(r.tab_inactive, base.surface);
+            assert_eq!(r.border_focused, base.accent);
         }
     }
 
     #[test]
-    fn builtin_and_custom_terminal_palettes_have_distinct_fg_bg() {
+    fn all_builtin_theme_configs_deserialize() {
         for theme in AppTheme::ALL {
-            let tp = TERMINAL_PALETTES[*theme as usize];
-            assert_ne!(tp.foreground, tp.background);
-            assert_ne!(tp.ansi[0], tp.ansi[15]);
+            let cfg: ThemeConfig = serde_json::from_str(theme.config_json())
+                .unwrap_or_else(|e| panic!("failed to parse theme {}: {e}", theme.id()));
+            assert_eq!(AppTheme::from_id(theme.id()), *theme);
+            let highlight = cfg
+                .highlight
+                .unwrap_or_else(|| panic!("theme {} missing highlight table", theme.id()));
+            let syntax = serde_json::to_value(&highlight.syntax).unwrap();
+            let defined = syntax
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|v| !v.is_null())
+                .count();
+            assert_eq!(defined, 41, "theme {} lost syntax tokens", theme.id());
         }
-        let dark_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneDark as usize]);
-        assert_eq!(
-            dark_custom.background,
-            PALETTES[AppTheme::OneDark as usize].editor_dark
-        );
-        assert_eq!(
-            dark_custom.foreground,
-            PALETTES[AppTheme::OneDark as usize].text
-        );
+    }
+
+    #[test]
+    fn derived_terminal_palettes_have_distinct_fg_bg() {
+        let dark: Palette = LEGACY[AppTheme::OneDark as usize].0;
+        let dark_custom: TerminalPalette = terminal_palette_for_custom(dark);
+        assert_eq!(dark_custom.background, dark.editor_dark);
+        assert_eq!(dark_custom.foreground, dark.text);
         assert_ne!(dark_custom.ansi[1], dark_custom.ansi[9]);
 
-        let light_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneLight as usize]);
-        assert_eq!(
-            light_custom.background,
-            PALETTES[AppTheme::OneLight as usize].editor_dark
-        );
-        assert_eq!(
-            light_custom.foreground,
-            PALETTES[AppTheme::OneLight as usize].text
-        );
+        let light: Palette = LEGACY[AppTheme::OneLight as usize].0;
+        let light_custom = terminal_palette_for_custom(light);
+        assert_eq!(light_custom.background, light.editor_dark);
+        assert_eq!(light_custom.foreground, light.text);
         assert_ne!(light_custom.ansi[0], light_custom.background);
     }
 
@@ -474,7 +676,7 @@ mod tests {
             AppTheme::TokyoNight,
             AppTheme::CatppuccinMocha,
         ] {
-            let p = PALETTES[theme as usize];
+            let p = BUILTIN_COLORS[theme as usize].base;
             assert!(
                 luma(p.element_hover) > luma(p.element),
                 "dark theme {} element_hover should be lighter than element",

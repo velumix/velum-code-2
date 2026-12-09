@@ -18,6 +18,7 @@ mod sample;
 mod search;
 mod status_monitor;
 mod terminal;
+mod themes;
 mod toolchains;
 mod transcript;
 mod tray;
@@ -1909,7 +1910,8 @@ fn main() {
         ]);
         let initial_theme = palette::AppTheme::OneDark;
         palette::set_active(initial_theme);
-        let config: ThemeConfig = serde_json::from_str(initial_theme.json()).expect("theme json");
+        let config: ThemeConfig =
+            serde_json::from_str(initial_theme.config_json()).expect("theme json");
         Theme::change(initial_theme.mode(), None, cx);
         Theme::global_mut(cx).apply_config(&Rc::new(config));
 
