@@ -489,8 +489,7 @@ impl Workspace {
             return;
         }
         let count = if self.quick_open_open {
-            let q = self.quick_open_query.read(cx).value().to_string();
-            explorer::filter_files(&self.workspace_files, &q, 18).len()
+            self.quick_open_matches(cx).len()
         } else if self.symbol_picker_open {
             let q = self.symbol_picker_query.read(cx).value().to_string();
             lsp::filter_symbols(&self.symbol_items, &q, 24).len()
@@ -731,14 +730,26 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quick_open_matches(&self, cx: &App) -> Vec<&explorer::IndexedFile> {
         let query = self.quick_open_query.read(cx).value().to_string();
-        let matches = explorer::filter_files(&self.workspace_files, &query, 18);
-        let chosen = if matches.is_empty() {
-            None
+        if query.trim().is_empty() {
+            let mut open_tabs = self.editor.read(cx).open_tab_paths();
+            open_tabs.extend(self.editor_split.read(cx).open_tab_paths());
+            explorer::filter_files_with_priority(&self.workspace_files, "", &open_tabs, 18)
         } else {
-            let ix = self.modal_selected_index.min(matches.len() - 1);
-            Some(matches[ix].path.clone())
+            explorer::filter_files(&self.workspace_files, &query, 18)
+        }
+    }
+
+    pub(crate) fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = {
+            let matches = self.quick_open_matches(cx);
+            if matches.is_empty() {
+                None
+            } else {
+                let ix = self.modal_selected_index.min(matches.len() - 1);
+                Some(matches[ix].path.clone())
+            }
         };
         self.close_quick_open(window, cx);
         if let Some(path) = chosen {

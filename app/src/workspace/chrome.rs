@@ -156,7 +156,14 @@ impl Workspace {
                             )
                         },
                     )
-                    .child(div().pl_3().text_color(c::text_placeholder()).child(title)),
+                    .child(
+                        div()
+                            .pl_3()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_color(c::text_placeholder())
+                            .child(title),
+                    ),
             )
             .child(
                 h_flex()
@@ -189,48 +196,85 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        icon_button(
-                            "toggle-split-editor-btn",
-                            IconName::Frame,
-                            "Toggle Split Editor Pane (Ctrl+\\)",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_split_editor(window, cx);
-                        })),
+                        div()
+                            .rounded_md()
+                            .when(self.editor_split_open, |d| d.bg(c::element_selected()))
+                            .child(
+                                icon_button(
+                                    "toggle-split-editor-btn",
+                                    IconName::Frame,
+                                    "Toggle Split Editor Pane (Ctrl+\\)",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_split_editor(window, cx);
+                                    },
+                                )),
+                            ),
                     )
                     .child(
-                        icon_button(
-                            "toggle-preview-btn",
-                            IconName::Globe,
-                            "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_preview(window, cx);
-                        })),
+                        div()
+                            .rounded_md()
+                            .when(self.preview_open, |d| d.bg(c::element_selected()))
+                            .child(
+                                icon_button(
+                                    "toggle-preview-btn",
+                                    IconName::Globe,
+                                    "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_preview(window, cx);
+                                    },
+                                )),
+                            ),
                     )
                     .child(
-                        icon_button(
-                            "toggle-agent-dock",
-                            IconName::PanelRight,
-                            "Toggle Agent Panel (Ctrl+Shift+A)",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
+                        div()
+                            .rounded_md()
+                            .when(self.agent_dock_open, |d| d.bg(c::element_selected()))
+                            .child(
+                                icon_button(
+                                    "toggle-agent-dock",
+                                    IconName::PanelRight,
+                                    "Toggle Agent Panel (Ctrl+Shift+A)",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
+                            ),
                     )
                     .child(
-                        icon_button(
-                            "bell",
-                            IconName::Bell,
-                            if errors > 0 {
-                                "Notifications — errors waiting"
-                            } else {
-                                "Notifications"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notifications_open = !this.notifications_open;
-                            this.palette_open = false;
-                            cx.notify();
-                        })),
+                        div()
+                            .relative()
+                            .child(
+                                icon_button(
+                                    "bell",
+                                    IconName::Bell,
+                                    if errors > 0 {
+                                        "Notifications — errors waiting"
+                                    } else {
+                                        "Notifications"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let opening = !this.notifications_open;
+                                        this.close_all_overlays(window, cx);
+                                        this.notifications_open = opening;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(errors > 0 || !self.notifications.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(2.))
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(if errors > 0 { c::red() } else { c::accent() }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -418,9 +462,10 @@ impl Workspace {
                     .into_any_element(),
             })
             .child(
-                v_flex()
+                h_flex()
+                    .flex_wrap()
                     .p_1p5()
-                    .gap_0p5()
+                    .gap_1()
                     .border_t_1()
                     .border_color(c::border())
                     .child(
@@ -429,7 +474,7 @@ impl Workspace {
                             IconName::FileText,
                             "Editor",
                             None,
-                            self.view == ViewKind::Editor,
+                            matches!(self.view, ViewKind::Editor | ViewKind::Notebook),
                         )
                         .on_click(
                             cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
@@ -439,7 +484,7 @@ impl Workspace {
                         nav_row(
                             "nav-diff",
                             IconName::Replace,
-                            "Git Diff",
+                            "Git",
                             None,
                             self.view == ViewKind::Diff,
                         )
@@ -449,7 +494,7 @@ impl Workspace {
                         nav_row(
                             "kanban",
                             IconName::LayoutDashboard,
-                            "Kanban",
+                            "Board",
                             self.board_badge(),
                             self.view == ViewKind::Kanban,
                         )
@@ -483,7 +528,7 @@ impl Workspace {
                         nav_row(
                             "extensions",
                             IconName::Globe,
-                            "Extensions",
+                            "Ext",
                             self.extensions_badge(),
                             self.view == ViewKind::Extensions,
                         )
@@ -703,7 +748,15 @@ impl Workspace {
             .when_some(editor_status, |d, status| {
                 d.child(
                     div()
+                        .id("status-goto-line")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
                         .text_color(c::text_muted())
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_goto_line(window, cx);
+                        }))
                         .child(format!("Ln {}, Col {}", status.line, status.column)),
                 )
                 .child(
@@ -803,9 +856,10 @@ impl Workspace {
                     .child(format!("Velum runner · {}", self.active_provider().label())),
                 Backend::Failed(error) => h_flex()
                     .gap_1p5()
+                    .max_w(px(280.))
                     .text_color(c::red())
                     .child(dot(c::red()))
-                    .child(error.clone()),
+                    .child(div().truncate().child(error.clone())),
             })
             .child(
                 icon_button(

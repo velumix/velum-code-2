@@ -1,6 +1,5 @@
 //! Zed, VS Code (Open VSX), and Velum GitHub plugin management on Workspace.
 use gpui::*;
-use gpui_component::ThemeMode;
 
 use crate::backend;
 use crate::extensions;
@@ -118,45 +117,27 @@ impl Workspace {
                             parts.push(format!("{} snippet pack(s)", installed.snippet_count));
                         }
 
-                        // Auto-activate the first contributed icon theme or color theme immediately!
-                        let want_light = this.theme.mode() == ThemeMode::Light;
-                        if let Some(icon_theme) = installed
-                            .icon_themes
-                            .iter()
-                            .find(|t| t.is_light == want_light)
-                            .or_else(|| installed.icon_themes.first())
-                        {
-                            if let Ok(count) = extensions::set_active_icon_theme(Some(icon_theme)) {
-                                this.icon_theme_id = Some(icon_theme.id.clone());
-                                this.save_shell_preferences();
-                                this.explorer.update(cx, |_, cx| cx.notify());
-                                this.editor.update(cx, |_, cx| cx.notify());
-                                this.editor_split.update(cx, |_, cx| cx.notify());
-                                parts.push(format!(
-                                    "activated '{}' ({count} icons)",
-                                    icon_theme.name
-                                ));
-                            }
+                        if installed.main_entry.is_some() {
+                            parts.push("Node.js Extension Host runtime ready".to_owned());
+                            this.activate_runtime_extensions(cx);
                         }
-                        if let Some(color_theme) = installed
-                            .themes
-                            .iter()
-                            .find(|t| t.is_light == want_light)
-                            .or_else(|| installed.themes.first())
-                        {
-                            this.custom_theme_id = Some(color_theme.id.clone());
-                            this.apply_theme_to_cx(cx);
-                            this.save_shell_preferences();
-                            parts.push(format!("activated '{}'", color_theme.name));
-                        }
-
                         let detail = if parts.is_empty() {
-                            "Installed (no color/icon theme or file-type grammar found; note: VS Code JS / Zed WASM runtime extensions require native LSP toolchains in Settings)".to_owned()
+                            "Installed (no color/icon theme or JS entrypoint found)".to_owned()
                         } else {
-                            format!("Installed & {}", parts.join(" · "))
+                            format!("Installed · {}", parts.join(" · "))
+                        };
+                        let has_themes =
+                            !installed.themes.is_empty() || !installed.icon_themes.is_empty();
+                        let theme_hint = if has_themes {
+                            " Apply themes from Settings or Installed."
+                        } else {
+                            ""
                         };
                         this.extensions_notice = Some((
-                            format!("{} v{} — {detail}.", installed.name, installed.version),
+                            format!(
+                                "{} v{} — {detail}.{theme_hint}",
+                                installed.name, installed.version
+                            ),
                             false,
                         ));
                     }

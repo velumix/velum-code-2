@@ -272,9 +272,16 @@ impl Workspace {
         if !self.branch_menu_open {
             return div().into_any_element();
         }
+        let filter = self
+            .branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let rows: Vec<AnyElement> = self
             .branches
             .iter()
+            .filter(|br| filter.is_empty() || br.name.to_ascii_lowercase().contains(&filter))
             .enumerate()
             .map(|(ix, br)| {
                 let name = br.name.clone();
@@ -407,13 +414,18 @@ impl Workspace {
                             .overflow_y_scroll()
                             .gap_0p5()
                             .when(rows.is_empty(), |d| {
+                                let msg = if filter.is_empty() {
+                                    "No local branches found."
+                                } else {
+                                    "No matching branches — press Enter or New to create."
+                                };
                                 d.child(
                                     div()
                                         .px_2()
                                         .py_2()
                                         .text_xs()
                                         .text_color(c::text_muted())
-                                        .child("No local branches found."),
+                                        .child(msg),
                                 )
                             })
                             .children(rows),

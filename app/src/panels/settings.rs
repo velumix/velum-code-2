@@ -8,7 +8,7 @@ use gpui_component::{
 
 use super::excerpt;
 use crate::backend::Provider;
-use crate::{palette as c, ViewKind, Workspace};
+use crate::{palette as c, ViewKind, Workspace, MONO};
 
 impl Workspace {
     /// Shell settings, persisted in the shared preferences profile.
@@ -656,6 +656,53 @@ impl Workspace {
                             ),
                     )
             })
+            .child(section("KEYBOARD SHORTCUTS"))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(
+                        [
+                            ("Ctrl+P", "Quick Open File"),
+                            ("Ctrl+Shift+P", "Command Palette"),
+                            ("Ctrl+K", "Inline AI Edit"),
+                            ("Ctrl+L", "Attach Selection to Agent"),
+                            ("Ctrl+G", "Go to Line"),
+                            ("Ctrl+Shift+O", "File Symbols"),
+                            ("Ctrl+T", "Workspace Symbols"),
+                            ("Ctrl+Shift+F", "Search Workspace"),
+                            ("Ctrl+Shift+G", "Git Diff & Commit"),
+                            ("Ctrl+Shift+V", "Split Preview"),
+                            ("Ctrl+\\", "Split Editor"),
+                            ("Ctrl+`", "Toggle Terminal"),
+                            ("Ctrl+,", "Open Settings"),
+                            ("Shift+Enter", "Run Notebook Cell"),
+                        ]
+                        .into_iter()
+                        .map(|(keys, desc)| {
+                            h_flex()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::border())
+                                .bg(c::surface())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(c::element())
+                                        .font_family(MONO)
+                                        .text_color(c::accent())
+                                        .child(keys),
+                                )
+                                .child(div().text_color(c::text_muted()).child(desc))
+                        }),
+                    ),
+            )
             .child(section("BACKEND"))
             .child(div().text_xs().text_color(c::text_muted()).child(backend_line))
             .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."))

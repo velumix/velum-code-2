@@ -1717,6 +1717,41 @@ pub fn filter_files<'a>(
     scored.into_iter().take(limit).map(|(_, f)| f).collect()
 }
 
+/// Like [`filter_files`], but when `query` is empty surfaces files whose paths appear in
+/// `priority_paths` first (preserving their order and deduplicating) even if they sit past
+/// `limit` in `files`.
+pub fn filter_files_with_priority<'a>(
+    files: &'a [IndexedFile],
+    query: &str,
+    priority_paths: &[PathBuf],
+    limit: usize,
+) -> Vec<&'a IndexedFile> {
+    if query.trim().is_empty() {
+        let mut out: Vec<&'a IndexedFile> = Vec::with_capacity(limit.min(files.len()));
+        for path in priority_paths {
+            if out.len() >= limit {
+                break;
+            }
+            if out.iter().any(|existing| &existing.path == path) {
+                continue;
+            }
+            if let Some(file) = files.iter().find(|f| &f.path == path) {
+                out.push(file);
+            }
+        }
+        for file in files {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|existing| existing.path == file.path) {
+                out.push(file);
+            }
+        }
+        return out;
+    }
+    filter_files(files, query, limit)
+}
+
 fn fuzzy_score(query: &str, rel_path: &str) -> Option<i32> {
     let lower = rel_path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1762,8 +1797,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        filter_files, is_ignored_entry, sort_entries, validate_rename_name, DirEntry,
-        GitIgnoreRules, IndexedFile,
+        filter_files, filter_files_with_priority, is_ignored_entry, sort_entries,
+        validate_rename_name, DirEntry, GitIgnoreRules, IndexedFile,
     };
 
     #[test]
@@ -1819,6 +1854,37 @@ mod tests {
         assert_eq!(hits[0].rel, "app/src/editor.rs");
         let fuzzy = filter_files(&files, "aped", 5);
         assert_eq!(fuzzy[0].rel, "app/src/editor.rs");
+    }
+
+    #[test]
+    fn prioritizes_open_tabs_even_past_limit_on_empty_query() {
+        let files: Vec<IndexedFile> = (0..25)
+            .map(|ix| {
+                let rel = format!("src/file_{ix:02}.rs");
+                IndexedFile {
+                    path: PathBuf::from(&rel),
+                    rel,
+                }
+            })
+            .collect();
+        let open = vec![
+            PathBuf::from("src/file_24.rs"),
+            PathBuf::from("src/file_19.rs"),
+            PathBuf::from("src/file_24.rs"),
+            PathBuf::from("src/not_in_index.rs"),
+        ];
+        let hits = filter_files_with_priority(&files, "  ", &open, 5);
+        let rels: Vec<&str> = hits.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "src/file_24.rs",
+                "src/file_19.rs",
+                "src/file_00.rs",
+                "src/file_01.rs",
+                "src/file_02.rs",
+            ]
+        );
     }
 
     #[test]

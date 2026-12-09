@@ -3,7 +3,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{h_flex, input::Textarea, v_flex};
 
 use crate::backend::Provider;
-use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH};
+use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 /// One runnable command-palette row.
 #[derive(Clone)]
@@ -71,10 +71,15 @@ impl Workspace {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let mut items: Vec<(String, String, PaletteItem)> = Vec::new();
+        let mut scored: Vec<(i32, usize, String, String, PaletteItem)> = Vec::new();
+        let mut order = 0usize;
         let mut push = |label: String, hint: &str, item: PaletteItem| {
-            if query.is_empty() || label.to_ascii_lowercase().contains(&query) {
-                items.push((label, hint.into(), item));
+            let idx = order;
+            order += 1;
+            if query.is_empty() {
+                scored.push((0, idx, label, hint.into(), item));
+            } else if let Some(score) = palette_item_score(&label, hint, &query) {
+                scored.push((score, idx, label, hint.into(), item));
             }
         };
         push(
@@ -401,7 +406,13 @@ impl Workspace {
                 PaletteItem::ExtCommand(cmd.clone()),
             );
         }
-        items
+        if !query.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        scored
+            .into_iter()
+            .map(|(_, _, label, hint, item)| (label, hint, item))
+            .collect()
     }
 
     /// Runs the selected palette row (Enter in the palette input).
@@ -533,6 +544,7 @@ impl Workspace {
             .take(40)
             .enumerate()
             .map(|(ix, (label, hint, item))| {
+                let (title, shortcut) = split_shortcut_label(&label);
                 h_flex()
                     .id(("palette-row", ix))
                     .gap_2()
@@ -542,7 +554,20 @@ impl Workspace {
                     .cursor_pointer()
                     .when(ix == selected, |d| d.bg(c::element_selected()))
                     .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                    .child(div().flex_1().truncate().text_sm().child(label))
+                    .child(div().flex_1().truncate().text_sm().child(title))
+                    .when_some(shortcut, |d, keys| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(c::element())
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child(keys),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -624,5 +649,105 @@ impl Workspace {
                     }),
             )
             .into_any_element()
+    }
+}
+
+/// Scores a palette row against both its command `label` and category `hint`,
+/// preferring label matches on ties while letting strong category matches beat
+/// weak scattered label subsequences.
+fn palette_item_score(label: &str, hint: &str, query: &str) -> Option<i32> {
+    let label_score = palette_fuzzy_score(label, query);
+    let hint_score = palette_fuzzy_score(hint, query).map(|s| s - 25);
+    match (label_score, hint_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Scores `candidate` against lowercase `query` with prefix, word-boundary, and
+/// consecutive-match bonuses (matching VS Code / Zed command palette feel).
+fn palette_fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let hay = candidate.to_ascii_lowercase();
+    if let Some(pos) = hay.find(query) {
+        let boundary = pos == 0 || !hay.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let bonus = if pos == 0 {
+            60
+        } else if boundary {
+            30
+        } else {
+            0
+        };
+        return Some(200 + bonus - pos as i32);
+    }
+    let mut score = 0i32;
+    let mut prev_end: Option<usize> = None;
+    let mut search_from = 0usize;
+    let hay_bytes = hay.as_bytes();
+    for qch in query.chars() {
+        let rel = hay[search_from..].find(qch)?;
+        let pos = search_from + rel;
+        let is_boundary = pos == 0 || !hay_bytes[pos - 1].is_ascii_alphanumeric();
+        score += 10;
+        if is_boundary {
+            score += 18;
+        }
+        if prev_end == Some(pos) {
+            score += 12;
+        }
+        let next = pos + qch.len_utf8();
+        prev_end = Some(next);
+        search_from = next;
+    }
+    Some(score - (hay.len() as i32 / 8))
+}
+
+/// Splits a trailing shortcut suffix like `"Quick Open File… (Ctrl+P)"` into
+/// `("Quick Open File…", Some("Ctrl+P"))`.
+fn split_shortcut_label(label: &str) -> (String, Option<String>) {
+    if let Some(open) = label.rfind(" (") {
+        if let Some(inner) = label[open + 2..].strip_suffix(')') {
+            let looks_like_key = inner.contains("Ctrl")
+                || inner.contains("Alt")
+                || inner.contains("Shift")
+                || inner == "F2";
+            if looks_like_key {
+                return (label[..open].to_owned(), Some(inner.to_owned()));
+            }
+        }
+    }
+    (label.to_owned(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{palette_fuzzy_score, palette_item_score, split_shortcut_label};
+
+    #[test]
+    fn fuzzy_ranks_initials_and_splits_shortcut_badges() {
+        let s_exact = palette_fuzzy_score("Select Notebook Kernel", "select").unwrap();
+        let s_fuzzy = palette_fuzzy_score("Select Notebook Kernel", "snk").unwrap();
+        assert!(s_exact > s_fuzzy);
+        assert!(palette_fuzzy_score("Select Notebook Kernel", "zzz").is_none());
+
+        let exact_cat = palette_item_score("Open Something", "Theme", "theme").unwrap();
+        let scattered = palette_item_score("Toggle Header Edge Mode", "Editor", "theme").unwrap();
+        assert!(exact_cat > scattered);
+
+        assert_eq!(
+            split_shortcut_label("Quick Open File… (Ctrl+P)"),
+            ("Quick Open File…".into(), Some("Ctrl+P".into()))
+        );
+        assert_eq!(
+            split_shortcut_label("Select Notebook Kernel (Google Colab / Jupyter)…"),
+            (
+                "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
+                None
+            )
+        );
     }
 }
