@@ -117,6 +117,7 @@ struct Link {
 /// Raised when the user closes the terminal or Ctrl+clicks a file or URL reference.
 pub enum TerminalEvent {
     Close,
+    ToggleMaximize,
     OpenLocation {
         path: PathBuf,
         row: Option<u32>,
@@ -1378,6 +1379,7 @@ struct TerminalTab {
     id: u64,
     panel: Entity<TerminalPanel>,
     _sub: Subscription,
+    split: Option<(Entity<TerminalPanel>, Subscription)>,
 }
 
 /// Multi-tab bottom terminal dock hosting one or more persistent `TerminalPanel`
@@ -1389,6 +1391,7 @@ pub struct TerminalDock {
     tabs: Vec<TerminalTab>,
     active: usize,
     next_id: u64,
+    maximized: bool,
     find_open: bool,
     find_input: Entity<TextareaState>,
     _find_sub: Subscription,
@@ -1427,6 +1430,7 @@ impl TerminalDock {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            maximized: false,
             find_open: false,
             find_input,
             _find_sub: find_sub,
@@ -1455,6 +1459,9 @@ impl TerminalDock {
         for tab in &self.tabs {
             tab.panel
                 .update(cx, |p, cx| p.set_search_highlight(None, cx));
+            if let Some((split, _)) = &tab.split {
+                split.update(cx, |p, cx| p.set_search_highlight(None, cx));
+            }
         }
     }
 
@@ -1509,6 +1516,9 @@ impl TerminalDock {
         self.font_size = clamped;
         for tab in &self.tabs {
             tab.panel.update(cx, |p, cx| p.set_font_size(clamped, cx));
+            if let Some((split, _)) = &tab.split {
+                split.update(cx, |p, cx| p.set_font_size(clamped, cx));
+            }
         }
         cx.notify();
     }
@@ -1516,7 +1526,53 @@ impl TerminalDock {
     pub fn notify_theme_changed(&self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             tab.panel.update(cx, |_, cx| cx.notify());
+            if let Some((split, _)) = &tab.split {
+                split.update(cx, |_, cx| cx.notify());
+            }
         }
+        cx.notify();
+    }
+
+    pub fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.split.is_some() {
+            tab.split = None;
+            tab.panel.read(cx).focus_handle().focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let id = tab.id;
+        let workspace = self.workspace.clone();
+        let app = self.app.clone();
+        let font_size = self.font_size;
+        let panel =
+            cx.new(|cx| TerminalPanel::with_profile(workspace, app, "auto", false, font_size, cx));
+        let sub = cx.subscribe(
+            &panel,
+            move |this, _, event: &TerminalEvent, cx| match event {
+                TerminalEvent::Close => {
+                    if let Some(t) = this.tabs.iter_mut().find(|t| t.id == id) {
+                        t.split = None;
+                        cx.notify();
+                    }
+                }
+                TerminalEvent::OpenLocation { path, row, column } => {
+                    cx.emit(TerminalEvent::OpenLocation {
+                        path: path.clone(),
+                        row: *row,
+                        column: *column,
+                    });
+                }
+                TerminalEvent::OpenUrl(url) => {
+                    cx.emit(TerminalEvent::OpenUrl(url.clone()));
+                }
+                TerminalEvent::ToggleMaximize => {}
+            },
+        );
+        panel.read(cx).focus_handle().focus(window, cx);
+        tab.split = Some((panel, sub));
         cx.notify();
     }
 
@@ -1547,12 +1603,14 @@ impl TerminalDock {
                 TerminalEvent::OpenUrl(url) => {
                     cx.emit(TerminalEvent::OpenUrl(url.clone()));
                 }
+                TerminalEvent::ToggleMaximize => {}
             },
         );
         self.tabs.push(TerminalTab {
             id,
             panel: panel.clone(),
             _sub: sub,
+            split: None,
         });
         self.active = self.tabs.len() - 1;
         if let Some(window) = window {
@@ -1568,9 +1626,12 @@ impl TerminalDock {
     }
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| t.panel.read(cx).focus_handle().is_focused(window))
+        self.tabs.iter().any(|t| {
+            t.panel.read(cx).focus_handle().is_focused(window)
+                || t.split
+                    .as_ref()
+                    .is_some_and(|(p, _)| p.read(cx).focus_handle().is_focused(window))
+        })
     }
 
     pub fn set_workspace(&mut self, workspace: String) {
@@ -1615,7 +1676,11 @@ impl TerminalDock {
 
 impl Render for TerminalDock {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_panel = self.tabs.get(self.active).map(|t| t.panel.clone());
+        let active_panes = self
+            .tabs
+            .get(self.active)
+            .map(|t| (t.panel.clone(), t.split.as_ref().map(|(p, _)| p.clone())));
+        let has_split = active_panes.as_ref().is_some_and(|(_, s)| s.is_some());
         let profile_btn = |id: &'static str, label: &'static str| {
             h_flex()
                 .id(id)
@@ -1716,9 +1781,48 @@ impl Render for TerminalDock {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Search)
-                            .tooltip("Find in terminal output")
+                            .tooltip("Find in terminal output (Ctrl+Shift+F)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_find(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .rounded_sm()
+                            .when(has_split, |d| d.bg(c::element_selected()))
+                            .child(
+                                Button::new("terminal-split-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Frame)
+                                    .tooltip(if has_split {
+                                        "Close split terminal pane"
+                                    } else {
+                                        "Split terminal right"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_split(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("terminal-maximize")
+                            .ghost()
+                            .xsmall()
+                            .icon(if self.maximized {
+                                IconName::Minimize
+                            } else {
+                                IconName::Maximize
+                            })
+                            .tooltip(if self.maximized {
+                                "Restore terminal height"
+                            } else {
+                                "Maximize terminal height"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.maximized = !this.maximized;
+                                cx.emit(TerminalEvent::ToggleMaximize);
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -1815,8 +1919,18 @@ impl Render for TerminalDock {
                         ),
                 )
             })
-            .when_some(active_panel, |d, panel| {
-                d.child(div().flex_1().min_h_0().w_full().child(panel))
+            .when_some(active_panes, |d, (primary, split)| {
+                d.child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(div().flex_1().min_w_0().h_full().child(primary))
+                        .when_some(split, |row, secondary| {
+                            row.child(div().w(px(1.)).h_full().bg(c::border()))
+                                .child(div().flex_1().min_w_0().h_full().child(secondary))
+                        }),
+                )
             })
     }
 }
