@@ -1375,12 +1375,14 @@ impl Render for FileExplorer {
                                 )
                                 .when(!is_dir, |m| {
                                     let dup_path = path.clone();
-                                    m.child(menu_row("exp-ctx-duplicate", "Duplicate", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.context_menu = None;
-                                            this.duplicate_file(dup_path.clone(), cx);
-                                        }),
-                                    ))
+                                    m.child(
+                                        menu_row("exp-ctx-duplicate", "Duplicate", false).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.context_menu = None;
+                                                this.duplicate_file(dup_path.clone(), cx);
+                                            }),
+                                        ),
+                                    )
                                 })
                                 .child(menu_row("exp-ctx-rename", "Rename (F2)", false).on_click(
                                     cx.listener(move |this, _, window, cx| {
@@ -1862,10 +1864,7 @@ fn fuzzy_score(query: &str, rel_path: &str) -> Option<i32> {
 /// (`foo.rs` -> `foo.copy.rs` -> `foo.copy2.rs`).
 fn next_duplicate_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|e| e.to_str());
     for attempt in 1..=999usize {
         let suffix = if attempt == 1 {

@@ -1291,20 +1291,18 @@ impl Workspace {
                                 pill("context", IconName::Plus, "Add context")
                                     .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
                             )
-                            .child(
-                                pill("paste-clip", IconName::Copy, "Paste image")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.attach_clipboard_media(cx) {
-                                            this.notifications.push(crate::Notification {
-                                                tab: None,
-                                                text: "No image or file on clipboard to attach."
-                                                    .into(),
-                                                error: false,
-                                            });
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
+                            .child(pill("paste-clip", IconName::Copy, "Paste image").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.attach_clipboard_media(cx) {
+                                        this.notifications.push(crate::Notification {
+                                            tab: None,
+                                            text: "No image or file on clipboard to attach.".into(),
+                                            error: false,
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
                             .child(
                                 h_flex()
                                     .id("approval-mode")

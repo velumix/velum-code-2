@@ -450,7 +450,10 @@ impl DiffPanel {
             }
         };
         if targets.is_empty() {
-            self.notice = Some(("No changes available to draft a commit message.".into(), false));
+            self.notice = Some((
+                "No changes available to draft a commit message.".into(),
+                false,
+            ));
             cx.notify();
             return;
         }
@@ -468,14 +471,10 @@ impl DiffPanel {
             let staged = exec_git(&workspace, &["diff".into(), "--cached".into()])
                 .ok()
                 .filter(|s| !s.trim().is_empty());
-            let diff = staged.unwrap_or_else(|| {
-                exec_git(&workspace, &["diff".into()]).unwrap_or_default()
-            });
-            let status = exec_git(
-                &workspace,
-                &["status".into(), "--short".into()],
-            )
-            .unwrap_or_default();
+            let diff = staged
+                .unwrap_or_else(|| exec_git(&workspace, &["diff".into()]).unwrap_or_default());
+            let status =
+                exec_git(&workspace, &["status".into(), "--short".into()]).unwrap_or_default();
             let _ = tx.send((status, diff));
         });
         cx.spawn(async move |this, cx| {
@@ -1933,9 +1932,7 @@ pub fn draft_conventional_commit(
             || p.ends_with(".json")
             || p.starts_with(".github/")
     });
-    let any_added = entries
-        .iter()
-        .any(|e| e.index == 'A' || e.is_untracked());
+    let any_added = entries.iter().any(|e| e.index == 'A' || e.is_untracked());
     let mut additions = 0usize;
     let mut deletions = 0usize;
     let mut mentions_fix = false;
@@ -1992,11 +1989,7 @@ pub fn draft_conventional_commit(
     if names.len() <= 2 {
         header
     } else {
-        let bullets: Vec<String> = paths
-            .iter()
-            .take(8)
-            .map(|p| format!("- {p}"))
-            .collect();
+        let bullets: Vec<String> = paths.iter().take(8).map(|p| format!("- {p}")).collect();
         format!("{header}\n\n{}", bullets.join("\n"))
     }
 }
