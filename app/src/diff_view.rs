@@ -72,6 +72,7 @@ impl GitStatusEntry {
 pub enum DiffPanelEvent {
     OpenFile(PathBuf),
     Committed,
+    DraftCommitWithAgent(String),
 }
 
 impl EventEmitter<DiffPanelEvent> for DiffPanel {}
@@ -432,6 +433,71 @@ impl DiffPanel {
             }
         }
         cx.notify();
+    }
+
+    fn draft_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<GitStatusEntry> = {
+            let staged: Vec<GitStatusEntry> = self
+                .status_entries
+                .iter()
+                .filter(|e| e.is_staged())
+                .cloned()
+                .collect();
+            if !staged.is_empty() {
+                staged
+            } else {
+                self.status_entries.clone()
+            }
+        };
+        if targets.is_empty() {
+            self.notice = Some(("No changes available to draft a commit message.".into(), false));
+            cx.notify();
+            return;
+        }
+        let msg = draft_conventional_commit(&targets, &self.raw_file_diffs);
+        self.commit_input
+            .update(cx, |s, cx| s.set_value(msg, window, cx));
+        self.notice = Some(("Drafted commit message from changed files.".into(), false));
+        cx.notify();
+    }
+
+    fn ask_agent_commit_message(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let staged = exec_git(&workspace, &["diff".into(), "--cached".into()])
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let diff = staged.unwrap_or_else(|| {
+                exec_git(&workspace, &["diff".into()]).unwrap_or_default()
+            });
+            let status = exec_git(
+                &workspace,
+                &["status".into(), "--short".into()],
+            )
+            .unwrap_or_default();
+            let _ = tx.send((status, diff));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, diff)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if status.trim().is_empty() && diff.trim().is_empty() {
+                    this.notice = Some(("No git changes to summarize.".into(), false));
+                    cx.notify();
+                    return;
+                }
+                let snippet: String = diff.chars().take(6000).collect();
+                let prompt = format!(
+                    "Write a concise Conventional Commits message (subject line <= 72 chars + optional short bullet body) for these git changes. Reply with only the commit message.\n\nStatus:\n```\n{}\n```\n\nDiff:\n```diff\n{}\n```",
+                    status.trim(),
+                    snippet.trim()
+                );
+                cx.emit(DiffPanelEvent::DraftCommitWithAgent(prompt));
+            });
+        })
+        .detach();
     }
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1025,6 +1091,52 @@ impl Render for DiffPanel {
                                                             },
                                                         ))
                                                     })
+                                                    .child(
+                                                        Button::new("git-draft-commit")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::FileText)
+                                                            .label("Draft")
+                                                            .tooltip(
+                                                                "Draft conventional commit message from changes",
+                                                            )
+                                                            .disabled(
+                                                                self.busy
+                                                                    || self
+                                                                        .status_entries
+                                                                        .is_empty(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.draft_commit_message(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("git-ai-commit")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Bot)
+                                                            .label("AI")
+                                                            .tooltip(
+                                                                "Ask Velum Agent to write a commit message from diff",
+                                                            )
+                                                            .disabled(
+                                                                self.busy
+                                                                    || self
+                                                                        .status_entries
+                                                                        .is_empty(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.ask_agent_commit_message(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
                                                     .child(
                                                         Button::new("git-stage-all")
                                                             .ghost()
@@ -1797,6 +1909,123 @@ fn build_single_hunk_patch(file_diff: &str, hunk_index: usize) -> Option<(String
     Some((out, total))
 }
 
+/// Generates a concise Conventional Commits message from changed git entries
+/// and their optional unified diffs.
+pub fn draft_conventional_commit(
+    entries: &[GitStatusEntry],
+    raw_diffs: &HashMap<String, String>,
+) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    let all_docs = paths
+        .iter()
+        .all(|p| p.ends_with(".md") || p.starts_with("docs/"));
+    let all_tests = paths
+        .iter()
+        .all(|p| p.contains("test") || p.contains("spec"));
+    let all_chore = paths.iter().all(|p| {
+        p.ends_with(".toml")
+            || p.ends_with(".lock")
+            || p.ends_with(".yml")
+            || p.ends_with(".yaml")
+            || p.ends_with(".json")
+            || p.starts_with(".github/")
+    });
+    let any_added = entries
+        .iter()
+        .any(|e| e.index == 'A' || e.is_untracked());
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut mentions_fix = false;
+    for path in &paths {
+        if let Some(diff) = raw_diffs.get(*path) {
+            for line in diff.lines() {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    additions += 1;
+                    let lower = line.to_ascii_lowercase();
+                    if lower.contains("fix") || lower.contains("bug") {
+                        mentions_fix = true;
+                    }
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    deletions += 1;
+                }
+            }
+        }
+    }
+    let kind = if all_docs {
+        "docs"
+    } else if all_tests {
+        "test"
+    } else if all_chore {
+        "chore"
+    } else if any_added || additions > deletions.saturating_mul(2) + 8 {
+        "feat"
+    } else if mentions_fix {
+        "fix"
+    } else {
+        "refactor"
+    };
+
+    let scope = infer_commit_scope(&paths);
+    let names: Vec<&str> = paths
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap_or(p))
+        .collect();
+    let verb = if entries.iter().all(|e| e.index == 'A' || e.is_untracked()) {
+        "add"
+    } else if entries.iter().all(|e| e.index == 'D' || e.worktree == 'D') {
+        "remove"
+    } else {
+        "update"
+    };
+    let summary = match names.as_slice() {
+        [one] => format!("{verb} {one}"),
+        [a, b] => format!("{verb} {a} and {b}"),
+        _ => format!("{verb} {} files", names.len()),
+    };
+    let header = match scope {
+        Some(sc) => format!("{kind}({sc}): {summary}"),
+        None => format!("{kind}: {summary}"),
+    };
+    if names.len() <= 2 {
+        header
+    } else {
+        let bullets: Vec<String> = paths
+            .iter()
+            .take(8)
+            .map(|p| format!("- {p}"))
+            .collect();
+        format!("{header}\n\n{}", bullets.join("\n"))
+    }
+}
+
+fn infer_commit_scope(paths: &[&str]) -> Option<String> {
+    let stems: Vec<String> = paths
+        .iter()
+        .filter_map(|p| {
+            let trimmed = p
+                .trim_start_matches("app/src/")
+                .trim_start_matches("src-tauri/src/")
+                .trim_start_matches("src/");
+            let first = trimmed.split('/').next()?;
+            let stem = first.split('.').next().unwrap_or(first);
+            if stem.is_empty() || stem == "mod" || stem == "lib" || stem == "main" {
+                None
+            } else {
+                Some(stem.to_ascii_lowercase())
+            }
+        })
+        .collect();
+    let first = stems.first()?;
+    if stems.iter().all(|s| s == first) {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
 fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, String> {
     let status_out = exec_git(
         workspace,
@@ -2238,9 +2467,10 @@ mod tests {
     use gpui_component::diff::{DiffFile, DiffParseOptions};
 
     use super::{
-        build_single_hunk_patch, count_diff_hunks, parse_blame_porcelain, parse_git_branches,
-        parse_git_log, parse_numstat_line, parse_porcelain_status, parse_unified_zero_hunks,
-        revert_hunk_in_text, split_raw_file_diffs, HunkKind,
+        build_single_hunk_patch, count_diff_hunks, draft_conventional_commit,
+        parse_blame_porcelain, parse_git_branches, parse_git_log, parse_numstat_line,
+        parse_porcelain_status, parse_unified_zero_hunks, revert_hunk_in_text,
+        split_raw_file_diffs, GitStatusEntry, HunkKind,
     };
 
     #[test]
@@ -2380,5 +2610,28 @@ mod tests {
         assert!(hunk2.contains("--- a/src/a.rs"));
         assert!(hunk2.contains("-let y = 3;"));
         assert!(!hunk2.contains("-let x = 1;"));
+    }
+
+    #[test]
+    fn drafts_conventional_commit_messages_from_staged_changes() {
+        let docs = vec![GitStatusEntry {
+            index: 'M',
+            worktree: ' ',
+            path: "docs/shortcuts.md".into(),
+        }];
+        assert_eq!(
+            draft_conventional_commit(&docs, &std::collections::HashMap::new()),
+            "docs(docs): update shortcuts.md"
+        );
+
+        let added = vec![GitStatusEntry {
+            index: 'A',
+            worktree: ' ',
+            path: "app/src/lsp.rs".into(),
+        }];
+        assert_eq!(
+            draft_conventional_commit(&added, &std::collections::HashMap::new()),
+            "feat(lsp): add lsp.rs"
+        );
     }
 }

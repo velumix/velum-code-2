@@ -445,12 +445,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.has_any_overlay_open() {
-            if event.keystroke.key == "escape"
-                && self.view == ViewKind::Chat
-                && self.threads.get(self.active).is_some_and(|t| t.running)
-            {
-                self.stop(cx);
-                cx.stop_propagation();
+            if event.keystroke.key == "escape" {
+                if self.view == ViewKind::Chat
+                    && self.threads.get(self.active).is_some_and(|t| t.running)
+                {
+                    self.stop(cx);
+                    cx.stop_propagation();
+                } else if self.view == ViewKind::Editor {
+                    self.editor.update(cx, |e, cx| e.dismiss_signature_help(cx));
+                    self.editor_split
+                        .update(cx, |e, cx| e.dismiss_signature_help(cx));
+                }
             }
             return;
         }

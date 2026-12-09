@@ -24,8 +24,9 @@ use gpui_component::input::{
 use lsp_types::{
     CodeAction, CodeActionOrCommand, CompletionContext, CompletionResponse,
     DocumentChangeOperation, DocumentChanges, DocumentSymbol, DocumentSymbolResponse,
-    GotoDefinitionResponse, Hover, Location, LocationLink, OneOf, Position, SymbolInformation,
-    SymbolKind, TextEdit, Uri, WorkspaceEdit,
+    Documentation, GotoDefinitionResponse, Hover, Location, LocationLink, MarkupContent, OneOf,
+    ParameterLabel, Position, SignatureHelp, SymbolInformation, SymbolKind, TextEdit, Uri,
+    WorkspaceEdit,
 };
 use serde_json::{json, Value};
 
@@ -65,6 +66,15 @@ pub struct ReferenceItem {
     pub line: u32,
     pub column: u32,
     pub preview: String,
+}
+
+/// Active function call signature returned by `textDocument/signatureHelp` (`Ctrl+Shift+Space`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureHelpInfo {
+    pub label: String,
+    pub active_parameter: Option<usize>,
+    pub parameters: Vec<String>,
+    pub documentation: Option<String>,
 }
 
 fn lsp_language_id(canonical: &str) -> &'static str {
@@ -1219,6 +1229,103 @@ impl LspManager {
         });
         Some(out_rx)
     }
+
+    /// Requests call signature help at `position` (`textDocument/signatureHelp`, `Ctrl+Shift+Space`).
+    pub fn request_signature_help(
+        &self,
+        path: &Path,
+        language_id: &str,
+        position: Position,
+    ) -> Option<oneshot::Receiver<Result<Option<SignatureHelpInfo>, String>>> {
+        let client = self.ready_client_for_doc(path, language_id)?;
+        let rx = client.request(
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": path_to_uri_string(path) },
+                "position": position,
+            }),
+        );
+        let (tx, out_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match futures::executor::block_on(rx) {
+                Ok(Ok(val)) if !val.is_null() => match serde_json::from_value::<SignatureHelp>(val)
+                {
+                    Ok(help) => Ok(parse_signature_help(help)),
+                    Err(e) => Err(format!("Invalid signatureHelp response: {e}")),
+                },
+                Ok(Ok(_)) => Ok(None),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Language server disconnected".into()),
+            };
+            let _ = tx.send(res);
+        });
+        Some(out_rx)
+    }
+}
+
+fn doc_to_plain(doc: Option<Documentation>) -> Option<String> {
+    let raw = match doc? {
+        Documentation::String(s) => s,
+        Documentation::MarkupContent(MarkupContent { value, .. }) => value,
+    };
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .chars()
+        .take(140)
+        .collect::<String>();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+fn parse_signature_help(help: SignatureHelp) -> Option<SignatureHelpInfo> {
+    if help.signatures.is_empty() {
+        return None;
+    }
+    let sig_ix = help
+        .active_signature
+        .map(|i| i as usize)
+        .unwrap_or(0)
+        .min(help.signatures.len() - 1);
+    let sig = help.signatures.into_iter().nth(sig_ix)?;
+    let label = sig.label;
+    let active_param = sig
+        .active_parameter
+        .or(help.active_parameter)
+        .map(|i| i as usize);
+    let mut param_doc = None;
+    let mut parameters = Vec::new();
+    if let Some(params) = sig.parameters {
+        for (ix, p) in params.into_iter().enumerate() {
+            let p_label = match p.label {
+                ParameterLabel::Simple(s) => s,
+                ParameterLabel::LabelOffsets([start, end]) => {
+                    let s = start as usize;
+                    let e = end as usize;
+                    label
+                        .chars()
+                        .skip(s)
+                        .take(e.saturating_sub(s))
+                        .collect::<String>()
+                }
+            };
+            if active_param == Some(ix) {
+                param_doc = doc_to_plain(p.documentation);
+            }
+            parameters.push(p_label);
+        }
+    }
+    let documentation = param_doc.or_else(|| doc_to_plain(sig.documentation));
+    Some(SignatureHelpInfo {
+        label,
+        active_parameter: active_param.filter(|&i| i < parameters.len()),
+        parameters,
+        documentation,
+    })
 }
 
 fn locations_to_references(locations: Vec<Location>) -> Vec<ReferenceItem> {
@@ -1924,8 +2031,8 @@ mod tests {
 
     use super::{
         apply_text_edits, filter_symbols, flatten_document_symbols, locations_to_references,
-        overlapping_diagnostics, parse_publish_diagnostics_with_raw, path_to_uri_string,
-        read_rpc_message, uri_str_to_path, write_rpc_message, RestartPolicy,
+        overlapping_diagnostics, parse_publish_diagnostics_with_raw, parse_signature_help,
+        path_to_uri_string, read_rpc_message, uri_str_to_path, write_rpc_message, RestartPolicy,
         MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
     };
 
@@ -2109,5 +2216,26 @@ mod tests {
         assert_eq!(items[0].preview, "fn alpha() {}");
         assert_eq!(items[1].line, 3);
         assert_eq!(items[1].preview, "alpha();");
+    }
+
+    #[test]
+    fn parses_lsp_signature_help_active_parameter() {
+        let raw = json!({
+            "signatures": [{
+                "label": "fn connect(host: &str, port: u16) -> Result<()>",
+                "documentation": "Opens a TCP socket.",
+                "parameters": [
+                    { "label": "host: &str", "documentation": "Target hostname" },
+                    { "label": [23, 32], "documentation": "TCP port number" }
+                ]
+            }],
+            "activeSignature": 0,
+            "activeParameter": 1
+        });
+        let help: lsp_types::SignatureHelp = serde_json::from_value(raw).unwrap();
+        let info = parse_signature_help(help).unwrap();
+        assert_eq!(info.active_parameter, Some(1));
+        assert_eq!(info.parameters, vec!["host: &str", "port: u16"]);
+        assert_eq!(info.documentation.as_deref(), Some("TCP port number"));
     }
 }

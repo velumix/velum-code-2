@@ -540,6 +540,25 @@ impl FileExplorer {
         cx.notify();
     }
 
+    fn duplicate_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            return;
+        }
+        let dest = next_duplicate_path(&path);
+        match std::fs::copy(&path, &dest) {
+            Ok(_) => {
+                self.selected = Some(dest.clone());
+                self.refresh(cx);
+                cx.emit(ExplorerEvent::FilesChanged);
+                cx.emit(ExplorerEvent::OpenFile(dest));
+            }
+            Err(err) => {
+                self.error = Some(format!("Duplicate failed: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
         let root = self.root.display().to_string();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -1354,6 +1373,15 @@ impl Render for FileExplorer {
                                         }),
                                     ),
                                 )
+                                .when(!is_dir, |m| {
+                                    let dup_path = path.clone();
+                                    m.child(menu_row("exp-ctx-duplicate", "Duplicate", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            this.duplicate_file(dup_path.clone(), cx);
+                                        }),
+                                    ))
+                                })
                                 .child(menu_row("exp-ctx-rename", "Rename (F2)", false).on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         this.context_menu = None;
@@ -1830,13 +1858,40 @@ fn fuzzy_score(query: &str, rel_path: &str) -> Option<i32> {
     Some(score - lower.len() as i32)
 }
 
+/// Computes a non-colliding sibling filename for Duplicating a file
+/// (`foo.rs` -> `foo.copy.rs` -> `foo.copy2.rs`).
+fn next_duplicate_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for attempt in 1..=999usize {
+        let suffix = if attempt == 1 {
+            "copy".to_owned()
+        } else {
+            format!("copy{attempt}")
+        };
+        let name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}.{suffix}.{e}"),
+            _ => format!("{stem}.{suffix}"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem}.copy"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::{
-        filter_files, filter_files_with_priority, is_ignored_entry, sort_entries,
-        validate_rename_name, DirEntry, GitIgnoreRules, IndexedFile,
+        filter_files, filter_files_with_priority, is_ignored_entry, next_duplicate_path,
+        sort_entries, validate_rename_name, DirEntry, GitIgnoreRules, IndexedFile,
     };
 
     #[test]
@@ -1963,5 +2018,25 @@ mod tests {
         assert!(!rules.is_ignored("sub/root-only.txt", false));
         assert!(rules.is_ignored("app/generated/schema.rs", false));
         assert!(!rules.is_ignored("other/generated/schema.rs", false));
+    }
+
+    #[test]
+    fn computes_non_colliding_duplicate_filenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "velum-dup-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("demo.rs");
+        std::fs::write(&orig, "fn main() {}\n").unwrap();
+        let first = next_duplicate_path(&orig);
+        assert_eq!(first.file_name().unwrap(), "demo.copy.rs");
+        std::fs::write(&first, "fn main() {}\n").unwrap();
+        let second = next_duplicate_path(&orig);
+        assert_eq!(second.file_name().unwrap(), "demo.copy2.rs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
