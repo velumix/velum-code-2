@@ -307,7 +307,9 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
         "usage" => {
             let ctx = event.get("context").filter(|v| v.is_object());
             let turn = event.get("turn").filter(|v| v.is_object());
-            let used_tokens = ctx.and_then(|c| c.get("used_tokens")).and_then(Value::as_u64);
+            let used_tokens = ctx
+                .and_then(|c| c.get("used_tokens"))
+                .and_then(Value::as_u64);
             let window_tokens = ctx
                 .and_then(|c| c.get("window_tokens"))
                 .and_then(Value::as_u64);

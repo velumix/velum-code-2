@@ -545,7 +545,10 @@ impl RunMonitor {
         if total_done > 0 {
             let tool_word = if total_done == 1 { "tool" } else { "tools" };
             if self.failed_tools > 0 {
-                parts.push(format!("{total_done} {tool_word} ({} failed)", self.failed_tools));
+                parts.push(format!(
+                    "{total_done} {tool_word} ({} failed)",
+                    self.failed_tools
+                ));
             } else {
                 parts.push(format!("{total_done} {tool_word} done"));
             }
@@ -560,7 +563,9 @@ impl RunMonitor {
             if self.phase.is_active()
                 && !matches!(
                     self.phase,
-                    ModelPhase::WaitingApproval | ModelPhase::WaitingQuestion | ModelPhase::Retrying
+                    ModelPhase::WaitingApproval
+                        | ModelPhase::WaitingQuestion
+                        | ModelPhase::Retrying
                 )
                 && quiet >= 12
             {
@@ -589,7 +594,10 @@ impl RunMonitor {
         if total_tools > 0 {
             let word = if total_tools == 1 { "tool" } else { "tools" };
             if self.failed_tools > 0 {
-                parts.push(format!("{total_tools} {word} ({} failed)", self.failed_tools));
+                parts.push(format!(
+                    "{total_tools} {word} ({} failed)",
+                    self.failed_tools
+                ));
             } else {
                 parts.push(format!("{total_tools} {word}"));
             }
@@ -652,8 +660,7 @@ impl RunMonitor {
             }
             many => {
                 let first = &many[0].name;
-                self.status_text =
-                    format!("Running {} tools · {}, …", many.len(), first).into();
+                self.status_text = format!("Running {} tools · {}, …", many.len(), first).into();
             }
         }
     }
@@ -729,11 +736,7 @@ fn clip_line(text: &str, max_chars: usize) -> String {
 }
 
 fn last_meaningful_line(text: &str, max_chars: usize) -> Option<String> {
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
     let mut chars = line.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     Some(if chars.next().is_some() {
@@ -818,7 +821,14 @@ mod tests {
     fn tracks_retry_countdown_and_approval_wait() {
         let mut m = RunMonitor::default();
         m.begin_connecting("Muse");
-        m.on_provider_progress("Muse", "retrying", Some(2), Some(10), Some(429), Some(15_000));
+        m.on_provider_progress(
+            "Muse",
+            "retrying",
+            Some(2),
+            Some(10),
+            Some(429),
+            Some(15_000),
+        );
         assert_eq!(m.phase, ModelPhase::Retrying);
         assert_eq!(retry_remaining_secs(Some(15_000), 10_200), Some(5));
         assert_eq!(retry_remaining_secs(Some(10_000), 10_200), None);
