@@ -12,6 +12,8 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+T` | Go to Symbol across workspace (LSP `workspace/symbol`) |
 | `Ctrl+Shift+P` | Command Palette (commands, themes, threads, history) |
 | `Ctrl+Alt+O` | Recent Workspaces Switcher popover |
+| `Ctrl+Shift+X` | Open Extensions & Plugins marketplace |
+| `Ctrl+,` | Open Settings & Keyboard Shortcuts reference |
 | `Esc` | Close active modal, popover, or menu |
 
 ## Code Editor & Panes
@@ -57,3 +59,10 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+Shift+A` | Toggle Right Velum Agent dock |
 | `Ctrl+L` | Attach highlighted line range (`file:Lstart-Lend`) or file to Agent |
 | `Ctrl+K` | Open floating Inline AI Edit prompt with post-turn Quick Diff jump |
+
+## Notebooks (`.ipynb`)
+
+| Shortcut | Action |
+| --- | --- |
+| `Shift+Enter` | Run active cell and advance to the next cell |
+| `Ctrl+Enter` | Run active cell in place |

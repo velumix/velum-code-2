@@ -78,9 +78,7 @@ impl Workspace {
             order += 1;
             if query.is_empty() {
                 scored.push((0, idx, label, hint.into(), item));
-            } else if let Some(score) =
-                palette_fuzzy_score(&label, &query).or_else(|| palette_fuzzy_score(hint, &query))
-            {
+            } else if let Some(score) = palette_item_score(&label, hint, &query) {
                 scored.push((score, idx, label, hint.into(), item));
             }
         };
@@ -654,6 +652,20 @@ impl Workspace {
     }
 }
 
+/// Scores a palette row against both its command `label` and category `hint`,
+/// preferring label matches on ties while letting strong category matches beat
+/// weak scattered label subsequences.
+fn palette_item_score(label: &str, hint: &str, query: &str) -> Option<i32> {
+    let label_score = palette_fuzzy_score(label, query);
+    let hint_score = palette_fuzzy_score(hint, query).map(|s| s - 25);
+    match (label_score, hint_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Scores `candidate` against lowercase `query` with prefix, word-boundary, and
 /// consecutive-match bonuses (matching VS Code / Zed command palette feel).
 fn palette_fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
@@ -673,7 +685,7 @@ fn palette_fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
         return Some(200 + bonus - pos as i32);
     }
     let mut score = 0i32;
-    let mut prev_match: Option<usize> = None;
+    let mut prev_end: Option<usize> = None;
     let mut search_from = 0usize;
     let hay_bytes = hay.as_bytes();
     for qch in query.chars() {
@@ -684,11 +696,12 @@ fn palette_fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
         if is_boundary {
             score += 18;
         }
-        if prev_match.is_some_and(|p| p + 1 == pos) {
+        if prev_end == Some(pos) {
             score += 12;
         }
-        prev_match = Some(pos);
-        search_from = pos + qch.len_utf8();
+        let next = pos + qch.len_utf8();
+        prev_end = Some(next);
+        search_from = next;
     }
     Some(score - (hay.len() as i32 / 8))
 }
@@ -712,7 +725,7 @@ fn split_shortcut_label(label: &str) -> (String, Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{palette_fuzzy_score, split_shortcut_label};
+    use super::{palette_fuzzy_score, palette_item_score, split_shortcut_label};
 
     #[test]
     fn fuzzy_ranks_initials_and_splits_shortcut_badges() {
@@ -720,6 +733,10 @@ mod tests {
         let s_fuzzy = palette_fuzzy_score("Select Notebook Kernel", "snk").unwrap();
         assert!(s_exact > s_fuzzy);
         assert!(palette_fuzzy_score("Select Notebook Kernel", "zzz").is_none());
+
+        let exact_cat = palette_item_score("Open Something", "Theme", "theme").unwrap();
+        let scattered = palette_item_score("Toggle Header Edge Mode", "Editor", "theme").unwrap();
+        assert!(exact_cat > scattered);
 
         assert_eq!(
             split_shortcut_label("Quick Open File… (Ctrl+P)"),

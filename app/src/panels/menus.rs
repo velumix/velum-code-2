@@ -414,13 +414,18 @@ impl Workspace {
                             .overflow_y_scroll()
                             .gap_0p5()
                             .when(rows.is_empty(), |d| {
+                                let msg = if filter.is_empty() {
+                                    "No local branches found."
+                                } else {
+                                    "No matching branches — press Enter or New to create."
+                                };
                                 d.child(
                                     div()
                                         .px_2()
                                         .py_2()
                                         .text_xs()
                                         .text_color(c::text_muted())
-                                        .child("No local branches found."),
+                                        .child(msg),
                                 )
                             })
                             .children(rows),

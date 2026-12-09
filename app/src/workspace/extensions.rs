@@ -126,9 +126,16 @@ impl Workspace {
                         } else {
                             format!("Installed · {}", parts.join(" · "))
                         };
+                        let has_themes =
+                            !installed.themes.is_empty() || !installed.icon_themes.is_empty();
+                        let theme_hint = if has_themes {
+                            " Apply themes from Settings or Installed."
+                        } else {
+                            ""
+                        };
                         this.extensions_notice = Some((
                             format!(
-                                "{} v{} — {detail}. Apply themes from Settings or Installed.",
+                                "{} v{} — {detail}.{theme_hint}",
                                 installed.name, installed.version
                             ),
                             false,

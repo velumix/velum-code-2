@@ -508,14 +508,19 @@ impl Workspace {
                 _ => {}
             },
         );
-        let branch_input = input("New branch name — Enter creates", 1, window, cx);
+        let branch_input = input("Filter or create branch — Enter creates", 1, window, cx);
         let branch_input_events = cx.subscribe_in(
             &branch_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.branch_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
                     this.create_new_branch(window, cx);
                 }
+                _ => {}
             },
         );
         let inline_edit_input = input(
