@@ -1011,7 +1011,8 @@ impl Render for DiffPanel {
                                                             .xsmall()
                                                             .label("Amend")
                                                             .disabled(
-                                                                self.busy || self.commits.is_empty(),
+                                                                self.busy
+                                                                    || self.commits.is_empty(),
                                                             );
                                                         let btn = if self.amend_last {
                                                             btn.primary()
@@ -1566,14 +1567,9 @@ impl Render for DiffPanel {
                                             .border_b_1()
                                             .border_color(c::border())
                                             .text_xs()
-                                            .child(
-                                                div()
-                                                    .text_color(c::text_muted())
-                                                    .child(format!(
-                                                        "Hunk {} / {hunk_count}",
-                                                        active_hunk + 1
-                                                    )),
-                                            )
+                                            .child(div().text_color(c::text_muted()).child(
+                                                format!("Hunk {} / {hunk_count}", active_hunk + 1),
+                                            ))
                                             .when(hunk_count > 1, |bar| {
                                                 bar.child(
                                                     Button::new("git-hunk-prev")

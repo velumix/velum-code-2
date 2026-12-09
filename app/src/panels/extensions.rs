@@ -1119,10 +1119,15 @@ fn read_extension_readme_excerpt(install_dir: &str) -> Option<String> {
         return None;
     }
     let dir = std::path::Path::new(install_dir);
-    let candidate = ["README.md", "readme.md", "extension/README.md", "extension/readme.md"]
-        .into_iter()
-        .map(|name| dir.join(name))
-        .find(|p| p.is_file())?;
+    let candidate = [
+        "README.md",
+        "readme.md",
+        "extension/README.md",
+        "extension/readme.md",
+    ]
+    .into_iter()
+    .map(|name| dir.join(name))
+    .find(|p| p.is_file())?;
     let raw = std::fs::read_to_string(candidate).ok()?;
     let excerpt: Vec<&str> = raw.lines().take(18).collect();
     let trimmed = excerpt.join("\n").trim().to_owned();

@@ -412,52 +412,44 @@ impl Workspace {
                         .min_h_0()
                         .w_full()
                         .child(
-                            h_flex()
-                                .flex_none()
-                                .px_1p5()
-                                .pt_1p5()
-                                .pb_1()
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .px_1p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(c::border())
-                                        .bg(c::bg())
-                                        .child(
-                                            Icon::new(IconName::Search)
-                                                .xsmall()
-                                                .text_color(c::text_placeholder()),
+                            h_flex().flex_none().px_1p5().pt_1p5().pb_1().child(
+                                h_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .bg(c::bg())
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .text_color(c::text_placeholder()),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Textarea::new(&self.thread_search)
+                                                .appearance(false)
+                                                .bordered(false),
+                                        ),
+                                    )
+                                    .when(!thread_filter.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("thread-search-clear")
+                                                .cursor_pointer()
+                                                .text_color(c::text_placeholder())
+                                                .hover(|s| s.text_color(c::text()))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.thread_search.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(Icon::new(IconName::Close).xsmall()),
                                         )
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Textarea::new(&self.thread_search)
-                                                    .appearance(false)
-                                                    .bordered(false),
-                                            ),
-                                        )
-                                        .when(!thread_filter.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .id("thread-search-clear")
-                                                    .cursor_pointer()
-                                                    .text_color(c::text_placeholder())
-                                                    .hover(|s| s.text_color(c::text()))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.thread_search.update(
-                                                                cx,
-                                                                |s, cx| s.set_value("", window, cx),
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(Icon::new(IconName::Close).xsmall()),
-                                            )
-                                        }),
-                                ),
+                                    }),
+                            ),
                         )
                         .child(
                             v_flex()

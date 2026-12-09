@@ -752,14 +752,7 @@ impl Render for TerminalPanel {
                     let Ok(term) = term.lock() else {
                         return Frame::default();
                     };
-                    snapshot_grid(
-                        &term,
-                        metrics,
-                        focused,
-                        link.as_ref(),
-                        search_hit,
-                        &palette,
-                    )
+                    snapshot_grid(&term, metrics, focused, link.as_ref(), search_hit, &palette)
                 };
                 shape_snapshot(snapshot, font_size, cell_width, window)
             },
@@ -1793,12 +1786,7 @@ impl Render for TerminalDock {
                                 ),
                         )
                         .when(!status.is_empty(), |bar| {
-                            bar.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c::text_muted())
-                                    .child(status),
-                            )
+                            bar.child(div().text_xs().text_color(c::text_muted()).child(status))
                         })
                         .child(
                             Button::new("term-find-prev")
