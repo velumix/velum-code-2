@@ -514,6 +514,32 @@ impl FileExplorer {
         cx.notify();
     }
 
+    fn reveal_active_file(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.active_file.clone() else {
+            return;
+        };
+        if !target.starts_with(&self.root) {
+            return;
+        }
+        let mut cur = target.parent();
+        let mut ancestors = Vec::new();
+        while let Some(dir) = cur {
+            if dir == self.root {
+                break;
+            }
+            ancestors.push(dir.to_path_buf());
+            cur = dir.parent();
+        }
+        for dir in ancestors.into_iter().rev() {
+            self.expanded.insert(dir.clone());
+            if !self.cache.contains_key(&dir) {
+                self.load_dir(dir, cx);
+            }
+        }
+        self.selected = Some(target);
+        cx.notify();
+    }
+
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
         let root = self.root.display().to_string();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -714,6 +740,18 @@ impl Render for FileExplorer {
                                 cx.notify();
                             })),
                     )
+                    .when(self.active_file.is_some(), |bar| {
+                        bar.child(
+                            Button::new("explorer-reveal-active")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .tooltip("Reveal active file in explorer")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reveal_active_file(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("explorer-collapse-all")
                             .ghost()

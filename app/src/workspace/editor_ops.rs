@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use gpui::*;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, Icon, IconName, Sizable as _,
+    h_flex, v_flex, Icon, IconName, Sizable as _,
 };
 use gpui_kit_assets::IconName as KitIcon;
 
@@ -718,57 +718,198 @@ impl Workspace {
         }
         let count = cp.touched_files.len();
         let label = cp.label.clone();
+        let ws = cp.workspace.clone();
+        let expanded = self.checkpoint_review_expanded;
+        let file_rows: Vec<AnyElement> = if expanded {
+            cp.touched_files
+                .iter()
+                .take(12)
+                .enumerate()
+                .map(|(ix, path)| {
+                    let rel = path
+                        .strip_prefix(&ws)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let open_path = path.clone();
+                    let keep_path = path.clone();
+                    let revert_path = path.clone();
+                    h_flex()
+                        .id(("cp-file-row", ix))
+                        .px_3()
+                        .py_0p5()
+                        .gap_1p5()
+                        .text_xs()
+                        .border_t_1()
+                        .border_color(c::border())
+                        .child(
+                            div()
+                                .id(("cp-file-open", ix))
+                                .flex_1()
+                                .truncate()
+                                .cursor_pointer()
+                                .text_color(c::text_muted())
+                                .hover(|s| s.text_color(c::accent()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_in_editor(
+                                        open_path.clone(),
+                                        None,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(rel),
+                        )
+                        .child(
+                            Button::new(("cp-file-keep", ix))
+                                .ghost()
+                                .xsmall()
+                                .label("Keep")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.keep_checkpoint_file(keep_path.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("cp-file-revert", ix))
+                                .ghost()
+                                .xsmall()
+                                .label("Revert")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.revert_checkpoint_file(
+                                        revert_path.clone(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Some(
-            h_flex()
-                .h(px(30.))
+            v_flex()
                 .flex_none()
-                .px_3()
-                .gap_2()
                 .bg(c::surface())
                 .border_b_1()
                 .border_color(c::accent())
-                .text_xs()
-                .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
                 .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_color(c::text())
-                        .child(format!(
-                            "Agent checkpoint · {count} file{} changed ({label})",
-                            if count == 1 { "" } else { "s" }
-                        )),
+                    h_flex()
+                        .h(px(30.))
+                        .px_3()
+                        .gap_2()
+                        .text_xs()
+                        .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(c::text())
+                                .child(format!(
+                                    "Agent checkpoint · {count} file{} changed ({label})",
+                                    if count == 1 { "" } else { "s" }
+                                )),
+                        )
+                        .child(
+                            Button::new("checkpoint-toggle-files")
+                                .ghost()
+                                .xsmall()
+                                .label(if expanded { "Hide Files" } else { "Review Files" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.checkpoint_review_expanded =
+                                        !this.checkpoint_review_expanded;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("checkpoint-view-diff")
+                                .ghost()
+                                .xsmall()
+                                .label("Diff")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_view(ViewKind::Diff, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("checkpoint-restore")
+                                .danger()
+                                .xsmall()
+                                .label("Revert All")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.restore_last_checkpoint(Some(window), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("checkpoint-keep")
+                                .primary()
+                                .xsmall()
+                                .label("Keep All")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.checkpoint_banner_dismissed = true;
+                                    this.checkpoint_review_expanded = false;
+                                    cx.notify();
+                                })),
+                        ),
                 )
-                .child(
-                    Button::new("checkpoint-view-diff")
-                        .ghost()
-                        .xsmall()
-                        .label("Diff")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_view(ViewKind::Diff, cx);
-                        })),
-                )
-                .child(
-                    Button::new("checkpoint-restore")
-                        .danger()
-                        .xsmall()
-                        .label("Restore Checkpoint")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.restore_last_checkpoint(Some(window), cx);
-                        })),
-                )
-                .child(
-                    Button::new("checkpoint-keep")
-                        .primary()
-                        .xsmall()
-                        .label("Keep")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.checkpoint_banner_dismissed = true;
-                            cx.notify();
-                        })),
-                )
+                .children(file_rows)
                 .into_any_element(),
         )
+    }
+
+    pub(crate) fn keep_checkpoint_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(cp) = self.checkpoints.latest_mut() {
+            cp.touched_files.retain(|p| p != &path);
+            if cp.touched_files.is_empty() {
+                self.checkpoint_banner_dismissed = true;
+                self.checkpoint_review_expanded = false;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn revert_checkpoint_file(
+        &mut self,
+        path: PathBuf,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cp) = self.checkpoints.latest().cloned() else {
+            return;
+        };
+        let display = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        match checkpoints::restore_single_file(&cp, &path) {
+            Ok(removed) => {
+                if let Some(latest) = self.checkpoints.latest_mut() {
+                    latest.touched_files.retain(|p| p != &path);
+                    if latest.touched_files.is_empty() {
+                        self.checkpoint_banner_dismissed = true;
+                        self.checkpoint_review_expanded = false;
+                    }
+                }
+                self.sync_disk_changes(window, cx);
+                let action = if removed { "Removed" } else { "Reverted" };
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: format!("{action} {display} to pre-turn checkpoint."),
+                    error: false,
+                });
+            }
+            Err(err) => {
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: err,
+                    error: true,
+                });
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn restore_last_checkpoint(
@@ -789,6 +930,7 @@ impl Workspace {
         match checkpoints::restore_checkpoint(&cp) {
             Ok(summary) => {
                 self.checkpoint_banner_dismissed = true;
+                self.checkpoint_review_expanded = false;
                 self.inline_edit_diff_ready = None;
                 self.sync_disk_changes(window, cx);
                 self.notifications.push(Notification {

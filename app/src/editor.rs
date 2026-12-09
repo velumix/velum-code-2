@@ -190,6 +190,8 @@ pub struct EditorPane {
     is_focused_group: bool,
     font_size: f32,
     soft_wrap: bool,
+    tab_size: u32,
+    auto_save: bool,
     tabs: Vec<EditorTab>,
     active: Option<usize>,
     next_id: u64,
@@ -247,6 +249,8 @@ impl EditorPane {
             is_focused_group: !is_secondary,
             font_size: 13.,
             soft_wrap: false,
+            tab_size: 4,
+            auto_save: false,
             tabs: Vec::new(),
             active: None,
             next_id: 1,
@@ -295,6 +299,14 @@ impl EditorPane {
                 .update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
         }
         cx.notify();
+    }
+
+    pub fn set_tab_size(&mut self, tab_size: u32) {
+        self.tab_size = tab_size.clamp(2, 8);
+    }
+
+    pub fn set_auto_save(&mut self, auto_save: bool) {
+        self.auto_save = auto_save;
     }
 
     pub fn set_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
@@ -806,6 +818,13 @@ impl EditorPane {
     pub fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
+        }
+        if self.auto_save {
+            if let Some(prev) = self.active {
+                if prev != ix && self.tabs.get(prev).is_some_and(|t| t.dirty) {
+                    self.save_tab(prev, cx);
+                }
+            }
         }
         self.active = Some(ix);
         self.language_picker_open = false;
@@ -1400,7 +1419,10 @@ impl EditorPane {
         let tab_id = tab.id;
         let path = tab.path.clone();
         let lang_id = tab.language.id.to_owned();
-        let Some(rx) = self.lsp.request_formatting(&path, &lang_id, 4, true) else {
+        let Some(rx) = self
+            .lsp
+            .request_formatting(&path, &lang_id, self.tab_size, true)
+        else {
             self.save_tab(ix, cx);
             return;
         };
@@ -1438,7 +1460,10 @@ impl EditorPane {
         let tab_id = tab.id;
         let path = tab.path.clone();
         let lang_id = tab.language.id.to_owned();
-        let Some(rx) = self.lsp.request_formatting(&path, &lang_id, 4, true) else {
+        let Some(rx) = self
+            .lsp
+            .request_formatting(&path, &lang_id, self.tab_size, true)
+        else {
             self.global_banner = Some((
                 format!(
                     "No active language server available to format {}.",

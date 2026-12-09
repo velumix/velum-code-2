@@ -211,6 +211,8 @@ struct Workspace {
     focused_editor: EditorGroup,
     format_on_save: bool,
     soft_wrap: bool,
+    tab_size: u32,
+    auto_save: bool,
     editor_font_size: f32,
     /// Antigravity-style split preview pane (images, SVG, live Markdown, WebView2).
     preview: Entity<PreviewPane>,
@@ -297,6 +299,7 @@ struct Workspace {
     sidebar_width: f32,
     agent_width: f32,
     terminal_height: f32,
+    terminal_maximized: bool,
     /// MRU recent workspace folders persisted under `settings.gpui.recent_workspaces`.
     recent_workspaces: Vec<String>,
     synced_workspace: String,
@@ -311,6 +314,7 @@ struct Workspace {
     /// Pre-turn file checkpoints for one-click agent rollback.
     checkpoints: checkpoints::CheckpointStore,
     checkpoint_banner_dismissed: bool,
+    checkpoint_review_expanded: bool,
     /// Floating `Ctrl+.` LSP Quick Fix / Code Actions modal state.
     quick_fix_open: bool,
     quick_fix_loading: bool,
@@ -1009,6 +1013,8 @@ impl Workspace {
             focused_editor: EditorGroup::Primary,
             format_on_save: false,
             soft_wrap: false,
+            tab_size: 4,
+            auto_save: false,
             editor_font_size: 13.,
             preview,
             preview_open: false,
@@ -1072,6 +1078,7 @@ impl Workspace {
             sidebar_width: 250.,
             agent_width: 430.,
             terminal_height: 280.,
+            terminal_maximized: false,
             recent_workspaces: vec![initial_workspace.clone()],
             synced_workspace: initial_workspace,
             workspace_menu_open: false,
@@ -1082,6 +1089,7 @@ impl Workspace {
             update_state: updater::UpdateState::Idle,
             checkpoints: checkpoints::CheckpointStore::new(),
             checkpoint_banner_dismissed: false,
+            checkpoint_review_expanded: false,
             quick_fix_open: false,
             quick_fix_loading: false,
             quick_fix_items: Vec::new(),
@@ -1266,6 +1274,11 @@ impl Render for Workspace {
                     .child(self.agent_panel(cx)),
             );
 
+        let effective_term_height = if self.terminal_maximized {
+            560.
+        } else {
+            self.terminal_height
+        };
         let body: AnyElement = v_resizable("workspace-v-split")
             .child(
                 resizable_panel()
@@ -1274,7 +1287,7 @@ impl Render for Workspace {
             )
             .child(
                 resizable_panel()
-                    .size(px(self.terminal_height))
+                    .size(px(effective_term_height))
                     .size_range(px(140.)..px(760.))
                     .fixed()
                     .visible(terminal_visible)
@@ -1336,6 +1349,12 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &WorkspaceSearch, window, cx| {
+                if this.is_terminal_focused(window, cx) {
+                    if let Some(dock) = &this.terminal {
+                        dock.update(cx, |d, cx| d.toggle_find(window, cx));
+                    }
+                    return;
+                }
                 this.open_workspace_search(window, cx);
             }))
             .on_action(cx.listener(|this, _: &WorkspaceReplace, window, cx| {

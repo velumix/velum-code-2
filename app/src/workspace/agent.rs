@@ -512,7 +512,12 @@ impl Workspace {
                             TerminalEvent::Close => {
                                 this.terminal = None;
                                 this.terminal_open = false;
+                                this.terminal_maximized = false;
                                 this._terminal_events = None;
+                                cx.notify();
+                            }
+                            TerminalEvent::ToggleMaximize => {
+                                this.terminal_maximized = !this.terminal_maximized;
                                 cx.notify();
                             }
                             TerminalEvent::OpenLocation { path, row, column } => {

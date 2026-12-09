@@ -93,8 +93,10 @@ impl Workspace {
             &query,
             "languages lsp toolchains language server install rust python typescript",
         );
-        let show_editor =
-            settings_section_matches(&query, "editor lsp format on save soft wrap font size zoom");
+        let show_editor = settings_section_matches(
+            &query,
+            "editor lsp format on save soft wrap font size zoom tab size auto save indent",
+        );
         let show_layout = settings_section_matches(
             &query,
             "layout sidebar width agent dock terminal height panel size",
@@ -585,6 +587,39 @@ impl Workspace {
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_soft_wrap(window, cx);
+                            })),
+                    )
+                    .child({
+                        let btn = Button::new("settings-auto-save").small().label(
+                            if self.auto_save {
+                                "Auto-Save: On"
+                            } else {
+                                "Auto-Save: Off"
+                            },
+                        );
+                        let btn = if self.auto_save { btn.primary() } else { btn };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.auto_save = !this.auto_save;
+                            let auto_save = this.auto_save;
+                            this.editor.update(cx, |e, _| e.set_auto_save(auto_save));
+                            this.editor_split
+                                .update(cx, |e, _| e.set_auto_save(auto_save));
+                            this.save_shell_preferences();
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        Button::new("settings-tab-size")
+                            .small()
+                            .label(format!("Tab Size: {}", self.tab_size))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab_size = if this.tab_size == 2 { 4 } else { 2 };
+                                let tab_size = this.tab_size;
+                                this.editor.update(cx, |e, _| e.set_tab_size(tab_size));
+                                this.editor_split
+                                    .update(cx, |e, _| e.set_tab_size(tab_size));
+                                this.save_shell_preferences();
+                                cx.notify();
                             })),
                     )
                     .child(
