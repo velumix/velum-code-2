@@ -921,10 +921,7 @@ impl Workspace {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(c::text_muted())
-                                    .child(format!(
-                                        "REFERENCES ({})",
-                                        self.references_items.len()
-                                    )),
+                                    .child(format!("REFERENCES ({})", self.references_items.len())),
                             )
                             .child(
                                 Button::new("references-close")
@@ -1018,13 +1015,7 @@ impl Workspace {
                     .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.problems_open = false;
-                        this.open_in_editor(
-                            jump_path.clone(),
-                            Some(line),
-                            Some(col),
-                            window,
-                            cx,
-                        );
+                        this.open_in_editor(jump_path.clone(), Some(line), Some(col), window, cx);
                     }))
                     .child(Icon::new(icon).xsmall().text_color(color))
                     .child(
@@ -1064,17 +1055,16 @@ impl Workspace {
             })
             .collect();
 
-        let filter_pill =
-            |id: &'static str, label: String, mode: ProblemsFilter, active: bool| {
-                let btn = Button::new(id).xsmall().label(label);
-                let btn = if active { btn.primary() } else { btn.ghost() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.problems_filter = mode;
-                    this.modal_selected_index = 0;
-                    this.modal_scroll.scroll_to_item(0);
-                    cx.notify();
-                }))
-            };
+        let filter_pill = |id: &'static str, label: String, mode: ProblemsFilter, active: bool| {
+            let btn = Button::new(id).xsmall().label(label);
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.problems_filter = mode;
+                this.modal_selected_index = 0;
+                this.modal_scroll.scroll_to_item(0);
+                cx.notify();
+            }))
+        };
 
         div()
             .absolute()

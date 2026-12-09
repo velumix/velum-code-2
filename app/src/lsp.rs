@@ -2092,8 +2092,14 @@ mod tests {
         let _ = std::fs::write(&tmp, "fn alpha() {}\nfn beta() {\n    alpha();\n}\n");
         let uri: lsp_types::Uri = path_to_uri_string(&tmp).parse().unwrap();
         let locs = vec![
-            lsp_types::Location::new(uri.clone(), Range::new(Position::new(2, 4), Position::new(2, 9))),
-            lsp_types::Location::new(uri.clone(), Range::new(Position::new(0, 3), Position::new(0, 8))),
+            lsp_types::Location::new(
+                uri.clone(),
+                Range::new(Position::new(2, 4), Position::new(2, 9)),
+            ),
+            lsp_types::Location::new(
+                uri.clone(),
+                Range::new(Position::new(0, 3), Position::new(0, 8)),
+            ),
             lsp_types::Location::new(uri, Range::new(Position::new(2, 4), Position::new(2, 9))),
         ];
         let items = locations_to_references(locs);
