@@ -1235,6 +1235,16 @@ impl Workspace {
                         div()
                             .px_1()
                             .pt_1()
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.modifiers.control
+                                    && !event.keystroke.modifiers.alt
+                                    && !event.keystroke.modifiers.shift
+                                    && event.keystroke.key.eq_ignore_ascii_case("v")
+                                    && this.attach_clipboard_media(cx)
+                                {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .child(Textarea::new(&self.composer).appearance(false)),
                     )
                     .when(!pending_context.is_empty(), |d| {
@@ -1281,6 +1291,18 @@ impl Workspace {
                                 pill("context", IconName::Plus, "Add context")
                                     .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
                             )
+                            .child(pill("paste-clip", IconName::Copy, "Paste image").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.attach_clipboard_media(cx) {
+                                        this.notifications.push(crate::Notification {
+                                            tab: None,
+                                            text: "No image or file on clipboard to attach.".into(),
+                                            error: false,
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
                             .child(
                                 h_flex()
                                     .id("approval-mode")

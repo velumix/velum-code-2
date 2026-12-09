@@ -25,6 +25,7 @@ enum PaletteItem {
     RenameSymbol,
     QuickFix,
     FindReferences,
+    TriggerSignatureHelp,
     OpenProblems,
     ToggleLineComment,
     MoveLineUp,
@@ -176,6 +177,11 @@ impl Workspace {
             "Find All References via LSP (Shift+F12)".into(),
             "LSP",
             PaletteItem::FindReferences,
+        );
+        push(
+            "Trigger Signature Help via LSP (Ctrl+Shift+Space)".into(),
+            "LSP",
+            PaletteItem::TriggerSignatureHelp,
         );
         push(
             "Open Problems Panel (Ctrl+Shift+M)".into(),
@@ -476,6 +482,9 @@ impl Workspace {
             PaletteItem::RenameSymbol => self.rename_symbol(window, cx),
             PaletteItem::QuickFix => self.open_quick_fix(window, cx),
             PaletteItem::FindReferences => self.open_references(window, cx),
+            PaletteItem::TriggerSignatureHelp => self
+                .active_editor()
+                .update(cx, |e, cx| e.trigger_signature_help(cx)),
             PaletteItem::OpenProblems => self.toggle_problems_panel(window, cx),
             PaletteItem::ToggleLineComment => self
                 .active_editor()

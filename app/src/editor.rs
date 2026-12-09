@@ -215,6 +215,8 @@ pub struct EditorPane {
     /// On-demand git blame summary for the active cursor line.
     active_blame: Option<(PathBuf, u32, String)>,
     blame_loading: bool,
+    /// Active LSP call signature help tooltip (`Ctrl+Shift+Space`).
+    signature_help: Option<lsp::SignatureHelpInfo>,
     /// Tracks the most recently added `Ctrl+D` multi-cursor range so 3+ cursors advance cleanly.
     last_occurrence: Option<(u64, std::ops::Range<usize>)>,
     /// Recently closed tab paths for `Ctrl+Shift+T` (Reopen Closed Tab).
@@ -269,6 +271,7 @@ impl EditorPane {
             tab_context_menu: None,
             active_blame: None,
             blame_loading: false,
+            signature_help: None,
             last_occurrence: None,
             closed_tabs: Vec::new(),
         }
@@ -837,6 +840,7 @@ impl EditorPane {
         cx.emit(EditorEvent::Focused);
         cx.emit(EditorEvent::ActiveFileChanged(Some(path.clone())));
         self.active_blame = None;
+        self.signature_help = None;
         self.refresh_active_git_stat(path, cx);
         cx.notify();
     }
@@ -1447,6 +1451,35 @@ impl EditorPane {
             });
         })
         .detach();
+    }
+
+    /// Requests LSP `textDocument/signatureHelp` at the active cursor (`Ctrl+Shift+Space`).
+    pub fn trigger_signature_help(&mut self, cx: &mut Context<Self>) {
+        let Some((path, lang_id, pos, _)) = self.active_cursor_lsp_context(cx) else {
+            return;
+        };
+        let Some(rx) = self.lsp.request_signature_help(&path, &lang_id, pos) else {
+            self.signature_help = None;
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.signature_help = result.ok().flatten();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_signature_help(&mut self, cx: &mut Context<Self>) {
+        if self.signature_help.is_some() {
+            self.signature_help = None;
+            cx.notify();
+        }
     }
 
     /// Formats the active tab via LSP `textDocument/formatting` (`Shift+Alt+F`).
@@ -2633,6 +2666,61 @@ impl Render for EditorPane {
                     .min_h_0()
                     .w_full()
                     .child(self.breadcrumb_bar(tab, cx))
+                    .when_some(self.signature_help.clone(), |d, sig| {
+                        let active_param = sig
+                            .active_parameter
+                            .and_then(|ix| sig.parameters.get(ix))
+                            .cloned();
+                        d.child(
+                            h_flex()
+                                .px_3()
+                                .py_1()
+                                .gap_2()
+                                .bg(c::surface())
+                                .border_b_1()
+                                .border_color(c::accent())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::text())
+                                        .truncate()
+                                        .child(sig.label),
+                                )
+                                .when_some(active_param, |bar, param| {
+                                    bar.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(c::element_selected())
+                                            .font_family(MONO)
+                                            .text_color(c::accent())
+                                            .child(param),
+                                    )
+                                })
+                                .when_some(sig.documentation, |bar, doc| {
+                                    bar.child(
+                                        div()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(c::text_muted())
+                                            .child(doc),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("dismiss-sig-help")
+                                        .cursor_pointer()
+                                        .text_color(c::text_placeholder())
+                                        .hover(|s| s.text_color(c::text()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dismiss_signature_help(cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).xsmall()),
+                                ),
+                        )
+                    })
                     .when_some(blame_bar, |d, (line, text)| {
                         d.child(
                             h_flex()

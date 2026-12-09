@@ -80,6 +80,7 @@ actions!(
         RenameSymbol,
         QuickFix,
         FindReferences,
+        TriggerSignatureHelp,
         OpenProblems,
         ToggleLineComment,
         MoveLineUp,
@@ -820,6 +821,14 @@ impl Workspace {
                     this.load_branch(cx);
                     this.explorer.update(cx, |e, cx| e.refresh(cx));
                 }
+                DiffPanelEvent::DraftCommitWithAgent(prompt) => {
+                    if this.view != ViewKind::Chat {
+                        this.agent_dock_open = true;
+                    }
+                    this.composer
+                        .update(cx, |s, cx| s.set_value(prompt.clone(), window, cx));
+                    this.send(window, cx);
+                }
             },
         );
 
@@ -1412,6 +1421,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FindReferences, window, cx| {
                 if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
                     this.open_references(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TriggerSignatureHelp, window, cx| {
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.trigger_signature_help(cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenProblems, window, cx| {
@@ -2029,6 +2044,7 @@ fn main() {
             KeyBinding::new("f2", RenameSymbol, None),
             KeyBinding::new("ctrl-.", QuickFix, None),
             KeyBinding::new("shift-f12", FindReferences, None),
+            KeyBinding::new("ctrl-shift-space", TriggerSignatureHelp, None),
             KeyBinding::new("ctrl-shift-m", OpenProblems, None),
             KeyBinding::new("ctrl-/", ToggleLineComment, None),
             KeyBinding::new("alt-up", MoveLineUp, None),

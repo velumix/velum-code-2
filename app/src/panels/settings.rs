@@ -117,6 +117,7 @@ impl Workspace {
             ("Ctrl+Shift+O", "File Symbols"),
             ("Ctrl+T", "Workspace Symbols"),
             ("Shift+F12", "Find All References"),
+            ("Ctrl+Shift+Space", "Signature Help"),
             ("Ctrl+Shift+M", "Problems Panel"),
             ("Ctrl+Shift+F", "Search Workspace"),
             ("Ctrl+Shift+G", "Git Diff & Commit"),
