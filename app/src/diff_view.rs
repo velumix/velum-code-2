@@ -1535,7 +1535,7 @@ impl Render for DiffPanel {
                                 .into_any_element()
                         } else {
                             let hunk_count = if self.left_tab == LeftTab::Changes
-                                && matches!(self.scope, DiffScope::Unstaged | DiffScope::Staged)
+                                && matches!(self.scope, DiffScope::WorkingTree | DiffScope::Staged)
                             {
                                 self.selected_file
                                     .as_ref()
