@@ -546,30 +546,35 @@ pub async fn history_desktop_load(
     .map_err(|e| e.to_string())?
 }
 
+impl HistoryState {
+    pub fn forget(&self, tab_id: &str) -> Result<(), String> {
+        if !valid_tab(tab_id) {
+            return Err("Invalid conversation ID.".into());
+        }
+        let _io = self
+            .io
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut forgotten = self
+            .forgotten
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        forgotten.insert(tab_id.to_owned());
+        self.bindings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, b| b.tab != tab_id);
+        match fs::remove_file(self.root.join(format!("{tab_id}.json"))) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 #[tauri::command]
 pub fn history_forget(state: State<HistoryState>, tab_id: String) -> Result<(), String> {
-    if !valid_tab(&tab_id) {
-        return Err("Invalid conversation ID.".into());
-    }
-    let _io = state
-        .io
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut forgotten = state
-        .forgotten
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    forgotten.insert(tab_id.clone());
-    state
-        .bindings
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .retain(|_, b| b.tab != tab_id);
-    match fs::remove_file(state.root.join(format!("{tab_id}.json"))) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
-    }
+    state.forget(&tab_id)
 }
 
 #[cfg(test)]

@@ -182,6 +182,55 @@ impl Workspace {
         self.select(0, cx);
     }
 
+    /// Permanently deletes a saved conversation from history.
+    pub(crate) fn forget_history(&mut self, tab: String, cx: &mut Context<Self>) {
+        self.history.retain(|s| s.tab != tab);
+        if let Some(app) = self.app_handle() {
+            let tab_id = tab.clone();
+            std::thread::spawn(move || {
+                let _ = backend::history_forget(&app, &tab_id);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Copies the latest assistant message on the active thread to the clipboard.
+    pub(crate) fn copy_last_reply(&mut self, cx: &mut Context<Self>) {
+        let reply = self.threads.get(self.active).and_then(|t| {
+            t.entries.iter().rev().find_map(|e| match e {
+                Entry::Assistant(text) if !text.trim().is_empty() => Some(text.to_string()),
+                _ => None,
+            })
+        });
+        if let Some(text) = reply {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.notifications.push(Notification {
+                tab: None,
+                text: "Copied last assistant reply to clipboard.".into(),
+                error: false,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Re-sends the most recent user prompt on the active thread when idle.
+    pub(crate) fn regenerate_last_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.threads.get(self.active).and_then(|t| {
+            if t.running {
+                return None;
+            }
+            t.entries.iter().rev().find_map(|e| match e {
+                Entry::User(text) if !text.trim().is_empty() => Some(text.to_string()),
+                _ => None,
+            })
+        });
+        if let Some(text) = prompt {
+            self.composer
+                .update(cx, |s, cx| s.set_value(text, window, cx));
+            self.send(window, cx);
+        }
+    }
+
     /// Continues a saved conversation under its durable tab id.
     pub(crate) fn resume(&mut self, tab: String, cx: &mut Context<Self>) {
         // Already open in this window: just switch to it.
@@ -454,7 +503,8 @@ impl Workspace {
                 None => {
                     let (workspace, app) = (self.workspace_path(), self.app_handle());
                     let font_size = self.editor_font_size;
-                    let dock = cx.new(|cx| TerminalDock::new(workspace, app, font_size, cx));
+                    let dock =
+                        cx.new(|cx| TerminalDock::new(workspace, app, font_size, window, cx));
                     self._terminal_events = Some(cx.subscribe_in(
                         &dock,
                         window,

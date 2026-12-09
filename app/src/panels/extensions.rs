@@ -463,8 +463,66 @@ impl Workspace {
                         )
                         .into_any_element()
                 } else {
+                    let inst_filter = self
+                        .installed_ext_query
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let filtered_installed: Vec<&extensions::InstalledExtension> = self
+                        .installed_extensions
+                        .iter()
+                        .filter(|ext| {
+                            inst_filter.is_empty()
+                                || ext.name.to_ascii_lowercase().contains(&inst_filter)
+                                || ext.id.to_ascii_lowercase().contains(&inst_filter)
+                                || ext.author.to_ascii_lowercase().contains(&inst_filter)
+                                || ext.description.to_ascii_lowercase().contains(&inst_filter)
+                                || ext
+                                    .provides
+                                    .iter()
+                                    .any(|p| p.to_ascii_lowercase().contains(&inst_filter))
+                        })
+                        .collect();
                     v_flex()
                         .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .xsmall()
+                                        .text_color(c::text_placeholder()),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Textarea::new(&self.installed_ext_query)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                )
+                                .when(!inst_filter.is_empty(), |d| {
+                                    d.child(
+                                        Button::new("ext-inst-filter-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .tooltip("Clear filter")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.installed_ext_query.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
                         .when(self.custom_theme_id.is_some() || self.icon_theme_id.is_some(), |d| {
                             d.child(
                                 h_flex()
@@ -508,10 +566,36 @@ impl Workspace {
                                     }),
                             )
                         })
-                        .children(self.installed_extensions.iter().enumerate().map(|(ix, ext)| {
+                        .when(filtered_installed.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py_4()
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(format!(
+                                        "No installed extensions match \"{inst_filter}\"."
+                                    )),
+                            )
+                        })
+                        .children(filtered_installed.into_iter().enumerate().map(|(ix, ext)| {
+                            let id_details = ext.id.clone();
                             let id_toggle = ext.id.clone();
                             let id_remove = ext.id.clone();
                             let next_enabled = !ext.enabled;
+                            let is_expanded =
+                                self.expanded_extension_id.as_deref() == Some(ext.id.as_str());
+                            let runtime_badge = if !ext.enabled {
+                                ("Disabled", c::text_placeholder())
+                            } else if ext.main_entry.is_some() {
+                                ("JS Host Runtime", c::green())
+                            } else {
+                                ("Static", c::text_muted())
+                            };
+                            let readme_preview = if is_expanded {
+                                read_extension_readme_excerpt(&ext.install_dir)
+                            } else {
+                                None
+                            };
                             v_flex()
                                 .id(("ext-inst", ix))
                                 .p_2p5()
@@ -555,6 +639,15 @@ impl Workspace {
                                                         )
                                                         .child(
                                                             div()
+                                                                .px_1p5()
+                                                                .rounded_sm()
+                                                                .bg(c::bg())
+                                                                .text_xs()
+                                                                .text_color(runtime_badge.1)
+                                                                .child(runtime_badge.0),
+                                                        )
+                                                        .child(
+                                                            div()
                                                                 .text_xs()
                                                                 .text_color(c::text_placeholder())
                                                                 .child(format!(
@@ -570,6 +663,23 @@ impl Workspace {
                                                         .truncate()
                                                         .child(ext.description.clone()),
                                                 ),
+                                        )
+                                        .child(
+                                            Button::new(("ext-details", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(if is_expanded { "Hide" } else { "Details" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.expanded_extension_id.as_deref()
+                                                        == Some(id_details.as_str())
+                                                    {
+                                                        this.expanded_extension_id = None;
+                                                    } else {
+                                                        this.expanded_extension_id =
+                                                            Some(id_details.clone());
+                                                    }
+                                                    cx.notify();
+                                                })),
                                         )
                                         .child(
                                             Button::new(("ext-toggle", ix))
@@ -594,6 +704,69 @@ impl Workspace {
                                                 })),
                                         ),
                                 )
+                                .when(is_expanded, |card| {
+                                    let mut summary = Vec::new();
+                                    if !ext.themes.is_empty() {
+                                        summary.push(format!("{} color theme(s)", ext.themes.len()));
+                                    }
+                                    if !ext.icon_themes.is_empty() {
+                                        summary
+                                            .push(format!("{} icon theme(s)", ext.icon_themes.len()));
+                                    }
+                                    if !ext.file_associations.is_empty() {
+                                        summary.push(format!(
+                                            "{} file association(s)",
+                                            ext.file_associations.len()
+                                        ));
+                                    }
+                                    if ext.snippet_count > 0 {
+                                        summary.push(format!("{} snippet pack(s)", ext.snippet_count));
+                                    }
+                                    if let Some(entry) = &ext.main_entry {
+                                        summary.push(format!("Entrypoint: {entry}"));
+                                    }
+                                    card.child(
+                                        v_flex()
+                                            .mt_1()
+                                            .p_2()
+                                            .gap_1()
+                                            .rounded_md()
+                                            .bg(c::bg())
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(c::text_muted())
+                                                    .child(format!("ID: {}", ext.id)),
+                                            )
+                                            .when(!summary.is_empty(), |box_el| {
+                                                box_el.child(
+                                                    div()
+                                                        .text_color(c::text_placeholder())
+                                                        .child(summary.join(" · ")),
+                                                )
+                                            })
+                                            .when(!ext.repository.is_empty(), |box_el| {
+                                                box_el.child(
+                                                    div()
+                                                        .text_color(c::accent())
+                                                        .truncate()
+                                                        .child(ext.repository.clone()),
+                                                )
+                                            })
+                                            .when_some(readme_preview, |box_el, readme| {
+                                                box_el.child(
+                                                    div()
+                                                        .pt_1()
+                                                        .border_t_1()
+                                                        .border_color(c::border())
+                                                        .text_color(c::text_muted())
+                                                        .child(readme),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .when(!ext.file_associations.is_empty(), |card| {
                                     let exts: Vec<String> = ext
                                         .file_associations
@@ -936,5 +1109,26 @@ impl Workspace {
             .child(body)
             .into_any_element();
         self.panel_frame("Extensions & Plugins", content, cx)
+    }
+}
+
+/// Reads the first ~18 lines of an installed extension's `README.md` (if present)
+/// for the inline Details drawer.
+fn read_extension_readme_excerpt(install_dir: &str) -> Option<String> {
+    if install_dir.trim().is_empty() {
+        return None;
+    }
+    let dir = std::path::Path::new(install_dir);
+    let candidate = ["README.md", "readme.md", "extension/README.md", "extension/readme.md"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())?;
+    let raw = std::fs::read_to_string(candidate).ok()?;
+    let excerpt: Vec<&str> = raw.lines().take(18).collect();
+    let trimmed = excerpt.join("\n").trim().to_owned();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
 }

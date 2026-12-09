@@ -164,6 +164,11 @@ pub fn history(app: &AppHandle, limit: usize) -> Vec<Summary> {
     app.state::<crate::history::HistoryState>().summaries(limit)
 }
 
+/// Permanently removes a saved conversation from history.
+pub fn history_forget(app: &AppHandle, tab_id: &str) -> Result<(), String> {
+    app.state::<crate::history::HistoryState>().forget(tab_id)
+}
+
 /// Pending approvals/questions for a conversation.
 pub fn interactions(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
     crate::runner::interactions_snapshot(app, id)

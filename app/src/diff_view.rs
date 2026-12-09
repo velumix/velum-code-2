@@ -7,6 +7,8 @@
 //!   Discard (`git restore`), and Commit (`git commit -m`)
 //! - Working Tree, Staged, and All (HEAD) diff scopes in Split or Unified layouts
 //! - Click-to-open any changed file directly in the built-in editor.
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -98,6 +100,7 @@ pub struct GitBranch {
 
 struct LoadedGitState {
     files: Vec<DiffFile>,
+    raw_file_diffs: HashMap<String, String>,
     status: Vec<GitStatusEntry>,
     commits: Vec<CommitEntry>,
 }
@@ -110,10 +113,13 @@ pub struct DiffPanel {
     state: Entity<DiffState>,
     commit_input: Entity<TextareaState>,
     all_files: Vec<DiffFile>,
+    raw_file_diffs: HashMap<String, String>,
     status_entries: Vec<GitStatusEntry>,
     commits: Vec<CommitEntry>,
     selected_file: Option<SharedString>,
+    selected_hunk: usize,
     selected_commit: Option<String>,
+    amend_last: bool,
     loading: bool,
     busy: bool,
     confirm_discard: Option<String>,
@@ -127,7 +133,7 @@ impl DiffPanel {
         let commit_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
-                .placeholder("Commit message…")
+                .placeholder("Commit message… (Ctrl+Enter to commit)")
         });
         let mut this = Self {
             workspace,
@@ -137,10 +143,13 @@ impl DiffPanel {
             state,
             commit_input,
             all_files: Vec::new(),
+            raw_file_diffs: HashMap::new(),
             status_entries: Vec::new(),
             commits: Vec::new(),
             selected_file: None,
+            selected_hunk: 0,
             selected_commit: None,
+            amend_last: false,
             loading: false,
             busy: false,
             confirm_discard: None,
@@ -187,10 +196,12 @@ impl DiffPanel {
                     Ok(loaded) => {
                         this.status_entries = loaded.status;
                         this.all_files = loaded.files;
+                        this.raw_file_diffs = loaded.raw_file_diffs;
                         this.commits = loaded.commits;
                         if let Some(selected) = &this.selected_file {
                             if !this.all_files.iter().any(|f| f.path() == selected) {
                                 this.selected_file = None;
+                                this.selected_hunk = 0;
                             }
                         }
                         this.error = None;
@@ -200,6 +211,7 @@ impl DiffPanel {
                     }
                     Err(err) => {
                         this.all_files.clear();
+                        this.raw_file_diffs.clear();
                         this.status_entries.clear();
                         this.commits.clear();
                         this.selected_file = None;
@@ -335,31 +347,140 @@ impl DiffPanel {
         );
     }
 
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn stash_push(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec![
+                "stash".into(),
+                "push".into(),
+                "-u".into(),
+                "-m".into(),
+                "VelumCode quick stash".into(),
+            ],
+            Some("Stashed working tree changes.".into()),
+            false,
+            cx,
+        );
+    }
+
+    fn stash_pop(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            vec!["stash".into(), "pop".into()],
+            Some("Popped latest stash.".into()),
+            false,
+            cx,
+        );
+    }
+
+    fn apply_selected_hunk(
+        &mut self,
+        args: Vec<String>,
+        success_msg: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
-        let message = self.commit_input.read(cx).value().trim().to_owned();
-        if message.is_empty() {
-            self.notice = Some(("Enter a commit message first.".into(), true));
-            cx.notify();
+        let Some(selected) = self.selected_file.as_ref().map(|s| s.to_string()) else {
             return;
-        }
-        let staged_count = self.status_entries.iter().filter(|e| e.is_staged()).count();
-        if staged_count == 0 {
-            self.notice = Some((
-                "No staged changes to commit. Stage files first.".into(),
-                true,
-            ));
-            cx.notify();
+        };
+        let Some(raw) = self.raw_file_diffs.get(&selected) else {
             return;
+        };
+        let Some((patch, total)) = build_single_hunk_patch(raw, self.selected_hunk) else {
+            return;
+        };
+        if self.selected_hunk >= total {
+            self.selected_hunk = total.saturating_sub(1);
         }
         self.busy = true;
         self.notice = None;
         cx.notify();
 
         let workspace = self.workspace.clone();
-        let args = vec!["commit".into(), "-m".into(), message];
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(exec_git_with_stdin(&workspace, &args, &patch));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => {
+                        this.notice = Some((success_msg, false));
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.amend_last = !self.amend_last;
+        if self.amend_last && self.commit_input.read(cx).value().trim().is_empty() {
+            if let Some(last) = self.commits.first() {
+                let subj = last.subject.clone();
+                self.commit_input
+                    .update(cx, |s, cx| s.set_value(subj, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let message = self.commit_input.read(cx).value().trim().to_owned();
+        let staged_count = self.status_entries.iter().filter(|e| e.is_staged()).count();
+        if self.amend_last {
+            if self.commits.is_empty() {
+                self.notice = Some(("No previous commit to amend.".into(), true));
+                cx.notify();
+                return;
+            }
+            if message.is_empty() && staged_count == 0 {
+                self.notice = Some(("Stage changes or edit the message to amend.".into(), true));
+                cx.notify();
+                return;
+            }
+        } else {
+            if message.is_empty() {
+                self.notice = Some(("Enter a commit message first.".into(), true));
+                cx.notify();
+                return;
+            }
+            if staged_count == 0 {
+                self.notice = Some((
+                    "No staged changes to commit. Stage files first.".into(),
+                    true,
+                ));
+                cx.notify();
+                return;
+            }
+        }
+        self.busy = true;
+        self.notice = None;
+        cx.notify();
+
+        let workspace = self.workspace.clone();
+        let amend = self.amend_last;
+        let args = if amend {
+            if message.is_empty() {
+                vec!["commit".into(), "--amend".into(), "--no-edit".into()]
+            } else {
+                vec!["commit".into(), "--amend".into(), "-m".into(), message]
+            }
+        } else {
+            vec!["commit".into(), "-m".into(), message]
+        };
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let _ = tx.send(exec_git(&workspace, &args));
@@ -372,9 +493,15 @@ impl DiffPanel {
                 this.busy = false;
                 match result {
                     Ok(_) => {
+                        this.amend_last = false;
                         this.commit_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.notice = Some(("Committed staged changes.".into(), false));
+                        let msg = if amend {
+                            "Amended last commit."
+                        } else {
+                            "Committed staged changes."
+                        };
+                        this.notice = Some((msg.into(), false));
                         cx.emit(DiffPanelEvent::Committed);
                         this.refresh(cx);
                     }
@@ -508,10 +635,12 @@ impl DiffPanel {
         if self.scope != scope {
             self.scope = scope;
             self.selected_file = path;
+            self.selected_hunk = 0;
             self.refresh(cx);
             return;
         }
         self.selected_file = path;
+        self.selected_hunk = 0;
         self.apply_filter(cx);
         cx.notify();
     }
@@ -840,6 +969,16 @@ impl Render for DiffPanel {
                                                     .bg(c::editor_dark())
                                                     .px_2()
                                                     .py_1()
+                                                    .on_key_down(cx.listener(
+                                                        |this, event: &KeyDownEvent, window, cx| {
+                                                            if event.keystroke.modifiers.control
+                                                                && event.keystroke.key == "enter"
+                                                            {
+                                                                this.commit(window, cx);
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
                                                     .child(
                                                         Textarea::new(&self.commit_input)
                                                             .appearance(false)
@@ -848,16 +987,18 @@ impl Render for DiffPanel {
                                             )
                                             .child(
                                                 h_flex()
-                                                    .gap_1p5()
+                                                    .flex_wrap()
+                                                    .gap_1()
                                                     .child(
                                                         Button::new("git-commit-btn")
                                                             .primary()
                                                             .xsmall()
                                                             .icon(IconName::Check)
-                                                            .label(format!(
-                                                                "Commit ({})",
-                                                                staged.len()
-                                                            ))
+                                                            .label(if self.amend_last {
+                                                                "Amend".to_owned()
+                                                            } else {
+                                                                format!("Commit ({})", staged.len())
+                                                            })
                                                             .disabled(self.busy)
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
@@ -865,6 +1006,24 @@ impl Render for DiffPanel {
                                                                 },
                                                             )),
                                                     )
+                                                    .child({
+                                                        let btn = Button::new("git-amend-toggle")
+                                                            .xsmall()
+                                                            .label("Amend")
+                                                            .disabled(
+                                                                self.busy || self.commits.is_empty(),
+                                                            );
+                                                        let btn = if self.amend_last {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        };
+                                                        btn.on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.toggle_amend(window, cx);
+                                                            },
+                                                        ))
+                                                    })
                                                     .child(
                                                         Button::new("git-stage-all")
                                                             .ghost()
@@ -877,6 +1036,35 @@ impl Render for DiffPanel {
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     this.stage_all(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("git-stash-push")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Stash")
+                                                            .disabled(
+                                                                self.busy
+                                                                    || self
+                                                                        .status_entries
+                                                                        .is_empty(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.stash_push(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("git-stash-pop")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Pop")
+                                                            .disabled(self.busy)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.stash_pop(cx);
                                                                 },
                                                             )),
                                                     ),
@@ -1345,12 +1533,151 @@ impl Render for DiffPanel {
                                 )
                                 .into_any_element()
                         } else {
-                            div()
+                            let hunk_count = if self.left_tab == LeftTab::Changes
+                                && matches!(self.scope, DiffScope::Unstaged | DiffScope::Staged)
+                            {
+                                self.selected_file
+                                    .as_ref()
+                                    .and_then(|sel| self.raw_file_diffs.get(sel.as_ref()))
+                                    .map(|raw| count_diff_hunks(raw))
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let active_hunk = if hunk_count == 0 {
+                                0
+                            } else {
+                                self.selected_hunk.min(hunk_count - 1)
+                            };
+                            let is_staged_scope = self.scope == DiffScope::Staged;
+                            v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
                                 .bg(c::editor_dark())
-                                .child(Diff::new(&self.state).line_number(true))
+                                .when(hunk_count > 0, |pane| {
+                                    pane.child(
+                                        h_flex()
+                                            .flex_none()
+                                            .h(px(28.))
+                                            .px_2p5()
+                                            .gap_1p5()
+                                            .bg(c::surface())
+                                            .border_b_1()
+                                            .border_color(c::border())
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(c::text_muted())
+                                                    .child(format!(
+                                                        "Hunk {} / {hunk_count}",
+                                                        active_hunk + 1
+                                                    )),
+                                            )
+                                            .when(hunk_count > 1, |bar| {
+                                                bar.child(
+                                                    Button::new("git-hunk-prev")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Prev")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.selected_hunk =
+                                                                    if active_hunk == 0 {
+                                                                        hunk_count - 1
+                                                                    } else {
+                                                                        active_hunk - 1
+                                                                    };
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("git-hunk-next")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Next")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.selected_hunk =
+                                                                    (active_hunk + 1) % hunk_count;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(div().flex_1())
+                                            .when(!is_staged_scope, |bar| {
+                                                bar.child(
+                                                    Button::new("git-hunk-stage")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .label("Stage Hunk")
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_selected_hunk(
+                                                                vec![
+                                                                    "apply".into(),
+                                                                    "--cached".into(),
+                                                                    "--unidiff-zero".into(),
+                                                                    "-".into(),
+                                                                ],
+                                                                "Staged hunk.".into(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("git-hunk-revert")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Revert Hunk")
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_selected_hunk(
+                                                                vec![
+                                                                    "apply".into(),
+                                                                    "-R".into(),
+                                                                    "--unidiff-zero".into(),
+                                                                    "-".into(),
+                                                                ],
+                                                                "Reverted hunk.".into(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            })
+                                            .when(is_staged_scope, |bar| {
+                                                bar.child(
+                                                    Button::new("git-hunk-unstage")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Unstage Hunk")
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_selected_hunk(
+                                                                vec![
+                                                                    "apply".into(),
+                                                                    "--cached".into(),
+                                                                    "-R".into(),
+                                                                    "--unidiff-zero".into(),
+                                                                    "-".into(),
+                                                                ],
+                                                                "Unstaged hunk.".into(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(Diff::new(&self.state).line_number(true)),
+                                )
                                 .into_any_element()
                         },
                     ),
@@ -1380,6 +1707,100 @@ fn exec_git(workspace: &str, args: &[String]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn exec_git_with_stdin(workspace: &str, args: &[String], input: &str) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["--no-optional-locks", "-C", workspace])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't run git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("Couldn't pipe patch to git: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Couldn't wait for git: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "Git command failed.".into()
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Splits a multi-file `git diff` string into a map keyed by relative file path.
+fn split_raw_file_diffs(patch: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut current_path: Option<String> = None;
+    let mut buf = String::new();
+    for line in patch.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(prev) = current_path.take() {
+                map.insert(prev, std::mem::take(&mut buf));
+            }
+            let b_path = rest
+                .trim_end()
+                .rsplit(" b/")
+                .next()
+                .unwrap_or("")
+                .trim_matches('"')
+                .to_owned();
+            if !b_path.is_empty() {
+                current_path = Some(b_path);
+                buf.push_str(line);
+            }
+        } else if current_path.is_some() {
+            buf.push_str(line);
+        }
+    }
+    if let Some(prev) = current_path {
+        map.insert(prev, buf);
+    }
+    map
+}
+
+fn count_diff_hunks(file_diff: &str) -> usize {
+    file_diff.lines().filter(|l| l.starts_with("@@ ")).count()
+}
+
+/// Builds a standalone unified patch containing only the `hunk_index`-th hunk
+/// of a single-file `git diff`, returning `(patch, total_hunks)`.
+fn build_single_hunk_patch(file_diff: &str, hunk_index: usize) -> Option<(String, usize)> {
+    let mut header = String::new();
+    let mut hunks: Vec<String> = Vec::new();
+    for line in file_diff.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            hunks.push(line.to_owned());
+        } else if let Some(cur) = hunks.last_mut() {
+            cur.push_str(line);
+        } else {
+            header.push_str(line);
+        }
+    }
+    if hunks.is_empty() {
+        return None;
+    }
+    let total = hunks.len();
+    let idx = hunk_index.min(total - 1);
+    let mut out = header;
+    out.push_str(&hunks[idx]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some((out, total))
+}
+
 fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, String> {
     let status_out = exec_git(
         workspace,
@@ -1389,6 +1810,7 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
 
     let diff_args: Vec<String> = scope.git_args().iter().map(|s| (*s).to_owned()).collect();
     let patch = exec_git(workspace, &diff_args).unwrap_or_default();
+    let raw_file_diffs = split_raw_file_diffs(&patch);
     let mut files = if patch.trim().is_empty() {
         Vec::new()
     } else {
@@ -1420,6 +1842,7 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
 
     Ok(LoadedGitState {
         files,
+        raw_file_diffs,
         status,
         commits,
     })
@@ -1819,8 +2242,9 @@ mod tests {
     use gpui_component::diff::{DiffFile, DiffParseOptions};
 
     use super::{
-        parse_blame_porcelain, parse_git_branches, parse_git_log, parse_numstat_line,
-        parse_porcelain_status, parse_unified_zero_hunks, revert_hunk_in_text, HunkKind,
+        build_single_hunk_patch, count_diff_hunks, parse_blame_porcelain, parse_git_branches,
+        parse_git_log, parse_numstat_line, parse_porcelain_status, parse_unified_zero_hunks,
+        revert_hunk_in_text, split_raw_file_diffs, HunkKind,
     };
 
     #[test]
@@ -1930,5 +2354,35 @@ mod tests {
             reverted_first,
             "fn main() {\nlet a = 1;\nlet c = 4;\nlet d = 5;\n}\n"
         );
+    }
+
+    #[test]
+    fn splits_raw_file_diffs_and_extracts_single_hunk_patch() {
+        let raw = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "@@ -10,2 +10,2 @@\n",
+            "-let y = 3;\n",
+            "+let y = 4;\n",
+            "diff --git a/src/b.rs b/src/b.rs\n",
+            "--- a/src/b.rs\n",
+            "+++ b/src/b.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let map = split_raw_file_diffs(raw);
+        assert_eq!(map.len(), 2);
+        let a_diff = map.get("src/a.rs").unwrap();
+        assert_eq!(count_diff_hunks(a_diff), 2);
+        let (hunk2, total) = build_single_hunk_patch(a_diff, 1).unwrap();
+        assert_eq!(total, 2);
+        assert!(hunk2.contains("--- a/src/a.rs"));
+        assert!(hunk2.contains("-let y = 3;"));
+        assert!(!hunk2.contains("-let x = 1;"));
     }
 }

@@ -62,6 +62,16 @@ impl Workspace {
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Velum Code".into());
         let running = thread.is_some_and(|t| t.running);
+        let has_reply = thread.is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!(e, crate::sample::Entry::Assistant(s) if !s.trim().is_empty()))
+        });
+        let has_prompt = thread.is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!(e, crate::sample::Entry::User(s) if !s.trim().is_empty()))
+        });
         let running_badge = thread.filter(|t| t.running).map(|t| {
             (
                 t.monitor.phase,
@@ -148,6 +158,28 @@ impl Workspace {
                         .text_color(color)
                         .child(phase_indicator("toolbar-working", phase))
                         .child(div().font_family(MONO).child(label)),
+                )
+            })
+            .when(!running && has_reply, |d| {
+                d.child(
+                    icon_button(
+                        "agent-copy-reply",
+                        IconName::Copy,
+                        "Copy last assistant reply",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_last_reply(cx))),
+                )
+            })
+            .when(!running && has_prompt, |d| {
+                d.child(
+                    Button::new("agent-regenerate")
+                        .ghost()
+                        .xsmall()
+                        .icon(KitIcon::RotateCcw)
+                        .tooltip("Regenerate last turn")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.regenerate_last_turn(window, cx);
+                        })),
                 )
             })
             .when(running, |d| {

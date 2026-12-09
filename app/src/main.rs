@@ -237,6 +237,8 @@ struct Workspace {
     installed_extensions: Vec<extensions::InstalledExtension>,
     extensions_tab: ExtensionsTab,
     extensions_query: Entity<TextareaState>,
+    installed_ext_query: Entity<TextareaState>,
+    expanded_extension_id: Option<String>,
     extensions_results: Vec<extensions::MarketplaceItem>,
     extensions_loading: bool,
     extensions_loaded_once: bool,
@@ -280,6 +282,8 @@ struct Workspace {
     modal_scroll: ScrollHandle,
     /// Live search query input for the Settings panel.
     settings_query: Entity<TextareaState>,
+    /// Live filter input for the Threads & History sidebar.
+    thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
     sidebar_width: f32,
     agent_width: f32,
@@ -560,6 +564,26 @@ impl Workspace {
         let settings_query = input("Filter settings & shortcuts…", 1, window, cx);
         let settings_query_events = cx.subscribe_in(
             &settings_query,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let thread_search = input("Filter threads & history…", 1, window, cx);
+        let thread_search_events = cx.subscribe_in(
+            &thread_search,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let installed_ext_query = input("Filter installed extensions…", 1, window, cx);
+        let installed_ext_query_events = cx.subscribe_in(
+            &installed_ext_query,
             window,
             |_this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -976,6 +1000,8 @@ impl Workspace {
             installed_extensions,
             extensions_tab: ExtensionsTab::BrowseZed,
             extensions_query,
+            installed_ext_query,
+            expanded_extension_id: None,
             extensions_results: Vec::new(),
             extensions_loading: false,
             extensions_loaded_once: false,
@@ -1009,6 +1035,7 @@ impl Workspace {
             modal_selected_index: 0,
             modal_scroll: ScrollHandle::new(),
             settings_query,
+            thread_search,
             sidebar_width: 250.,
             agent_width: 430.,
             terminal_height: 280.,
@@ -1072,6 +1099,8 @@ impl Workspace {
                 symbol_picker_events,
                 branch_input_events,
                 settings_query_events,
+                thread_search_events,
+                installed_ext_query_events,
                 inline_edit_events,
                 goto_line_events,
                 extensions_query_events,

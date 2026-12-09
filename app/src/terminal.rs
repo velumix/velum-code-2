@@ -23,7 +23,12 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor,
 use futures::channel::mpsc;
 use futures::StreamExt as _;
 use gpui::{prelude::FluentBuilder as _, *};
-use gpui_component::{button::ButtonVariants as _, h_flex, v_flex, Sizable as _};
+use gpui_component::{
+    button::ButtonVariants as _,
+    h_flex,
+    input::{InputEvent, Textarea, TextareaState},
+    v_flex, Sizable as _,
+};
 use gpui_kit_assets::IconName as KitIcon;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use regex::Regex;
@@ -140,6 +145,7 @@ pub struct TerminalPanel {
     selecting: bool,
     scroll_lines: f32,
     link: Option<Link>,
+    search_highlight: Option<(i32, usize, usize)>,
     _pump: Option<Task<()>>,
 }
 
@@ -169,6 +175,7 @@ impl TerminalPanel {
             selecting: false,
             scroll_lines: 0.,
             link: None,
+            search_highlight: None,
             _pump: None,
         };
         this.start(cx);
@@ -181,6 +188,49 @@ impl TerminalPanel {
             self.font_size = clamped;
             cx.notify();
         }
+    }
+
+    pub fn set_search_highlight(
+        &mut self,
+        hit: Option<(i32, usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_highlight = hit;
+        cx.notify();
+    }
+
+    pub fn find_in_scrollback(&self, query: &str) -> Vec<(i32, usize, usize)> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        self.with_term(|term| {
+            let top = -(term.grid().history_size() as i32);
+            let bottom = term.grid().screen_lines() as i32 - 1;
+            let mut rows = Vec::new();
+            for line in top..=bottom {
+                rows.push((line, row_text(term, Line(line))));
+            }
+            find_scrollback_matches(&rows, query)
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn scroll_to_grid_line(&mut self, target_line: i32, cx: &mut Context<Self>) {
+        self.with_term(|term| {
+            let current_offset = term.grid().display_offset() as i32;
+            let screen_rows = term.grid().screen_lines() as i32;
+            let history_size = term.grid().history_size() as i32;
+            let delta = scroll_delta_for_target_line(
+                target_line,
+                current_offset,
+                screen_rows,
+                history_size,
+            );
+            if delta != 0 {
+                term.scroll_display(Scroll::Delta(delta));
+            }
+        });
+        cx.notify();
     }
 
     pub fn tab_label(&self) -> String {
@@ -665,6 +715,7 @@ impl Render for TerminalPanel {
         let term = self.session.as_ref().map(|s| s.term.clone());
         let layout = self.layout.clone();
         let link = self.link.clone();
+        let search_hit = self.search_highlight;
         let focused = self.focus.is_focused(window);
         let font_size_val = self.font_size;
         let palette = c::terminal_palette();
@@ -701,7 +752,14 @@ impl Render for TerminalPanel {
                     let Ok(term) = term.lock() else {
                         return Frame::default();
                     };
-                    snapshot_grid(&term, metrics, focused, link.as_ref(), &palette)
+                    snapshot_grid(
+                        &term,
+                        metrics,
+                        focused,
+                        link.as_ref(),
+                        search_hit,
+                        &palette,
+                    )
                 };
                 shape_snapshot(snapshot, font_size, cell_width, window)
             },
@@ -824,6 +882,7 @@ fn snapshot_grid(
     metrics: GridMetrics,
     focused: bool,
     link: Option<&Link>,
+    search_hit: Option<(i32, usize, usize)>,
     palette: &c::TerminalPalette,
 ) -> GridSnapshot {
     let GridMetrics {
@@ -873,6 +932,9 @@ fn snapshot_grid(
             fg = default_bg;
         }
         let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
+        let is_search_hit = search_hit.is_some_and(|(line, start, end)| {
+            line == indexed.point.line.0 && (start..end).contains(&col)
+        });
         let linked =
             link.is_some_and(|l| l.line == indexed.point.line.0 && (l.start..l.end).contains(&col));
         if linked {
@@ -880,7 +942,9 @@ fn snapshot_grid(
         }
         let x = cell_width * col as f32;
         let y = line_height * row as f32;
-        let background = if selected {
+        let background = if is_search_hit {
+            Some(c::yellow().opacity(0.4))
+        } else if selected {
             Some(selection_bg)
         } else if bg != default_bg {
             Some(bg)
@@ -1332,6 +1396,11 @@ pub struct TerminalDock {
     tabs: Vec<TerminalTab>,
     active: usize,
     next_id: u64,
+    find_open: bool,
+    find_input: Entity<TextareaState>,
+    _find_sub: Subscription,
+    find_matches: Vec<(i32, usize, usize)>,
+    find_current: usize,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalDock {}
@@ -1341,8 +1410,23 @@ impl TerminalDock {
         workspace: String,
         app: Option<AppHandle>,
         font_size: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let find_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Find in terminal output — Enter next, Shift+Enter prev")
+        });
+        let find_sub = cx.subscribe_in(
+            &find_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => this.run_find(cx),
+                InputEvent::PressEnter { shift, .. } => this.step_find(!shift, cx),
+                _ => {}
+            },
+        );
         let mut this = Self {
             workspace,
             app,
@@ -1350,9 +1434,78 @@ impl TerminalDock {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            find_open: false,
+            find_input,
+            _find_sub: find_sub,
+            find_matches: Vec::new(),
+            find_current: 0,
         };
         this.add_tab("auto", None, cx);
         this
+    }
+
+    pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = !self.find_open;
+        if self.find_open {
+            self.find_input.update(cx, |s, cx| s.focus(window, cx));
+            self.run_find(cx);
+        } else {
+            self.clear_find_highlight(cx);
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_find_highlight(&mut self, cx: &mut Context<Self>) {
+        self.find_matches.clear();
+        self.find_current = 0;
+        for tab in &self.tabs {
+            tab.panel
+                .update(cx, |p, cx| p.set_search_highlight(None, cx));
+        }
+    }
+
+    fn run_find(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let Some(panel) = self.tabs.get(self.active).map(|t| t.panel.clone()) else {
+            return;
+        };
+        self.find_matches = panel.read(cx).find_in_scrollback(&query);
+        if self.find_matches.is_empty() {
+            self.find_current = 0;
+            panel.update(cx, |p, cx| p.set_search_highlight(None, cx));
+        } else {
+            self.find_current = self.find_matches.len() - 1;
+            let hit = self.find_matches[self.find_current];
+            panel.update(cx, |p, cx| {
+                p.set_search_highlight(Some(hit), cx);
+                p.scroll_to_grid_line(hit.0, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            self.run_find(cx);
+            return;
+        }
+        let len = self.find_matches.len();
+        self.find_current = if forward {
+            (self.find_current + 1) % len
+        } else if self.find_current == 0 {
+            len - 1
+        } else {
+            self.find_current - 1
+        };
+        let hit = self.find_matches[self.find_current];
+        if let Some(panel) = self.tabs.get(self.active).map(|t| t.panel.clone()) {
+            panel.update(cx, |p, cx| {
+                p.set_search_highlight(Some(hit), cx);
+                p.scroll_to_grid_line(hit.0, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -1566,6 +1719,16 @@ impl Render for TerminalDock {
                         },
                     )))
                     .child(
+                        Button::new("terminal-find-toggle")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Search)
+                            .tooltip("Find in terminal output")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_find(window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("terminal-restart")
                             .ghost()
                             .xsmall()
@@ -1584,18 +1747,131 @@ impl Render for TerminalDock {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Close))),
                     ),
             )
+            .when(self.find_open, |d| {
+                let query_non_empty = !self.find_input.read(cx).value().trim().is_empty();
+                let status = if self.find_matches.is_empty() {
+                    if query_non_empty {
+                        "No matches".to_owned()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    format!("{} / {}", self.find_current + 1, self.find_matches.len())
+                };
+                d.child(
+                    h_flex()
+                        .h(px(30.))
+                        .flex_none()
+                        .px_2()
+                        .gap_1p5()
+                        .bg(c::surface())
+                        .border_b_1()
+                        .border_color(c::border())
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.toggle_find(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .xsmall()
+                                .text_color(c::text_placeholder()),
+                        )
+                        .child(
+                            div()
+                                .w(px(260.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(
+                                    Textarea::new(&self.find_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                        )
+                        .when(!status.is_empty(), |bar| {
+                            bar.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(status),
+                            )
+                        })
+                        .child(
+                            Button::new("term-find-prev")
+                                .ghost()
+                                .xsmall()
+                                .label("Prev")
+                                .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
+                        )
+                        .child(
+                            Button::new("term-find-next")
+                                .ghost()
+                                .xsmall()
+                                .label("Next")
+                                .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("term-find-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(KitIcon::X)
+                                .tooltip("Close find bar (Esc)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_find(window, cx);
+                                })),
+                        ),
+                )
+            })
             .when_some(active_panel, |d, panel| {
                 d.child(div().flex_1().min_h_0().w_full().child(panel))
             })
     }
 }
 
+/// Case-insensitive substring search across terminal scrollback rows, returning
+/// `(grid_line, start_col, end_col)` in character column coordinates.
+fn find_scrollback_matches(rows: &[(i32, String)], query: &str) -> Vec<(i32, usize, usize)> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_cols = needle.chars().count();
+    let mut hits = Vec::new();
+    for (line, text) in rows {
+        let lower = text.to_ascii_lowercase();
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(&needle) {
+            let byte_pos = from + rel;
+            let start_col = lower[..byte_pos].chars().count();
+            hits.push((*line, start_col, start_col + needle_cols));
+            from = byte_pos + needle.len();
+        }
+    }
+    hits
+}
+
+/// Computes the `Scroll::Delta` needed to center `target_line` vertically in the terminal viewport.
+fn scroll_delta_for_target_line(
+    target_line: i32,
+    current_offset: i32,
+    screen_rows: i32,
+    history_size: i32,
+) -> i32 {
+    let desired = (screen_rows / 2 - target_line).clamp(0, history_size.max(0));
+    desired - current_offset
+}
+
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui's `test` macro would shadow the built-in `#[test]`.
     use super::{
-        clamp_font_size, find_path_candidates, key_bytes, prompt_directory, resolve,
-        DEFAULT_FONT_SIZE,
+        clamp_font_size, find_path_candidates, find_scrollback_matches, key_bytes,
+        prompt_directory, resolve, scroll_delta_for_target_line, DEFAULT_FONT_SIZE,
     };
     use alacritty_terminal::term::color::Colors;
     use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
@@ -1738,5 +2014,18 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0].2, "http://localhost:5173/");
         assert_eq!(urls[1].2, "https://zed.dev");
+    }
+
+    #[test]
+    fn finds_scrollback_matches_and_centers_target_line() {
+        let rows = vec![
+            (-50, "WARN: retrying connection".to_owned()),
+            (-49, "all clear".to_owned()),
+            (3, "warn again: Warn!".to_owned()),
+        ];
+        let hits = find_scrollback_matches(&rows, "warn");
+        assert_eq!(hits, vec![(-50, 0, 4), (3, 0, 4), (3, 12, 16)]);
+        assert_eq!(scroll_delta_for_target_line(-50, 0, 24, 100), 62);
+        assert_eq!(scroll_delta_for_target_line(20, 40, 24, 100), -40);
     }
 }
