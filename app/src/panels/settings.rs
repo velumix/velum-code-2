@@ -3,7 +3,9 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    h_flex,
+    input::Textarea,
+    v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
 use super::excerpt;
@@ -73,6 +75,125 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
+        let query = self
+            .settings_query
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let show_theme = settings_section_matches(&query, "theme color dark light appearance");
+        let show_icons = settings_section_matches(&query, "icon theme file icons appearance");
+        let show_provider = settings_section_matches(
+            &query,
+            "default provider model conversation agent claude codex gemini",
+        );
+        let show_approvals =
+            settings_section_matches(&query, "tool approvals yolo auto approve ask safety");
+        let show_toolchains = settings_section_matches(
+            &query,
+            "languages lsp toolchains language server install rust python typescript",
+        );
+        let show_editor = settings_section_matches(
+            &query,
+            "editor lsp format on save soft wrap font size zoom",
+        );
+        let show_layout = settings_section_matches(
+            &query,
+            "layout sidebar width agent dock terminal height panel size",
+        );
+        let show_workspace =
+            settings_section_matches(&query, "workspace folder branch git terminal");
+        let show_updates = settings_section_matches(
+            &query,
+            "updates version github releases auto check download",
+        );
+        let show_backend = settings_section_matches(&query, "backend runner appearance json");
+        let all_shortcuts = [
+            ("Ctrl+P", "Quick Open File"),
+            ("Ctrl+Shift+P", "Command Palette"),
+            ("Ctrl+K", "Inline AI Edit"),
+            ("Ctrl+L", "Attach Selection to Agent"),
+            ("Ctrl+G", "Go to Line"),
+            ("Ctrl+Shift+O", "File Symbols"),
+            ("Ctrl+T", "Workspace Symbols"),
+            ("Ctrl+Shift+F", "Search Workspace"),
+            ("Ctrl+Shift+G", "Git Diff & Commit"),
+            ("Ctrl+Shift+V", "Split Preview"),
+            ("Ctrl+\\", "Split Editor"),
+            ("Ctrl+Shift+T", "Reopen Closed Tab"),
+            ("Ctrl+`", "Toggle Terminal"),
+            ("Ctrl+,", "Open Settings"),
+            ("Shift+Enter", "Run Notebook Cell"),
+        ];
+        let shortcuts_section_hit =
+            settings_section_matches(&query, "keyboard shortcuts keybindings hotkeys");
+        let visible_shortcuts: Vec<(&'static str, &'static str)> = all_shortcuts
+            .into_iter()
+            .filter(|(keys, desc)| {
+                query.is_empty()
+                    || shortcuts_section_hit
+                    || keys.to_ascii_lowercase().contains(&query)
+                    || desc.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        let show_shortcuts = !visible_shortcuts.is_empty();
+        let any_section = show_theme
+            || show_icons
+            || show_provider
+            || show_approvals
+            || show_toolchains
+            || show_editor
+            || show_layout
+            || show_workspace
+            || show_updates
+            || show_shortcuts
+            || show_backend;
+
+        let search_bar = h_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(c::border())
+            .bg(c::surface())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .gap_1p5()
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::bg())
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .text_color(c::text_placeholder()),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Textarea::new(&self.settings_query)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                    )
+                    .when(!query.is_empty(), |d| {
+                        d.child(
+                            Button::new("settings-search-clear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Clear filter")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.settings_query
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+
         let section = |title: &'static str| {
             div()
                 .pt_3()
@@ -81,19 +202,30 @@ impl Workspace {
                 .text_color(c::text_muted())
                 .child(title)
         };
-        let content = v_flex()
+        let mut body = v_flex()
             .id("settings-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .p_3()
-            .gap_1p5()
-            .child(section("THEME"))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
+            .gap_1p5();
+        if !any_section {
+            body = body.child(
+                div()
+                    .py_6()
+                    .text_xs()
+                    .text_color(c::text_muted())
+                    .child(format!("No settings match \"{query}\".")),
+            );
+        }
+        if show_theme {
+            body = body
+                .child(section("THEME"))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
                         let active = self.custom_theme_id.is_none() && self.theme == theme;
                         let swatches = c::preview_swatches(theme);
                         h_flex()
@@ -190,9 +322,12 @@ impl Workspace {
                                 this.open_view(ViewKind::Extensions, cx);
                             })),
                     ),
-            )
-            .child(section("ICON THEME"))
-            .child(
+            );
+        }
+        if show_icons {
+            body = body
+                .child(section("ICON THEME"))
+                .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
@@ -224,12 +359,18 @@ impl Workspace {
                                 }))
                             }),
                     ),
-            )
-            .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
-            .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
-            .children(provider_rows)
-            .child(section("TOOL APPROVALS"))
-            .child(
+            );
+        }
+        if show_provider {
+            body = body
+                .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
+                .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
+                .children(provider_rows);
+        }
+        if show_approvals {
+            body = body
+                .child(section("TOOL APPROVALS"))
+                .child(
                 h_flex()
                     .gap_2()
                     .child({
@@ -250,9 +391,12 @@ impl Workspace {
                             cx.notify();
                         }))
                     }),
-            )
-            .child(section("LANGUAGES & LSP TOOLCHAINS"))
-            .child(
+            );
+        }
+        if show_toolchains {
+            body = body
+                .child(section("LANGUAGES & LSP TOOLCHAINS"))
+                .child(
                 h_flex()
                     .gap_2()
                     .child(
@@ -393,9 +537,12 @@ impl Workspace {
                         }))
                     })
                     .into_any_element()
-            }))
-            .child(section("EDITOR & LSP"))
-            .child(
+            }));
+        }
+        if show_editor {
+            body = body
+                .child(section("EDITOR & LSP"))
+                .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
@@ -466,49 +613,176 @@ impl Workspace {
                                 this.adjust_editor_font(1., false, cx);
                             })),
                     ),
-            )
-            .child(section("LAYOUT"))
-            .child(
+            );
+        }
+        if show_layout {
+            let sidebar_w = self.sidebar_width.round() as i32;
+            let agent_w = self.agent_width.round() as i32;
+            let term_h = self.terminal_height.round() as i32;
+            let stepper = |label: &'static str,
+                           value: i32,
+                           dec_btn: Button,
+                           inc_btn: Button| {
                 h_flex()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(c::border())
+                    .bg(c::surface())
+                    .text_xs()
+                    .child(div().text_color(c::text_muted()).child(label))
+                    .child(dec_btn)
+                    .child(div().font_family(MONO).child(format!("{value}px")))
+                    .child(inc_btn)
+            };
+            body = body.child(section("LAYOUT")).child(
+                h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("settings-sidebar")
                             .small()
-                            .label(if self.sidebar_open { "Sidebar shown" } else { "Sidebar hidden" })
+                            .label(if self.sidebar_open {
+                                "Sidebar shown"
+                            } else {
+                                "Sidebar hidden"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_open = !this.sidebar_open;
                                 this.save_shell_preferences();
                                 cx.notify();
                             })),
-                    ),
-            )
-            .child(section("WORKSPACE"))
-            .child(div().text_xs().text_color(c::text_muted()).child(self.workspace_path()))
-            .child(
-                div().text_xs().text_color(c::text_placeholder()).child(if self.branch.is_empty() {
-                    "Not a git repository (or detached HEAD).".into()
-                } else {
-                    format!("Branch: {}", self.branch)
-                }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("settings-open-folder")
-                            .small()
-                            .label("Open folder")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_workspace_folder(cx))),
                     )
+                    .child(stepper(
+                        "Sidebar",
+                        sidebar_w,
+                        Button::new("layout-sidebar-dec")
+                            .ghost()
+                            .xsmall()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_width = (this.sidebar_width - 20.).clamp(180., 480.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                        Button::new("layout-sidebar-inc")
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_width = (this.sidebar_width + 20.).clamp(180., 480.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                    ))
+                    .child(stepper(
+                        "Agent",
+                        agent_w,
+                        Button::new("layout-agent-dec")
+                            .ghost()
+                            .xsmall()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_width = (this.agent_width - 20.).clamp(280., 780.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                        Button::new("layout-agent-inc")
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_width = (this.agent_width + 20.).clamp(280., 780.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                    ))
+                    .child(stepper(
+                        "Terminal",
+                        term_h,
+                        Button::new("layout-term-dec")
+                            .ghost()
+                            .xsmall()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_height =
+                                    (this.terminal_height - 20.).clamp(140., 760.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                        Button::new("layout-term-inc")
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_height =
+                                    (this.terminal_height + 20.).clamp(140., 760.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                    ))
                     .child(
-                        Button::new("settings-open-terminal")
+                        Button::new("layout-reset-sizes")
                             .small()
-                            .label("Open terminal")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_terminal(window, cx))),
+                            .label("Reset sizes")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_width = 250.;
+                                this.agent_width = 430.;
+                                this.terminal_height = 280.;
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
                     ),
-            )
-            .child(section("UPDATES & VERSION"))
-            .child(
+            );
+        }
+        if show_workspace {
+            let branch_text = if self.branch.is_empty() {
+                "Not a git repository (or detached HEAD).".into()
+            } else {
+                format!("Branch: {}", self.branch)
+            };
+            body = body
+                .child(section("WORKSPACE"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_muted())
+                        .child(self.workspace_path()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_placeholder())
+                        .child(branch_text),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-open-folder")
+                                .small()
+                                .label("Open folder")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_workspace_folder(cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-open-terminal")
+                                .small()
+                                .label("Open terminal")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_terminal(window, cx)
+                                })),
+                        ),
+                );
+        }
+        if show_updates {
+            body = body
+                .child(section("UPDATES & VERSION"))
+                .child(
                 div()
                     .text_xs()
                     .text_color(c::text_muted())
@@ -655,31 +929,16 @@ impl Workspace {
                                     }),
                             ),
                     )
-            })
-            .child(section("KEYBOARD SHORTCUTS"))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(
-                        [
-                            ("Ctrl+P", "Quick Open File"),
-                            ("Ctrl+Shift+P", "Command Palette"),
-                            ("Ctrl+K", "Inline AI Edit"),
-                            ("Ctrl+L", "Attach Selection to Agent"),
-                            ("Ctrl+G", "Go to Line"),
-                            ("Ctrl+Shift+O", "File Symbols"),
-                            ("Ctrl+T", "Workspace Symbols"),
-                            ("Ctrl+Shift+F", "Search Workspace"),
-                            ("Ctrl+Shift+G", "Git Diff & Commit"),
-                            ("Ctrl+Shift+V", "Split Preview"),
-                            ("Ctrl+\\", "Split Editor"),
-                            ("Ctrl+`", "Toggle Terminal"),
-                            ("Ctrl+,", "Open Settings"),
-                            ("Shift+Enter", "Run Notebook Cell"),
-                        ]
-                        .into_iter()
-                        .map(|(keys, desc)| {
+            });
+        }
+        if show_shortcuts {
+            body = body
+                .child(section("KEYBOARD SHORTCUTS"))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(visible_shortcuts.into_iter().map(|(keys, desc)| {
                             h_flex()
                                 .gap_1p5()
                                 .px_2()
@@ -700,13 +959,49 @@ impl Workspace {
                                         .child(keys),
                                 )
                                 .child(div().text_color(c::text_muted()).child(desc))
-                        }),
-                    ),
-            )
-            .child(section("BACKEND"))
-            .child(div().text_xs().text_color(c::text_muted()).child(backend_line))
-            .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."))
+                        })),
+                );
+        }
+        if show_backend {
+            body = body
+                .child(section("BACKEND"))
+                .child(div().text_xs().text_color(c::text_muted()).child(backend_line))
+                .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."));
+        }
+        let content = v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(search_bar)
+            .child(body)
             .into_any_element();
         self.panel_frame("Settings", content, cx)
+    }
+}
+
+/// Multi-word substring matcher for Settings section filtering.
+fn settings_section_matches(query: &str, keywords: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    query
+        .split_whitespace()
+        .all(|word| keywords.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settings_section_matches;
+
+    #[test]
+    fn filters_settings_sections_by_multi_word_query() {
+        assert!(settings_section_matches("", "theme color"));
+        assert!(settings_section_matches(
+            "font zoom",
+            "editor lsp format on save soft wrap font size zoom"
+        ));
+        assert!(!settings_section_matches(
+            "font git",
+            "editor lsp format on save soft wrap font size zoom"
+        ));
     }
 }

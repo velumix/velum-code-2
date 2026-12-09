@@ -18,87 +18,118 @@ impl Workspace {
         if !self.quick_open_open {
             return div().into_any_element();
         }
-        let matches = self.quick_open_matches(cx);
-        let selected = if matches.is_empty() {
-            0
+        let raw_query = self.quick_open_query.read(cx).value().to_string();
+        let goto_mode = raw_query.trim_start().starts_with(':');
+        let rows: Vec<AnyElement> = if goto_mode {
+            let parsed = crate::editor::parse_goto_line(&raw_query);
+            let label = match parsed {
+                Some((line, Some(col))) => format!("Go to Line {line}, Column {col}"),
+                Some((line, None)) => format!("Go to Line {line}"),
+                None => "Type a line number (e.g. :42 or :42:10)…".to_owned(),
+            };
+            vec![h_flex()
+                .id(("quick-open-row", 0usize))
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(c::element_selected())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.quick_open_run_selected(window, cx);
+                }))
+                .child(Icon::new(IconName::ArrowRight).xsmall().text_color(c::accent()))
+                .child(div().flex_1().text_sm().text_color(c::text()).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_placeholder())
+                        .child("Enter"),
+                )
+                .into_any_element()]
         } else {
-            self.modal_selected_index.min(matches.len() - 1)
-        };
-        let rows: Vec<AnyElement> = matches
-            .into_iter()
-            .enumerate()
-            .map(|(ix, file)| {
-                let path = file.path.clone();
-                let rel = file.rel.clone();
-                let (dir_part, file_name) = match rel.rsplit_once('/') {
-                    Some((dir, name)) => (Some(dir.to_owned()), name.to_owned()),
-                    None => (None, rel.clone()),
-                };
-                let lang = crate::languages::detect_for_path(&path, None);
-                let icon_path = crate::extensions::resolve_file_icon(&path);
-                h_flex()
-                    .id(("quick-open-row", ix))
-                    .gap_2()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c::element_hover()))
-                    .when(ix == selected, |d| d.bg(c::element_selected()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.quick_open_open = false;
-                        this.quick_open_query
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.open_in_editor(path.clone(), None, None, window, cx);
-                    }))
-                    .child(if let Some(icon_path) = icon_path {
-                        img(icon_path)
-                            .size(px(15.))
-                            .object_fit(ObjectFit::Contain)
-                            .flex_none()
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(lang.hsla())
-                            .flex_none()
-                            .into_any_element()
-                    })
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(c::text())
-                                    .child(file_name),
-                            )
-                            .when_some(dir_part, |row, dir| {
-                                row.child(
+            let matches = self.quick_open_matches(cx);
+            let selected = if matches.is_empty() {
+                0
+            } else {
+                self.modal_selected_index.min(matches.len() - 1)
+            };
+            matches
+                .into_iter()
+                .enumerate()
+                .map(|(ix, file)| {
+                    let path = file.path.clone();
+                    let rel = file.rel.clone();
+                    let (dir_part, file_name) = match rel.rsplit_once('/') {
+                        Some((dir, name)) => (Some(dir.to_owned()), name.to_owned()),
+                        None => (None, rel.clone()),
+                    };
+                    let lang = crate::languages::detect_for_path(&path, None);
+                    let icon_path = crate::extensions::resolve_file_icon(&path);
+                    h_flex()
+                        .id(("quick-open-row", ix))
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::element_hover()))
+                        .when(ix == selected, |d| d.bg(c::element_selected()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.quick_open_open = false;
+                            this.quick_open_query
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.open_in_editor(path.clone(), None, None, window, cx);
+                        }))
+                        .child(if let Some(icon_path) = icon_path {
+                            img(icon_path)
+                                .size(px(15.))
+                                .object_fit(ObjectFit::Contain)
+                                .flex_none()
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(lang.hsla())
+                                .flex_none()
+                                .into_any_element()
+                        })
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
-                                        .child(dir),
+                                        .flex_none()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(c::text())
+                                        .child(file_name),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(lang.label),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+                                .when_some(dir_part, |row, dir| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(c::text_placeholder())
+                                            .child(dir),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child(lang.label),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
 
         div()
             .absolute()
@@ -175,6 +206,7 @@ impl Workspace {
                             .id("quick-open-scroll")
                             .max_h(px(360.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .gap_0p5()
                             .children(rows),
                     ),
@@ -393,6 +425,7 @@ impl Workspace {
                             .id("symbol-picker-scroll")
                             .max_h(px(360.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .gap_0p5()
                             .children(rows),
                     ),
@@ -780,6 +813,7 @@ impl Workspace {
                             .id("quick-fix-scroll")
                             .max_h(px(300.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .gap_0p5()
                             .children(rows),
                     ),

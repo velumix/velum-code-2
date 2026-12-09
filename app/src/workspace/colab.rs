@@ -893,6 +893,7 @@ impl Workspace {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .p_1p5()
                             .gap_0p5()
                             .children(rows),

@@ -112,6 +112,21 @@ impl Workspace {
         {
             self.editor_font_size = (size as f32).clamp(9., 28.);
         }
+        if let Some(w) = gpui
+            .get("sidebar_width")
+            .and_then(serde_json::Value::as_f64)
+        {
+            self.sidebar_width = (w as f32).clamp(180., 480.);
+        }
+        if let Some(w) = gpui.get("agent_width").and_then(serde_json::Value::as_f64) {
+            self.agent_width = (w as f32).clamp(280., 780.);
+        }
+        if let Some(h) = gpui
+            .get("terminal_height")
+            .and_then(serde_json::Value::as_f64)
+        {
+            self.terminal_height = (h as f32).clamp(140., 760.);
+        }
         if let Some(theme_id) = gpui.get("theme").and_then(serde_json::Value::as_str) {
             self.theme = palette::AppTheme::from_id(theme_id);
         }
@@ -197,6 +212,9 @@ impl Workspace {
             "format_on_save": self.format_on_save,
             "soft_wrap": self.soft_wrap,
             "editor_font_size": self.editor_font_size,
+            "sidebar_width": self.sidebar_width,
+            "agent_width": self.agent_width,
+            "terminal_height": self.terminal_height,
             "theme": self.theme.id(),
             "custom_theme": self.custom_theme_id,
             "icon_theme": self.icon_theme_id,
