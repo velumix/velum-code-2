@@ -36,9 +36,9 @@ pub(crate) fn phase_color(phase: ModelPhase) -> Hsla {
 pub(crate) fn phase_indicator(id: impl Into<ElementId>, phase: ModelPhase) -> AnyElement {
     let color = phase_color(phase);
     match phase {
-        ModelPhase::Responding
-        | ModelPhase::WaitingApproval
-        | ModelPhase::WaitingQuestion => pulse_dot(id, color).into_any_element(),
+        ModelPhase::Responding | ModelPhase::WaitingApproval | ModelPhase::WaitingQuestion => {
+            pulse_dot(id, color).into_any_element()
+        }
         ModelPhase::Completed => Icon::new(IconName::CircleCheck)
             .xsmall()
             .text_color(color)
@@ -988,39 +988,35 @@ impl Workspace {
                                         .child(stats.join(" · ")),
                                 )
                                 .when(!active_tools.is_empty(), |tray| {
-                                    tray.child(
-                                        v_flex().gap_1().pt_0p5().children(
-                                            active_tools.iter().enumerate().map(|(ix, tool)| {
-                                                h_flex()
-                                                    .id(("monitor-active-tool", ix))
-                                                    .gap_1p5()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(c::surface())
-                                                    .child(spinner(
-                                                        ("monitor-tool-spin", ix),
-                                                        c::accent(),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_color(c::text())
-                                                            .child(tool.label()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(MONO)
-                                                            .text_color(c::accent())
-                                                            .child(format_elapsed_live(
-                                                                tool.elapsed(),
-                                                            )),
-                                                    )
-                                            }),
-                                        ),
-                                    )
+                                    tray.child(v_flex().gap_1().pt_0p5().children(
+                                        active_tools.iter().enumerate().map(|(ix, tool)| {
+                                            h_flex()
+                                                .id(("monitor-active-tool", ix))
+                                                .gap_1p5()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(c::surface())
+                                                .child(spinner(
+                                                    ("monitor-tool-spin", ix),
+                                                    c::accent(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_color(c::text())
+                                                        .child(tool.label()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO)
+                                                        .text_color(c::accent())
+                                                        .child(format_elapsed_live(tool.elapsed())),
+                                                )
+                                        }),
+                                    ))
                                 }),
                         )
                     }),
