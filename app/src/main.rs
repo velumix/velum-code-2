@@ -79,6 +79,8 @@ actions!(
         FormatDocument,
         RenameSymbol,
         QuickFix,
+        FindReferences,
+        OpenProblems,
         ToggleLineComment,
         MoveLineUp,
         MoveLineDown,
@@ -158,6 +160,13 @@ enum EditorGroup {
 pub(crate) enum SymbolMode {
     Document,
     Workspace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProblemsFilter {
+    All,
+    Errors,
+    Warnings,
 }
 
 /// A surfaced notice, kept for the notifications panel.
@@ -306,6 +315,14 @@ struct Workspace {
     quick_fix_open: bool,
     quick_fix_loading: bool,
     quick_fix_items: Vec<lsp::QuickFixItem>,
+    /// Floating `Shift+F12` LSP Find All References modal state.
+    references_open: bool,
+    references_loading: bool,
+    references_items: Vec<lsp::ReferenceItem>,
+    /// Floating `Ctrl+Shift+M` Workspace Problems panel state.
+    problems_open: bool,
+    problems_filter: ProblemsFilter,
+    problems_query: Entity<TextareaState>,
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
@@ -589,6 +606,22 @@ impl Workspace {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        );
+        let problems_query = input("Filter problems by message or file…", 1, window, cx);
+        let problems_query_events = cx.subscribe_in(
+            &problems_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.problems_run_selected(window, cx);
+                }
+                _ => {}
             },
         );
         let inline_edit_input = input(
@@ -1052,6 +1085,12 @@ impl Workspace {
             quick_fix_open: false,
             quick_fix_loading: false,
             quick_fix_items: Vec::new(),
+            references_open: false,
+            references_loading: false,
+            references_items: Vec::new(),
+            problems_open: false,
+            problems_filter: ProblemsFilter::All,
+            problems_query,
             transcript,
             composer,
             backend: Backend::Starting,
@@ -1101,6 +1140,7 @@ impl Workspace {
                 settings_query_events,
                 thread_search_events,
                 installed_ext_query_events,
+                problems_query_events,
                 inline_edit_events,
                 goto_line_events,
                 extensions_query_events,
@@ -1124,26 +1164,8 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview_obscured = !self.preview_open
-            || self.view != ViewKind::Editor
-            || self.palette_open
-            || self.quick_open_open
-            || self.symbol_picker_open
-            || self.branch_menu_open
-            || self.gojo_menu_open
-            || self.inline_edit_open
-            || self.goto_line_open
-            || self.quick_fix_open
-            || self.workspace_menu_open
-            || self.notifications_open
-            || self.more_menu
-            || self.provider_menu
-            || self.model_menu
-            || self.reasoning_menu
-            || self.kernel_picker_open
-            || self.ext_quick_pick.is_some()
-            || self.ext_input_box.is_some()
-            || self.ext_message.is_some();
+        let preview_obscured =
+            !self.preview_open || self.view != ViewKind::Editor || self.has_any_overlay_open();
         self.preview
             .update(cx, |p, cx| p.set_obscured(preview_obscured, cx));
 
@@ -1368,6 +1390,14 @@ impl Render for Workspace {
                     this.open_quick_fix(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &FindReferences, window, cx| {
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.open_references(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenProblems, window, cx| {
+                this.toggle_problems_panel(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
                 if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
                     this.active_editor()
@@ -1465,6 +1495,8 @@ impl Render for Workspace {
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))
+            .child(self.references_panel(cx))
+            .child(self.problems_panel(cx))
             .child(self.workspace_menu_panel(cx))
             .child(self.render_ext_host_overlays(cx))
             .child(self.palette_panel(cx))
@@ -1977,6 +2009,8 @@ fn main() {
             KeyBinding::new("shift-alt-f", FormatDocument, None),
             KeyBinding::new("f2", RenameSymbol, None),
             KeyBinding::new("ctrl-.", QuickFix, None),
+            KeyBinding::new("shift-f12", FindReferences, None),
+            KeyBinding::new("ctrl-shift-m", OpenProblems, None),
             KeyBinding::new("ctrl-/", ToggleLineComment, None),
             KeyBinding::new("alt-up", MoveLineUp, None),
             KeyBinding::new("alt-down", MoveLineDown, None),

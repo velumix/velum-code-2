@@ -43,6 +43,8 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | --- | --- |
 | `Shift+Alt+F` | Format document via active language server |
 | `Ctrl+.` | Open floating LSP Quick Fix & Code Actions modal |
+| `Shift+F12` | Find All References across workspace via LSP |
+| `Ctrl+Shift+M` | Open Problems panel (severity filters + one-click Fix with Agent) |
 | `F2` | Rename symbol across open & workspace files (or rename item in Explorer) |
 | Hover / `Ctrl+Click` | LSP hover documentation & go-to-definition |
 

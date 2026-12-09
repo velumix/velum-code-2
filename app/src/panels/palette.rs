@@ -24,6 +24,8 @@ enum PaletteItem {
     FormatDocument,
     RenameSymbol,
     QuickFix,
+    FindReferences,
+    OpenProblems,
     ToggleLineComment,
     MoveLineUp,
     MoveLineDown,
@@ -169,6 +171,16 @@ impl Workspace {
             "Rename Symbol via LSP (F2)".into(),
             "LSP",
             PaletteItem::RenameSymbol,
+        );
+        push(
+            "Find All References via LSP (Shift+F12)".into(),
+            "LSP",
+            PaletteItem::FindReferences,
+        );
+        push(
+            "Open Problems Panel (Ctrl+Shift+M)".into(),
+            "LSP",
+            PaletteItem::OpenProblems,
         );
         push(
             "Open Git Diff & Commit History (Ctrl+Shift+G)".into(),
@@ -463,6 +475,8 @@ impl Workspace {
             PaletteItem::FormatDocument => self.format_active_file(window, cx),
             PaletteItem::RenameSymbol => self.rename_symbol(window, cx),
             PaletteItem::QuickFix => self.open_quick_fix(window, cx),
+            PaletteItem::FindReferences => self.open_references(window, cx),
+            PaletteItem::OpenProblems => self.toggle_problems_panel(window, cx),
             PaletteItem::ToggleLineComment => self
                 .active_editor()
                 .update(cx, |e, cx| e.toggle_line_comment(window, cx)),

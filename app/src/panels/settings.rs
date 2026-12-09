@@ -114,6 +114,8 @@ impl Workspace {
             ("Ctrl+G", "Go to Line"),
             ("Ctrl+Shift+O", "File Symbols"),
             ("Ctrl+T", "Workspace Symbols"),
+            ("Shift+F12", "Find All References"),
+            ("Ctrl+Shift+M", "Problems Panel"),
             ("Ctrl+Shift+F", "Search Workspace"),
             ("Ctrl+Shift+G", "Git Diff & Commit"),
             ("Ctrl+Shift+V", "Split Preview"),
