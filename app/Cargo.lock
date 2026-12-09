@@ -9595,7 +9595,7 @@ dependencies = [
 
 [[package]]
 name = "velum-code-2"
-version = "2.9.0"
+version = "2.10.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
