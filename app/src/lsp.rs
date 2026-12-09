@@ -24,8 +24,8 @@ use gpui_component::input::{
 use lsp_types::{
     CodeAction, CodeActionOrCommand, CompletionContext, CompletionResponse,
     DocumentChangeOperation, DocumentChanges, DocumentSymbol, DocumentSymbolResponse,
-    GotoDefinitionResponse, Hover, LocationLink, OneOf, Position, SymbolInformation, SymbolKind,
-    TextEdit, Uri, WorkspaceEdit,
+    GotoDefinitionResponse, Hover, Location, LocationLink, OneOf, Position, SymbolInformation,
+    SymbolKind, TextEdit, Uri, WorkspaceEdit,
 };
 use serde_json::{json, Value};
 
@@ -56,6 +56,15 @@ pub struct QuickFixItem {
     pub kind: String,
     pub is_preferred: bool,
     pub edits: Vec<(PathBuf, Vec<TextEdit>)>,
+}
+
+/// One symbol reference returned by `textDocument/references` (`Shift+F12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceItem {
+    pub path: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub preview: String,
 }
 
 fn lsp_language_id(canonical: &str) -> &'static str {
@@ -1177,6 +1186,73 @@ impl LspManager {
         });
         Some(out_rx)
     }
+
+    /// Requests all references to the symbol at `position` (`textDocument/references`, `Shift+F12`).
+    pub fn request_references(
+        &self,
+        path: &Path,
+        language_id: &str,
+        position: Position,
+    ) -> Option<oneshot::Receiver<Result<Vec<ReferenceItem>, String>>> {
+        let client = self.ready_client_for_doc(path, language_id)?;
+        let rx = client.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_uri_string(path) },
+                "position": position,
+                "context": { "includeDeclaration": true },
+            }),
+        );
+        let (tx, out_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match futures::executor::block_on(rx) {
+                Ok(Ok(val)) if !val.is_null() => match serde_json::from_value::<Vec<Location>>(val)
+                {
+                    Ok(locs) => Ok(locations_to_references(locs)),
+                    Err(e) => Err(format!("Invalid references response: {e}")),
+                },
+                Ok(Ok(_)) => Ok(Vec::new()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Language server disconnected".into()),
+            };
+            let _ = tx.send(res);
+        });
+        Some(out_rx)
+    }
+}
+
+fn locations_to_references(locations: Vec<Location>) -> Vec<ReferenceItem> {
+    let mut file_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut items: Vec<ReferenceItem> = locations
+        .into_iter()
+        .filter_map(|loc| {
+            let path = uri_to_path(&loc.uri)?;
+            let line_0 = loc.range.start.line as usize;
+            let lines = file_cache.entry(path.clone()).or_insert_with(|| {
+                std::fs::read_to_string(&path)
+                    .map(|s| s.lines().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            });
+            let preview = lines
+                .get(line_0)
+                .map(|s| s.trim().chars().take(120).collect())
+                .unwrap_or_default();
+            Some(ReferenceItem {
+                path,
+                line: loc.range.start.line + 1,
+                column: loc.range.start.character + 1,
+                preview,
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+    items.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.column == b.column);
+    items
 }
 
 fn run_sync_worker(weak: Weak<LspManager>, rx: std_mpsc::Receiver<SyncOp>) {
@@ -1847,9 +1923,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        apply_text_edits, filter_symbols, flatten_document_symbols, overlapping_diagnostics,
-        parse_publish_diagnostics_with_raw, path_to_uri_string, read_rpc_message, uri_str_to_path,
-        write_rpc_message, RestartPolicy, MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
+        apply_text_edits, filter_symbols, flatten_document_symbols, locations_to_references,
+        overlapping_diagnostics, parse_publish_diagnostics_with_raw, path_to_uri_string,
+        read_rpc_message, uri_str_to_path, write_rpc_message, RestartPolicy,
+        MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
     };
 
     #[test]
@@ -2007,5 +2084,24 @@ mod tests {
             raw[0].code,
             Some(NumberOrString::String("unused_imports".into()))
         );
+    }
+
+    #[test]
+    fn parses_lsp_references_and_reads_line_previews() {
+        let tmp = std::env::temp_dir().join("velum_lsp_refs_test.rs");
+        let _ = std::fs::write(&tmp, "fn alpha() {}\nfn beta() {\n    alpha();\n}\n");
+        let uri: lsp_types::Uri = path_to_uri_string(&tmp).parse().unwrap();
+        let locs = vec![
+            lsp_types::Location::new(uri.clone(), Range::new(Position::new(2, 4), Position::new(2, 9))),
+            lsp_types::Location::new(uri.clone(), Range::new(Position::new(0, 3), Position::new(0, 8))),
+            lsp_types::Location::new(uri, Range::new(Position::new(2, 4), Position::new(2, 9))),
+        ];
+        let items = locations_to_references(locs);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].line, 1);
+        assert_eq!(items[0].preview, "fn alpha() {}");
+        assert_eq!(items[1].line, 3);
+        assert_eq!(items[1].preview, "alpha();");
     }
 }

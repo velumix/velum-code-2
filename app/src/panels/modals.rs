@@ -2,6 +2,7 @@
 //! (`Ctrl+Shift+O` / `Ctrl+T`), Inline AI Edit (`Ctrl+K`), Go-to-Line (`Ctrl+G`),
 //! and LSP Quick Fixes (`Ctrl+.`).
 use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::highlighter::DiagnosticSeverity;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -10,7 +11,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as KitIcon;
 
-use crate::{palette as c, SymbolMode, Workspace};
+use crate::{palette as c, ProblemsFilter, SymbolMode, Workspace, CONTENT_WIDTH, MONO};
 
 impl Workspace {
     /// Fuzzy Quick File Opener (`Ctrl+P`), floating above the workspace.
@@ -816,6 +817,367 @@ impl Workspace {
                         v_flex()
                             .id("quick-fix-scroll")
                             .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
+                            .gap_0p5()
+                            .children(rows),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating LSP Find All References picker (`Shift+F12`).
+    pub(crate) fn references_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.references_open {
+            return div().into_any_element();
+        }
+        let ws = std::path::PathBuf::from(self.workspace_path());
+        let selected = if self.references_items.is_empty() {
+            0
+        } else {
+            self.modal_selected_index
+                .min(self.references_items.len() - 1)
+        };
+        let rows: Vec<AnyElement> = self
+            .references_items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let rel = item
+                    .path
+                    .strip_prefix(&ws)
+                    .unwrap_or(&item.path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let loc = format!("{rel}:{}:{}", item.line, item.column);
+                let preview = item.preview.clone();
+                v_flex()
+                    .id(("ref-row", ix))
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(ix == selected, |d| d.bg(c::element_selected()))
+                    .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_reference(ix, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(c::accent())
+                            .truncate()
+                            .child(loc),
+                    )
+                    .when(!preview.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .truncate()
+                                .child(preview),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .inset_0()
+            .pt(px(46.))
+            .flex()
+            .items_start()
+            .justify_center()
+            .px_6()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child(format!(
+                                        "REFERENCES ({})",
+                                        self.references_items.len()
+                                    )),
+                            )
+                            .child(
+                                Button::new("references-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_all_overlays(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().h(px(1.)).bg(c::border()))
+                    .when(self.references_loading, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("Searching language server references…"),
+                        )
+                    })
+                    .when(!self.references_loading && rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("No references found at cursor."),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .id("references-scroll")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
+                            .gap_0p5()
+                            .children(rows),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Floating Workspace Problems panel (`Ctrl+Shift+M`) with severity filters
+    /// and one-click "Fix with Agent" action per diagnostic.
+    pub(crate) fn problems_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.problems_open {
+            return div().into_any_element();
+        }
+        let all_raw = self.all_workspace_problems(cx);
+        let total_all = all_raw.len();
+        let total_err = all_raw
+            .iter()
+            .filter(|p| p.severity == DiagnosticSeverity::Error)
+            .count();
+        let total_warn = all_raw
+            .iter()
+            .filter(|p| p.severity == DiagnosticSeverity::Warning)
+            .count();
+        let items = self.collect_problems(cx);
+        let selected = if items.is_empty() {
+            0
+        } else {
+            self.modal_selected_index.min(items.len() - 1)
+        };
+        let rows: Vec<AnyElement> = items
+            .into_iter()
+            .take(80)
+            .enumerate()
+            .map(|(ix, prob)| {
+                let jump_path = prob.path.clone();
+                let line = prob.line;
+                let col = prob.column;
+                let fix_prob = prob.clone();
+                let (icon, color) = match prob.severity {
+                    DiagnosticSeverity::Error => (IconName::CircleX, c::red()),
+                    DiagnosticSeverity::Warning => (IconName::TriangleAlert, c::yellow()),
+                    _ => (IconName::Info, c::accent()),
+                };
+                h_flex()
+                    .id(("problems-row", ix))
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(ix == selected, |d| d.bg(c::element_selected()))
+                    .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.problems_open = false;
+                        this.open_in_editor(
+                            jump_path.clone(),
+                            Some(line),
+                            Some(col),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text())
+                                    .truncate()
+                                    .child(prob.message),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .truncate()
+                                    .child(format!("{}:{}:{}", prob.rel, line, col)),
+                            ),
+                    )
+                    .child(
+                        Button::new(("problem-fix-agent", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Bot)
+                            .label("Fix")
+                            .tooltip("Send this diagnostic to Velum Agent")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.fix_problem_with_agent(fix_prob.clone(), window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let filter_pill =
+            |id: &'static str, label: String, mode: ProblemsFilter, active: bool| {
+                let btn = Button::new(id).xsmall().label(label);
+                let btn = if active { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.problems_filter = mode;
+                    this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
+                    cx.notify();
+                }))
+            };
+
+        div()
+            .absolute()
+            .inset_0()
+            .pt(px(46.))
+            .flex()
+            .items_start()
+            .justify_center()
+            .px_6()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .px_1()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child("PROBLEMS"),
+                            )
+                            .child(filter_pill(
+                                "prob-filter-all",
+                                format!("All ({total_all})"),
+                                ProblemsFilter::All,
+                                self.problems_filter == ProblemsFilter::All,
+                            ))
+                            .child(filter_pill(
+                                "prob-filter-err",
+                                format!("Errors ({total_err})"),
+                                ProblemsFilter::Errors,
+                                self.problems_filter == ProblemsFilter::Errors,
+                            ))
+                            .child(filter_pill(
+                                "prob-filter-warn",
+                                format!("Warnings ({total_warn})"),
+                                ProblemsFilter::Warnings,
+                                self.problems_filter == ProblemsFilter::Warnings,
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("problems-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::X)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_all_overlays(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .text_color(c::text_placeholder()),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    Textarea::new(&self.problems_query)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            ),
+                    )
+                    .when(rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_3()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("No matching problems."),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .id("problems-scroll")
+                            .max_h(px(360.))
                             .overflow_y_scroll()
                             .track_scroll(&self.modal_scroll)
                             .gap_0p5()

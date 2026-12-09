@@ -335,6 +335,8 @@ impl Workspace {
         self.goto_line_open = false;
         self.goto_line_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.problems_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.restore_primary_focus(window, cx);
         cx.notify();
     }
@@ -379,6 +381,8 @@ impl Workspace {
             || self.inline_edit_open
             || self.goto_line_open
             || self.quick_fix_open
+            || self.references_open
+            || self.problems_open
             || self.branch_menu_open
             || self.gojo_menu_open
             || self.workspace_menu_open
@@ -402,6 +406,8 @@ impl Workspace {
         self.inline_edit_target = None;
         self.goto_line_open = false;
         self.quick_fix_open = false;
+        self.references_open = false;
+        self.problems_open = false;
         self.branch_menu_open = false;
         self.gojo_menu_open = false;
         self.workspace_menu_open = false;
@@ -423,6 +429,8 @@ impl Workspace {
         self.palette_query
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.goto_line_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.problems_query
             .update(cx, |s, cx| s.set_value("", window, cx));
         if was_open {
             self.restore_primary_focus(window, cx);
@@ -460,6 +468,21 @@ impl Workspace {
                 self.apply_quick_fix(ix, window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if key == "enter" && self.references_open {
+            if !self.references_items.is_empty() {
+                let ix = self
+                    .modal_selected_index
+                    .min(self.references_items.len() - 1);
+                self.jump_reference(ix, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "enter" && self.problems_open {
+            self.problems_run_selected(window, cx);
+            cx.stop_propagation();
             return;
         }
         if key == "enter" && self.ext_quick_pick.is_some() {
@@ -503,6 +526,10 @@ impl Workspace {
             self.filtered_branches(cx).len()
         } else if self.quick_fix_open {
             self.quick_fix_items.len()
+        } else if self.references_open {
+            self.references_items.len()
+        } else if self.problems_open {
+            self.collect_problems(cx).len()
         } else if let Some(qp) = &self.ext_quick_pick {
             qp.items.iter().filter(|item| !item.separator).count()
         } else {

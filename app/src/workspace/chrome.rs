@@ -798,11 +798,8 @@ impl Workspace {
                     .hover(|s| s.text_color(c::text()))
                     .child(Icon::new(icon).xsmall().text_color(color))
                     .child(label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notifications_open = !this.notifications_open;
-                        this.palette_open = false;
-                        this.quick_open_open = false;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_problems_panel(window, cx);
                     }))
             })
             .child(div().flex_1())
