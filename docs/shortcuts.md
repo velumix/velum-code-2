@@ -23,6 +23,7 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+S` | Save active file (runs LSP Format-on-Save when enabled) |
 | `Ctrl+Shift+S` | Save all dirty buffers |
 | `Ctrl+W` | Close active tab (with Save/Discard/Cancel guard when dirty) |
+| `Ctrl+Shift+T` | Reopen most recently closed editor tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous editor tab |
 | `Ctrl+\` | Toggle side-by-side Split Editor pane |
 | `Ctrl+Shift+V` | Toggle Antigravity-style Split Preview (Images/SVG, Markdown, WebView2) |

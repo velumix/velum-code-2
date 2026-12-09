@@ -35,6 +35,7 @@ enum PaletteItem {
     RevertHunk,
     RestoreLastCheckpoint,
     SaveFile,
+    ReopenClosedTab,
     CloseOtherTabs,
     CloseSavedTabs,
     CopyActivePath,
@@ -188,6 +189,11 @@ impl Workspace {
             "Save Active File (Ctrl+S)".into(),
             "Editor",
             PaletteItem::SaveFile,
+        );
+        push(
+            "Reopen Closed Tab (Ctrl+Shift+T)".into(),
+            "Editor",
+            PaletteItem::ReopenClosedTab,
         );
         push(
             "Close Other Saved Tabs".into(),
@@ -486,6 +492,7 @@ impl Workspace {
                 .update(cx, |e, cx| e.revert_active_hunk(window, cx)),
             PaletteItem::RestoreLastCheckpoint => self.restore_last_checkpoint(Some(window), cx),
             PaletteItem::SaveFile => self.save_active_file(window, cx),
+            PaletteItem::ReopenClosedTab => self.reopen_closed_tab(window, cx),
             PaletteItem::CloseOtherTabs => self
                 .active_editor()
                 .update(cx, |e, cx| e.close_other_tabs(window, cx)),
@@ -634,6 +641,7 @@ impl Workspace {
                             .id("palette-scroll")
                             .max_h(px(360.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .gap_0p5()
                             .children(rows),
                     )

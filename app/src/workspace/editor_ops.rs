@@ -137,6 +137,15 @@ impl Workspace {
                 self.open_file_preview(path.clone(), content.clone(), window, cx);
             }
             EditorEvent::TextChanged { path, content } => {
+                if self.editor_split_open {
+                    let sibling = match group {
+                        EditorGroup::Primary => self.editor_split.clone(),
+                        EditorGroup::Secondary => self.editor.clone(),
+                    };
+                    sibling.update(cx, |e, cx| {
+                        e.sync_external_edit(path, content, window, cx);
+                    });
+                }
                 if self.preview_open {
                     self.preview.update(cx, |p, cx| {
                         p.update_markdown_if_matching(path, content.clone(), cx);
@@ -861,6 +870,24 @@ impl Workspace {
             });
         }
         cx.notify();
+    }
+
+    /// Reopens the most recently closed editor tab (`Ctrl+Shift+T`), checking
+    /// the focused pane first and falling back to the split pane.
+    pub(crate) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let primary = self.active_editor();
+        let reopened = primary.update(cx, |e, cx| e.reopen_closed_tab(window, cx)) || {
+            let fallback = match self.focused_editor {
+                EditorGroup::Primary => self.editor_split.clone(),
+                EditorGroup::Secondary => self.editor.clone(),
+            };
+            fallback.update(cx, |e, cx| e.reopen_closed_tab(window, cx))
+        };
+        if reopened {
+            self.view = ViewKind::Editor;
+            self.sync_session_tabs_and_save(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn inline_edit_diff_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

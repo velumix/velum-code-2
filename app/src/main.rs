@@ -90,6 +90,7 @@ actions!(
         SaveFile,
         SaveAllFiles,
         CloseEditorTab,
+        ReopenClosedTab,
         NextEditorTab,
         PrevEditorTab,
         OpenCommandPalette,
@@ -275,6 +276,14 @@ struct Workspace {
     goto_line_query: Entity<TextareaState>,
     /// Keyboard selection cursor shared across Quick Open, Symbol Picker, and Command Palette.
     modal_selected_index: usize,
+    /// Shared scroll handle so Up/Down arrow navigation scrolls active picker rows into view.
+    modal_scroll: ScrollHandle,
+    /// Live search query input for the Settings panel.
+    settings_query: Entity<TextareaState>,
+    /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
+    sidebar_width: f32,
+    agent_width: f32,
+    terminal_height: f32,
     /// MRU recent workspace folders persisted under `settings.gpui.recent_workspaces`.
     recent_workspaces: Vec<String>,
     synced_workspace: String,
@@ -465,7 +474,7 @@ impl Workspace {
             },
         );
         let quick_open_query = input(
-            "Type a filename or path to open — Up/Down selects, Enter opens",
+            "Quick open file…  (> commands · @ symbols · :line)",
             1,
             window,
             cx,
@@ -473,9 +482,26 @@ impl Workspace {
         let quick_open_events = cx.subscribe_in(
             &quick_open_query,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(rest) = val.strip_prefix('>') {
+                        let initial = rest.to_owned();
+                        this.open_palette_with_query(initial, window, cx);
+                        return;
+                    }
+                    if let Some(rest) = val.strip_prefix('@') {
+                        let initial = rest.to_owned();
+                        this.open_symbol_picker_with_query(
+                            SymbolMode::Document,
+                            initial,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift: false, .. } => {
@@ -496,6 +522,7 @@ impl Workspace {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
                     if this.symbol_picker_mode == SymbolMode::Workspace {
                         this.query_symbols(cx);
                     } else {
@@ -508,19 +535,36 @@ impl Workspace {
                 _ => {}
             },
         );
-        let branch_input = input("Filter or create branch — Enter creates", 1, window, cx);
+        let branch_input = input(
+            "Filter branches or type new name — Up/Down selects, Enter runs",
+            1,
+            window,
+            cx,
+        );
         let branch_input_events = cx.subscribe_in(
             &branch_input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
                     this.branch_error = None;
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift: false, .. } => {
-                    this.create_new_branch(window, cx);
+                    this.branch_menu_run_selected(window, cx);
                 }
                 _ => {}
+            },
+        );
+        let settings_query = input("Filter settings & shortcuts…", 1, window, cx);
+        let settings_query_events = cx.subscribe_in(
+            &settings_query,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
             },
         );
         let inline_edit_input = input(
@@ -963,6 +1007,11 @@ impl Workspace {
             goto_line_open: false,
             goto_line_query,
             modal_selected_index: 0,
+            modal_scroll: ScrollHandle::new(),
+            settings_query,
+            sidebar_width: 250.,
+            agent_width: 430.,
+            terminal_height: 280.,
             recent_workspaces: vec![initial_workspace.clone()],
             synced_workspace: initial_workspace,
             workspace_menu_open: false,
@@ -1022,6 +1071,7 @@ impl Workspace {
                 quick_open_events,
                 symbol_picker_events,
                 branch_input_events,
+                settings_query_events,
                 inline_edit_events,
                 goto_line_events,
                 extensions_query_events,
@@ -1145,7 +1195,7 @@ impl Render for Workspace {
         let main_row = h_resizable("workspace-h-split")
             .child(
                 resizable_panel()
-                    .size(px(250.))
+                    .size(px(self.sidebar_width))
                     .size_range(px(180.)..px(480.))
                     .fixed()
                     .visible(self.sidebar_open)
@@ -1158,7 +1208,7 @@ impl Render for Workspace {
             )
             .child(
                 resizable_panel()
-                    .size(px(430.))
+                    .size(px(self.agent_width))
                     .size_range(px(280.)..px(780.))
                     .fixed()
                     .visible(show_agent_dock)
@@ -1173,7 +1223,7 @@ impl Render for Workspace {
             )
             .child(
                 resizable_panel()
-                    .size(px(280.))
+                    .size(px(self.terminal_height))
                     .size_range(px(140.)..px(760.))
                     .fixed()
                     .visible(terminal_visible)
@@ -1348,6 +1398,9 @@ impl Render for Workspace {
                     this.active_editor()
                         .update(cx, |e, cx| e.close_active(window, cx));
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.reopen_closed_tab(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextEditorTab, window, cx| {
                 this.active_editor()
@@ -1906,6 +1959,7 @@ fn main() {
             KeyBinding::new("ctrl-s", SaveFile, None),
             KeyBinding::new("ctrl-shift-s", SaveAllFiles, None),
             KeyBinding::new("ctrl-w", CloseEditorTab, None),
+            KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-tab", NextEditorTab, None),
             KeyBinding::new("ctrl-shift-tab", PrevEditorTab, None),
             KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
