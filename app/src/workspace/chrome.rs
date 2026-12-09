@@ -3,7 +3,9 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    h_flex,
+    input::Textarea,
+    v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
 };
 
 use crate::palette as c;
@@ -398,68 +400,138 @@ impl Workspace {
                     .w_full()
                     .child(self.search_panel.clone())
                     .into_any_element(),
-                SidebarMode::Threads => v_flex()
-                    .id("thread-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_1p5()
-                    .gap_0p5()
-                    .children(self.threads.iter().enumerate().map(|(ix, t)| {
-                        let active = ix == self.active;
-                        v_flex()
-                            .id(("thread", ix))
-                            .px_2()
-                            .py_1p5()
-                            .gap_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(c::element_selected()))
-                            .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
-                            .child(
+                SidebarMode::Threads => {
+                    let thread_filter = self
+                        .thread_search
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            h_flex().flex_none().px_1p5().pt_1p5().pb_1().child(
                                 h_flex()
-                                    .gap_2()
-                                    .child(if t.running {
-                                        pulse_dot(("thread-dot", ix), phase_color(t.monitor.phase))
-                                            .into_any_element()
-                                    } else {
-                                        dot(c::text_placeholder()).into_any_element()
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(if active {
-                                                c::text()
-                                            } else {
-                                                c::text_muted()
-                                            })
-                                            .child(t.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .pl(px(15.))
+                                    .flex_1()
                                     .gap_1()
-                                    .text_xs()
-                                    .text_color(if t.running {
-                                        phase_color(t.monitor.phase)
-                                    } else {
-                                        c::text_placeholder()
-                                    })
-                                    .child(t.bot.clone())
-                                    .child("·")
-                                    .child(if t.running {
-                                        t.monitor.compact_label().into()
-                                    } else {
-                                        t.when.clone()
+                                    .px_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .bg(c::bg())
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .text_color(c::text_placeholder()),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Textarea::new(&self.thread_search)
+                                                .appearance(false)
+                                                .bordered(false),
+                                        ),
+                                    )
+                                    .when(!thread_filter.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("thread-search-clear")
+                                                .cursor_pointer()
+                                                .text_color(c::text_placeholder())
+                                                .hover(|s| s.text_color(c::text()))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.thread_search.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        )
                                     }),
-                            )
-                    }))
-                    .children(self.history_section(cx))
-                    .into_any_element(),
+                            ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("thread-list")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_1p5()
+                                .gap_0p5()
+                                .children(self.threads.iter().enumerate().filter_map(|(ix, t)| {
+                                    if !thread_filter.is_empty()
+                                        && !t.title.to_ascii_lowercase().contains(&thread_filter)
+                                        && !t.bot.to_ascii_lowercase().contains(&thread_filter)
+                                    {
+                                        return None;
+                                    }
+                                    let active = ix == self.active;
+                                    Some(
+                                        v_flex()
+                                            .id(("thread", ix))
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .when(active, |d| d.bg(c::element_selected()))
+                                            .when(!active, |d| {
+                                                d.hover(|s| s.bg(c::element_hover()))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select(ix, cx)
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(if t.running {
+                                                        pulse_dot(
+                                                            ("thread-dot", ix),
+                                                            phase_color(t.monitor.phase),
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        dot(c::text_placeholder())
+                                                            .into_any_element()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_sm()
+                                                            .text_color(if active {
+                                                                c::text()
+                                                            } else {
+                                                                c::text_muted()
+                                                            })
+                                                            .child(t.title.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .pl(px(15.))
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(if t.running {
+                                                        phase_color(t.monitor.phase)
+                                                    } else {
+                                                        c::text_placeholder()
+                                                    })
+                                                    .child(t.bot.clone())
+                                                    .child("·")
+                                                    .child(if t.running {
+                                                        t.monitor.compact_label().into()
+                                                    } else {
+                                                        t.when.clone()
+                                                    }),
+                                            ),
+                                    )
+                                }))
+                                .children(self.history_section(&thread_filter, cx)),
+                        )
+                        .into_any_element()
+                }
             })
             .child(
                 h_flex()
@@ -552,7 +624,7 @@ impl Workspace {
     }
 
     /// Saved conversations from earlier sessions, below the live threads.
-    pub(crate) fn history_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn history_section(&self, filter: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let open: std::collections::HashSet<&str> = self
             .threads
             .iter()
@@ -562,9 +634,15 @@ impl Workspace {
             .history
             .iter()
             .filter(|saved| !open.contains(saved.tab.as_str()))
+            .filter(|saved| {
+                filter.is_empty()
+                    || saved.title.to_ascii_lowercase().contains(filter)
+                    || saved.workspace.to_ascii_lowercase().contains(filter)
+            })
             .take(30)
             .map(|saved| {
                 let tab = saved.tab.clone();
+                let forget_tab = saved.tab.clone();
                 let folder = saved
                     .workspace
                     .trim_end_matches(['\\', '/'])
@@ -583,7 +661,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 Icon::new(IconName::Inbox)
                                     .xsmall()
@@ -596,6 +674,19 @@ impl Workspace {
                                     .text_sm()
                                     .text_color(c::text_muted())
                                     .child(saved.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id((ElementId::from("history-forget"), forget_tab.clone()))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .text_color(c::text_placeholder())
+                                    .hover(|s| s.bg(c::element()).text_color(c::red()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.forget_history(forget_tab.clone(), cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
                             ),
                     )
                     .child(
