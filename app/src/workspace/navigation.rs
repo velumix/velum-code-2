@@ -744,11 +744,7 @@ impl Workspace {
             .collect()
     }
 
-    pub(crate) fn branch_menu_run_selected(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn branch_menu_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let filtered = self.filtered_branches(cx);
         if !filtered.is_empty() {
             let ix = self.modal_selected_index.min(filtered.len() - 1);

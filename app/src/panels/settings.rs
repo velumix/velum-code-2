@@ -93,10 +93,8 @@ impl Workspace {
             &query,
             "languages lsp toolchains language server install rust python typescript",
         );
-        let show_editor = settings_section_matches(
-            &query,
-            "editor lsp format on save soft wrap font size zoom",
-        );
+        let show_editor =
+            settings_section_matches(&query, "editor lsp format on save soft wrap font size zoom");
         let show_layout = settings_section_matches(
             &query,
             "layout sidebar width agent dock terminal height panel size",
@@ -219,13 +217,11 @@ impl Workspace {
             );
         }
         if show_theme {
-            body = body
-                .child(section("THEME"))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
+            body = body.child(section("THEME")).child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(c::AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
                         let active = self.custom_theme_id.is_none() && self.theme == theme;
                         let swatches = c::preview_swatches(theme);
                         h_flex()
@@ -235,7 +231,11 @@ impl Workspace {
                             .gap_1p5()
                             .rounded_md()
                             .border_1()
-                            .border_color(if active { c::accent() } else { c::border_strong() })
+                            .border_color(if active {
+                                c::accent()
+                            } else {
+                                c::border_strong()
+                            })
                             .bg(if active {
                                 c::element_selected()
                             } else {
@@ -248,16 +248,14 @@ impl Workspace {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_theme(theme, cx);
                             }))
-                            .child(
-                                h_flex().gap_0p5().children(swatches.into_iter().map(|hex| {
-                                    div()
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(c::border_strong())
-                                        .bg(rgb(hex))
-                                })),
-                            )
+                            .child(h_flex().gap_0p5().children(swatches.into_iter().map(|hex| {
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(c::border_strong())
+                                    .bg(rgb(hex))
+                            })))
                             .child(theme.label())
                     }))
                     .children(
@@ -325,9 +323,7 @@ impl Workspace {
             );
         }
         if show_icons {
-            body = body
-                .child(section("ICON THEME"))
-                .child(
+            body = body.child(section("ICON THEME")).child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
@@ -368,13 +364,13 @@ impl Workspace {
                 .children(provider_rows);
         }
         if show_approvals {
-            body = body
-                .child(section("TOOL APPROVALS"))
-                .child(
+            body = body.child(section("TOOL APPROVALS")).child(
                 h_flex()
                     .gap_2()
                     .child({
-                        let button = Button::new("settings-ask").small().label("Ask before tools");
+                        let button = Button::new("settings-ask")
+                            .small()
+                            .label("Ask before tools");
                         let button = if self.yolo { button } else { button.primary() };
                         button.on_click(cx.listener(|this, _, _, cx| {
                             this.yolo = false;
@@ -383,7 +379,9 @@ impl Workspace {
                         }))
                     })
                     .child({
-                        let button = Button::new("settings-auto").small().label("Auto-approve tools");
+                        let button = Button::new("settings-auto")
+                            .small()
+                            .label("Auto-approve tools");
                         let button = if self.yolo { button.primary() } else { button };
                         button.on_click(cx.listener(|this, _, _, cx| {
                             this.yolo = true;
@@ -540,9 +538,7 @@ impl Workspace {
             }));
         }
         if show_editor {
-            body = body
-                .child(section("EDITOR & LSP"))
-                .child(
+            body = body.child(section("EDITOR & LSP")).child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
@@ -619,10 +615,7 @@ impl Workspace {
             let sidebar_w = self.sidebar_width.round() as i32;
             let agent_w = self.agent_width.round() as i32;
             let term_h = self.terminal_height.round() as i32;
-            let stepper = |label: &'static str,
-                           value: i32,
-                           dec_btn: Button,
-                           inc_btn: Button| {
+            let stepper = |label: &'static str, value: i32, dec_btn: Button, inc_btn: Button| {
                 h_flex()
                     .gap_1()
                     .items_center()
@@ -765,9 +758,9 @@ impl Workspace {
                             Button::new("settings-open-folder")
                                 .small()
                                 .label("Open folder")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_workspace_folder(cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_workspace_folder(cx)),
+                                ),
                         )
                         .child(
                             Button::new("settings-open-terminal")
@@ -782,185 +775,182 @@ impl Workspace {
         if show_updates {
             body = body
                 .child(section("UPDATES & VERSION"))
-                .child(
-                div()
-                    .text_xs()
-                    .text_color(c::text_muted())
-                    .child(format!(
-                        "VelumCode 2.0 · v{} · github.com/{}",
-                        crate::updater::CURRENT_VERSION,
-                        crate::updater::REPO_SLUG
-                    )),
-            )
-            .child({
-                let (status_line, status_color) = match &self.update_state {
-                    crate::updater::UpdateState::Idle => (
-                        "Automatic GitHub Release checks run on startup.".to_owned(),
-                        c::text_placeholder(),
-                    ),
-                    crate::updater::UpdateState::Checking => (
-                        "Checking GitHub Releases for updates…".to_owned(),
-                        c::accent(),
-                    ),
-                    crate::updater::UpdateState::UpToDate { latest: Some(v) } => (
-                        format!("You're up to date (latest release: v{v})."),
-                        c::green(),
-                    ),
-                    crate::updater::UpdateState::UpToDate { latest: None } => (
-                        format!(
-                            "You're on v{} (no newer GitHub release published yet).",
-                            crate::updater::CURRENT_VERSION
+                .child(div().text_xs().text_color(c::text_muted()).child(format!(
+                    "VelumCode 2.0 · v{} · github.com/{}",
+                    crate::updater::CURRENT_VERSION,
+                    crate::updater::REPO_SLUG
+                )))
+                .child({
+                    let (status_line, status_color) = match &self.update_state {
+                        crate::updater::UpdateState::Idle => (
+                            "Automatic GitHub Release checks run on startup.".to_owned(),
+                            c::text_placeholder(),
                         ),
-                        c::green(),
-                    ),
-                    crate::updater::UpdateState::Available(info) => {
-                        let size = info
-                            .size_bytes
-                            .map(|b| format!(" · {}", crate::updater::format_size(b)))
-                            .unwrap_or_default();
-                        let verified = if info.sha256.is_some() {
-                            " · SHA-256 verified"
-                        } else {
-                            ""
-                        };
-                        (
-                            format!("Update v{} available{size}{verified}", info.version),
+                        crate::updater::UpdateState::Checking => (
+                            "Checking GitHub Releases for updates…".to_owned(),
+                            c::accent(),
+                        ),
+                        crate::updater::UpdateState::UpToDate { latest: Some(v) } => (
+                            format!("You're up to date (latest release: v{v})."),
                             c::green(),
-                        )
-                    }
-                    crate::updater::UpdateState::Downloading { version } => (
-                        format!("Downloading VelumCode v{version} installer & verifying SHA-256…"),
-                        c::accent(),
-                    ),
-                    crate::updater::UpdateState::Installing { version } => (
-                        format!("Launching silent upgrade to v{version} — restarting…"),
-                        c::accent(),
-                    ),
-                    crate::updater::UpdateState::Error(err) => (err.clone(), c::red()),
-                };
-                let release_notes = match &self.update_state {
-                    crate::updater::UpdateState::Available(info) if !info.notes.is_empty() => {
-                        Some(excerpt(&info.notes, 280))
-                    }
-                    _ => None,
-                };
-                let available_version = match &self.update_state {
-                    crate::updater::UpdateState::Available(info) => Some(info.version.clone()),
-                    _ => None,
-                };
-                let release_url = match &self.update_state {
-                    crate::updater::UpdateState::Available(info) => info.release_url.clone(),
-                    _ => crate::updater::RELEASES_PAGE_URL.to_owned(),
-                };
-                let busy = matches!(
-                    self.update_state,
-                    crate::updater::UpdateState::Checking
-                        | crate::updater::UpdateState::Downloading { .. }
-                        | crate::updater::UpdateState::Installing { .. }
-                );
-                v_flex()
-                    .gap_2()
-                    .child(div().text_xs().text_color(status_color).child(status_line))
-                    .when_some(release_notes, |d, notes| {
-                        d.child(
-                            div()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(c::border())
-                                .bg(c::surface())
-                                .px_2p5()
-                                .py_2()
-                                .text_xs()
-                                .text_color(c::text_muted())
-                                .child(notes),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("settings-auto-updates")
-                                    .small()
-                                    .label(if self.auto_check_updates {
-                                        "Auto-check on startup: On"
-                                    } else {
-                                        "Auto-check on startup: Off"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.auto_check_updates = !this.auto_check_updates;
-                                        this.save_shell_preferences();
-                                        cx.notify();
-                                    })),
+                        ),
+                        crate::updater::UpdateState::UpToDate { latest: None } => (
+                            format!(
+                                "You're on v{} (no newer GitHub release published yet).",
+                                crate::updater::CURRENT_VERSION
+                            ),
+                            c::green(),
+                        ),
+                        crate::updater::UpdateState::Available(info) => {
+                            let size = info
+                                .size_bytes
+                                .map(|b| format!(" · {}", crate::updater::format_size(b)))
+                                .unwrap_or_default();
+                            let verified = if info.sha256.is_some() {
+                                " · SHA-256 verified"
+                            } else {
+                                ""
+                            };
+                            (
+                                format!("Update v{} available{size}{verified}", info.version),
+                                c::green(),
                             )
-                            .child(
-                                Button::new("settings-check-updates")
-                                    .small()
-                                    .disabled(busy)
-                                    .label(if matches!(
-                                        self.update_state,
-                                        crate::updater::UpdateState::Checking
-                                    ) {
-                                        "Checking…"
-                                    } else {
-                                        "Check for Updates"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.check_for_updates(true, cx);
-                                    })),
+                        }
+                        crate::updater::UpdateState::Downloading { version } => (
+                            format!(
+                                "Downloading VelumCode v{version} installer & verifying SHA-256…"
+                            ),
+                            c::accent(),
+                        ),
+                        crate::updater::UpdateState::Installing { version } => (
+                            format!("Launching silent upgrade to v{version} — restarting…"),
+                            c::accent(),
+                        ),
+                        crate::updater::UpdateState::Error(err) => (err.clone(), c::red()),
+                    };
+                    let release_notes = match &self.update_state {
+                        crate::updater::UpdateState::Available(info) if !info.notes.is_empty() => {
+                            Some(excerpt(&info.notes, 280))
+                        }
+                        _ => None,
+                    };
+                    let available_version = match &self.update_state {
+                        crate::updater::UpdateState::Available(info) => Some(info.version.clone()),
+                        _ => None,
+                    };
+                    let release_url = match &self.update_state {
+                        crate::updater::UpdateState::Available(info) => info.release_url.clone(),
+                        _ => crate::updater::RELEASES_PAGE_URL.to_owned(),
+                    };
+                    let busy = matches!(
+                        self.update_state,
+                        crate::updater::UpdateState::Checking
+                            | crate::updater::UpdateState::Downloading { .. }
+                            | crate::updater::UpdateState::Installing { .. }
+                    );
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_xs().text_color(status_color).child(status_line))
+                        .when_some(release_notes, |d, notes| {
+                            d.child(
+                                div()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .bg(c::surface())
+                                    .px_2p5()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(notes),
                             )
-                            .when_some(available_version, |d, ver| {
-                                d.child(
-                                    Button::new("settings-install-update")
+                        })
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("settings-auto-updates")
                                         .small()
-                                        .primary()
-                                        .label(format!("Download & Install v{ver}"))
+                                        .label(if self.auto_check_updates {
+                                            "Auto-check on startup: On"
+                                        } else {
+                                            "Auto-check on startup: Off"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.install_available_update(cx);
+                                            this.auto_check_updates = !this.auto_check_updates;
+                                            this.save_shell_preferences();
+                                            cx.notify();
                                         })),
                                 )
-                            })
-                            .child(
-                                Button::new("settings-open-releases")
-                                    .small()
-                                    .label("GitHub Releases")
-                                    .on_click(move |_, _, _| {
-                                        crate::updater::open_releases_page(&release_url);
-                                    }),
-                            ),
-                    )
-            });
+                                .child(
+                                    Button::new("settings-check-updates")
+                                        .small()
+                                        .disabled(busy)
+                                        .label(
+                                            if matches!(
+                                                self.update_state,
+                                                crate::updater::UpdateState::Checking
+                                            ) {
+                                                "Checking…"
+                                            } else {
+                                                "Check for Updates"
+                                            },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_for_updates(true, cx);
+                                        })),
+                                )
+                                .when_some(available_version, |d, ver| {
+                                    d.child(
+                                        Button::new("settings-install-update")
+                                            .small()
+                                            .primary()
+                                            .label(format!("Download & Install v{ver}"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_available_update(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("settings-open-releases")
+                                        .small()
+                                        .label("GitHub Releases")
+                                        .on_click(move |_, _, _| {
+                                            crate::updater::open_releases_page(&release_url);
+                                        }),
+                                ),
+                        )
+                });
         }
         if show_shortcuts {
-            body = body
-                .child(section("KEYBOARD SHORTCUTS"))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(visible_shortcuts.into_iter().map(|(keys, desc)| {
-                            h_flex()
-                                .gap_1p5()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(c::border())
-                                .bg(c::surface())
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(c::element())
-                                        .font_family(MONO)
-                                        .text_color(c::accent())
-                                        .child(keys),
-                                )
-                                .child(div().text_color(c::text_muted()).child(desc))
-                        })),
-                );
+            body = body.child(section("KEYBOARD SHORTCUTS")).child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(visible_shortcuts.into_iter().map(|(keys, desc)| {
+                        h_flex()
+                            .gap_1p5()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .text_xs()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(c::element())
+                                    .font_family(MONO)
+                                    .text_color(c::accent())
+                                    .child(keys),
+                            )
+                            .child(div().text_color(c::text_muted()).child(desc))
+                    })),
+            );
         }
         if show_backend {
             body = body
@@ -983,9 +973,7 @@ fn settings_section_matches(query: &str, keywords: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    query
-        .split_whitespace()
-        .all(|word| keywords.contains(word))
+    query.split_whitespace().all(|word| keywords.contains(word))
 }
 
 #[cfg(test)]

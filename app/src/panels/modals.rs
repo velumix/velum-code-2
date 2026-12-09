@@ -38,7 +38,11 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.quick_open_run_selected(window, cx);
                 }))
-                .child(Icon::new(IconName::ArrowRight).xsmall().text_color(c::accent()))
+                .child(
+                    Icon::new(IconName::ArrowRight)
+                        .xsmall()
+                        .text_color(c::accent()),
+                )
                 .child(div().flex_1().text_sm().text_color(c::text()).child(label))
                 .child(
                     div()
