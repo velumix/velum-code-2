@@ -127,6 +127,7 @@ enum ViewKind {
     Editor,
     Notebook,
     Colab,
+    GitHub,
     Diff,
     Chat,
     Kanban,
@@ -347,6 +348,20 @@ struct Workspace {
     auth_code_input: Entity<TextareaState>,
     subq_key_input: Entity<TextareaState>,
     github_pat_input: Entity<TextareaState>,
+    /// Built-in GitHub Hub state (profile, repo metadata, PRs, Issues, inline creation).
+    github_tab: workspace::GitHubHubTab,
+    github_filter: workspace::GitHubStateFilter,
+    github_loading: bool,
+    github_creating: bool,
+    github_profile: Option<backend::GitHubUserProfile>,
+    github_repo: Option<backend::GitHubRepoDetails>,
+    github_pulls: Vec<backend::GitHubPullRequest>,
+    github_issues: Vec<backend::GitHubIssue>,
+    github_error: Option<String>,
+    github_notice: Option<(String, bool)>,
+    github_repo_input: Entity<TextareaState>,
+    github_issue_title: Entity<TextareaState>,
+    github_issue_body: Entity<TextareaState>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
@@ -698,6 +713,18 @@ impl Workspace {
                 }
             },
         );
+        let github_repo_input = input("owner/repo (auto from git)", 1, window, cx);
+        let github_repo_events = cx.subscribe_in(
+            &github_repo_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.load_github_hub(cx);
+                }
+            },
+        );
+        let github_issue_title = input("Issue title…", 1, window, cx);
+        let github_issue_body = input("Describe the issue (Markdown supported)…", 6, window, cx);
         let thread_search = input("Filter threads & history…", 1, window, cx);
         let thread_search_events = cx.subscribe_in(
             &thread_search,
@@ -1268,6 +1295,19 @@ impl Workspace {
             auth_code_input,
             subq_key_input,
             github_pat_input,
+            github_tab: workspace::GitHubHubTab::Pulls,
+            github_filter: workspace::GitHubStateFilter::Open,
+            github_loading: false,
+            github_creating: false,
+            github_profile: None,
+            github_repo: None,
+            github_pulls: Vec::new(),
+            github_issues: Vec::new(),
+            github_error: None,
+            github_notice: None,
+            github_repo_input,
+            github_issue_title,
+            github_issue_body,
             thread_search,
             sidebar_width: 250.,
             agent_width: 430.,
@@ -1344,6 +1384,7 @@ impl Workspace {
                 auth_code_events,
                 subq_key_events,
                 github_pat_events,
+                github_repo_events,
                 thread_search_events,
                 installed_ext_query_events,
                 problems_query_events,
@@ -1420,6 +1461,10 @@ impl Render for Workspace {
             ViewKind::Colab => v_flex()
                 .size_full()
                 .child(self.colab_panel(cx))
+                .into_any_element(),
+            ViewKind::GitHub => v_flex()
+                .size_full()
+                .child(self.github_panel(cx))
                 .into_any_element(),
             ViewKind::Diff => div()
                 .size_full()

@@ -905,6 +905,16 @@ impl Workspace {
                         )
                         .child(div().flex_1())
                         .child(
+                            Button::new("auth-gh-open-hub")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Github)
+                                .label("Open GitHub Hub")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_view(ViewKind::GitHub, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("auth-gh-tokens-page")
                                 .ghost()
                                 .xsmall()

@@ -426,6 +426,11 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Colab),
         );
         push(
+            "GitHub: Open GitHub Hub (PRs & Issues)".into(),
+            "GitHub",
+            PaletteItem::Show(ViewKind::GitHub),
+        );
+        push(
             "Google Colab: New Colab Notebook (.ipynb)".into(),
             "Colab",
             PaletteItem::NewColabNotebook,
