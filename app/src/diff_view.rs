@@ -72,6 +72,7 @@ impl GitStatusEntry {
 pub enum DiffPanelEvent {
     OpenFile(PathBuf),
     Committed,
+    WorkingTreeChanged,
     DraftCommitWithAgent(String),
 }
 
@@ -126,6 +127,7 @@ pub struct DiffPanel {
     confirm_discard: Option<String>,
     notice: Option<(String, bool)>,
     error: Option<String>,
+    refresh_generation: u64,
 }
 
 impl DiffPanel {
@@ -156,6 +158,7 @@ impl DiffPanel {
             confirm_discard: None,
             notice: None,
             error: None,
+            refresh_generation: 0,
         };
         this.state
             .update(cx, |s, cx| s.set_mode(DiffMode::Split, cx));
@@ -177,6 +180,8 @@ impl DiffPanel {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let gen = self.refresh_generation;
         let workspace = self.workspace.clone();
         let scope = self.scope;
         self.loading = true;
@@ -192,6 +197,9 @@ impl DiffPanel {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.refresh_generation != gen {
+                    return;
+                }
                 this.loading = false;
                 match result {
                     Ok(loaded) => {
@@ -234,6 +242,18 @@ impl DiffPanel {
         emit_committed: bool,
         cx: &mut Context<Self>,
     ) {
+        self.run_git_action_with_reload(args, None, success_msg, emit_committed, false, cx);
+    }
+
+    fn run_git_action_with_reload(
+        &mut self,
+        args: Vec<String>,
+        fallback_args: Option<Vec<String>>,
+        success_msg: Option<String>,
+        emit_committed: bool,
+        emit_working_tree_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
@@ -244,7 +264,11 @@ impl DiffPanel {
         let workspace = self.workspace.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(exec_git(&workspace, &args));
+            let res = exec_git(&workspace, &args).or_else(|err| match fallback_args {
+                Some(fb) => exec_git(&workspace, &fb),
+                None => Err(err),
+            });
+            let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -259,6 +283,9 @@ impl DiffPanel {
                         }
                         if emit_committed {
                             cx.emit(DiffPanelEvent::Committed);
+                        }
+                        if emit_working_tree_changed {
+                            cx.emit(DiffPanelEvent::WorkingTreeChanged);
                         }
                         this.refresh(cx);
                     }
@@ -286,18 +313,33 @@ impl DiffPanel {
     }
 
     fn unstage_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.run_git_action(
-            vec!["restore".into(), "--staged".into(), "--".into(), path],
+        self.run_git_action_with_reload(
+            vec![
+                "restore".into(),
+                "--staged".into(),
+                "--".into(),
+                path.clone(),
+            ],
+            Some(vec!["rm".into(), "--cached".into(), "--".into(), path]),
             None,
+            false,
             false,
             cx,
         );
     }
 
     fn unstage_all(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action(
+        self.run_git_action_with_reload(
             vec!["reset".into(), "HEAD".into(), "--".into()],
+            Some(vec![
+                "rm".into(),
+                "--cached".into(),
+                "-r".into(),
+                "--".into(),
+                ".".into(),
+            ]),
             Some("Unstaged all changes.".into()),
+            false,
             false,
             cx,
         );
@@ -340,16 +382,18 @@ impl DiffPanel {
 
     fn discard_file(&mut self, path: String, cx: &mut Context<Self>) {
         self.confirm_discard = None;
-        self.run_git_action(
+        self.run_git_action_with_reload(
             vec!["restore".into(), "--".into(), path.clone()],
+            None,
             Some(format!("Discarded changes in {path}.")),
             false,
+            true,
             cx,
         );
     }
 
     fn stash_push(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action(
+        self.run_git_action_with_reload(
             vec![
                 "stash".into(),
                 "push".into(),
@@ -357,17 +401,21 @@ impl DiffPanel {
                 "-m".into(),
                 "VelumCode quick stash".into(),
             ],
+            None,
             Some("Stashed working tree changes.".into()),
             false,
+            true,
             cx,
         );
     }
 
     fn stash_pop(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action(
+        self.run_git_action_with_reload(
             vec!["stash".into(), "pop".into()],
+            None,
             Some("Popped latest stash.".into()),
             false,
+            true,
             cx,
         );
     }
@@ -397,6 +445,7 @@ impl DiffPanel {
         self.notice = None;
         cx.notify();
 
+        let modifies_worktree = !args.iter().any(|a| a == "--cached");
         let workspace = self.workspace.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
@@ -411,6 +460,9 @@ impl DiffPanel {
                 match result {
                     Ok(_) => {
                         this.notice = Some((success_msg, false));
+                        if modifies_worktree {
+                            cx.emit(DiffPanelEvent::WorkingTreeChanged);
+                        }
                         this.refresh(cx);
                     }
                     Err(err) => {
@@ -636,6 +688,8 @@ impl DiffPanel {
     }
 
     fn inspect_commit(&mut self, hash: String, cx: &mut Context<Self>) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let gen = self.refresh_generation;
         self.left_tab = LeftTab::History;
         self.selected_commit = Some(hash.clone());
         self.loading = true;
@@ -670,6 +724,9 @@ impl DiffPanel {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.refresh_generation != gen {
+                    return;
+                }
                 this.loading = false;
                 match result {
                     Ok(files) => {
@@ -1794,9 +1851,15 @@ impl Render for DiffPanel {
 
 fn exec_git(workspace: &str, args: &[String]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["--no-optional-locks", "-C", workspace])
-        .args(args)
-        .stdin(std::process::Stdio::null());
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "--no-optional-locks",
+        "-C",
+        workspace,
+    ])
+    .args(args)
+    .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1816,25 +1879,35 @@ fn exec_git(workspace: &str, args: &[String]) -> Result<String, String> {
 
 fn exec_git_with_stdin(workspace: &str, args: &[String], input: &str) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["--no-optional-locks", "-C", workspace])
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "--no-optional-locks",
+        "-C",
+        workspace,
+    ])
+    .args(args)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't run git: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input.as_bytes())
-            .map_err(|e| format!("Couldn't pipe patch to git: {e}"))?;
-    }
+    let stdin_writer = child.stdin.take().map(|mut stdin| {
+        let payload = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        })
+    });
     let output = child
         .wait_with_output()
         .map_err(|e| format!("Couldn't wait for git: {e}"))?;
+    if let Some(handle) = stdin_writer {
+        let _ = handle.join();
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if stderr.is_empty() {
@@ -1846,33 +1919,78 @@ fn exec_git_with_stdin(workspace: &str, args: &[String], input: &str) -> Result<
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Extracts a clean relative file path from a `diff --git ...` header or
+/// subsequent `+++ b/...` / `--- a/...` headers, handling spaces and `" b/"`
+/// inside directory names.
+fn extract_diff_chunk_path(chunk: &str) -> Option<String> {
+    for line in chunk.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let p = rest.trim_end().trim_matches('"');
+            if !p.is_empty() {
+                return Some(p.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ \"b/") {
+            let p = rest.trim_end().trim_end_matches('"');
+            if !p.is_empty() {
+                return Some(p.to_owned());
+            }
+        } else if line.starts_with("@@ ") {
+            break;
+        }
+    }
+    for line in chunk.lines() {
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            let p = rest.trim_end().trim_matches('"');
+            if !p.is_empty() {
+                return Some(p.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            let p = rest.trim_end().trim_matches('"');
+            if !p.is_empty() {
+                return Some(p.to_owned());
+            }
+        } else if line.starts_with("@@ ") {
+            break;
+        }
+    }
+    let first = chunk
+        .lines()
+        .next()?
+        .strip_prefix("diff --git ")?
+        .trim_end();
+    if let Some(rest) = first.strip_prefix("a/") {
+        if rest.len() > 3 {
+            let mid = rest.len() / 2;
+            if rest.is_char_boundary(mid) {
+                let left = &rest[..mid.saturating_sub(1)];
+                if rest[mid.saturating_sub(1)..].strip_prefix(" b/") == Some(left) {
+                    return Some(left.trim_matches('"').to_owned());
+                }
+            }
+        }
+    }
+    first
+        .rsplit(" b/")
+        .next()
+        .map(|s| s.trim_matches('"').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Splits a multi-file `git diff` string into a map keyed by relative file path.
 fn split_raw_file_diffs(patch: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let mut current_path: Option<String> = None;
-    let mut buf = String::new();
+    let mut chunks: Vec<String> = Vec::new();
     for line in patch.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some(prev) = current_path.take() {
-                map.insert(prev, std::mem::take(&mut buf));
-            }
-            let b_path = rest
-                .trim_end()
-                .rsplit(" b/")
-                .next()
-                .unwrap_or("")
-                .trim_matches('"')
-                .to_owned();
-            if !b_path.is_empty() {
-                current_path = Some(b_path);
-                buf.push_str(line);
-            }
-        } else if current_path.is_some() {
-            buf.push_str(line);
+        if line.starts_with("diff --git ") {
+            chunks.push(line.to_owned());
+        } else if let Some(cur) = chunks.last_mut() {
+            cur.push_str(line);
         }
     }
-    if let Some(prev) = current_path {
-        map.insert(prev, buf);
+    for chunk in chunks {
+        if let Some(path) = extract_diff_chunk_path(&chunk) {
+            map.insert(path, chunk);
+        }
     }
     map
 }
@@ -2027,7 +2145,22 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
     let status = parse_porcelain_status(&status_out);
 
     let diff_args: Vec<String> = scope.git_args().iter().map(|s| (*s).to_owned()).collect();
-    let patch = exec_git(workspace, &diff_args).unwrap_or_default();
+    let patch = exec_git(workspace, &diff_args).unwrap_or_else(|_| {
+        if scope == DiffScope::AllHead {
+            // Unborn repository (no HEAD commit yet): combine staged and unstaged diffs.
+            let mut combined = exec_git(
+                workspace,
+                &["diff".into(), "--cached".into(), "--unified=3".into()],
+            )
+            .unwrap_or_default();
+            if let Ok(wt) = exec_git(workspace, &["diff".into(), "--unified=3".into()]) {
+                combined.push_str(&wt);
+            }
+            combined
+        } else {
+            String::new()
+        }
+    });
     let raw_file_diffs = split_raw_file_diffs(&patch);
     let mut files = if patch.trim().is_empty() {
         Vec::new()
@@ -2142,14 +2275,35 @@ pub fn create_branch(workspace: &str, branch: &str) -> Result<String, String> {
     )
 }
 
+/// Computes a forward-slash path relative to `workspace`, stripping Windows
+/// `\\?\` verbatim prefixes and handling case-insensitive drive/folder prefixes.
+fn workspace_rel_git_path(workspace: &str, path: &Path) -> String {
+    let clean_ws = crate::strip_verbatim_prefix(Path::new(workspace));
+    let clean_path = crate::strip_verbatim_prefix(path);
+    let ws_key = crate::normalize_path_key(&clean_ws);
+    let path_key = crate::normalize_path_key(&clean_path);
+    if let Ok(rel_key) = path_key.strip_prefix(&ws_key) {
+        let rel_depth = rel_key.components().count();
+        let comps: Vec<_> = clean_path.components().collect();
+        if comps.len() >= rel_depth {
+            let mut rel = PathBuf::new();
+            for comp in &comps[comps.len() - rel_depth..] {
+                rel.push(comp.as_os_str());
+            }
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    clean_path
+        .strip_prefix(&clean_ws)
+        .unwrap_or(&clean_path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Returns `(additions, deletions)` for a single workspace file against `HEAD`
 /// (falling back to working-tree diff if `HEAD` is unborn).
 pub fn file_diff_numstat(workspace: &str, path: &Path) -> Option<(usize, usize)> {
-    let rel = path
-        .strip_prefix(Path::new(workspace))
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel = workspace_rel_git_path(workspace, path);
     let out = exec_git(
         workspace,
         &[
@@ -2179,11 +2333,7 @@ pub fn parse_numstat_line(line: &str) -> Option<(usize, usize)> {
 
 /// Returns a concise single-line `git blame` summary for 1-based `line`.
 pub fn line_blame_summary(workspace: &str, path: &Path, line: u32) -> Result<String, String> {
-    let rel = path
-        .strip_prefix(Path::new(workspace))
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel = workspace_rel_git_path(workspace, path);
     let range = format!("{line},{line}");
     let out = exec_git(
         workspace,
@@ -2335,11 +2485,7 @@ impl GitHunk {
 
 /// Runs `git diff -U0 -- <file>` against HEAD (or index) and parses hunks.
 pub fn file_git_hunks(workspace: &str, path: &Path) -> Vec<GitHunk> {
-    let rel = path
-        .strip_prefix(Path::new(workspace))
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel = workspace_rel_git_path(workspace, path);
     let out = exec_git(
         workspace,
         &[
@@ -2655,5 +2801,26 @@ mod tests {
         );
         let reverted = revert_hunk_in_text("local a = 2\n", &hunks[0]);
         assert_eq!(reverted, "-- header comment\nlocal a = 1\n");
+    }
+
+    #[test]
+    fn splits_diffs_with_spaces_and_b_slash_in_paths() {
+        let raw = concat!(
+            "diff --git a/docs/a b/note.md b/docs/a b/note.md\n",
+            "--- a/docs/a b/note.md\n",
+            "+++ b/docs/a b/note.md\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let map = split_raw_file_diffs(raw);
+        assert!(map.contains_key("docs/a b/note.md"));
+        assert_eq!(
+            super::workspace_rel_git_path(
+                r"C:\Users\Dev\Repo",
+                std::path::Path::new(r"\\?\c:\users\dev\repo\docs\a b\note.md")
+            ),
+            "docs/a b/note.md"
+        );
     }
 }

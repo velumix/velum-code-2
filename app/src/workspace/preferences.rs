@@ -26,15 +26,24 @@ impl Workspace {
         let font_size = self.editor_font_size;
         let tab_size = self.tab_size;
         let auto_save = self.auto_save;
+        let soft_wrap = self.soft_wrap;
         self.editor.update(cx, |e, cx| {
             e.set_font_size(font_size, cx);
             e.set_tab_size(tab_size);
             e.set_auto_save(auto_save);
+            e.set_initial_soft_wrap(soft_wrap);
         });
         self.editor_split.update(cx, |e, cx| {
             e.set_font_size(font_size, cx);
             e.set_tab_size(tab_size);
             e.set_auto_save(auto_save);
+            e.set_initial_soft_wrap(soft_wrap);
+        });
+        let editor_wrap = self.editor.clone();
+        let split_wrap = self.editor_split.clone();
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            editor_wrap.update(cx, |e, cx| e.set_soft_wrap(soft_wrap, window, cx));
+            split_wrap.update(cx, |e, cx| e.set_soft_wrap(soft_wrap, window, cx));
         });
         self.notebook
             .update(cx, |n, cx| n.set_font_size(font_size, cx));
@@ -245,9 +254,7 @@ impl Workspace {
             },
             "workspace": self.workspace_override,
         });
-        std::thread::spawn(move || {
-            let _ = backend::save_shell_preferences(&app, gpui);
-        });
+        let _ = self.prefs_tx.send((app, gpui));
     }
 
     pub(crate) fn sync_session_tabs_and_save(&mut self, cx: &App) {
@@ -328,8 +335,7 @@ impl Workspace {
     }
 
     pub(crate) fn has_gojo_support(&self) -> bool {
-        let ws = PathBuf::from(self.workspace_path());
-        ws.join("place.json").is_file()
+        self.has_gojo_place_file
             || (self.gojo_installed
                 && self
                     .toolchains

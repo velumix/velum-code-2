@@ -215,8 +215,11 @@ pub struct EditorPane {
     /// On-demand git blame summary for the active cursor line.
     active_blame: Option<(PathBuf, u32, String)>,
     blame_loading: bool,
+    blame_generation: u64,
+    git_stat_generation: u64,
     /// Active LSP call signature help tooltip (`Ctrl+Shift+Space`).
     signature_help: Option<lsp::SignatureHelpInfo>,
+    signature_help_generation: u64,
     /// Tracks the most recently added `Ctrl+D` multi-cursor range so 3+ cursors advance cleanly.
     last_occurrence: Option<(u64, std::ops::Range<usize>)>,
     /// Recently closed tab paths for `Ctrl+Shift+T` (Reopen Closed Tab).
@@ -271,7 +274,10 @@ impl EditorPane {
             tab_context_menu: None,
             active_blame: None,
             blame_loading: false,
+            blame_generation: 0,
+            git_stat_generation: 0,
             signature_help: None,
+            signature_help_generation: 0,
             last_occurrence: None,
             closed_tabs: Vec::new(),
         }
@@ -290,6 +296,10 @@ impl EditorPane {
             self.font_size = clamped;
             cx.notify();
         }
+    }
+
+    pub fn set_initial_soft_wrap(&mut self, wrap: bool) {
+        self.soft_wrap = wrap;
     }
 
     pub fn set_soft_wrap(&mut self, wrap: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -761,12 +771,10 @@ impl EditorPane {
                     let lang_id = tab.language.id.to_owned();
                     let text = current.to_string();
                     this.lsp.did_change(path.clone(), lang_id, text.clone());
-                    if crate::preview::is_markdown_path(&path) {
-                        cx.emit(EditorEvent::TextChanged {
-                            path,
-                            content: text,
-                        });
-                    }
+                    cx.emit(EditorEvent::TextChanged {
+                        path,
+                        content: text,
+                    });
                     cx.notify();
                 }
             }
@@ -854,6 +862,8 @@ impl EditorPane {
     }
 
     pub fn refresh_active_git_stat(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.git_stat_generation = self.git_stat_generation.wrapping_add(1);
+        let gen = self.git_stat_generation;
         let workspace = self.workspace.clone();
         let target = path.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -867,6 +877,9 @@ impl EditorPane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.git_stat_generation != gen {
+                    return;
+                }
                 this.active_git_stat = stat.map(|(a, d)| (path.clone(), a, d));
                 if let Some(tab) = this
                     .active
@@ -1220,7 +1233,10 @@ impl EditorPane {
         };
         let line = tab.state.read(cx).cursor_position().line + 1;
         let path = tab.path.clone();
+        let expected_path = path.clone();
         let workspace = self.workspace.clone();
+        self.blame_generation = self.blame_generation.wrapping_add(1);
+        let gen = self.blame_generation;
         self.blame_loading = true;
         cx.notify();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -1234,11 +1250,15 @@ impl EditorPane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.blame_generation != gen {
+                    return;
+                }
                 this.blame_loading = false;
                 if let Some(active_path) = this
                     .active
                     .and_then(|ix| this.tabs.get(ix))
                     .map(|t| t.path.clone())
+                    .filter(|p| *p == expected_path)
                 {
                     match result {
                         Ok(summary) => {
@@ -1474,6 +1494,8 @@ impl EditorPane {
         let Some((path, lang_id, pos, _)) = self.active_cursor_lsp_context(cx) else {
             return;
         };
+        self.signature_help_generation = self.signature_help_generation.wrapping_add(1);
+        let gen = self.signature_help_generation;
         let Some(rx) = self.lsp.request_signature_help(&path, &lang_id, pos) else {
             self.signature_help = None;
             cx.notify();
@@ -1484,6 +1506,9 @@ impl EditorPane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.signature_help_generation != gen {
+                    return;
+                }
                 this.signature_help = result.ok().flatten();
                 cx.notify();
             });
@@ -1492,6 +1517,7 @@ impl EditorPane {
     }
 
     pub fn dismiss_signature_help(&mut self, cx: &mut Context<Self>) {
+        self.signature_help_generation = self.signature_help_generation.wrapping_add(1);
         if self.signature_help.is_some() {
             self.signature_help = None;
             cx.notify();
@@ -3238,7 +3264,7 @@ fn word_at_position(text: &str, pos: Position) -> String {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::normalize_path_key(path)
 }
 
 fn read_text_file(path: PathBuf) -> Result<LoadedFile, String> {

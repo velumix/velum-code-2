@@ -108,6 +108,7 @@ pub struct FileExplorer {
     context_menu: Option<(PathBuf, bool)>,
     /// Live workspace git status badges keyed by forward-slash relative path.
     git_status: HashMap<String, char>,
+    root_generation: u64,
     error: Option<String>,
     _sub: Subscription,
     _rename_sub: Subscription,
@@ -162,6 +163,7 @@ impl FileExplorer {
             outline_open: true,
             context_menu: None,
             git_status: HashMap::new(),
+            root_generation: 0,
             error: None,
             _sub: sub,
             _rename_sub: rename_sub,
@@ -216,7 +218,15 @@ impl FileExplorer {
             self.cancel_create(window, cx);
             return;
         }
-        let target = self.root.join(&raw);
+        let rel = match validate_create_relative_path(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let target = self.root.join(&rel);
         let res = match kind {
             CreateKind::Folder => std::fs::create_dir_all(&target),
             CreateKind::File => {
@@ -313,7 +323,11 @@ impl FileExplorer {
             return;
         };
         let to = parent.join(&new_name);
-        if to.exists() {
+        let case_only = cfg!(windows)
+            && from
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&to.to_string_lossy());
+        if !case_only && to.exists() {
             self.error = Some(format!("{new_name} already exists."));
             cx.notify();
             return;
@@ -328,9 +342,9 @@ impl FileExplorer {
                 if self
                     .active_file
                     .as_ref()
-                    .is_some_and(|active| *active == normalize_path(&from))
+                    .is_some_and(|active| normalize_path(active) == normalize_path(&from))
                 {
-                    self.active_file = Some(normalize_path(&to));
+                    self.active_file = Some(crate::strip_verbatim_prefix(&to));
                 }
                 // Drop cached state under the old path; refresh reloads it.
                 self.expanded.retain(|p| !p.starts_with(&from));
@@ -518,25 +532,17 @@ impl FileExplorer {
         let Some(target) = self.active_file.clone() else {
             return;
         };
-        if !target.starts_with(&self.root) {
+        let Some((resolved_target, ancestors)) = resolve_reveal_ancestors(&self.root, &target)
+        else {
             return;
-        }
-        let mut cur = target.parent();
-        let mut ancestors = Vec::new();
-        while let Some(dir) = cur {
-            if dir == self.root {
-                break;
-            }
-            ancestors.push(dir.to_path_buf());
-            cur = dir.parent();
-        }
-        for dir in ancestors.into_iter().rev() {
+        };
+        for dir in ancestors {
             self.expanded.insert(dir.clone());
             if !self.cache.contains_key(&dir) {
                 self.load_dir(dir, cx);
             }
         }
-        self.selected = Some(target);
+        self.selected = Some(resolved_target);
         cx.notify();
     }
 
@@ -561,6 +567,7 @@ impl FileExplorer {
 
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
         let root = self.root.display().to_string();
+        let gen = self.root_generation;
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let _ = tx.send(crate::diff_view::workspace_git_status_map(&root));
@@ -570,6 +577,9 @@ impl FileExplorer {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.root_generation != gen {
+                    return;
+                }
                 this.git_status = map;
                 cx.notify();
             });
@@ -581,6 +591,7 @@ impl FileExplorer {
         if self.root == root && self.cache.contains_key(&root) {
             return;
         }
+        self.root_generation = self.root_generation.wrapping_add(1);
         self.root = root.clone();
         self.expanded.clear();
         self.cache.clear();
@@ -593,7 +604,7 @@ impl FileExplorer {
     }
 
     pub fn set_active_file(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.active_file = path.map(|p| normalize_path(&p));
+        self.active_file = path.map(|p| crate::strip_verbatim_prefix(&p));
         cx.notify();
     }
 
@@ -623,6 +634,7 @@ impl FileExplorer {
         if !self.loading.insert(dir.clone()) {
             return;
         }
+        let gen = self.root_generation;
         let root = self.root.clone();
         let target = dir.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -634,6 +646,9 @@ impl FileExplorer {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.root_generation != gen {
+                    return;
+                }
                 this.loading.remove(&dir);
                 match result {
                     Ok(entries) => {
@@ -941,10 +956,9 @@ impl Render for FileExplorer {
                             .replace('\\', "/");
                         let is_dir = row.entry.is_dir;
                         let is_active = !is_dir
-                            && self
-                                .active_file
-                                .as_ref()
-                                .is_some_and(|active| *active == normalize_path(&path));
+                            && self.active_file.as_ref().is_some_and(|active| {
+                                normalize_path(active) == normalize_path(&path)
+                            });
                         let is_selected = self
                             .selected
                             .as_ref()
@@ -1428,11 +1442,13 @@ fn reveal_in_os_explorer(path: &Path, is_dir: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let clean = crate::strip_verbatim_prefix(path);
         let mut cmd = std::process::Command::new("explorer.exe");
         if is_dir {
-            cmd.arg(path);
+            cmd.arg(&clean);
         } else {
-            cmd.arg(format!("/select,{}", path.display()));
+            let escaped = clean.display().to_string().replace('"', "");
+            cmd.raw_arg(format!("/select,\"{escaped}\""));
         }
         let _ = cmd.creation_flags(0x0800_0000).spawn();
     }
@@ -1445,6 +1461,65 @@ fn reveal_in_os_explorer(path: &Path, is_dir: bool) {
         };
         let _ = std::process::Command::new("xdg-open").arg(target).spawn();
     }
+}
+
+/// Validates a relative path entered in Explorer's New File / New Folder input
+/// so `../` or absolute paths cannot escape the workspace root.
+fn validate_create_relative_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Path cannot be empty.".into());
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        return Err("Enter a path relative to the workspace root.".into());
+    }
+    let mut clean = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(
+                    "Path cannot escape the workspace root (avoid '..' or drive paths).".into(),
+                );
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("Path cannot be empty.".into());
+    }
+    Ok(clean)
+}
+
+/// Resolves an active file path (which may carry a Windows `\\?\` prefix or
+/// differing drive casing) against `root`, returning the root-anchored target
+/// and ordered ancestor directories to expand from top to bottom.
+fn resolve_reveal_ancestors(root: &Path, target: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let root_key = crate::normalize_path_key(root);
+    let target_key = crate::normalize_path_key(target);
+    let rel_key = target_key.strip_prefix(&root_key).ok()?;
+    let rel_depth = rel_key.components().count();
+    if rel_depth == 0 {
+        return None;
+    }
+    let clean_target = crate::strip_verbatim_prefix(target);
+    let target_comps: Vec<_> = clean_target.components().collect();
+    if target_comps.len() < rel_depth {
+        return None;
+    }
+    let tail = &target_comps[target_comps.len() - rel_depth..];
+    let mut cur = root.to_path_buf();
+    let mut ancestors = Vec::new();
+    for (ix, comp) in tail.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if ix + 1 < tail.len() {
+            ancestors.push(cur.clone());
+        }
+    }
+    Some((cur, ancestors))
 }
 
 /// Validates an inline rename field: `Ok(None)` means "unchanged", `Ok(Some)`
@@ -1710,7 +1785,7 @@ fn sort_entries(entries: &mut [DirEntry]) {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::normalize_path_key(path)
 }
 
 /// One workspace file indexed for Quick Open (`Ctrl+P`).
@@ -1890,7 +1965,8 @@ mod tests {
 
     use super::{
         filter_files, filter_files_with_priority, is_ignored_entry, next_duplicate_path,
-        sort_entries, validate_rename_name, DirEntry, GitIgnoreRules, IndexedFile,
+        resolve_reveal_ancestors, sort_entries, validate_create_relative_path,
+        validate_rename_name, DirEntry, GitIgnoreRules, IndexedFile,
     };
 
     #[test]
@@ -2037,5 +2113,31 @@ mod tests {
         let second = next_duplicate_path(&orig);
         assert_eq!(second.file_name().unwrap(), "demo.copy2.rs");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_path_traversal_in_create_and_resolves_windows_reveal_ancestors() {
+        assert!(validate_create_relative_path("../escape.rs").is_err());
+        assert!(validate_create_relative_path("src/../../escape.rs").is_err());
+        assert!(validate_create_relative_path(r"C:\Windows\evil.txt").is_err());
+        assert_eq!(
+            validate_create_relative_path("src/nested/mod.rs").unwrap(),
+            PathBuf::from("src/nested/mod.rs")
+        );
+
+        let root = PathBuf::from(r"C:\Users\Dev\Repo");
+        let target = PathBuf::from(r"\\?\c:\users\dev\repo\app\src\main.rs");
+        let (resolved, ancestors) = resolve_reveal_ancestors(&root, &target).unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from(r"C:\Users\Dev\Repo\app\src\main.rs")
+        );
+        assert_eq!(
+            ancestors,
+            vec![
+                PathBuf::from(r"C:\Users\Dev\Repo\app"),
+                PathBuf::from(r"C:\Users\Dev\Repo\app\src"),
+            ]
+        );
     }
 }

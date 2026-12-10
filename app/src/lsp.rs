@@ -1430,21 +1430,7 @@ pub(crate) fn overlapping_diagnostics(
 }
 
 fn normalize_diag_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(
-            path.to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase(),
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
+    crate::normalize_path_key(path)
 }
 
 /// Per-buffer provider wiring `EditorState::lsp_mut()` to `LspManager`.
