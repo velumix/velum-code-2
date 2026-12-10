@@ -816,8 +816,8 @@ pub(crate) fn parse_host_event(
 }
 
 fn write_json_line(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), String> {
-    let mut line = serde_json::to_string(value)
-        .map_err(|e| format!("Failed to encode RPC message: {e}"))?;
+    let mut line =
+        serde_json::to_string(value).map_err(|e| format!("Failed to encode RPC message: {e}"))?;
     line.push('\n');
     let mut guard = stdin
         .lock()
@@ -1159,6 +1159,9 @@ module.exports = { activate };
         assert_eq!(restored, token);
 
         let empty = super::protect_secret("").expect("protect empty");
-        assert_eq!(super::unprotect_secret(&empty).expect("unprotect empty"), "");
+        assert_eq!(
+            super::unprotect_secret(&empty).expect("unprotect empty"),
+            ""
+        );
     }
 }
