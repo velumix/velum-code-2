@@ -9,7 +9,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as KitIcon;
 
-use crate::backend::Request;
+use crate::backend::{QueueRequest, Request};
 use crate::explorer;
 use crate::palette as c;
 use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelPhase};
@@ -79,9 +79,11 @@ impl Workspace {
                 phase_color(t.monitor.phase),
             )
         });
-        let queued = thread.map_or(0, |t| t.queued_count);
+        let queued = thread.map_or(0, |t| t.queue.items.len());
+        let queue_paused = thread.is_some_and(|t| t.queue.paused);
         let usage_badge = thread.and_then(|t| {
             let used = t.context_used?;
+            let prefix = if t.context_estimated { "~" } else { "" };
             let (label, color) = match t.context_window {
                 Some(win) if win > 0 => {
                     let pct = (used as f64 / win as f64) * 100.0;
@@ -93,16 +95,38 @@ impl Workspace {
                         c::text_placeholder()
                     };
                     (
-                        format!("{} / {}", format_tokens(used), format_tokens(win)),
+                        format!("{prefix}{} / {}", format_tokens(used), format_tokens(win)),
                         color,
                     )
                 }
                 _ => (
-                    format!("{} tok", format_tokens(used)),
+                    format!("{prefix}{} tok", format_tokens(used)),
                     c::text_placeholder(),
                 ),
             };
             Some((label, color))
+        });
+        let rate_limit_badge = thread.and_then(|t| {
+            let hottest = t
+                .rate_limits
+                .iter()
+                .filter_map(|w| w.utilization.map(|u| (w, u)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))?;
+            if hottest.1 < 0.80 {
+                return None;
+            }
+            let pct = (hottest.1 * 100.0).round() as u64;
+            let color = if hottest.1 >= 0.95 {
+                c::red()
+            } else {
+                c::yellow()
+            };
+            let name = if hottest.0.name.is_empty() {
+                "Limit".to_owned()
+            } else {
+                hottest.0.name.clone()
+            };
+            Some((format!("{name} {pct}%"), color))
         });
         h_flex()
             .h(px(34.))
@@ -132,6 +156,19 @@ impl Workspace {
                         .child(label),
                 )
             })
+            .when_some(rate_limit_badge, |d, (label, color)| {
+                d.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(c::element())
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(color)
+                        .child(label),
+                )
+            })
             .when(queued > 0, |d| {
                 d.child(
                     div()
@@ -141,7 +178,11 @@ impl Workspace {
                         .bg(c::element())
                         .text_xs()
                         .text_color(c::yellow())
-                        .child(format!("+{queued} queued")),
+                        .child(if queue_paused {
+                            format!("+{queued} paused")
+                        } else {
+                            format!("+{queued} queued")
+                        }),
                 )
             })
             .when_some(running_badge, |d, (phase, label, color)| {
@@ -825,7 +866,7 @@ impl Workspace {
     }
 
     /// Live agent plan/todo checklist strip shown above the composer when reported.
-    pub(crate) fn todos_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn todos_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(thread) = self.threads.get(self.active) else {
             return div().into_any_element();
         };
@@ -838,6 +879,46 @@ impl Workspace {
             .filter(|t| matches!(t.status.as_str(), "done" | "completed"))
             .count();
         let total = thread.todos.len();
+        let expanded = self.todos_expanded;
+        let visible = if expanded { total } else { 6 };
+        let items: Vec<AnyElement> = thread
+            .todos
+            .iter()
+            .take(visible)
+            .enumerate()
+            .map(|(ix, item)| {
+                let is_done = matches!(item.status.as_str(), "done" | "completed");
+                let is_active = item.status == "in_progress";
+                h_flex()
+                    .id(("agent-todo", ix))
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(if is_done {
+                        c::text_placeholder()
+                    } else if is_active {
+                        c::text()
+                    } else {
+                        c::text_muted()
+                    })
+                    .child(if is_done {
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(c::green())
+                            .into_any_element()
+                    } else if is_active {
+                        spinner(("todo-spin", ix), c::accent()).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .mx_1()
+                            .rounded_full()
+                            .bg(c::border_strong())
+                            .into_any_element()
+                    })
+                    .child(div().flex_1().truncate().child(item.text.clone()))
+                    .into_any_element()
+            })
+            .collect();
         div()
             .flex_none()
             .bg(c::bg())
@@ -863,39 +944,201 @@ impl Workspace {
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(Icon::new(IconName::Check).xsmall().text_color(c::accent()))
-                            .child(format!("AGENT PLAN ({done}/{total})")),
+                            .child(div().flex_1().child(format!("AGENT PLAN ({done}/{total})")))
+                            .when(total > 6, |row| {
+                                row.child(
+                                    Button::new("todos-toggle-expand")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if expanded {
+                                            "Collapse".to_owned()
+                                        } else {
+                                            format!("Show all ({total})")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.todos_expanded = !this.todos_expanded;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
-                    .children(thread.todos.iter().take(6).enumerate().map(|(ix, item)| {
-                        let is_done = matches!(item.status.as_str(), "done" | "completed");
-                        let is_active = item.status == "in_progress";
+                    .child(
+                        v_flex()
+                            .id("todos-list-scroll")
+                            .gap_1()
+                            .when(expanded && total > 8, |list| {
+                                list.max_h(px(200.)).overflow_y_scroll()
+                            })
+                            .children(items),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Interactive queued messages strip shown directly above the composer when
+    /// follow-up prompts are waiting or the queue is paused.
+    pub(crate) fn queue_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(thread) = self.threads.get(self.active) else {
+            return div().into_any_element();
+        };
+        let queue = &thread.queue;
+        if queue.items.is_empty() && !queue.paused {
+            return div().into_any_element();
+        }
+        let count = queue.items.len();
+        let paused = queue.paused;
+        let reason = queue.reason.clone();
+        let rows: Vec<AnyElement> = queue
+            .items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let message_id = item.id.clone();
+                let preview: String = item
+                    .prompt
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or(&item.prompt)
+                    .chars()
+                    .take(120)
+                    .collect();
+                h_flex()
+                    .id(("queue-item", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(c::editor_dark())
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_color(c::text_placeholder())
+                            .child(format!("{}.", ix + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(c::text())
+                            .child(preview),
+                    )
+                    .when(item.remote, |row| {
+                        row.child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(c::element())
+                                .text_color(c::accent())
+                                .child("Remote"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("queue-remove", ix))
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(c::text_placeholder())
+                            .hover(|s| s.bg(c::element_hover()).text_color(c::red()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.queue_action(
+                                    QueueRequest::Remove {
+                                        message_id: message_id.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(KitIcon::X).xsmall()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_1p5()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if paused { c::yellow() } else { c::border() })
+                    .bg(c::surface())
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1p5()
+                    .child(
                         h_flex()
-                            .id(("agent-todo", ix))
-                            .gap_1p5()
+                            .gap_2()
                             .text_xs()
-                            .text_color(if is_done {
-                                c::text_placeholder()
-                            } else if is_active {
-                                c::text()
-                            } else {
-                                c::text_muted()
-                            })
-                            .child(if is_done {
-                                Icon::new(IconName::Check)
-                                    .xsmall()
-                                    .text_color(c::green())
-                                    .into_any_element()
-                            } else if is_active {
-                                spinner(("todo-spin", ix), c::accent()).into_any_element()
-                            } else {
+                            .child(
                                 div()
-                                    .size(px(6.))
-                                    .mx_1()
-                                    .rounded_full()
-                                    .bg(c::border_strong())
-                                    .into_any_element()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child(format!("QUEUED MESSAGES ({count})")),
+                            )
+                            .when(paused, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(c::element())
+                                        .font_semibold()
+                                        .text_color(c::yellow())
+                                        .child("Paused"),
+                                )
                             })
-                            .child(div().flex_1().truncate().child(item.text.clone()))
-                    })),
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("queue-pause-resume")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if paused { "Resume" } else { "Pause" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.queue_action(
+                                            if paused {
+                                                QueueRequest::Resume {}
+                                            } else {
+                                                QueueRequest::Pause {}
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(count > 0, |row| {
+                                row.child(
+                                    Button::new("queue-clear-all")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.queue_action(QueueRequest::Clear {}, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when_some(reason.filter(|r| !r.is_empty()), |card, reason| {
+                        card.child(div().text_xs().text_color(c::yellow()).child(reason))
+                    })
+                    .when(!rows.is_empty(), |card| {
+                        card.child(
+                            v_flex()
+                                .id("queue-items-scroll")
+                                .gap_1()
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .children(rows),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -977,6 +1220,7 @@ impl Workspace {
         let failed_tools = monitor.failed_tools;
         let output_tokens = monitor.output_tokens;
         let reasoning_tokens = monitor.reasoning_tokens;
+        let cached_input_tokens = monitor.cached_input_tokens;
         let streamed_chars = monitor.streamed_chars;
         let quiet_secs = monitor.quiet_seconds();
         let provider_label = thread.provider.label();
@@ -1108,6 +1352,9 @@ impl Workspace {
                         }
                         if let Some(rtok) = reasoning_tokens.filter(|n| *n > 0) {
                             stats.push(format!("Reasoning {} tok", format_tokens(rtok)));
+                        }
+                        if let Some(cached) = cached_input_tokens.filter(|n| *n >= 1000) {
+                            stats.push(format!("Cached {} tok", format_tokens(cached)));
                         }
                         if let Some(quiet) = quiet_secs {
                             let hb = if quiet < 2 {
@@ -1623,6 +1870,7 @@ impl Workspace {
             .child(self.approval_panel(cx))
             .child(self.todos_panel(cx))
             .child(self.status_monitor_panel(cx))
+            .child(self.queue_panel(cx))
             .child(self.composer_suggestions(cx))
             .child(self.skills_menu(cx))
             .child(self.provider_menu(cx))

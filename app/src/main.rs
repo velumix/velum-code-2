@@ -343,6 +343,10 @@ struct Workspace {
     /// Cached open tab paths persisted per workspace in `settings.gpui`.
     saved_primary_tabs: Vec<String>,
     saved_split_tabs: Vec<String>,
+    /// Unsent composer drafts persisted by conversation tab ID in `settings.gpui`.
+    saved_drafts: HashMap<String, String>,
+    /// Whether the active thread's agent todo/plan checklist shows all items.
+    todos_expanded: bool,
     /// Floating `Ctrl+K` Inline AI Edit prompt & quick-diff banner state.
     inline_edit_open: bool,
     inline_edit_input: Entity<TextareaState>,
@@ -545,13 +549,16 @@ impl Workspace {
                 .auto_grow(2, 10)
                 .placeholder("Message the Velum agent — @ to add context, / for commands")
         });
-        // Enter sends, Shift+Enter keeps the newline; Change refreshes @// popups.
+        // Enter sends, Shift+Enter keeps the newline; Change refreshes @// popups & draft.
         let send_on_enter = cx.subscribe_in(
             &composer,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.persist_active_draft(cx);
+                    cx.notify();
+                }
                 _ => {}
             },
         );
@@ -1382,6 +1389,8 @@ impl Workspace {
             gojo_notice: None,
             saved_primary_tabs: Vec::new(),
             saved_split_tabs: Vec::new(),
+            saved_drafts: HashMap::new(),
+            todos_expanded: false,
             inline_edit_open: false,
             inline_edit_input,
             inline_edit_target: None,

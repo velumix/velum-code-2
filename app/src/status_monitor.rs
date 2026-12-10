@@ -131,6 +131,8 @@ pub struct RunMonitor {
     pub failed_tools: usize,
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub reported_elapsed_ms: Option<u64>,
     pub streamed_chars: usize,
     pub retry: Option<RetryInfo>,
     pub expanded: bool,
@@ -155,6 +157,8 @@ impl RunMonitor {
         self.failed_tools = 0;
         self.output_tokens = None;
         self.reasoning_tokens = None;
+        self.cached_input_tokens = None;
+        self.reported_elapsed_ms = None;
         self.streamed_chars = 0;
         self.retry = None;
         self.dismissed = false;
@@ -175,6 +179,8 @@ impl RunMonitor {
             self.failed_tools = 0;
             self.output_tokens = None;
             self.reasoning_tokens = None;
+            self.cached_input_tokens = None;
+            self.reported_elapsed_ms = None;
             self.streamed_chars = 0;
             self.retry = None;
         }
@@ -388,7 +394,8 @@ impl RunMonitor {
         &mut self,
         output_tokens: Option<u64>,
         reasoning_tokens: Option<u64>,
-        _elapsed_ms: Option<u64>,
+        cached_input_tokens: Option<u64>,
+        elapsed_ms: Option<u64>,
     ) {
         self.last_event_at = Some(Instant::now());
         if let Some(out) = output_tokens {
@@ -396,6 +403,12 @@ impl RunMonitor {
         }
         if let Some(reason) = reasoning_tokens {
             self.reasoning_tokens = Some(reason);
+        }
+        if let Some(cached) = cached_input_tokens {
+            self.cached_input_tokens = Some(cached);
+        }
+        if let Some(ms) = elapsed_ms.filter(|&v| v > 0) {
+            self.reported_elapsed_ms = Some(ms);
         }
     }
 
@@ -603,7 +616,18 @@ impl RunMonitor {
             }
         }
         if let Some(out) = self.output_tokens.filter(|n| *n > 0) {
-            parts.push(format!("{} tok", format_tokens(out)));
+            let elapsed_ms = self
+                .reported_elapsed_ms
+                .unwrap_or_else(|| self.elapsed().as_millis() as u64);
+            if elapsed_ms >= 250 {
+                let tps = (out as f64) / (elapsed_ms as f64 / 1000.0);
+                parts.push(format!("{} tok ({:.0} tok/s)", format_tokens(out), tps));
+            } else {
+                parts.push(format!("{} tok", format_tokens(out)));
+            }
+        }
+        if let Some(cached) = self.cached_input_tokens.filter(|n| *n >= 1000) {
+            parts.push(format!("{} cached", format_tokens(cached)));
         }
         parts.join(" · ")
     }
@@ -804,8 +828,9 @@ mod tests {
         assert_eq!(m.phase, ModelPhase::Responding);
         assert_eq!(m.streamed_chars, 16);
 
-        m.on_usage(Some(540), Some(120), Some(3200));
+        m.on_usage(Some(540), Some(120), Some(4_200), Some(3_200));
         assert_eq!(m.output_tokens, Some(540));
+        assert_eq!(m.cached_input_tokens, Some(4_200));
 
         m.on_turn_end("completed", None);
         assert_eq!(m.phase, ModelPhase::Completed);
@@ -815,6 +840,8 @@ mod tests {
         assert!(summary.contains("Completed in "));
         assert!(summary.contains("1 tool"));
         assert!(summary.contains("540 tok"));
+        assert!(summary.contains("tok/s"));
+        assert!(summary.contains("4.2k cached"));
     }
 
     #[test]

@@ -12,11 +12,12 @@ pub use velum_code_lib::headless::{
     AgentEvent, Answer, AuthSnapshot, AutomationAssignment, AutomationRequest, AutomationView,
     BotProfile, BotsView, Catalog, ClaudeAuthStatus, CodexAuthStatus, Decision, GitHubIssue,
     GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile, KanbanBoard, KanbanCard,
-    KanbanRequest, MemoryRequest, MemoryView, NewInfo, PluginCatalogView, PluginInstalled,
-    PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview, ProviderInfo,
-    RemoteInvitation, RemoteStatus, Request, RunOptions, SkillCatalogView, SkillGitHubRepo,
-    SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary,
-    ToolBridgePermissions, UsbDevice, WorkspaceAccess,
+    KanbanRequest, LimitWindow, MemoryRequest, MemoryView, NewInfo, PluginCatalogView,
+    PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
+    ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot, RemoteInvitation, RemoteStatus,
+    Request, RunOptions, SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft,
+    SkillPreview, Snapshot, SubqKeyStatus, Summary, ToolBridgePermissions, UsbDevice,
+    WorkspaceAccess,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -383,6 +384,14 @@ pub fn check_access(app: &AppHandle, session_id: &str, yolo: bool) -> Result<(),
     headless::check_access(app, session_id, yolo)
 }
 
+pub fn queue_request(
+    app: &AppHandle,
+    session_id: &str,
+    request: QueueRequest,
+) -> Result<QueueSnapshot, String> {
+    headless::queue_request(app, session_id, request)
+}
+
 pub fn new_auth_session_id() -> String {
     headless::new_auth_session_id()
 }
@@ -558,11 +567,16 @@ pub enum Update {
     Usage {
         used_tokens: Option<u64>,
         window_tokens: Option<u64>,
+        estimated: bool,
+        cached_input_tokens: Option<u64>,
         output_tokens: Option<u64>,
         reasoning_tokens: Option<u64>,
         elapsed_ms: Option<u64>,
     },
     UsageReset,
+    RateLimit {
+        windows: Vec<LimitWindow>,
+    },
     ProviderProgress {
         phase: String,
         attempt: Option<u64>,
@@ -572,7 +586,7 @@ pub enum Update {
     },
     Todos(Vec<TodoItem>),
     QueueState {
-        queued: usize,
+        queue: QueueSnapshot,
         running: bool,
     },
     TurnEnd {
@@ -642,6 +656,13 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             let window_tokens = ctx
                 .and_then(|c| c.get("window_tokens"))
                 .and_then(Value::as_u64);
+            let estimated = ctx
+                .and_then(|c| c.get("estimated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cached_input_tokens = turn
+                .and_then(|t| t.get("cached_input_tokens"))
+                .and_then(Value::as_u64);
             let output_tokens = turn
                 .and_then(|t| t.get("output_tokens"))
                 .and_then(Value::as_u64);
@@ -661,12 +682,21 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             Update::Usage {
                 used_tokens,
                 window_tokens,
+                estimated,
+                cached_input_tokens,
                 output_tokens,
                 reasoning_tokens,
                 elapsed_ms,
             }
         }
         "usage_reset" => Update::UsageReset,
+        "rate_limit" => {
+            let windows: Vec<LimitWindow> = event
+                .get("windows")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            Update::RateLimit { windows }
+        }
         "provider_progress" => {
             let progress = event.get("progress")?;
             let phase = progress.get("phase")?.as_str()?.to_owned();
@@ -700,16 +730,58 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             Update::Todos(items)
         }
         "queue_state" => {
-            let queued = event
+            let queue = event
                 .get("queue")
-                .and_then(|q| q.get("items"))
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+                .and_then(|q| serde_json::from_value::<QueueSnapshot>(q.clone()).ok())
+                .unwrap_or_else(|| {
+                    let items = event
+                        .get("queue")
+                        .and_then(|q| q.get("items"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    Some(QueueMessage {
+                                        id: item.get("id")?.as_str()?.to_owned(),
+                                        prompt: item
+                                            .get("prompt")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        yolo: item
+                                            .get("yolo")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                        remote: item
+                                            .get("remote")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let paused = event
+                        .get("queue")
+                        .and_then(|q| q.get("paused"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reason = event
+                        .get("queue")
+                        .and_then(|q| q.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    QueueSnapshot {
+                        items,
+                        paused,
+                        reason,
+                    }
+                });
             let running = event
                 .get("running")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Update::QueueState { queued, running }
+            Update::QueueState { queue, running }
         }
         "turn_end" => {
             // completed | cancelled | failed; a stop is not an error.
@@ -749,7 +821,7 @@ mod tests {
         assert!(matches!(r, Update::Reasoning(t) if t == "checking files"));
 
         let (_, u) = decode(
-            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"measured_at":1},"turn":{"output_tokens":420,"reasoning_output_tokens":110,"elapsed_ms":3500}}}"#,
+            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"estimated":true,"measured_at":1},"turn":{"cached_input_tokens":4000,"output_tokens":420,"reasoning_output_tokens":110,"elapsed_ms":3500}}}"#,
         )
         .expect("usage");
         assert!(matches!(
@@ -757,6 +829,8 @@ mod tests {
             Update::Usage {
                 used_tokens: Some(12500),
                 window_tokens: Some(200000),
+                estimated: true,
+                cached_input_tokens: Some(4000),
                 output_tokens: Some(420),
                 reasoning_tokens: Some(110),
                 elapsed_ms: Some(3500),
@@ -792,15 +866,31 @@ mod tests {
         }
 
         let (_, q) = decode(
-            r#"{"id":"s1","event":{"kind":"queue_state","queue":{"items":[{"id":"1"}]},"running":true}}"#,
+            r#"{"id":"s1","event":{"kind":"queue_state","queue":{"items":[{"id":"1","prompt":"Follow up","yolo":false,"remote":false}],"paused":true,"reason":"Waiting"},"running":true}}"#,
         )
         .expect("queue_state");
-        assert!(matches!(
-            q,
-            Update::QueueState {
-                queued: 1,
-                running: true
+        match q {
+            Update::QueueState { queue, running } => {
+                assert!(running);
+                assert!(queue.paused);
+                assert_eq!(queue.reason.as_deref(), Some("Waiting"));
+                assert_eq!(queue.items.len(), 1);
+                assert_eq!(queue.items[0].prompt, "Follow up");
             }
-        ));
+            _ => panic!("expected QueueState"),
+        }
+
+        let (_, rl) = decode(
+            r#"{"id":"s1","event":{"kind":"rate_limit","windows":[{"name":"5h","utilization":0.87,"resets_at":1700000000}]}}"#,
+        )
+        .expect("rate_limit");
+        match rl {
+            Update::RateLimit { windows } => {
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].name, "5h");
+                assert_eq!(windows[0].utilization, Some(0.87));
+            }
+            _ => panic!("expected RateLimit"),
+        }
     }
 }

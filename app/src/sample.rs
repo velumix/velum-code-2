@@ -62,10 +62,15 @@ pub struct Thread {
     /// Latest reported context window occupancy for this conversation.
     pub context_used: Option<u64>,
     pub context_window: Option<u64>,
+    pub context_estimated: bool,
+    /// Latest reported provider rate-limit windows for this conversation.
+    pub rate_limits: Vec<crate::backend::LimitWindow>,
     /// Live agent plan/todo items reported by the backend.
     pub todos: Vec<crate::backend::TodoItem>,
-    /// Number of queued user turns waiting behind the active turn.
-    pub queued_count: usize,
+    /// Live pending message queue snapshot waiting behind the active turn.
+    pub queue: crate::backend::QueueSnapshot,
+    /// Unsent composer draft preserved per thread across tab switches & restarts.
+    pub draft: String,
     /// File/folder paths attached to the next message in this thread.
     pub pending_context: Vec<String>,
     /// Active Velum skill IDs attached to this conversation (applied per turn).
@@ -105,8 +110,11 @@ pub fn live_thread(
         bot_id: None,
         context_used: None,
         context_window: None,
+        context_estimated: false,
+        rate_limits: Vec::new(),
         todos: Vec::new(),
-        queued_count: 0,
+        queue: crate::backend::QueueSnapshot::default(),
+        draft: String::new(),
         pending_context: Vec::new(),
         skill_ids: Vec::new(),
         monitor: RunMonitor::default(),

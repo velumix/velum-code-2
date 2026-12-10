@@ -197,6 +197,22 @@ impl Workspace {
                 .map(str::to_owned)
                 .collect();
         }
+        if let Some(drafts) = gpui
+            .get("thread_drafts")
+            .and_then(serde_json::Value::as_object)
+        {
+            self.saved_drafts = drafts
+                .iter()
+                .filter_map(|(k, v)| {
+                    let text = v.as_str()?;
+                    if text.trim().is_empty() || text.len() > 16_384 {
+                        return None;
+                    }
+                    Some((k.clone(), text.to_owned()))
+                })
+                .take(24)
+                .collect();
+        }
         if let Some(recent) = gpui
             .get("recent_workspaces")
             .and_then(serde_json::Value::as_array)
@@ -250,6 +266,7 @@ impl Workspace {
             "auto_check_updates": self.auto_check_updates,
             "open_tabs": self.saved_primary_tabs,
             "split_tabs": self.saved_split_tabs,
+            "thread_drafts": self.saved_drafts,
             "recent_workspaces": self.recent_workspaces,
             "sidebar_mode": match self.sidebar_mode {
                 SidebarMode::Files => "files",
