@@ -473,6 +473,14 @@ impl EditorPane {
         cx.notify();
     }
 
+    pub fn dirty_tab_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .filter(|t| t.dirty)
+            .map(|t| t.path.clone())
+            .collect()
+    }
+
     pub fn sync_external_save(
         &mut self,
         saved_path: &Path,
@@ -489,7 +497,7 @@ impl EditorPane {
         };
         if self.tabs[ix].dirty {
             self.tabs[ix].banner = Some((
-                "Updated in the other split pane — click Reload to pull disk changes.".into(),
+                "File changed on disk — click Reload to pull disk changes.".into(),
                 false,
             ));
             cx.notify();
@@ -1161,6 +1169,14 @@ impl EditorPane {
         let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
             return;
         };
+        if tab.dirty {
+            cx.emit(EditorEvent::Notice {
+                text: "Save the file before reverting a Git hunk so line numbers stay in sync."
+                    .into(),
+                error: false,
+            });
+            return;
+        }
         let cur_line = tab.state.read(cx).cursor_position().line as usize + 1;
         let hunk_ix = self
             .active_hunks
@@ -3027,13 +3043,18 @@ pub fn toggle_line_comments(
             lines[i] = format!("{indent}{without_close}");
         }
     } else {
-        let min_indent = non_empty
+        let min_indent_chars = non_empty
             .iter()
-            .map(|&i| lines[i].len() - lines[i].trim_start().len())
+            .map(|&i| lines[i].chars().take_while(|c| c.is_whitespace()).count())
             .min()
             .unwrap_or(0);
         for i in non_empty {
-            let (indent, rest) = lines[i].split_at(min_indent);
+            let split_byte = lines[i]
+                .char_indices()
+                .nth(min_indent_chars)
+                .map(|(b, _)| b)
+                .unwrap_or(lines[i].len());
+            let (indent, rest) = lines[i].split_at(split_byte);
             lines[i] = format!("{indent}{open}{rest}{close}");
         }
     }
@@ -3390,5 +3411,17 @@ mod tests {
         push_closed_tab(&mut stack, PathBuf::from("src/f_20.rs"));
         assert_eq!(stack.len(), 32);
         assert_eq!(stack.last(), Some(&PathBuf::from("src/f_20.rs")));
+    }
+
+    #[test]
+    fn toggle_line_comments_handles_unicode_whitespace_without_panicking() {
+        let mixed = "  let a = 1;\n\u{3000}let b = 2;\n\u{00A0}let c = 3;\n";
+        let commented = toggle_line_comments(mixed, 0, 2, "rust");
+        assert_eq!(
+            commented,
+            " //  let a = 1;\n\u{3000}// let b = 2;\n\u{00A0}// let c = 3;\n"
+        );
+        let round_trip = toggle_line_comments(&commented, 0, 2, "rust");
+        assert_eq!(round_trip, mixed);
     }
 }

@@ -1176,11 +1176,23 @@ impl Workspace {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.attach_context_path(full.clone());
                                 let cur = this.composer.read(cx).value().to_string();
-                                let next = cur
+                                let next = if let Some(last) = cur
+                                    .split_whitespace()
+                                    .last()
+                                    .filter(|tok| tok.starts_with('@'))
+                                {
+                                    cur.strip_suffix(last)
+                                        .map(|prefix| prefix.trim_end().to_owned())
+                                        .unwrap_or_else(|| cur.clone())
+                                } else if let Some(end) = cur
                                     .len()
                                     .checked_sub(token_len)
-                                    .map(|end| cur[..end].trim_end().to_owned())
-                                    .unwrap_or_default();
+                                    .filter(|&end| cur.is_char_boundary(end))
+                                {
+                                    cur[..end].trim_end().to_owned()
+                                } else {
+                                    cur
+                                };
                                 this.composer.update(cx, |s, cx| {
                                     s.set_value(next, window, cx);
                                     s.focus(window, cx);

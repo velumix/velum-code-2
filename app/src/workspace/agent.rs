@@ -419,7 +419,9 @@ impl Workspace {
         if (text.is_empty() && !has_context) || self.threads.is_empty() {
             return;
         }
-        let thread = &self.threads[self.active];
+        let Some(thread) = self.threads.get(self.active) else {
+            return;
+        };
         let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
         else {
             let note = Entry::Notice {
@@ -455,6 +457,7 @@ impl Workspace {
         let cp_label = title_from(&text);
         let app = app.clone();
         let yolo = self.yolo;
+        let session_id = session.clone();
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
         let already_running = self.threads[active_ix].running;
@@ -479,18 +482,33 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.checkpoints.push(cp);
                 if let Err(error) = res {
-                    if let Some(thread) = this.threads.get_mut(active_ix) {
-                        thread.running = false;
-                        thread.monitor.on_turn_end("failed", Some(&error));
-                    }
-                    this.push(
-                        active_ix,
-                        Entry::Notice {
-                            text: error.into(),
+                    if let Some(target_ix) = this
+                        .threads
+                        .iter()
+                        .position(|t| t.session.as_deref() == Some(session_id.as_str()))
+                    {
+                        this.threads[target_ix].running = false;
+                        this.threads[target_ix]
+                            .monitor
+                            .on_turn_end("failed", Some(&error));
+                        this.push(
+                            target_ix,
+                            Entry::Notice {
+                                text: error.into(),
+                                error: true,
+                            },
+                            cx,
+                        );
+                    } else {
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: error,
                             error: true,
-                        },
-                        cx,
-                    );
+                        });
+                        if this.notifications.len() > 50 {
+                            this.notifications.drain(..this.notifications.len() - 50);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1192,7 +1210,9 @@ impl Workspace {
         cancel: bool,
         cx: &mut Context<Self>,
     ) {
-        let thread = &self.threads[self.active];
+        let Some(thread) = self.threads.get(self.active) else {
+            return;
+        };
         let Some(request) = thread.approvals.requests.get(request) else {
             return;
         };
@@ -1211,8 +1231,10 @@ impl Workspace {
         };
         match backend::respond(app, &session, decision) {
             Ok(snapshot) => {
-                self.threads[self.active].monitor.on_interactions(&snapshot);
-                self.threads[self.active].approvals = snapshot;
+                if let Some(thread) = self.threads.get_mut(self.active) {
+                    thread.monitor.on_interactions(&snapshot);
+                    thread.approvals = snapshot;
+                }
             }
             Err(error) => {
                 let note = Entry::Notice {
@@ -1225,7 +1247,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Toggles one option of a multi-select question.
+    /// Toggles one option of a multi-select or single-select question.
     pub(crate) fn toggle_answer(
         &mut self,
         question: String,
@@ -1233,12 +1255,15 @@ impl Workspace {
         max: usize,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.threads[self.active]
-            .selections
-            .entry(question)
-            .or_default();
+        let Some(thread) = self.threads.get_mut(self.active) else {
+            return;
+        };
+        let selected = thread.selections.entry(question).or_default();
         if let Some(ix) = selected.iter().position(|label| *label == option) {
             selected.remove(ix);
+        } else if max == 1 {
+            selected.clear();
+            selected.push(option);
         } else if selected.len() < max {
             selected.push(option);
         }
@@ -1483,9 +1508,10 @@ impl Workspace {
     }
 
     pub(crate) fn push(&mut self, thread: usize, entry: Entry, cx: &mut Context<Self>) {
+        let tab = self.threads.get(thread).and_then(|t| t.tab.clone());
         if let Entry::Notice { text, error } = &entry {
             self.notifications.push(Notification {
-                tab: self.threads[thread].tab.clone(),
+                tab,
                 text: text.to_string(),
                 error: *error,
             });
@@ -1493,7 +1519,10 @@ impl Workspace {
                 self.notifications.drain(..self.notifications.len() - 50);
             }
         }
-        self.threads[thread].entries.push(entry.clone());
+        let Some(target) = self.threads.get_mut(thread) else {
+            return;
+        };
+        target.entries.push(entry.clone());
         if thread == self.active {
             self.transcript
                 .update(cx, |t, cx| t.append(vec![entry], cx));
@@ -1507,7 +1536,13 @@ impl Workspace {
         entry: Entry,
         cx: &mut Context<Self>,
     ) {
-        self.threads[thread].entries[row] = entry.clone();
+        let Some(target) = self.threads.get_mut(thread) else {
+            return;
+        };
+        let Some(slot) = target.entries.get_mut(row) else {
+            return;
+        };
+        *slot = entry.clone();
         if thread == self.active {
             self.transcript
                 .update(cx, |t, cx| t.replace(row, entry, cx));
@@ -1515,6 +1550,9 @@ impl Workspace {
     }
 
     pub(crate) fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(entries) = self.threads.get(ix).map(|t| t.entries.clone()) else {
+            return;
+        };
         self.active = ix;
         if self.view == ViewKind::Editor {
             // Keep the code editor open and surface the selected thread in the
@@ -1523,7 +1561,6 @@ impl Workspace {
         } else {
             self.view = ViewKind::Chat;
         }
-        let entries = self.threads[ix].entries.clone();
         self.transcript
             .update(cx, |t, cx| t.set_entries(entries, cx));
         let provider = self.active_provider();
@@ -1576,7 +1613,7 @@ impl Workspace {
     /// Removes the active conversation from the shell, stopping its turn.
     pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
         self.more_menu = false;
-        if self.threads.is_empty() {
+        if self.threads.is_empty() || self.active >= self.threads.len() {
             return;
         }
         self.stop(cx);

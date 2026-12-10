@@ -54,7 +54,7 @@ enum Msg {
 /// the PTY and forwards title changes. ConPTY waits on these replies.
 #[derive(Clone)]
 struct Listener {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: std::sync::mpsc::Sender<Vec<u8>>,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -62,10 +62,7 @@ impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
         match event {
             TermEvent::PtyWrite(text) => {
-                if let Ok(mut writer) = self.writer.lock() {
-                    let _ = writer.write_all(text.as_bytes());
-                    let _ = writer.flush();
-                }
+                let _ = self.write_tx.send(text.into_bytes());
             }
             TermEvent::Title(title) => drop(self.tx.unbounded_send(Msg::Title(title))),
             TermEvent::ResetTitle => drop(self.tx.unbounded_send(Msg::Title(String::new()))),
@@ -77,7 +74,7 @@ impl EventListener for Listener {
 /// A live shell: its PTY, the parsed grid, and a handle to kill it.
 struct Session {
     term: Arc<Mutex<Term<Listener>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: std::sync::mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
@@ -295,13 +292,30 @@ impl TerminalPanel {
         drop(pair.slave);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
-            pair.master.take_writer().map_err(|e| e.to_string())?,
-        ));
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (write_tx, write_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("velum-terminal-write".into())
+            .spawn(move || {
+                while let Ok(bytes) = write_rx.recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    while let Ok(more) = write_rx.try_recv() {
+                        if writer.write_all(&more).is_err() {
+                            return;
+                        }
+                    }
+                    if writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
 
         let (tx, mut rx) = mpsc::unbounded();
         let listener = Listener {
-            writer: writer.clone(),
+            write_tx: write_tx.clone(),
             tx: tx.clone(),
         };
         let config = Config {
@@ -370,7 +384,7 @@ impl TerminalPanel {
         }));
         self.session = Some(Session {
             term,
-            writer,
+            write_tx,
             master: pair.master,
             killer,
         });
@@ -379,10 +393,7 @@ impl TerminalPanel {
 
     fn write(&self, bytes: &[u8]) {
         if let Some(session) = &self.session {
-            if let Ok(mut writer) = session.writer.lock() {
-                let _ = writer.write_all(bytes);
-                let _ = writer.flush();
-            }
+            let _ = session.write_tx.send(bytes.to_vec());
         }
     }
 

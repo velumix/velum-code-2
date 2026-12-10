@@ -184,6 +184,7 @@ impl HostProcess {
 
         let reader_pending = pending.clone();
         let reader_alive = alive.clone();
+        let reader_stdin = stdin.clone();
         let _ = std::thread::Builder::new()
             .name("velum-ext-host-read".into())
             .spawn(move || {
@@ -203,6 +204,52 @@ impl HostProcess {
                             };
                             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                                 let id = msg.get("id").and_then(Value::as_u64);
+                                if method == "host/protectSecret" {
+                                    if let Some(id) = id {
+                                        let plaintext = msg
+                                            .get("params")
+                                            .and_then(|p| p.get("plaintext"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let reply = match protect_secret(plaintext) {
+                                            Ok(ciphertext) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": { "ciphertext": ciphertext },
+                                            }),
+                                            Err(err) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32000, "message": err },
+                                            }),
+                                        };
+                                        let _ = write_json_line(&reader_stdin, &reply);
+                                    }
+                                    continue;
+                                }
+                                if method == "host/unprotectSecret" {
+                                    if let Some(id) = id {
+                                        let ciphertext = msg
+                                            .get("params")
+                                            .and_then(|p| p.get("ciphertext"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let reply = match unprotect_secret(ciphertext) {
+                                            Ok(plaintext) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": { "plaintext": plaintext },
+                                            }),
+                                            Err(err) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32000, "message": err },
+                                            }),
+                                        };
+                                        let _ = write_json_line(&reader_stdin, &reply);
+                                    }
+                                    continue;
+                                }
                                 if let Some(ev) = parse_host_event(method, id, msg.get("params")) {
                                     let _ = events_tx.unbounded_send(ev);
                                 }
@@ -768,6 +815,186 @@ pub(crate) fn parse_host_event(
     }
 }
 
+fn write_json_line(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(value)
+        .map_err(|e| format!("Failed to encode RPC message: {e}"))?;
+    line.push('\n');
+    let mut guard = stdin
+        .lock()
+        .map_err(|_| "Extension host stdin lock poisoned".to_owned())?;
+    guard
+        .write_all(line.as_bytes())
+        .and_then(|()| guard.flush())
+        .map_err(|e| format!("Failed to write to extension host: {e}"))
+}
+
+#[cfg(windows)]
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(windows)]
+fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.len() & 1 != 0 {
+        return Err("Invalid hex length".to_owned());
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "Invalid hex character".to_owned())?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "Invalid hex character".to_owned())?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(plain.len()).map_err(|_| "Secret too large".to_owned())?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptProtectData failed".to_owned());
+        }
+        let result =
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(cipher.len()).map_err(|_| "Ciphertext too large".to_owned())?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptUnprotectData failed".to_owned());
+        }
+        let result =
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Ok(result)
+    }
+}
+
+pub(crate) fn protect_secret(plaintext: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if plaintext.is_empty() {
+            return Ok("dpapi:".to_owned());
+        }
+        let protected = dpapi::protect(plaintext.as_bytes())?;
+        Ok(format!("dpapi:{}", hex_encode(&protected)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = plaintext;
+        Err("OS DPAPI unavailable on this platform".to_owned())
+    }
+}
+
+pub(crate) fn unprotect_secret(ciphertext: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let Some(hex) = ciphertext.strip_prefix("dpapi:") else {
+            return Err("Unsupported secret encoding".to_owned());
+        };
+        if hex.is_empty() {
+            return Ok(String::new());
+        }
+        let raw = hex_decode(hex)?;
+        let plain = dpapi::unprotect(&raw)?;
+        String::from_utf8(plain).map_err(|e| format!("Invalid UTF-8 in secret: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ciphertext;
+        Err("OS DPAPI unavailable on this platform".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -909,7 +1136,29 @@ module.exports = { activate };
             .expect("created server");
         assert_eq!(created.label, "Colab A100 GPU");
 
+        let traversal_rx = mgr.activate_extension(
+            "Evil.traversal".to_owned(),
+            tmp.display().to_string(),
+            Some("../../outside.js".to_owned()),
+        );
+        let traversal_res = futures::executor::block_on(traversal_rx).expect("traversal channel");
+        assert!(traversal_res.is_err());
+
         drop(mgr);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_secret_round_trip_protects_tokens() {
+        let token = "ya29.mock-colab-oauth-token-12345";
+        let protected = super::protect_secret(token).expect("protect secret");
+        assert!(protected.starts_with("dpapi:"));
+        assert!(!protected.contains(token));
+        let restored = super::unprotect_secret(&protected).expect("unprotect secret");
+        assert_eq!(restored, token);
+
+        let empty = super::protect_secret("").expect("protect empty");
+        assert_eq!(super::unprotect_secret(&empty).expect("unprotect empty"), "");
     }
 }

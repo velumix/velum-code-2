@@ -229,19 +229,17 @@ impl LspClient {
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 while let Ok(Some(msg)) = read_rpc_message(&mut reader) {
-                    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                        if msg.get("method").is_some() {
-                            // Server-to-client request: reply null so servers don't stall.
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": Value::Null,
-                            });
-                            if let Ok(mut w) = reader_stdin.lock() {
-                                let _ = write_rpc_message(&mut *w, &reply);
-                            }
-                            continue;
+                    let has_method = msg.get("method").and_then(Value::as_str);
+                    let raw_id = msg.get("id").filter(|v| !v.is_null());
+                    if let (Some(id_val), Some(method)) = (raw_id, has_method) {
+                        // Server-to-client request (supports both numeric and string JSON-RPC IDs).
+                        let reply = build_server_request_reply(id_val, method, msg.get("params"));
+                        if let Ok(mut w) = reader_stdin.lock() {
+                            let _ = write_rpc_message(&mut *w, &reply);
                         }
+                        continue;
+                    }
+                    if let Some(id) = raw_id.and_then(Value::as_u64) {
                         if let Some(tx) = reader_pending.lock().ok().and_then(|mut m| m.remove(&id))
                         {
                             if let Some(err) = msg.get("error") {
@@ -256,9 +254,7 @@ impl LspClient {
                                     tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                             }
                         }
-                    } else if msg.get("method").and_then(Value::as_str)
-                        == Some("textDocument/publishDiagnostics")
-                    {
+                    } else if has_method == Some("textDocument/publishDiagnostics") {
                         if let Some((update, raw_diags)) =
                             parse_publish_diagnostics_with_raw(msg.get("params"))
                         {
@@ -478,8 +474,13 @@ impl LspManager {
             }
         };
         if changed {
-            if let Ok(mut servers) = self.servers.lock() {
-                servers.clear();
+            let old_servers: Vec<ServerSlot> = self
+                .servers
+                .lock()
+                .map(|mut s| s.drain().map(|(_, v)| v).collect())
+                .unwrap_or_default();
+            if !old_servers.is_empty() {
+                std::thread::spawn(move || drop(old_servers));
             }
             if let Ok(mut restarts) = self.restarts.lock() {
                 restarts.clear();
@@ -502,8 +503,9 @@ impl LspManager {
     /// Drops any cached server (or `Unavailable` marker) for `key` so installing
     /// a language server lets it spin up immediately on the next `did_open`.
     pub fn reset_server(&self, key: &str) {
-        if let Ok(mut servers) = self.servers.lock() {
-            servers.remove(key);
+        let removed = self.servers.lock().ok().and_then(|mut s| s.remove(key));
+        if let Some(slot) = removed {
+            std::thread::spawn(move || drop(slot));
         }
         if let Ok(mut restarts) = self.restarts.lock() {
             restarts.remove(key);
@@ -1913,6 +1915,32 @@ fn parse_publish_diagnostics_with_raw(
     Some((DiagnosticUpdate { path, diagnostics }, lsp_diags))
 }
 
+/// Hard cap on a single LSP JSON-RPC payload (64 MiB) to prevent OOM aborts
+/// from corrupted or hostile `Content-Length` headers.
+const MAX_RPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Builds a spec-compliant JSON-RPC 2.0 response for a server-to-client request,
+/// preserving string or numeric IDs and returning an array for `workspace/configuration`.
+pub fn build_server_request_reply(id: &Value, method: &str, params: Option<&Value>) -> Value {
+    let result = match method {
+        "workspace/configuration" => {
+            let count = params
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .unwrap_or(0);
+            Value::Array(vec![Value::Null; count])
+        }
+        "workspace/applyEdit" => json!({ "applied": false }),
+        _ => Value::Null,
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
 pub fn write_rpc_message<W: Write>(writer: &mut W, value: &Value) -> std::io::Result<()> {
     let payload = serde_json::to_vec(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1943,6 +1971,12 @@ pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Va
     let Some(len) = content_length else {
         return Ok(None);
     };
+    if len > MAX_RPC_MESSAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("LSP Content-Length {len} exceeds maximum {MAX_RPC_MESSAGE_BYTES}"),
+        ));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     let value: Value = serde_json::from_slice(&body)
@@ -2027,13 +2061,13 @@ mod tests {
         Diagnostic, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse, NumberOrString,
         Position, Range, SymbolKind, TextEdit,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::{
-        apply_text_edits, filter_symbols, flatten_document_symbols, locations_to_references,
-        overlapping_diagnostics, parse_publish_diagnostics_with_raw, parse_signature_help,
-        path_to_uri_string, read_rpc_message, uri_str_to_path, write_rpc_message, RestartPolicy,
-        MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
+        apply_text_edits, build_server_request_reply, filter_symbols, flatten_document_symbols,
+        locations_to_references, overlapping_diagnostics, parse_publish_diagnostics_with_raw,
+        parse_signature_help, path_to_uri_string, read_rpc_message, uri_str_to_path,
+        write_rpc_message, RestartPolicy, MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
     };
 
     #[test]
@@ -2237,5 +2271,31 @@ mod tests {
         assert_eq!(info.active_parameter, Some(1));
         assert_eq!(info.parameters, vec!["host: &str", "port: u16"]);
         assert_eq!(info.documentation.as_deref(), Some("TCP port number"));
+    }
+
+    #[test]
+    fn builds_server_request_replies_for_string_ids_and_workspace_configuration() {
+        let str_id = json!("cfg-1");
+        let params = json!({
+            "items": [
+                { "section": "python" },
+                { "section": "python.analysis" }
+            ]
+        });
+        let reply = build_server_request_reply(&str_id, "workspace/configuration", Some(&params));
+        assert_eq!(reply["id"], json!("cfg-1"));
+        assert_eq!(reply["result"], json!([null, null]));
+
+        let reg = build_server_request_reply(&json!(42), "client/registerCapability", None);
+        assert_eq!(reg["id"], json!(42));
+        assert_eq!(reg["result"], Value::Null);
+    }
+
+    #[test]
+    fn rejects_oversized_lsp_rpc_frames() {
+        let oversized = b"Content-Length: 999999999999\r\n\r\n{}";
+        let mut cursor = std::io::Cursor::new(&oversized[..]);
+        let err = read_rpc_message(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
