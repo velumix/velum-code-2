@@ -141,6 +141,7 @@ enum ViewKind {
 pub(crate) enum SettingsCategory {
     All,
     ProvidersAuth,
+    RemoteAccess,
     Appearance,
     EditorLsp,
     Toolchains,
@@ -149,9 +150,10 @@ pub(crate) enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::All,
         Self::ProvidersAuth,
+        Self::RemoteAccess,
         Self::Appearance,
         Self::EditorLsp,
         Self::Toolchains,
@@ -163,6 +165,7 @@ impl SettingsCategory {
         match self {
             Self::All => "All",
             Self::ProvidersAuth => "Providers & Auth",
+            Self::RemoteAccess => "Remote Access",
             Self::Appearance => "Appearance",
             Self::EditorLsp => "Editor & LSP",
             Self::Toolchains => "Languages",
@@ -375,6 +378,12 @@ struct Workspace {
     github_repo_input: Entity<TextareaState>,
     github_issue_title: Entity<TextareaState>,
     github_issue_body: Entity<TextareaState>,
+    /// Remote & Mobile Companion Access state (LAN, Tailscale, Tunnel, USB).
+    remote_status: Option<backend::RemoteStatus>,
+    remote_usb_devices: Vec<backend::UsbDevice>,
+    remote_invite: Option<backend::RemoteInvitation>,
+    remote_busy: bool,
+    remote_notice: Option<(String, bool)>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
@@ -1217,6 +1226,9 @@ impl Workspace {
                             CoalescedEvent::Interactions(payload) => {
                                 this.interactions_event(&payload, cx);
                             }
+                            CoalescedEvent::RemoteChanged => {
+                                this.sync_remote_snapshot(cx);
+                            }
                         }
                     }
                 });
@@ -1372,6 +1384,11 @@ impl Workspace {
             github_repo_input,
             github_issue_title,
             github_issue_body,
+            remote_status: None,
+            remote_usb_devices: Vec::new(),
+            remote_invite: None,
+            remote_busy: false,
+            remote_notice: None,
             thread_search,
             sidebar_width: 250.,
             agent_width: 430.,
@@ -2437,6 +2454,7 @@ pub(crate) fn normalize_path_key(path: &std::path::Path) -> PathBuf {
 enum CoalescedEvent {
     Agent(String, Update),
     Interactions(String),
+    RemoteChanged,
 }
 
 enum PendingDelta {
@@ -2559,6 +2577,10 @@ fn coalesce_event(
         BackendEvent::Interactions(payload) => {
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::Interactions(payload));
+        }
+        BackendEvent::RemoteChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::RemoteChanged);
         }
     }
 }

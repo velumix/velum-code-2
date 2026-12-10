@@ -831,6 +831,26 @@ impl Workspace {
                     }))
             })
             .child(div().flex_1())
+            .when_some(self.remote_active_badge(), |d, label| {
+                d.child(
+                    h_flex()
+                        .id("status-remote-active")
+                        .gap_1()
+                        .px_1p5()
+                        .h(px(20.))
+                        .rounded_sm()
+                        .bg(c::element())
+                        .cursor_pointer()
+                        .text_color(c::green())
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_category = crate::SettingsCategory::RemoteAccess;
+                            this.open_view(ViewKind::Settings, cx);
+                        }))
+                        .child(dot(c::green()))
+                        .child(label),
+                )
+            })
             .when_some(self.notebook.read(cx).active_server_label(), |d, label| {
                 let state = self.notebook.read(cx).kernel_state();
                 let color = match state {

@@ -59,6 +59,7 @@ impl Workspace {
         self.load_board(cx);
         self.load_bots(cx);
         self.load_velum_skills(cx);
+        self.sync_remote_snapshot(cx);
         self.refresh_provider_auth(cx);
         if self.auto_check_updates {
             self.check_for_updates(false, cx);
