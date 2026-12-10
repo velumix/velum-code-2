@@ -446,10 +446,7 @@ pub fn delete_kernel_http(
     kernel_id: &str,
 ) -> Result<(), String> {
     let client = http_client()?;
-    let url = format!(
-        "{}/api/kernels/{kernel_id}",
-        base_url.trim_end_matches('/')
-    );
+    let url = format!("{}/api/kernels/{kernel_id}", base_url.trim_end_matches('/'));
     let resp = apply_auth(client.delete(&url), token, headers)
         .send()
         .map_err(|e| format!("Delete kernel failed: {e}"))?;
@@ -680,7 +677,9 @@ fn execute_direct_ws_inner(
                     continue;
                 }
                 if frag_buf.len().saturating_add(data.len()) > MAX_WS_FRAME_BYTES {
-                    return Err("Jupyter WebSocket fragmented message exceeded 64 MiB limit.".into());
+                    return Err(
+                        "Jupyter WebSocket fragmented message exceeded 64 MiB limit.".into(),
+                    );
                 }
                 frag_buf.extend_from_slice(&data);
                 if !fin {

@@ -1121,10 +1121,9 @@ impl Workspace {
                     })
                     .when(ib.password, |d| {
                         d.child(
-                            div()
-                                .text_xs()
-                                .text_color(c::yellow())
-                                .child("Sensitive token / secret — encrypted at rest via OS DPAPI."),
+                            div().text_xs().text_color(c::yellow()).child(
+                                "Sensitive token / secret — encrypted at rest via OS DPAPI.",
+                            ),
                         )
                     })
                     .child(
@@ -1252,7 +1251,11 @@ impl Workspace {
         let err = self.kernel_picker_error.clone();
         let active_kernel = self.notebook.read(cx).active_server_label();
         let kernel_state = self.notebook.read(cx).kernel_state();
-        let active_nb_path = self.notebook.read(cx).current_path().map(std::path::Path::to_path_buf);
+        let active_nb_path = self
+            .notebook
+            .read(cx)
+            .current_path()
+            .map(std::path::Path::to_path_buf);
         let workspace_notebooks: Vec<_> = self
             .workspace_files
             .iter()

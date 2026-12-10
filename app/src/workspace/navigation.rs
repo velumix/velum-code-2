@@ -490,7 +490,12 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if key == "space" && self.ext_quick_pick.as_ref().is_some_and(|qp| qp.can_pick_many) {
+        if key == "space"
+            && self
+                .ext_quick_pick
+                .as_ref()
+                .is_some_and(|qp| qp.can_pick_many)
+        {
             if let Some(qp) = self.ext_quick_pick.as_mut() {
                 let selectable: Vec<usize> = qp
                     .items
@@ -523,8 +528,9 @@ impl Workspace {
                             .map(|item| item.index)
                             .collect();
                         if !selectable.is_empty() {
-                            indices
-                                .push(selectable[self.modal_selected_index.min(selectable.len() - 1)]);
+                            indices.push(
+                                selectable[self.modal_selected_index.min(selectable.len() - 1)],
+                            );
                         }
                     }
                     self.ext_quick_pick = None;

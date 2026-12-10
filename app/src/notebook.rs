@@ -756,7 +756,10 @@ impl NotebookPanel {
         let max_existing = doc
             .cells
             .iter()
-            .filter_map(|c| c.id.strip_prefix("cell-").and_then(|n| n.parse::<u64>().ok()))
+            .filter_map(|c| {
+                c.id.strip_prefix("cell-")
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
             .max()
             .unwrap_or(0);
         self.next_cell_seq = max_existing.max(doc.cells.len() as u64) + 1;
@@ -1306,10 +1309,7 @@ impl NotebookPanel {
         match &out.raw {
             NotebookOutput::Stream { name, text } => {
                 let is_err = name == "stderr";
-                let clean = out
-                    .clean_stream
-                    .clone()
-                    .unwrap_or_else(|| strip_ansi(text));
+                let clean = out.clean_stream.clone().unwrap_or_else(|| strip_ansi(text));
                 div()
                     .id(scroll_id)
                     .w_full()
