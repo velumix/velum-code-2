@@ -564,14 +564,11 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(
-                                lan_url
-                                    .or(s.lan_error)
-                                    .unwrap_or_else(|| s.lan.message.clone()),
-                            ),
+                        div().text_xs().text_color(c::text_placeholder()).child(
+                            lan_url
+                                .or(s.lan_error)
+                                .unwrap_or_else(|| s.lan.message.clone()),
+                        ),
                     ),
             );
 
@@ -645,14 +642,11 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(
-                                ts_url
-                                    .or(s.error)
-                                    .unwrap_or_else(|| s.tailscale.message.clone()),
-                            ),
+                        div().text_xs().text_color(c::text_placeholder()).child(
+                            ts_url
+                                .or(s.error)
+                                .unwrap_or_else(|| s.tailscale.message.clone()),
+                        ),
                     ),
             );
 
@@ -724,14 +718,11 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(
-                                tun_url
-                                    .or(s.tunnel_error)
-                                    .unwrap_or_else(|| s.tunnel.message.clone()),
-                            ),
+                        div().text_xs().text_color(c::text_placeholder()).child(
+                            tun_url
+                                .or(s.tunnel_error)
+                                .unwrap_or_else(|| s.tunnel.message.clone()),
+                        ),
                     ),
             );
 
@@ -795,18 +786,18 @@ impl Workspace {
                             .id(("remote-usb-dev", ix))
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(c::text_muted())
-                                    .child(format!(
-                                        "{} ({}){}",
-                                        dev.name,
-                                        dev.serial,
-                                        if dev.authorized { "" } else { " · unauthorized" }
-                                    )),
-                            )
+                            .child(div().flex_1().text_xs().text_color(c::text_muted()).child(
+                                format!(
+                                    "{} ({}){}",
+                                    dev.name,
+                                    dev.serial,
+                                    if dev.authorized {
+                                        ""
+                                    } else {
+                                        " · unauthorized"
+                                    }
+                                ),
+                            ))
                             .child(
                                 Button::new(("remote-usb-conn", ix))
                                     .primary()
@@ -888,13 +879,10 @@ impl Workspace {
                     }));
             }
         } else {
-            root = root.child(
-                div()
-                    .py_2()
-                    .text_xs()
-                    .text_color(c::text_muted())
-                    .child("Click Refresh to check LAN, Tailscale, Tunnel, and USB companion status."),
-            );
+            root =
+                root.child(div().py_2().text_xs().text_color(c::text_muted()).child(
+                    "Click Refresh to check LAN, Tailscale, Tunnel, and USB companion status.",
+                ));
         }
 
         root.into_any_element()
