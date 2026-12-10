@@ -16,7 +16,9 @@ impl Workspace {
         self.save_shell_preferences();
         if let (Some(app), Some(session_id)) = (
             self.app_handle(),
-            self.threads.get(self.active).and_then(|t| t.session.clone()),
+            self.threads
+                .get(self.active)
+                .and_then(|t| t.session.clone()),
         ) {
             if let Err(err) = backend::set_permissions(&app, &session_id, yolo) {
                 self.tools_notice = Some((
@@ -236,18 +238,16 @@ impl Workspace {
             .and_then(|s| s["native_available"].as_bool())
             .unwrap_or(false);
 
-        let toggle_chip = |id: &'static str,
-                           label: &'static str,
-                           on: bool,
-                           next: ToolBridgePermissions| {
-            let btn = Button::new(id)
-                .small()
-                .label(format!("{label}: {}", if on { "On" } else { "Off" }));
-            let btn = if on { btn.primary() } else { btn };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.update_tool_permissions(next.clone(), cx);
-            }))
-        };
+        let toggle_chip =
+            |id: &'static str, label: &'static str, on: bool, next: ToolBridgePermissions| {
+                let btn = Button::new(id)
+                    .small()
+                    .label(format!("{label}: {}", if on { "On" } else { "Off" }));
+                let btn = if on { btn.primary() } else { btn };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_tool_permissions(next.clone(), cx);
+                }))
+            };
 
         let mut root = v_flex().gap_2().child(
             h_flex()
@@ -323,80 +323,96 @@ impl Workspace {
         let mut p_swarm = perms.clone();
         p_swarm.swarm = !perms.swarm;
 
-        root = root.child(
-            v_flex()
-                .p_2p5()
-                .gap_2()
-                .rounded_md()
-                .bg(c::surface())
-                .border_1()
-                .border_color(c::border())
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(c::text())
-                                .child("MCP Tool Bridge Capabilities"),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(c::bg())
-                                .text_xs()
-                                .text_color(if ready { c::green() } else { c::yellow() })
-                                .child(if ready { "Bridge Ready" } else { "Bridge Off" }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
-                                .child(format!(
+        root =
+            root.child(
+                v_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(c::text())
+                                    .child("MCP Tool Bridge Capabilities"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(c::bg())
+                                    .text_xs()
+                                    .text_color(if ready { c::green() } else { c::yellow() })
+                                    .child(if ready { "Bridge Ready" } else { "Bridge Off" }),
+                            )
+                            .child(div().text_xs().text_color(c::text_placeholder()).child(
+                                format!(
                                     "Browser tool: {} · Native OS tool: {}",
-                                    if browser_ok { "available" } else { "unavailable" },
-                                    if native_ok { "available" } else { "unavailable" }
-                                )),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .child(toggle_chip("mcp-enabled", "MCP Bridge", perms.enabled, p_enabled))
-                        .child(toggle_chip(
-                            "mcp-file-del",
-                            "File Delete",
-                            perms.file_delete,
-                            p_delete,
-                        ))
-                        .child(toggle_chip(
-                            "mcp-vault",
-                            "Vault Search",
-                            perms.vault_search,
-                            p_vault,
-                        ))
-                        .child(toggle_chip("mcp-browser", "Browser", perms.browser, p_browser))
-                        .child(toggle_chip("mcp-swarm", "Swarm", perms.swarm, p_swarm))
-                        .child(toggle_chip(
-                            "mcp-shot",
-                            "Screenshots",
-                            perms.native_screenshot,
-                            p_shot,
-                        ))
-                        .child(toggle_chip(
-                            "mcp-ctrl",
-                            "Desktop Control",
-                            perms.native_control,
-                            p_ctrl,
-                        )),
-                ),
-        );
+                                    if browser_ok {
+                                        "available"
+                                    } else {
+                                        "unavailable"
+                                    },
+                                    if native_ok {
+                                        "available"
+                                    } else {
+                                        "unavailable"
+                                    }
+                                ),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(toggle_chip(
+                                "mcp-enabled",
+                                "MCP Bridge",
+                                perms.enabled,
+                                p_enabled,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-file-del",
+                                "File Delete",
+                                perms.file_delete,
+                                p_delete,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-vault",
+                                "Vault Search",
+                                perms.vault_search,
+                                p_vault,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-browser",
+                                "Browser",
+                                perms.browser,
+                                p_browser,
+                            ))
+                            .child(toggle_chip("mcp-swarm", "Swarm", perms.swarm, p_swarm))
+                            .child(toggle_chip(
+                                "mcp-shot",
+                                "Screenshots",
+                                perms.native_screenshot,
+                                p_shot,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-ctrl",
+                                "Desktop Control",
+                                perms.native_control,
+                                p_ctrl,
+                            )),
+                    ),
+            );
 
         // Card 2: Provider MCP Registrations
         if let Some(providers) = status
@@ -424,9 +440,12 @@ impl Workspace {
                             serde_json::from_value(item["provider"].clone()).ok();
                         let label = prov.map(|p| p.label()).unwrap_or("Provider");
                         let installed = item["installed"].as_bool().unwrap_or(false);
-                        let reg = item["registration"].as_str().unwrap_or("unknown").to_owned();
-                        let can_disconnect =
-                            reg == "configured" && matches!(prov, Some(Provider::Muse | Provider::Antigravity));
+                        let reg = item["registration"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let can_disconnect = reg == "configured"
+                            && matches!(prov, Some(Provider::Muse | Provider::Antigravity));
                         h_flex()
                             .id(("mcp-prov", ix))
                             .gap_2()
