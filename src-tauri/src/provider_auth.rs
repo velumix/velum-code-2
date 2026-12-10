@@ -1215,8 +1215,7 @@ fn extract_allowed_https_url(screen: &str, allowed_hosts: &[&str]) -> Option<Str
                 break;
             }
         }
-        let cleaned =
-            raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '"' | '\''));
+        let cleaned = raw.trim_end_matches(['.', ',', ';', ')', ']', '"', '\'']);
         if let Ok(parsed) = tauri::Url::parse(cleaned) {
             if parsed.scheme() == "https"
                 && parsed.username().is_empty()
