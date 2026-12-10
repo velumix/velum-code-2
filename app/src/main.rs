@@ -638,7 +638,12 @@ impl Workspace {
                 _ => {}
             },
         );
-        let settings_query = input("Filter settings, providers, auth & shortcuts…", 1, window, cx);
+        let settings_query = input(
+            "Filter settings, providers, auth & shortcuts…",
+            1,
+            window,
+            cx,
+        );
         let settings_query_events = cx.subscribe_in(
             &settings_query,
             window,
@@ -648,7 +653,12 @@ impl Workspace {
                 }
             },
         );
-        let auth_code_input = input("Paste Google authorization code — Enter to verify", 1, window, cx);
+        let auth_code_input = input(
+            "Paste Google authorization code — Enter to verify",
+            1,
+            window,
+            cx,
+        );
         let auth_code_events = cx.subscribe_in(
             &auth_code_input,
             window,
@@ -658,7 +668,12 @@ impl Workspace {
                 }
             },
         );
-        let subq_key_input = input("Paste SubQ API key (from console.subq.ai/api-keys) — Enter", 1, window, cx);
+        let subq_key_input = input(
+            "Paste SubQ API key (from console.subq.ai/api-keys) — Enter",
+            1,
+            window,
+            cx,
+        );
         let subq_key_events = cx.subscribe_in(
             &subq_key_input,
             window,
@@ -668,7 +683,12 @@ impl Workspace {
                 }
             },
         );
-        let github_pat_input = input("Paste GitHub Personal Access Token (ghp_…) — Enter", 1, window, cx);
+        let github_pat_input = input(
+            "Paste GitHub Personal Access Token (ghp_…) — Enter",
+            1,
+            window,
+            cx,
+        );
         let github_pat_events = cx.subscribe_in(
             &github_pat_input,
             window,

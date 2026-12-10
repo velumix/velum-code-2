@@ -216,45 +216,43 @@ impl Workspace {
                     }),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(SettingsCategory::ALL.into_iter().enumerate().map(|(ix, cat)| {
-                        let active = query.is_empty() && active_cat == cat;
-                        div()
-                            .id(("settings-cat", ix))
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if active {
-                                c::accent()
-                            } else {
-                                c::border()
-                            })
-                            .bg(if active {
-                                c::element_selected()
-                            } else {
-                                c::bg()
-                            })
-                            .text_xs()
-                            .font_medium()
-                            .text_color(if active { c::text() } else { c::text_muted() })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c::element_hover()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.settings_category = cat;
-                                if !this.settings_query.read(cx).value().is_empty() {
-                                    this.settings_query
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                }
-                                if cat == SettingsCategory::ProvidersAuth {
-                                    this.refresh_provider_auth(cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(cat.label())
-                    })),
+                h_flex().flex_wrap().gap_1p5().children(
+                    SettingsCategory::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, cat)| {
+                            let active = query.is_empty() && active_cat == cat;
+                            div()
+                                .id(("settings-cat", ix))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if active { c::accent() } else { c::border() })
+                                .bg(if active {
+                                    c::element_selected()
+                                } else {
+                                    c::bg()
+                                })
+                                .text_xs()
+                                .font_medium()
+                                .text_color(if active { c::text() } else { c::text_muted() })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.settings_category = cat;
+                                    if !this.settings_query.read(cx).value().is_empty() {
+                                        this.settings_query
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                    }
+                                    if cat == SettingsCategory::ProvidersAuth {
+                                        this.refresh_provider_auth(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(cat.label())
+                        }),
+                ),
             );
 
         let section = |title: &'static str| {
@@ -1726,11 +1724,7 @@ impl Workspace {
         self.panel_frame("Settings", content, cx)
     }
 
-    fn provider_auth_badge(
-        &self,
-        provider: Provider,
-        installed: Option<bool>,
-    ) -> (String, Hsla) {
+    fn provider_auth_badge(&self, provider: Provider, installed: Option<bool>) -> (String, Hsla) {
         if installed == Some(false) && provider != Provider::SubQ {
             return ("CLI not installed".into(), c::text_placeholder());
         }

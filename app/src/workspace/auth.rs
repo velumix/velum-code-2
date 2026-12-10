@@ -177,11 +177,7 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn submit_antigravity_code(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn submit_antigravity_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(app) = self.app_handle() else {
             return;
         };
