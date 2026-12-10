@@ -1,5 +1,5 @@
-//! Shell & IDE Settings panel (Themes, Icon Themes, Default Provider,
-//! Tool Approvals, Languages & LSP Toolchains, Editor, Layout, Updates).
+//! Shell & IDE Settings panel (Categorized: Providers & Auth, GitHub & Integrations,
+//! Appearance, Editor & LSP, Languages & Toolchains, Workspace & Updates, Shortcuts).
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -10,7 +10,7 @@ use gpui_component::{
 
 use super::excerpt;
 use crate::backend::Provider;
-use crate::{palette as c, ViewKind, Workspace, MONO};
+use crate::{palette as c, SettingsCategory, ViewKind, Workspace, MONO};
 
 impl Workspace {
     /// Shell settings, persisted in the shared preferences profile.
@@ -21,6 +21,10 @@ impl Workspace {
                 .and_then(|list| list.iter().find(|info| info.id == provider))
                 .map(|info| info.installed)
         };
+        let installed_count = Provider::ALL
+            .into_iter()
+            .filter(|&p| installed(p) == Some(true))
+            .count();
         let backend_line = match &self.backend {
             crate::Backend::Starting => "Agent backend starting…".into(),
             crate::Backend::Ready { .. } => {
@@ -28,86 +32,82 @@ impl Workspace {
             }
             crate::Backend::Failed(error) => format!("Agent backend failed: {error}"),
         };
-        let provider_rows: Vec<AnyElement> = Provider::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(ix, provider)| {
-                let selected = provider == self.provider;
-                let presence = match installed(provider) {
-                    Some(true) => provider.command().to_owned(),
-                    Some(false) => provider.missing(),
-                    None => "checking…".into(),
-                };
-                h_flex()
-                    .id(("settings-provider", ix))
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(c::element_selected()))
-                    .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                    .child(
-                        Icon::new(if selected {
-                            IconName::Check
-                        } else {
-                            IconName::Bot
-                        })
-                        .xsmall()
-                        .text_color(if selected {
-                            c::accent()
-                        } else {
-                            c::text_placeholder()
-                        }),
-                    )
-                    .child(div().w(px(110.)).text_sm().child(provider.label()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(presence),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_default_provider(provider, cx)),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+
         let query = self
             .settings_query
             .read(cx)
             .value()
             .trim()
             .to_ascii_lowercase();
-        let show_theme = settings_section_matches(&query, "theme color dark light appearance");
-        let show_icons = settings_section_matches(&query, "icon theme file icons appearance");
-        let show_provider = settings_section_matches(
+        let active_cat = self.settings_category;
+
+        let show_providers = settings_section_visible(
+            active_cat,
+            SettingsCategory::ProvidersAuth,
             &query,
-            "default provider model conversation agent claude codex gemini",
+            "provider providers auth authentication login sign in oauth api key account claude codex antigravity subq muse opencode mimo bonsai sillytavern default model",
         );
-        let show_approvals =
-            settings_section_matches(&query, "tool approvals yolo auto approve ask safety");
-        let show_toolchains = settings_section_matches(
+        let show_integrations = settings_section_visible(
+            active_cat,
+            SettingsCategory::ProvidersAuth,
             &query,
-            "languages lsp toolchains language server install rust python typescript",
+            "github pat token personal access token cli colab google oauth integrations credentials",
         );
-        let show_editor = settings_section_matches(
+        let show_approvals = settings_section_visible(
+            active_cat,
+            SettingsCategory::ProvidersAuth,
             &query,
-            "editor lsp format on save soft wrap font size zoom tab size auto save indent",
+            "tool approvals yolo auto approve ask safety permission",
         );
-        let show_layout = settings_section_matches(
+        let show_theme = settings_section_visible(
+            active_cat,
+            SettingsCategory::Appearance,
+            &query,
+            "theme color dark light appearance",
+        );
+        let show_icons = settings_section_visible(
+            active_cat,
+            SettingsCategory::Appearance,
+            &query,
+            "icon theme file icons appearance",
+        );
+        let show_toolchains = settings_section_visible(
+            active_cat,
+            SettingsCategory::Toolchains,
+            &query,
+            "languages lsp toolchains language server install rust python typescript luau roblox go zig",
+        );
+        let show_editor = settings_section_visible(
+            active_cat,
+            SettingsCategory::EditorLsp,
+            &query,
+            "editor lsp format on save soft wrap font size zoom tab size auto save indent split",
+        );
+        let show_layout = settings_section_visible(
+            active_cat,
+            SettingsCategory::EditorLsp,
             &query,
             "layout sidebar width agent dock terminal height panel size",
         );
-        let show_workspace =
-            settings_section_matches(&query, "workspace folder branch git terminal");
-        let show_updates = settings_section_matches(
+        let show_workspace = settings_section_visible(
+            active_cat,
+            SettingsCategory::WorkspaceUpdates,
+            &query,
+            "workspace folder branch git terminal",
+        );
+        let show_updates = settings_section_visible(
+            active_cat,
+            SettingsCategory::WorkspaceUpdates,
             &query,
             "updates version github releases auto check download",
         );
-        let show_backend = settings_section_matches(&query, "backend runner appearance json");
+        let show_backend = settings_section_visible(
+            active_cat,
+            SettingsCategory::WorkspaceUpdates,
+            &query,
+            "backend runner appearance json",
+        );
+
         let all_shortcuts = [
             ("Ctrl+P", "Quick Open File"),
             ("Ctrl+Shift+P", "Command Palette"),
@@ -139,11 +139,17 @@ impl Workspace {
                     || desc.to_ascii_lowercase().contains(&query)
             })
             .collect();
-        let show_shortcuts = !visible_shortcuts.is_empty();
-        let any_section = show_theme
-            || show_icons
-            || show_provider
+        let show_shortcuts = if query.is_empty() {
+            active_cat == SettingsCategory::All || active_cat == SettingsCategory::Shortcuts
+        } else {
+            !visible_shortcuts.is_empty()
+        };
+
+        let any_section = show_providers
+            || show_integrations
             || show_approvals
+            || show_theme
+            || show_icons
             || show_toolchains
             || show_editor
             || show_layout
@@ -152,7 +158,7 @@ impl Workspace {
             || show_shortcuts
             || show_backend;
 
-        let search_bar = h_flex()
+        let top_bar = v_flex()
             .flex_none()
             .px_3()
             .py_2()
@@ -162,39 +168,91 @@ impl Workspace {
             .bg(c::surface())
             .child(
                 h_flex()
-                    .flex_1()
-                    .gap_1p5()
-                    .px_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::bg())
+                    .gap_2()
+                    .items_center()
                     .child(
-                        Icon::new(IconName::Search)
-                            .xsmall()
-                            .text_color(c::text_placeholder()),
+                        h_flex()
+                            .flex_1()
+                            .gap_1p5()
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .text_color(c::text_placeholder()),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    Textarea::new(&self.settings_query)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .when(!query.is_empty(), |d| {
+                                d.child(
+                                    Button::new("settings-search-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .tooltip("Clear filter")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings_query
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
-                    .child(
-                        div().flex_1().child(
-                            Textarea::new(&self.settings_query)
-                                .appearance(false)
-                                .bordered(false),
-                        ),
-                    )
-                    .when(!query.is_empty(), |d| {
-                        d.child(
-                            Button::new("settings-search-clear")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("Clear filter")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.settings_query
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                })),
+                    .when(!query.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child("Searching all categories"),
                         )
                     }),
+            )
+            .child(
+                h_flex().flex_wrap().gap_1p5().children(
+                    SettingsCategory::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, cat)| {
+                            let active = query.is_empty() && active_cat == cat;
+                            div()
+                                .id(("settings-cat", ix))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if active { c::accent() } else { c::border() })
+                                .bg(if active {
+                                    c::element_selected()
+                                } else {
+                                    c::bg()
+                                })
+                                .text_xs()
+                                .font_medium()
+                                .text_color(if active { c::text() } else { c::text_muted() })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.settings_category = cat;
+                                    if !this.settings_query.read(cx).value().is_empty() {
+                                        this.settings_query
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                    }
+                                    if cat == SettingsCategory::ProvidersAuth {
+                                        this.refresh_provider_auth(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(cat.label())
+                        }),
+                ),
             );
 
         let section = |title: &'static str| {
@@ -212,6 +270,7 @@ impl Workspace {
             .overflow_y_scroll()
             .p_3()
             .gap_1p5();
+
         if !any_section {
             body = body.child(
                 div()
@@ -221,6 +280,699 @@ impl Workspace {
                     .child(format!("No settings match \"{query}\".")),
             );
         }
+
+        if show_providers {
+            let oauth_running = self
+                .active_oauth
+                .as_ref()
+                .is_some_and(|flow| flow.is_running());
+
+            let provider_cards: Vec<AnyElement> = Provider::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(ix, provider)| {
+                    let selected = provider == self.provider;
+                    let cli_installed_opt = installed(provider);
+                    let cli_installed = cli_installed_opt == Some(true);
+                    let (auth_label, auth_color) =
+                        self.provider_auth_badge(provider, cli_installed_opt);
+                    let active_flow = self
+                        .active_oauth
+                        .as_ref()
+                        .filter(|f| f.provider == provider)
+                        .cloned();
+                    let claude_logged_in = self
+                        .auth_overview
+                        .claude
+                        .as_ref()
+                        .is_some_and(|s| s.logged_in);
+
+                    let mut card = v_flex()
+                        .id(("settings-provider-card", ix))
+                        .p_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(if selected {
+                            c::accent()
+                        } else {
+                            c::border()
+                        });
+
+                    // Top row: provider identity, command badge, live auth status pill, Default + Docs buttons.
+                    card = card.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                Icon::new(if selected {
+                                    IconName::Check
+                                } else {
+                                    IconName::Bot
+                                })
+                                .xsmall()
+                                .text_color(if selected {
+                                    c::accent()
+                                } else {
+                                    c::text_placeholder()
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(c::text())
+                                    .child(provider.label()),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(c::element())
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(provider.command()),
+                            )
+                            .child(
+                                h_flex()
+                                    .px_2()
+                                    .py_0p5()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .bg(c::bg())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .items_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(auth_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(auth_color)
+                                            .child(auth_label),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child({
+                                let btn = Button::new(("settings-provider-default", ix))
+                                    .xsmall()
+                                    .label(if selected { "Default" } else { "Set Default" });
+                                let btn = if selected { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_default_provider(provider, cx);
+                                }))
+                            })
+                            .child(
+                                Button::new(("settings-provider-docs", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ExternalLink)
+                                    .label("Docs")
+                                    .tooltip(provider.setup_url())
+                                    .on_click(move |_, _, _| {
+                                        crate::workspace::open_external_url(provider.setup_url());
+                                    }),
+                            ),
+                    );
+
+                    // Missing CLI hint when not found in PATH.
+                    if cli_installed_opt == Some(false) {
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child(provider.missing()),
+                        );
+                    }
+
+                    // Per-provider inline authentication controls.
+                    match provider {
+                        Provider::Claude if cli_installed => {
+                            let mut row = h_flex().flex_wrap().gap_1p5().items_center();
+                            let claude_ai_btn = Button::new("auth-claude-ai")
+                                .xsmall()
+                                .label("Sign in (Claude.ai)")
+                                .disabled(oauth_running || self.auth_busy);
+                            let claude_ai_btn = if !claude_logged_in {
+                                claude_ai_btn.primary()
+                            } else {
+                                claude_ai_btn.ghost()
+                            };
+                            row = row
+                                .child(claude_ai_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_claude_login("claudeai", cx);
+                                })))
+                                .child(
+                                    Button::new("auth-claude-console")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Sign in (API Console)")
+                                        .disabled(oauth_running || self.auth_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_claude_login("console", cx);
+                                        })),
+                                );
+                            if claude_logged_in {
+                                row = row.child(
+                                    Button::new("auth-claude-logout")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Sign Out")
+                                        .disabled(self.auth_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.logout_claude(cx);
+                                        })),
+                                );
+                            }
+                            card = card.child(row);
+                            if let Some(flow) = active_flow {
+                                card = card.child(
+                                    h_flex()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .rounded_md()
+                                        .bg(c::bg())
+                                        .border_1()
+                                        .border_color(c::accent())
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(c::text())
+                                                .child(flow.message),
+                                        )
+                                        .child(
+                                            Button::new("auth-claude-cancel")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_active_oauth(cx);
+                                                })),
+                                        ),
+                                );
+                            }
+                        }
+                        Provider::Antigravity if cli_installed => {
+                            let agy_btn = Button::new("auth-agy-login")
+                                .xsmall()
+                                .label(if self.auth_overview.antigravity_signed_in {
+                                    "Re-authenticate Google"
+                                } else {
+                                    "Sign in with Google"
+                                })
+                                .disabled(oauth_running);
+                            let agy_btn = if !self.auth_overview.antigravity_signed_in {
+                                agy_btn.primary()
+                            } else {
+                                agy_btn.ghost()
+                            };
+                            card = card.child(
+                                h_flex().gap_1p5().items_center().child(agy_btn.on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.start_antigravity_login(cx);
+                                    }),
+                                )),
+                            );
+                            if let Some(flow) = active_flow {
+                                let flow_url = flow.url.clone();
+                                let needs_code = flow.phase == "code";
+                                let mut box_el = v_flex()
+                                    .p_2()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .bg(c::bg())
+                                    .border_1()
+                                    .border_color(c::accent())
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(c::text())
+                                                    .child(flow.message),
+                                            )
+                                            .when_some(flow_url, |r, url| {
+                                                r.child(
+                                                    Button::new("auth-agy-open-url")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::ExternalLink)
+                                                        .label("Open Browser")
+                                                        .on_click(move |_, _, _| {
+                                                            crate::workspace::open_external_url(
+                                                                &url,
+                                                            );
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("auth-agy-cancel")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_active_oauth(cx);
+                                                    })),
+                                            ),
+                                    );
+                                if needs_code {
+                                    box_el = box_el.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(c::border_strong())
+                                                    .bg(c::surface())
+                                                    .child(
+                                                        Textarea::new(&self.auth_code_input)
+                                                            .appearance(false)
+                                                            .bordered(false),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("auth-agy-submit-code")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Verify Code")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit_antigravity_code(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    );
+                                }
+                                card = card.child(box_el);
+                            }
+                        }
+                        Provider::SubQ => {
+                            let has_saved = self.auth_overview.subq.source == "settings";
+                            card = card
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(c::border_strong())
+                                                .bg(c::bg())
+                                                .child(
+                                                    Textarea::new(&self.subq_key_input)
+                                                        .appearance(false)
+                                                        .bordered(false),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("auth-subq-save")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Verify & Save")
+                                                .disabled(self.auth_busy)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_subq_api_key(window, cx);
+                                                })),
+                                        )
+                                        .when(has_saved, |r| {
+                                            r.child(
+                                                Button::new("auth-subq-clear")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Clear Key")
+                                                    .disabled(self.auth_busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_subq_api_key(cx);
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child("Stored encrypted in subq.json. Automatically shared with OpenCode when set."),
+                                );
+                        }
+                        other if cli_installed => {
+                            if let Some(cli_cmd) = other.login_cli_command() {
+                                card = card.child(
+                                    h_flex().gap_2().items_center().child(
+                                        Button::new(("auth-cli-login", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::SquareTerminal)
+                                            .label(format!("Sign in in Terminal (`{cli_cmd}`)"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.launch_provider_cli_login(
+                                                    other, window, cx,
+                                                );
+                                            })),
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    card.into_any_element()
+                })
+                .collect();
+
+            body = body
+                .child(section("PROVIDERS & AUTHENTICATION"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child(format!(
+                                    "{installed_count}/{} provider CLIs detected · Default: {}. Credentials stay encrypted or in each CLI's native keyring.",
+                                    Provider::ALL.len(),
+                                    self.provider.label()
+                                )),
+                        )
+                        .child(
+                            Button::new("settings-auth-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label(if self.auth_loading {
+                                    "Checking…"
+                                } else {
+                                    "Refresh Auth"
+                                })
+                                .disabled(self.auth_loading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_provider_auth(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-auth-colab")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Cpu)
+                                .label("Google Colab")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_view(ViewKind::Colab, cx);
+                                })),
+                        ),
+                )
+                .when_some(self.auth_notice.clone(), |d, (msg, is_err)| {
+                    d.child(
+                        h_flex()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(if is_err { c::red() } else { c::green() })
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(if is_err { c::red() } else { c::green() })
+                                    .child(msg),
+                            )
+                            .child(
+                                Button::new("settings-auth-notice-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.auth_notice = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
+                .children(provider_cards);
+        }
+
+        if show_integrations {
+            let gh = &self.auth_overview.github;
+            let (gh_label, gh_color) = match gh.active_source.as_str() {
+                "cli" => {
+                    let acct = gh
+                        .cli_account
+                        .as_deref()
+                        .map(|a| format!(" · @{a}"))
+                        .unwrap_or_default();
+                    (format!("Connected{acct} (gh CLI)"), c::green())
+                }
+                "pat" => {
+                    let acct = gh
+                        .cli_account
+                        .as_deref()
+                        .map(|a| format!(" · @{a}"))
+                        .unwrap_or_default();
+                    (format!("PAT Saved{acct} (encrypted)"), c::green())
+                }
+                "env" => ("Connected (GITHUB_TOKEN env)".into(), c::green()),
+                _ => ("Not connected".into(), c::yellow()),
+            };
+            let has_colab = self
+                .installed_extensions
+                .iter()
+                .any(|ext| ext.enabled && ext.id.eq_ignore_ascii_case("google.colab"));
+            let (colab_label, colab_color) = if !self.colab_node_available {
+                ("Node.js v18+ Required", c::red())
+            } else if !has_colab {
+                ("Not enabled yet", c::yellow())
+            } else if !self.kernel_listing.servers.is_empty() {
+                ("Google Colab Connected", c::green())
+            } else {
+                ("Ready · DPAPI-secured OAuth", c::accent())
+            };
+
+            body = body
+                .child(section("GITHUB & CLOUD INTEGRATIONS"))
+                .child(
+                    v_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(c::border())
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(c::text())
+                                        .child("GitHub Account"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .px_2()
+                                        .py_0p5()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(c::bg())
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .items_center()
+                                        .child(div().size(px(6.)).rounded_full().bg(gh_color))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(gh_color)
+                                                .child(gh_label),
+                                        ),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("auth-gh-tokens-page")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ExternalLink)
+                                        .label("Create PAT")
+                                        .on_click(|_, _, _| {
+                                            crate::workspace::open_external_url(
+                                                "https://github.com/settings/tokens",
+                                            );
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(c::border_strong())
+                                        .bg(c::bg())
+                                        .child(
+                                            Textarea::new(&self.github_pat_input)
+                                                .appearance(false)
+                                                .bordered(false),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("auth-gh-save")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Verify & Save PAT")
+                                        .disabled(self.auth_busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_github_pat(window, cx);
+                                        })),
+                                )
+                                .when(gh.has_pat, |r| {
+                                    r.child(
+                                        Button::new("auth-gh-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Clear PAT")
+                                            .disabled(self.auth_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_github_pat(cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child("Powers GitHub PRs, Issues, and plugin previews. Stored encrypted in github.json (or falls back to `gh` CLI)."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(c::border())
+                        .items_center()
+                        .flex_wrap()
+                        .child(Icon::new(IconName::Cpu).xsmall().text_color(c::accent()))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(c::text())
+                                                .child("Google Colab Runtime & OAuth"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .px_2()
+                                                .py_0p5()
+                                                .gap_1()
+                                                .rounded_full()
+                                                .bg(c::bg())
+                                                .border_1()
+                                                .border_color(c::border())
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(colab_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colab_color)
+                                                        .child(colab_label),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child("Sign in to Google Colab and attach GPU/TPU runtimes inside Velum's built-in Colab Hub. Session tokens are DPAPI-encrypted."),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-open-colab-hub")
+                                .small()
+                                .label("Open Colab Hub")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_view(ViewKind::Colab, cx);
+                                })),
+                        ),
+                );
+        }
+
+        if show_approvals {
+            body = body.child(section("TOOL APPROVALS")).child(
+                h_flex()
+                    .gap_2()
+                    .child({
+                        let button = Button::new("settings-ask")
+                            .small()
+                            .label("Ask before tools");
+                        let button = if self.yolo { button } else { button.primary() };
+                        button.on_click(cx.listener(|this, _, _, cx| {
+                            this.yolo = false;
+                            this.save_shell_preferences();
+                            cx.notify();
+                        }))
+                    })
+                    .child({
+                        let button = Button::new("settings-auto")
+                            .small()
+                            .label("Auto-approve tools");
+                        let button = if self.yolo { button.primary() } else { button };
+                        button.on_click(cx.listener(|this, _, _, cx| {
+                            this.yolo = true;
+                            this.save_shell_preferences();
+                            cx.notify();
+                        }))
+                    }),
+            );
+        }
+
         if show_theme {
             body = body.child(section("THEME")).child(
                 h_flex()
@@ -362,185 +1114,151 @@ impl Workspace {
                     ),
             );
         }
-        if show_provider {
-            body = body
-                .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
-                .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
-                .children(provider_rows);
-        }
-        if show_approvals {
-            body = body.child(section("TOOL APPROVALS")).child(
-                h_flex()
-                    .gap_2()
-                    .child({
-                        let button = Button::new("settings-ask")
-                            .small()
-                            .label("Ask before tools");
-                        let button = if self.yolo { button } else { button.primary() };
-                        button.on_click(cx.listener(|this, _, _, cx| {
-                            this.yolo = false;
-                            this.save_shell_preferences();
-                            cx.notify();
-                        }))
-                    })
-                    .child({
-                        let button = Button::new("settings-auto")
-                            .small()
-                            .label("Auto-approve tools");
-                        let button = if self.yolo { button.primary() } else { button };
-                        button.on_click(cx.listener(|this, _, _, cx| {
-                            this.yolo = true;
-                            this.save_shell_preferences();
-                            cx.notify();
-                        }))
-                    }),
-            );
-        }
         if show_toolchains {
             body = body
                 .child(section("LANGUAGES & LSP TOOLCHAINS"))
                 .child(
-                h_flex()
-                    .gap_2()
-                    .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child(
+                                    "Auto-detects project languages (Roblox Luau, Rust, TS/JS, Python, Go, C/C++, Zig, C#) and installs LSP servers + Roblox type definitions into Velum's managed tools folder.",
+                                ),
+                        )
+                        .child(
+                            Button::new("toolchains-rescan")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("Rescan")
+                                .on_click(cx.listener(|this, _, _, cx| this.scan_toolchains(cx))),
+                        )
+                        .when(
+                            self.toolchains
+                                .iter()
+                                .any(|t| t.detected_in_workspace && !t.is_installed()),
+                            |row| {
+                                row.child(
+                                    Button::new("toolchains-install-all")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .label("Install Detected")
+                                        .disabled(!self.toolchain_installing.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_all_detected_toolchains(cx);
+                                        })),
+                                )
+                            },
+                        ),
+                )
+                .when_some(self.toolchain_notice.clone(), |d, (msg, is_err)| {
+                    d.child(
                         div()
-                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(if is_err { c::red() } else { c::green() })
                             .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(
-                                "Auto-detects project languages (Roblox Luau, Rust, TS/JS, Python, Go, C/C++, Zig, C#) and installs LSP servers + Roblox type definitions into Velum's managed tools folder.",
-                            ),
+                            .text_color(if is_err { c::red() } else { c::green() })
+                            .child(msg),
                     )
-                    .child(
-                        Button::new("toolchains-rescan")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("Rescan")
-                            .on_click(cx.listener(|this, _, _, cx| this.scan_toolchains(cx))),
-                    )
-                    .when(
-                        self.toolchains
-                            .iter()
-                            .any(|t| t.detected_in_workspace && !t.is_installed()),
-                        |row| {
-                            row.child(
-                                Button::new("toolchains-install-all")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .label("Install Detected")
-                                    .disabled(!self.toolchain_installing.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.install_all_detected_toolchains(cx);
-                                    })),
-                            )
-                        },
-                    ),
-            )
-            .when_some(self.toolchain_notice.clone(), |d, (msg, is_err)| {
-                d.child(
-                    div()
+                })
+                .children(self.toolchains.iter().enumerate().map(|(ix, tc)| {
+                    let key = tc.spec.key.to_owned();
+                    let installing = self.toolchain_installing.contains(tc.spec.key);
+                    let installed = tc.is_installed();
+                    let (icon, color) = if installed {
+                        (IconName::CircleCheck, c::green())
+                    } else if tc.detected_in_workspace {
+                        (IconName::TriangleAlert, c::yellow())
+                    } else {
+                        (IconName::Info, c::text_placeholder())
+                    };
+                    h_flex()
+                        .id(("toolchain-row", ix))
+                        .gap_2()
                         .px_2()
-                        .py_1()
+                        .py_1p5()
                         .rounded_md()
                         .bg(c::surface())
                         .border_1()
-                        .border_color(if is_err { c::red() } else { c::green() })
-                        .text_xs()
-                        .text_color(if is_err { c::red() } else { c::green() })
-                        .child(msg),
-                )
-            })
-            .children(self.toolchains.iter().enumerate().map(|(ix, tc)| {
-                let key = tc.spec.key.to_owned();
-                let installing = self.toolchain_installing.contains(tc.spec.key);
-                let installed = tc.is_installed();
-                let (icon, color) = if installed {
-                    (IconName::CircleCheck, c::green())
-                } else if tc.detected_in_workspace {
-                    (IconName::TriangleAlert, c::yellow())
-                } else {
-                    (IconName::Info, c::text_placeholder())
-                };
-                h_flex()
-                    .id(("toolchain-row", ix))
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(if tc.detected_in_workspace && !installed {
-                        c::yellow()
-                    } else {
-                        c::border()
-                    })
-                    .child(Icon::new(icon).xsmall().text_color(color))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(c::text())
-                                            .child(tc.spec.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
-                                            .child(tc.spec.server_name),
-                                    )
-                                    .when(tc.detected_in_workspace, |r| {
-                                        r.child(
+                        .border_color(if tc.detected_in_workspace && !installed {
+                            c::yellow()
+                        } else {
+                            c::border()
+                        })
+                        .child(Icon::new(icon).xsmall().text_color(color))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
                                             div()
-                                                .px_1p5()
-                                                .rounded_full()
-                                                .bg(c::element_selected())
-                                                .text_xs()
-                                                .text_color(c::accent())
-                                                .child("Detected"),
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(c::text())
+                                                .child(tc.spec.name),
                                         )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c::text_muted())
-                                    .truncate()
-                                    .child(tc.detail.clone()),
-                            ),
-                    )
-                    .child({
-                        let label = if installing {
-                            "Installing…"
-                        } else if installed {
-                            "Reinstall"
-                        } else {
-                            "Install"
-                        };
-                        let btn = Button::new(("toolchain-install", ix))
-                            .xsmall()
-                            .label(label)
-                            .disabled(installing);
-                        let btn = if !installed && tc.detected_in_workspace {
-                            btn.primary()
-                        } else {
-                            btn.ghost()
-                        };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.install_toolchain(key.clone(), cx);
-                        }))
-                    })
-                    .into_any_element()
-            }));
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c::text_placeholder())
+                                                .child(tc.spec.server_name),
+                                        )
+                                        .when(tc.detected_in_workspace, |r| {
+                                            r.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_full()
+                                                    .bg(c::element_selected())
+                                                    .text_xs()
+                                                    .text_color(c::accent())
+                                                    .child("Detected"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .truncate()
+                                        .child(tc.detail.clone()),
+                                ),
+                        )
+                        .child({
+                            let label = if installing {
+                                "Installing…"
+                            } else if installed {
+                                "Reinstall"
+                            } else {
+                                "Install"
+                            };
+                            let btn = Button::new(("toolchain-install", ix))
+                                .xsmall()
+                                .label(label)
+                                .disabled(installing);
+                            let btn = if !installed && tc.detected_in_workspace {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_toolchain(key.clone(), cx);
+                            }))
+                        })
+                        .into_any_element()
+                }));
         }
         if show_editor {
             body = body.child(section("EDITOR & LSP")).child(
@@ -1000,10 +1718,87 @@ impl Workspace {
         let content = v_flex()
             .flex_1()
             .min_h_0()
-            .child(search_bar)
+            .child(top_bar)
             .child(body)
             .into_any_element();
         self.panel_frame("Settings", content, cx)
+    }
+
+    fn provider_auth_badge(&self, provider: Provider, installed: Option<bool>) -> (String, Hsla) {
+        if installed == Some(false) && provider != Provider::SubQ {
+            return ("CLI not installed".into(), c::text_placeholder());
+        }
+        if installed.is_none() && provider != Provider::SubQ {
+            return ("Checking…".into(), c::text_muted());
+        }
+        match provider {
+            Provider::Claude => {
+                if let Some(status) = &self.auth_overview.claude {
+                    if status.logged_in {
+                        let who = status
+                            .email
+                            .as_deref()
+                            .or(status.org_name.as_deref())
+                            .unwrap_or("Authenticated");
+                        let tier = status
+                            .subscription_type
+                            .as_deref()
+                            .or(status.auth_method.as_deref())
+                            .map(|t| format!(" ({t})"))
+                            .unwrap_or_default();
+                        (format!("Signed in · {who}{tier}"), c::green())
+                    } else {
+                        ("Not signed in".into(), c::yellow())
+                    }
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Not signed in".into(), c::yellow())
+                }
+            }
+            Provider::Antigravity => {
+                if self.auth_overview.antigravity_signed_in {
+                    ("Google signed in".into(), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Sign in required".into(), c::yellow())
+                }
+            }
+            Provider::SubQ => {
+                if self.auth_overview.subq.configured {
+                    let label = if self.auth_overview.subq.source == "settings" {
+                        "API Key Saved (encrypted)"
+                    } else {
+                        "API Key (SUBQ_API_KEY env)"
+                    };
+                    (label.into(), c::green())
+                } else {
+                    ("API key needed".into(), c::yellow())
+                }
+            }
+            Provider::Codex => {
+                if self.auth_overview.codex_signed_in {
+                    ("Authenticated".into(), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Sign in needed".into(), c::yellow())
+                }
+            }
+            Provider::OpenCode => {
+                if self.auth_overview.opencode_signed_in {
+                    ("Credentials ready".into(), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Use SubQ key or CLI auth".into(), c::yellow())
+                }
+            }
+            Provider::Muse | Provider::MiMo | Provider::Bonsai | Provider::SillyTavern => {
+                ("CLI ready".into(), c::green())
+            }
+        }
     }
 }
 
@@ -1015,9 +1810,24 @@ fn settings_section_matches(query: &str, keywords: &str) -> bool {
     query.split_whitespace().all(|word| keywords.contains(word))
 }
 
+/// Determines whether a Settings section is visible for the active category & search query.
+/// A non-empty search query spans all categories so users never miss hidden settings.
+fn settings_section_visible(
+    active: SettingsCategory,
+    section: SettingsCategory,
+    query: &str,
+    keywords: &str,
+) -> bool {
+    if !query.is_empty() {
+        return settings_section_matches(query, keywords);
+    }
+    active == SettingsCategory::All || active == section
+}
+
 #[cfg(test)]
 mod tests {
-    use super::settings_section_matches;
+    use super::{settings_section_matches, settings_section_visible};
+    use crate::SettingsCategory;
 
     #[test]
     fn filters_settings_sections_by_multi_word_query() {
@@ -1029,6 +1839,41 @@ mod tests {
         assert!(!settings_section_matches(
             "font git",
             "editor lsp format on save soft wrap font size zoom"
+        ));
+    }
+
+    #[test]
+    fn category_filtering_and_cross_category_search() {
+        assert!(settings_section_visible(
+            SettingsCategory::All,
+            SettingsCategory::ProvidersAuth,
+            "",
+            "provider auth claude"
+        ));
+        assert!(settings_section_visible(
+            SettingsCategory::ProvidersAuth,
+            SettingsCategory::ProvidersAuth,
+            "",
+            "provider auth claude"
+        ));
+        assert!(!settings_section_visible(
+            SettingsCategory::Appearance,
+            SettingsCategory::ProvidersAuth,
+            "",
+            "provider auth claude"
+        ));
+        // Search query overrides category filter so matches in other tabs still appear.
+        assert!(settings_section_visible(
+            SettingsCategory::Appearance,
+            SettingsCategory::ProvidersAuth,
+            "claude auth",
+            "provider auth claude"
+        ));
+        assert!(!settings_section_visible(
+            SettingsCategory::ProvidersAuth,
+            SettingsCategory::ProvidersAuth,
+            "nonexistent",
+            "provider auth claude"
         ));
     }
 }

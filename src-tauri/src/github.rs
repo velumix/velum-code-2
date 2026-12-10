@@ -137,7 +137,7 @@ pub struct GitHubIssue {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitHubAuthStatus {
     pub has_pat: bool,
     pub has_cli: bool,
@@ -411,6 +411,52 @@ pub fn setup(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let config = crate::paths::config_dir_override().unwrap_or(app.path().app_config_dir()?);
     app.manage(GitHubState::new(config));
     Ok(())
+}
+
+pub fn auth_status_sync(state: &GitHubState) -> GitHubAuthStatus {
+    let creds = state.load_credentials();
+    let has_pat = creds.token.as_ref().is_some_and(|t| !t.trim().is_empty());
+    let cli_raw = get_cli_raw_token();
+    let has_cli = cli_raw.is_some();
+    let cli_account = if has_cli { get_cli_account() } else { None };
+    let active_source = if has_pat {
+        "pat"
+    } else if has_cli {
+        "cli"
+    } else if std::env::var("GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GH_TOKEN"))
+        .is_ok()
+    {
+        "env"
+    } else {
+        "unauthenticated"
+    };
+    GitHubAuthStatus {
+        has_pat,
+        has_cli,
+        cli_account,
+        active_source: active_source.to_string(),
+    }
+}
+
+pub fn save_pat_sync(state: &GitHubState, token: &str) -> Result<GitHubUserProfile, String> {
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("Token cannot be empty.".into());
+    }
+    let client = build_client(Some(&token))?;
+    let profile = fetch_user(&client, "pat")?;
+    let mut creds = state.load_credentials();
+    creds.token = Some(token);
+    creds.preferred_auth = Some("pat".to_string());
+    state.save_credentials(&creds)?;
+    Ok(profile)
+}
+
+pub fn clear_pat_sync(state: &GitHubState) -> Result<(), String> {
+    let mut creds = state.load_credentials();
+    creds.token = None;
+    state.save_credentials(&creds)
 }
 
 #[tauri::command]

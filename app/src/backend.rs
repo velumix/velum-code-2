@@ -9,9 +9,10 @@ use serde_json::Value;
 use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
-    AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, KanbanBoard, KanbanCard,
-    KanbanRequest, MemoryRequest, MemoryView, NewInfo, PluginInstalled, PluginPreview, Provider,
-    ProviderInfo, Request, RunOptions, Snapshot, Summary,
+    AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus, Decision,
+    GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
+    PluginInstalled, PluginPreview, Provider, ProviderAuthOverview, ProviderInfo, Request,
+    RunOptions, Snapshot, SubqKeyStatus, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -192,6 +193,62 @@ pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), St
 
 pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
     headless::plugins_remove(app, id)
+}
+
+pub fn new_auth_session_id() -> String {
+    headless::new_auth_session_id()
+}
+
+pub fn provider_auth_overview(app: &AppHandle) -> ProviderAuthOverview {
+    headless::provider_auth_overview(app)
+}
+
+pub fn claude_auth_logout() -> Result<ClaudeAuthStatus, String> {
+    headless::claude_auth_logout()
+}
+
+pub fn claude_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    headless::claude_login_start(app, id, mode)
+}
+
+pub fn claude_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    headless::claude_login_status(app, id)
+}
+
+pub fn claude_login_cancel(app: &AppHandle, id: &str) {
+    headless::claude_login_cancel(app, id);
+}
+
+pub fn antigravity_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::antigravity_login_start(app, id)
+}
+
+pub fn antigravity_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    headless::antigravity_login_status(app, id)
+}
+
+pub fn antigravity_login_submit(app: &AppHandle, id: &str, code: &str) -> Result<(), String> {
+    headless::antigravity_login_submit(app, id, code)
+}
+
+pub fn antigravity_login_cancel(app: &AppHandle, id: &str) {
+    headless::antigravity_login_cancel(app, id);
+}
+
+pub fn subq_key_save(app: &AppHandle, key: &str) -> Result<SubqKeyStatus, String> {
+    headless::subq_key_save(app, key)
+}
+
+pub fn subq_key_clear(app: &AppHandle) -> Result<SubqKeyStatus, String> {
+    headless::subq_key_clear(app)
+}
+
+pub fn github_save_pat(app: &AppHandle, token: &str) -> Result<GitHubUserProfile, String> {
+    headless::github_save_pat(app, token)
+}
+
+pub fn github_clear_pat(app: &AppHandle) -> Result<(), String> {
+    headless::github_clear_pat(app)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

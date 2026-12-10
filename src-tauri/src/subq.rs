@@ -14,11 +14,20 @@ pub struct SubqStore {
     path: PathBuf,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct KeyStatus {
     pub configured: bool,
     /// "settings" (saved in Velum), "env" (SUBQ_API_KEY), or "none".
     pub source: &'static str,
+}
+
+impl Default for KeyStatus {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            source: "none",
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -228,6 +237,31 @@ fn verify_key(key: &str) -> Result<Vec<String>, String> {
         .filter_map(|m| m["id"].as_str().map(str::to_owned))
         .take(20)
         .collect())
+}
+
+pub fn save_key_sync(store: &SubqStore, key: &str) -> Result<KeyStatus, String> {
+    let key = valid_key(key)?;
+    verify_key(&key)?;
+    let json = serde_json::to_vec(&KeyFile {
+        api_key: key.clone(),
+    })
+    .map_err(|error| error.to_string())?;
+    crate::storage::write_bytes(&store.path, &crate::secret::seal(&json)?)?;
+    crate::provider_models::invalidate(crate::providers::Provider::SubQ);
+    crate::provider_models::invalidate(crate::providers::Provider::OpenCode);
+    Ok(key_status())
+}
+
+pub fn clear_key_sync(store: &SubqStore) -> Result<KeyStatus, String> {
+    match std::fs::remove_file(&store.path) {
+        Ok(()) => {
+            crate::provider_models::invalidate(crate::providers::Provider::SubQ);
+            crate::provider_models::invalidate(crate::providers::Provider::OpenCode);
+            Ok(key_status())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(key_status()),
+        Err(error) => Err(format!("Could not remove the saved SubQ key: {error}")),
+    }
 }
 
 #[tauri::command]

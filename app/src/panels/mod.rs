@@ -64,7 +64,8 @@ impl Workspace {
                 ViewKind::Bots => self.load_bots(cx),
                 ViewKind::Memory => self.load_memory(cx),
                 ViewKind::Extensions => self.refresh_extensions_view(cx),
-                ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook | ViewKind::Settings => {}
+                ViewKind::Settings => self.refresh_provider_auth(cx),
+                ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook => {}
             }
         }
         cx.notify();

@@ -2,6 +2,7 @@
 //! navigation, agent runtime, window chrome, and shared UI micro-components.
 mod agent;
 mod agent_ui;
+mod auth;
 mod chrome;
 mod colab;
 mod editor_ops;
@@ -9,6 +10,7 @@ mod extensions;
 mod navigation;
 mod preferences;
 
+pub(crate) use auth::ActiveOAuthFlow;
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 
 use std::collections::{HashMap, HashSet};

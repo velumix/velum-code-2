@@ -245,6 +245,10 @@ impl TerminalPanel {
         self.exited
     }
 
+    pub fn send_text(&self, text: &str) {
+        self.write(text.as_bytes());
+    }
+
     pub fn shell_profile(&self) -> &str {
         &self.shell_profile
     }
@@ -1673,6 +1677,13 @@ impl TerminalDock {
 
     pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.active_panel() {
+            panel.read(cx).focus_handle().focus(window, cx);
+        }
+    }
+
+    pub fn send_input_to_active(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.active_panel() {
+            panel.read(cx).send_text(text);
             panel.read(cx).focus_handle().focus(window, cx);
         }
     }

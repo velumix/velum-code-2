@@ -137,6 +137,41 @@ enum ViewKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsCategory {
+    All,
+    ProvidersAuth,
+    Appearance,
+    EditorLsp,
+    Toolchains,
+    WorkspaceUpdates,
+    Shortcuts,
+}
+
+impl SettingsCategory {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::All,
+        Self::ProvidersAuth,
+        Self::Appearance,
+        Self::EditorLsp,
+        Self::Toolchains,
+        Self::WorkspaceUpdates,
+        Self::Shortcuts,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::ProvidersAuth => "Providers & Auth",
+            Self::Appearance => "Appearance",
+            Self::EditorLsp => "Editor & LSP",
+            Self::Toolchains => "Languages",
+            Self::WorkspaceUpdates => "Workspace & Updates",
+            Self::Shortcuts => "Shortcuts",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtensionsTab {
     BrowseZed,
     BrowseOpenVsx,
@@ -300,8 +335,18 @@ struct Workspace {
     modal_selected_index: usize,
     /// Shared scroll handle so Up/Down arrow navigation scrolls active picker rows into view.
     modal_scroll: ScrollHandle,
-    /// Live search query input for the Settings panel.
+    /// Live search query input & active category tab for the Settings panel.
     settings_query: Entity<TextareaState>,
+    settings_category: SettingsCategory,
+    /// Live provider & GitHub authentication status and interactive sign-in state.
+    auth_overview: backend::ProviderAuthOverview,
+    auth_loading: bool,
+    auth_busy: bool,
+    auth_notice: Option<(String, bool)>,
+    active_oauth: Option<workspace::ActiveOAuthFlow>,
+    auth_code_input: Entity<TextareaState>,
+    subq_key_input: Entity<TextareaState>,
+    github_pat_input: Entity<TextareaState>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
@@ -593,13 +638,63 @@ impl Workspace {
                 _ => {}
             },
         );
-        let settings_query = input("Filter settings & shortcuts…", 1, window, cx);
+        let settings_query = input(
+            "Filter settings, providers, auth & shortcuts…",
+            1,
+            window,
+            cx,
+        );
         let settings_query_events = cx.subscribe_in(
             &settings_query,
             window,
             |_this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        );
+        let auth_code_input = input(
+            "Paste Google authorization code — Enter to verify",
+            1,
+            window,
+            cx,
+        );
+        let auth_code_events = cx.subscribe_in(
+            &auth_code_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit_antigravity_code(window, cx);
+                }
+            },
+        );
+        let subq_key_input = input(
+            "Paste SubQ API key (from console.subq.ai/api-keys) — Enter",
+            1,
+            window,
+            cx,
+        );
+        let subq_key_events = cx.subscribe_in(
+            &subq_key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.save_subq_api_key(window, cx);
+                }
+            },
+        );
+        let github_pat_input = input(
+            "Paste GitHub Personal Access Token (ghp_…) — Enter",
+            1,
+            window,
+            cx,
+        );
+        let github_pat_events = cx.subscribe_in(
+            &github_pat_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.save_github_pat(window, cx);
                 }
             },
         );
@@ -1164,6 +1259,15 @@ impl Workspace {
             modal_selected_index: 0,
             modal_scroll: ScrollHandle::new(),
             settings_query,
+            settings_category: SettingsCategory::All,
+            auth_overview: backend::ProviderAuthOverview::default(),
+            auth_loading: false,
+            auth_busy: false,
+            auth_notice: None,
+            active_oauth: None,
+            auth_code_input,
+            subq_key_input,
+            github_pat_input,
             thread_search,
             sidebar_width: 250.,
             agent_width: 430.,
@@ -1237,6 +1341,9 @@ impl Workspace {
                 symbol_picker_events,
                 branch_input_events,
                 settings_query_events,
+                auth_code_events,
+                subq_key_events,
+                github_pat_events,
                 thread_search_events,
                 installed_ext_query_events,
                 problems_query_events,
