@@ -12,8 +12,9 @@ pub use velum_code_lib::headless::{
     AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus,
     CodexAuthStatus, Decision, GitHubIssue, GitHubPullRequest, GitHubRepoDetails,
     GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
-    PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
-    ProviderInfo, Request, RunOptions, Snapshot, SubqKeyStatus, Summary,
+    PluginCatalogView, PluginInstalled, PluginPreview, Provider, ProviderAccountStatus,
+    ProviderAuthOverview, ProviderInfo, Request, RunOptions, SkillCatalogView, SkillGitHubRepo,
+    SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -194,6 +195,61 @@ pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), St
 
 pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
     headless::plugins_remove(app, id)
+}
+
+pub fn plugins_catalog(app: &AppHandle, refresh: bool) -> PluginCatalogView {
+    headless::plugins_catalog(app, refresh)
+}
+
+pub fn skills_list(app: &AppHandle) -> Vec<SkillInstalled> {
+    headless::skills_list(app)
+}
+
+pub fn skills_catalog(app: &AppHandle, refresh: bool) -> SkillCatalogView {
+    headless::skills_catalog(app, refresh)
+}
+
+pub fn skills_search_github(query: &str) -> Result<Vec<SkillGitHubRepo>, String> {
+    headless::skills_search_github(query)
+}
+
+pub fn skills_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<SkillPreview, String> {
+    headless::skills_preview(app, repository, commit)
+}
+
+pub fn skills_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    headless::skills_install(app, repository, reviewed_digest)
+}
+
+pub fn skills_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    headless::skills_enable(app, id, enabled)
+}
+
+pub fn skills_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::skills_remove(app, id)
+}
+
+pub fn skills_save_local(
+    app: &AppHandle,
+    draft: SkillLocalDraft,
+) -> Result<SkillInstalled, String> {
+    headless::skills_save_local(app, draft)
+}
+
+pub fn configure_skills(
+    app: &AppHandle,
+    tab_id: &str,
+    skill_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    headless::configure_skills(app, tab_id, skill_ids)
 }
 
 pub fn new_auth_session_id() -> String {

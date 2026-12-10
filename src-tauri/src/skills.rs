@@ -296,7 +296,22 @@ impl SkillState {
         Ok(skill)
     }
 
-    fn install(&self, repository: &str, reviewed_digest: &str) -> Result<(), String> {
+    pub(crate) fn preview_sync(
+        &self,
+        repository: &str,
+        commit: Option<&str>,
+    ) -> Result<Preview, String> {
+        let preview = package(repository, commit)?;
+        let mut previews = self
+            .previews
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        previews.clear();
+        previews.insert(preview.digest.clone(), preview.clone());
+        Ok(preview)
+    }
+
+    pub(crate) fn install(&self, repository: &str, reviewed_digest: &str) -> Result<(), String> {
         let preview = self
             .previews
             .lock()

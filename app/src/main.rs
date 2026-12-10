@@ -178,6 +178,7 @@ pub(crate) enum ExtensionsTab {
     BrowseOpenVsx,
     Installed,
     VelumPlugins,
+    Skills,
 }
 
 /// What the left dock displays above the workspace footer links.
@@ -299,11 +300,23 @@ struct Workspace {
     extensions_loaded_once: bool,
     extensions_installing: HashSet<String>,
     extensions_notice: Option<(String, bool)>,
-    /// Velum command plugins (`velum-plugin.json`) managed by the backend.
+    /// Velum command plugins (`velum-plugin.json`) & skills managed by the backend.
     velum_plugins: Vec<PluginInstalled>,
+    plugin_catalog: Option<backend::PluginCatalogView>,
     plugin_repo_input: Entity<TextareaState>,
     plugin_preview: Option<PluginPreview>,
     plugin_busy: bool,
+    velum_skills: Vec<backend::SkillInstalled>,
+    skill_catalog: Option<backend::SkillCatalogView>,
+    skill_github_results: Vec<backend::SkillGitHubRepo>,
+    skill_preview: Option<backend::SkillPreview>,
+    skill_busy: bool,
+    skill_repo_input: Entity<TextareaState>,
+    skill_search_input: Entity<TextareaState>,
+    skill_local_name: Entity<TextareaState>,
+    skill_local_desc: Entity<TextareaState>,
+    skill_local_body: Entity<TextareaState>,
+    skill_local_open: bool,
     /// Git branch switcher popover state.
     branch_menu_open: bool,
     branches: Vec<diff_view::GitBranch>,
@@ -413,6 +426,7 @@ struct Workspace {
     model_menu: bool,
     provider_menu: bool,
     reasoning_menu: bool,
+    skills_menu: bool,
     /// Saved conversations from earlier sessions.
     history: Vec<Summary>,
     /// Kanban board for the active workspace, once loaded.
@@ -817,6 +831,44 @@ impl Workspace {
                 }
             },
         );
+        let skill_repo_input = input(
+            "GitHub skill repo (owner/repo) — Enter to review",
+            1,
+            window,
+            cx,
+        );
+        let skill_repo_events = cx.subscribe_in(
+            &skill_repo_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.preview_velum_skill(cx);
+                }
+            },
+        );
+        let skill_search_input = input("Search GitHub for Velum skills… — Enter", 1, window, cx);
+        let skill_search_events = cx.subscribe_in(
+            &skill_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.search_github_skills(cx);
+                }
+            },
+        );
+        let skill_local_name = input(
+            "Local skill name (e.g. Rust Review Checklist)",
+            1,
+            window,
+            cx,
+        );
+        let skill_local_desc = input(
+            "Short description of when the agent should use it",
+            1,
+            window,
+            cx,
+        );
+        let skill_local_body = input("Markdown instructions for the agent…", 8, window, cx);
         let installed_extensions = extensions::load_installed();
         extensions::sync_language_associations(&installed_extensions);
 
@@ -1258,9 +1310,21 @@ impl Workspace {
             extensions_installing: HashSet::new(),
             extensions_notice: None,
             velum_plugins: Vec::new(),
+            plugin_catalog: None,
             plugin_repo_input,
             plugin_preview: None,
             plugin_busy: false,
+            velum_skills: Vec::new(),
+            skill_catalog: None,
+            skill_github_results: Vec::new(),
+            skill_preview: None,
+            skill_busy: false,
+            skill_repo_input,
+            skill_search_input,
+            skill_local_name,
+            skill_local_desc,
+            skill_local_body,
+            skill_local_open: false,
             branch_menu_open: false,
             branches: Vec::new(),
             branch_input,
@@ -1346,6 +1410,7 @@ impl Workspace {
             model_menu: false,
             provider_menu: false,
             reasoning_menu: false,
+            skills_menu: false,
             history: Vec::new(),
             board: None,
             bots_view: None,
@@ -1392,6 +1457,8 @@ impl Workspace {
                 goto_line_events,
                 extensions_query_events,
                 plugin_repo_events,
+                skill_repo_events,
+                skill_search_events,
                 editor_events,
                 notebook_events,
                 ext_input_events,
