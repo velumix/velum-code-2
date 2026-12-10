@@ -58,6 +58,7 @@ impl Workspace {
         // Sidebar badges come from the real board and bot list.
         self.load_board(cx);
         self.load_bots(cx);
+        self.load_automations(cx);
         self.load_velum_skills(cx);
         self.sync_remote_snapshot(cx);
         self.refresh_provider_auth(cx);

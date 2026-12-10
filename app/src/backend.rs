@@ -9,13 +9,13 @@ use serde_json::Value;
 use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
-    AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus,
-    CodexAuthStatus, Decision, GitHubIssue, GitHubPullRequest, GitHubRepoDetails,
-    GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
-    PluginCatalogView, PluginInstalled, PluginPreview, Provider, ProviderAccountStatus,
-    ProviderAuthOverview, ProviderInfo, RemoteInvitation, RemoteStatus, Request, RunOptions,
-    SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot,
-    SubqKeyStatus, Summary, UsbDevice,
+    AgentEvent, Answer, AuthSnapshot, AutomationAssignment, AutomationRequest, AutomationView,
+    BotProfile, BotsView, Catalog, ClaudeAuthStatus, CodexAuthStatus, Decision, GitHubIssue,
+    GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile, KanbanBoard, KanbanCard,
+    KanbanRequest, MemoryRequest, MemoryView, NewInfo, PluginCatalogView, PluginInstalled,
+    PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview, ProviderInfo,
+    RemoteInvitation, RemoteStatus, Request, RunOptions, SkillCatalogView, SkillGitHubRepo,
+    SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary, UsbDevice,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -30,6 +30,8 @@ pub enum Event {
     Interactions(String),
     /// Remote companion access status changed (LAN/Tailscale/Tunnel/USB/pairing).
     RemoteChanged,
+    /// Scheduled automation jobs or runs changed.
+    AutomationChanged,
 }
 
 /// Starts the backend thread. Resolves to its handle once setup finishes;
@@ -48,6 +50,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 let remote_events = event_tx.clone();
                 headless::on_remote_status(&app, move || {
                     let _ = remote_events.unbounded_send(Event::RemoteChanged);
+                });
+                let auto_events = event_tx.clone();
+                headless::on_automation_changed(&app, move || {
+                    let _ = auto_events.unbounded_send(Event::AutomationChanged);
                 });
                 headless::on_agent_interactions(&app, move |payload| {
                     let _ = event_tx.unbounded_send(Event::Interactions(payload.to_owned()));
@@ -135,6 +141,31 @@ pub fn kanban(
 /// Creates a backlog card titled `title`; blocking, so call it from a worker.
 pub fn kanban_create(app: &AppHandle, workspace: &str, title: &str) -> Result<KanbanBoard, String> {
     headless::kanban_create(app, workspace, title)
+}
+
+pub fn kanban_create_scheduled(
+    app: &AppHandle,
+    workspace: &str,
+    title: &str,
+    description: &str,
+    assignment: AutomationAssignment,
+) -> Result<KanbanBoard, String> {
+    headless::kanban_create_scheduled(app, workspace, title, description, assignment)
+}
+
+pub fn automation_view(
+    app: &AppHandle,
+    request: AutomationRequest,
+) -> Result<AutomationView, String> {
+    headless::automation_view(app, request)
+}
+
+pub fn automation_preview(
+    app: &AppHandle,
+    cron: &str,
+    timezone: &str,
+) -> Result<Vec<u64>, String> {
+    headless::automation_preview(app, cron, timezone)
 }
 
 /// Every bot profile; blocking file IO, so call it from a worker.

@@ -118,7 +118,7 @@ impl Default for Snapshot {
         }
     }
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct View {
     #[serde(flatten)]
     pub snapshot: Snapshot,

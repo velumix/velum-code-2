@@ -21,6 +21,8 @@ impl Workspace {
             "Google Colab".into()
         } else if self.view == ViewKind::GitHub {
             "GitHub Hub".into()
+        } else if self.view == ViewKind::Automations {
+            "Automations".into()
         } else if self.view == ViewKind::Notebook {
             let nb = self.notebook.read(cx);
             let name = nb
@@ -601,6 +603,18 @@ impl Workspace {
                         .on_click(
                             cx.listener(|this, _, _, cx| this.open_view(ViewKind::Kanban, cx)),
                         ),
+                    )
+                    .child(
+                        nav_row(
+                            "automations",
+                            IconName::Settings2,
+                            "Auto",
+                            self.automations_badge(),
+                            self.view == ViewKind::Automations,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_view(ViewKind::Automations, cx)
+                        })),
                     )
                     .child(
                         nav_row(
