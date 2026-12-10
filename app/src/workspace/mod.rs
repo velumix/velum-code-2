@@ -10,7 +10,7 @@ mod extensions;
 mod navigation;
 mod preferences;
 
-pub(crate) use auth::ActiveOAuthFlow;
+pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 
 use std::collections::{HashMap, HashSet};

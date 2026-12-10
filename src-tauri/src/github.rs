@@ -141,8 +141,29 @@ pub struct GitHubIssue {
 pub struct GitHubAuthStatus {
     pub has_pat: bool,
     pub has_cli: bool,
+    #[serde(default)]
+    pub gh_cli_installed: bool,
     pub cli_account: Option<String>,
     pub active_source: String,
+}
+
+/// Resolves the `gh` GitHub CLI executable on `PATH` without spawning a process.
+pub fn resolve_gh_cli() -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let extensions: Vec<String> = if cfg!(windows) {
+        vec![".exe".into(), ".cmd".into(), ".bat".into(), String::new()]
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&paths) {
+        for ext in &extensions {
+            let candidate = dir.join(format!("gh{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_github_remote(url: &str) -> Option<String> {
@@ -416,7 +437,12 @@ pub fn setup(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 pub fn auth_status_sync(state: &GitHubState) -> GitHubAuthStatus {
     let creds = state.load_credentials();
     let has_pat = creds.token.as_ref().is_some_and(|t| !t.trim().is_empty());
-    let cli_raw = get_cli_raw_token();
+    let gh_cli_installed = resolve_gh_cli().is_some();
+    let cli_raw = if gh_cli_installed {
+        get_cli_raw_token()
+    } else {
+        None
+    };
     let has_cli = cli_raw.is_some();
     let cli_account = if has_cli { get_cli_account() } else { None };
     let active_source = if has_pat {
@@ -434,9 +460,36 @@ pub fn auth_status_sync(state: &GitHubState) -> GitHubAuthStatus {
     GitHubAuthStatus {
         has_pat,
         has_cli,
+        gh_cli_installed,
         cli_account,
         active_source: active_source.to_string(),
     }
+}
+
+pub fn cli_logout_sync() -> Result<(), String> {
+    let path = resolve_gh_cli().ok_or("Install the GitHub CLI (`gh`) first.")?;
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(["auth", "logout", "--hostname", "github.com"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd
+        .output()
+        .map_err(|_| "Could not run `gh auth logout`.".to_string())?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Could not sign out of GitHub CLI.".to_string()
+        } else {
+            err
+        });
+    }
+    Ok(())
 }
 
 pub fn save_pat_sync(state: &GitHubState, token: &str) -> Result<GitHubUserProfile, String> {
@@ -464,7 +517,12 @@ pub async fn github_auth_status(state: State<'_, GitHubState>) -> Result<GitHubA
     let creds = state.load_credentials();
     tauri::async_runtime::spawn_blocking(move || {
         let has_pat = creds.token.as_ref().is_some_and(|t| !t.trim().is_empty());
-        let cli_raw = get_cli_raw_token();
+        let gh_cli_installed = resolve_gh_cli().is_some();
+        let cli_raw = if gh_cli_installed {
+            get_cli_raw_token()
+        } else {
+            None
+        };
         let has_cli = cli_raw.is_some();
         let cli_account = if has_cli { get_cli_account() } else { None };
 
@@ -484,6 +542,7 @@ pub async fn github_auth_status(state: State<'_, GitHubState>) -> Result<GitHubA
         Ok(GitHubAuthStatus {
             has_pat,
             has_cli,
+            gh_cli_installed,
             cli_account,
             active_source: active_source.to_string(),
         })
