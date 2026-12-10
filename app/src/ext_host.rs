@@ -653,6 +653,243 @@ impl ExtHostManager {
             }
         });
     }
+
+    /// Sends one JSON-RPC request to the Node.js extension host and blocks until
+    /// a reply arrives or `timeout` elapses. Intended for worker/MCP threads.
+    pub fn call_blocking(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        let proc = self.ensure_process()?;
+        let rx = proc.request(method, params);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = futures::executor::block_on(rx)
+                .unwrap_or_else(|_| Err("Extension host closed".into()));
+            let _ = done_tx.send(res);
+        });
+        match done_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "Extension host RPC '{method}' timed out after {}s.",
+                timeout.as_secs()
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("Extension host disconnected.".into())
+            }
+        }
+    }
+
+    pub fn activate_extension_sync(
+        &self,
+        id: &str,
+        install_dir: &str,
+        main_rel: Option<&str>,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "ext/activate",
+            json!({
+                "id": id,
+                "installDir": install_dir,
+                "mainRel": main_rel,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    pub fn colab_status_sync(&self) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/status",
+            json!({}),
+            std::time::Duration::from_secs(20),
+        )
+    }
+
+    pub fn run_jupyter_command_sync(
+        &self,
+        collection_id: &str,
+        label: &str,
+        auto_pick: &[Value],
+        timeout: std::time::Duration,
+    ) -> Result<Option<ExtJupyterServer>, String> {
+        let val = self.call_blocking(
+            "jupyter/runCommand",
+            json!({
+                "collectionId": collection_id,
+                "label": label,
+                "autoPick": auto_pick,
+            }),
+            timeout,
+        )?;
+        let srv = val.get("server").cloned().unwrap_or(Value::Null);
+        if srv.is_null() {
+            Ok(None)
+        } else {
+            serde_json::from_value::<ExtJupyterServer>(srv)
+                .map(Some)
+                .map_err(|e| format!("Invalid server payload: {e}"))
+        }
+    }
+
+    pub fn execute_command_sync(
+        &self,
+        command: &str,
+        args: &[Value],
+        auto_pick: &[Value],
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "ext/executeCommand",
+            json!({
+                "command": command,
+                "args": args,
+                "autoPick": auto_pick,
+            }),
+            timeout,
+        )
+    }
+
+    pub fn execute_jupyter_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        code: &str,
+        timeout_ms: u64,
+        max_output_chars: usize,
+        background: bool,
+    ) -> Result<Value, String> {
+        let rpc_timeout = if background {
+            std::time::Duration::from_secs(45)
+        } else {
+            std::time::Duration::from_millis(timeout_ms.saturating_add(15_000))
+        };
+        self.call_blocking(
+            "jupyter/executeSync",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "code": code,
+                "timeoutMs": timeout_ms,
+                "maxOutputChars": max_output_chars,
+                "background": background,
+            }),
+            rpc_timeout,
+        )
+    }
+
+    pub fn jupyter_job_status_sync(&self, job_id: &str) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/jobStatus",
+            json!({ "jobId": job_id }),
+            std::time::Duration::from_secs(15),
+        )
+    }
+
+    pub fn interrupt_jupyter_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/interrupt",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+            }),
+            std::time::Duration::from_secs(20),
+        )
+    }
+
+    pub fn restart_jupyter_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/restart",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    pub fn jupyter_fs_list_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsList",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    pub fn jupyter_fs_read_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+        format: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsRead",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+                "format": format,
+            }),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub fn jupyter_fs_write_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+        content: &str,
+        format: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsWrite",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+                "content": content,
+                "format": format,
+            }),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub fn jupyter_fs_delete_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsDelete",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
 }
 
 fn ext_host_state_dir() -> PathBuf {
@@ -1210,6 +1447,207 @@ module.exports = { activate };
         );
         let traversal_res = futures::executor::block_on(traversal_rx).expect("traversal channel");
         assert!(traversal_res.is_err());
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn node_sidecar_runs_colab_mcp_exec_autopick_and_contents_end_to_end() {
+        if resolve_node_binary().is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("velum-ext-host-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp ext dir");
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"name":"mock-colab-mcp","publisher":"Google","version":"0.9.7","main":"./index.js"}"#,
+        )
+        .expect("write package.json");
+        std::fs::write(
+            tmp.join("index.js"),
+            r#"
+const vscode = require('vscode');
+const files = new Map();
+let kernelOps = [];
+
+class MockWebSocket {
+  constructor(url) {
+    this.url = url;
+    this._handlers = {};
+    setTimeout(() => this._emit('open'), 10);
+  }
+  on(evt, fn) {
+    (this._handlers[evt] ||= []).push(fn);
+  }
+  _emit(evt, data) {
+    for (const fn of this._handlers[evt] || []) fn(data);
+  }
+  send(raw) {
+    const req = JSON.parse(raw);
+    const parent = { msg_id: req.header.msg_id };
+    const code = req.content.code || '';
+    const push = (msgType, content) =>
+      this._emit('message', JSON.stringify({ parent_header: parent, msg_type: msgType, content }));
+    setTimeout(() => {
+      push('status', { execution_state: 'busy' });
+      push('execute_input', { execution_count: 7 });
+      push('stream', { name: 'stdout', text: `RAN:${code.trim()}\n` });
+      push('display_data', { data: { 'text/plain': 'Plot<1>', 'image/png': 'iVBORw0KGgo=' } });
+      push('status', { execution_state: 'idle' });
+    }, 15);
+  }
+  close() {}
+}
+
+async function mockFetch(url, opts = {}) {
+  const method = (opts.method || 'GET').toUpperCase();
+  if (url.endsWith('/api/kernels') && method === 'POST') {
+    return { ok: true, status: 200, json: async () => ({ id: 'k-mock-1' }), text: async () => '' };
+  }
+  if (url.endsWith('/interrupt') || url.endsWith('/restart')) {
+    kernelOps.push(url.split('/').pop());
+    return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+  }
+  const idx = url.indexOf('/api/contents/');
+  if (idx >= 0) {
+    const rel = decodeURIComponent(url.slice(idx + '/api/contents/'.length).split('?')[0]);
+    if (method === 'PUT') {
+      const body = JSON.parse(opts.body || '{}');
+      if (body.type === 'file') {
+        files.set(rel, { path: rel, type: 'file', format: body.format, content: body.content, size: body.content.length });
+      }
+      return { ok: true, status: 200, json: async () => ({ path: rel, size: (body.content || '').length }), text: async () => '' };
+    }
+    if (method === 'GET') {
+      if (!rel) {
+        const entries = Array.from(files.values()).map((f) => ({ name: f.path, path: f.path, type: 'file', size: f.size }));
+        return { ok: true, status: 200, json: async () => ({ path: '', type: 'directory', content: entries }), text: async () => '' };
+      }
+      if (files.has(rel)) {
+        return { ok: true, status: 200, json: async () => files.get(rel), text: async () => '' };
+      }
+      return { ok: false, status: 404, text: async () => 'Not Found' };
+    }
+    if (method === 'DELETE') {
+      files.delete(rel);
+      return { ok: true, status: 204, json: async () => ({}), text: async () => '' };
+    }
+  }
+  return { ok: false, status: 404, text: async () => 'Unhandled mock url: ' + url };
+}
+
+async function activate(context) {
+  const sb = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  sb.text = '128.5 CU';
+  sb.tooltip = 'Colab Compute Units';
+  sb.show();
+
+  const api = await vscode.extensions.getExtension('ms-toolsai.jupyter').activate();
+  const servers = [{
+    id: 'srv-t4',
+    label: 'Colab T4 GPU',
+    connectionInformation: {
+      baseUrl: vscode.Uri.parse('https://mock-colab.local'),
+      token: 'tok-123',
+      fetch: mockFetch,
+      WebSocket: MockWebSocket,
+    },
+  }];
+  const col = api.createJupyterServerCollection('colab', 'Colab', {
+    provideJupyterServers: async () => servers,
+    resolveJupyterServer: async (s) => s,
+  });
+  col.commandProvider = {
+    provideCommands: async () => [{ label: 'New Colab Server', description: 'Provision runtime' }],
+    handleCommand: async () => {
+      const variant = await vscode.window.showQuickPick(['CPU', 'GPU', 'TPU']);
+      const gpu = await vscode.window.showQuickPick(['T4', 'L4', 'A100']);
+      const alias = await vscode.window.showInputBox({ value: 'default-alias' });
+      const created = {
+        id: `srv-${String(gpu).toLowerCase()}`,
+        label: `Colab ${variant} ${gpu} (${alias})`,
+        connectionInformation: servers[0].connectionInformation,
+      };
+      servers.push(created);
+      return created;
+    },
+  };
+  context.subscriptions.push(col, sb);
+}
+module.exports = { activate };
+"#,
+        )
+        .expect("write index.js");
+
+        let (mgr, _rx) = ExtHostManager::new(tmp.clone());
+        mgr.activate_extension_sync(
+            "Google.mock-colab-mcp",
+            &tmp.display().to_string(),
+            Some("./index.js"),
+        )
+        .expect("activate mock colab mcp");
+
+        // 1. Status includes servers and CCU status bar.
+        let status = mgr.colab_status_sync().expect("colab status");
+        assert_eq!(status["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(status["statusBar"][0]["text"], "128.5 CU");
+
+        // 2. Auto-pick handles multi-step QuickPick + InputBox without blocking UI.
+        let created = mgr
+            .run_jupyter_command_sync(
+                "colab",
+                "New Colab Server",
+                &[
+                    json!({ "kind": "quickPick", "match": "GPU" }),
+                    json!({ "kind": "quickPick", "match": "A100" }),
+                    json!({ "kind": "inputBox", "value": "train-run" }),
+                ],
+                std::time::Duration::from_secs(10),
+            )
+            .expect("run command with autopick")
+            .expect("created server");
+        assert_eq!(created.label, "Colab GPU A100 (train-run)");
+
+        // 3. Synchronous execution returns stdout + PNG image.
+        let exec = mgr
+            .execute_jupyter_sync("colab", "srv-t4", "print('hello')", 10_000, 8192, false)
+            .expect("execute sync");
+        assert_eq!(exec["ok"], true);
+        assert_eq!(exec["execution_count"], 7);
+        assert_eq!(exec["stdout"], "RAN:print('hello')\n");
+        assert_eq!(exec["images"][0], "iVBORw0KGgo=");
+
+        // 4. Background execution can be polled to completion.
+        let bg = mgr
+            .execute_jupyter_sync("colab", "srv-t4", "train()", 10_000, 8192, true)
+            .expect("execute background");
+        let job_id = bg["job_id"].as_str().expect("job_id");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let polled = mgr.jupyter_job_status_sync(job_id).expect("poll job");
+        assert_eq!(polled["status"], "completed");
+        assert_eq!(polled["stdout"], "RAN:train()\n");
+
+        // 5. Remote Contents API write -> list -> read -> delete.
+        mgr.jupyter_fs_write_sync("colab", "srv-t4", "hello.txt", "aGVsbG8=", "base64")
+            .expect("fs write");
+        let listed = mgr
+            .jupyter_fs_list_sync("colab", "srv-t4", "")
+            .expect("fs list");
+        assert_eq!(listed["entries"][0]["path"], "hello.txt");
+        let read = mgr
+            .jupyter_fs_read_sync("colab", "srv-t4", "hello.txt", "base64")
+            .expect("fs read");
+        assert_eq!(read["content"], "aGVsbG8=");
+        mgr.jupyter_fs_delete_sync("colab", "srv-t4", "hello.txt")
+            .expect("fs delete");
+
+        // 6. Kernel lifecycle ops succeed.
+        mgr.interrupt_jupyter_sync("colab", "srv-t4")
+            .expect("interrupt");
+        mgr.restart_jupyter_sync("colab", "srv-t4")
+            .expect("restart");
 
         drop(mgr);
         let _ = std::fs::remove_dir_all(&tmp);

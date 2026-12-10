@@ -24,6 +24,29 @@ static HEADED_BROWSER: OnceLock<Mutex<Option<crate::tool_control::Browser>>> = O
 fn headed_browser() -> &'static Mutex<Option<crate::tool_control::Browser>> {
     HEADED_BROWSER.get_or_init(|| Mutex::new(None))
 }
+
+/// Optional host-provided Google Colab / Jupyter extension bridge registered by
+/// the desktop shell (`app/src/colab_mcp.rs`) so all harness providers share the
+/// exact same Google OAuth session, GPU/TPU runtimes, and `.ipynb` workspace.
+pub type ColabHandler = Arc<dyn Fn(&str, &Path, &Value) -> Result<Value, String> + Send + Sync>;
+
+static COLAB_HANDLER: OnceLock<Mutex<Option<ColabHandler>>> = OnceLock::new();
+fn colab_handler_slot() -> &'static Mutex<Option<ColabHandler>> {
+    COLAB_HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn register_colab_handler(handler: ColabHandler) {
+    *colab_handler_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+}
+
+pub fn colab_available() -> bool {
+    colab_handler_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
 use tauri::{AppHandle, Manager};
 
 pub const SERVER_NAME: &str = "velum_code";
@@ -45,6 +68,8 @@ pub struct Permissions {
     pub native_control: bool,
     #[serde(default = "default_true")]
     pub swarm: bool,
+    #[serde(default = "default_true")]
+    pub colab: bool,
 }
 impl Default for Permissions {
     fn default() -> Self {
@@ -56,6 +81,7 @@ impl Default for Permissions {
             native_screenshot: false,
             native_control: false,
             swarm: true,
+            colab: true,
         }
     }
 }
@@ -277,7 +303,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     Some(format!("http://{address}/mcp"));
                 let routes = Router::new()
                     .route("/mcp", post(rpc))
-                    .layer(DefaultBodyLimit::max(128 * 1024))
+                    .layer(DefaultBodyLimit::max(512 * 1024))
                     .with_state(inner);
                 let _ = axum::serve(listener, routes).await;
             }
@@ -357,6 +383,11 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
                 | "git_branches"
                 | "git_diff"
                 | "git_log"
+                | "colab_upload_file"
+                | "colab_download_file"
+                | "colab_notebook_read"
+                | "colab_notebook_edit"
+                | "colab_notebook_run_cell"
         )
     {
         return false;
@@ -366,6 +397,9 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         "vault_search" => scope.permissions.vault_search && current.vault_search,
         name if name.starts_with("browser_") => {
             scope.permissions.browser && current.browser && crate::tool_control::browser_available()
+        }
+        name if name.starts_with("colab_") => {
+            scope.permissions.colab && current.colab && colab_available()
         }
         "native_windows" => {
             cfg!(windows)
@@ -397,7 +431,10 @@ fn definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
                   description: &str,
                   properties: Value,
                   required: Vec<&str>,
-                  read: bool| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":name.starts_with("browser_") || name.starts_with("native_")}});
+                  read: bool| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":name.starts_with("browser_") || name.starts_with("native_") || name.starts_with("colab_")}});
+    let code_string = json!({"type":"string","maxLength":65536});
+    let timeout_sec = json!({"type":"integer","minimum":5,"maximum":220});
+    let cell_index = json!({"type":"integer","minimum":0,"maximum":2000});
     vec![
         define("inspect_file","Inspect one regular project file and return its SHA-256 for delete_file. No content is returned.",json!({"path":string}),vec!["path"],true),
         define("delete_file","Permanently delete ONE regular project file whose full SHA-256 matches inspect_file.sha256. Copy all 64 hexadecimal characters unchanged; hash prefixes are invalid. No directories, links, outside paths or Git metadata. No recursive removal. Only use when the user's task calls for removal.",json!({"path":string,"expected_sha256":{"type":"string","minLength":64,"maxLength":64,"pattern":"^[A-Fa-f0-9]{64}$","description":"The complete 64-character inspect_file.sha256 value, copied unchanged. Never shorten it."}}),vec!["path","expected_sha256"],false),
@@ -420,6 +457,20 @@ fn definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("native_windows","List visible Windows app windows and their IDs for native_screenshot/native_input. Enabled only by the user's separate desktop permissions.",json!({}),vec![],true),
         define("native_screenshot","Capture the visible pixels in one selected Windows window rectangle. Occluding windows may appear. Returns a PNG to the provider. Desktop screenshot permission must be enabled.",json!({"window_id":string}),vec!["window_id"],true),
         define("native_input","Focus one visible Windows window and click window-relative x/y, type Unicode text, or press a supported key. Native input permission must be enabled. Only perform actions authorized by the current user request.",json!({"window_id":string,"action":{"enum":["click","type","press"]},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"text":string,"key":{"enum":["Enter","Tab","Escape","Backspace","ArrowDown","ArrowUp","ArrowLeft","ArrowRight"]}}),vec!["window_id","action"],false),
+        define("colab_status","Inspect Google Colab status inside VelumCode: whether Google.colab is installed/active, assigned GPU/TPU runtimes, active Jupyter kernels, Compute Units (CCU) status bar items, and available provisioning commands.",json!({}),vec![],true),
+        define("colab_connect","Connect to an existing Google Colab server or provision a new Colab CPU/GPU/TPU runtime via VelumCode's built-in Google.colab extension. If server_id is omitted and no server is assigned yet, provisions a new runtime using optional accelerator hint (e.g. CPU, T4, L4, A100, V28, TPU) and sets it as the active default server.",json!({"server_id":string,"accelerator":string,"command":string,"alias":string}),vec![],false),
+        define("colab_remove_server","Terminate/remove an assigned Google Colab server to release cloud GPU/TPU compute units. Pass server_id or label substring to target a specific runtime.",json!({"server_id":string,"label":string}),vec![],false),
+        define("colab_exec","Execute Python code (or IPython !shell / %%bash commands) on a connected Google Colab Jupyter kernel. Provide either inline `code` or a workspace-relative `script_path`. Returns stdout, stderr, text results, tracebacks, and matplotlib PNG plots directly as images. Set `background: true` for long training runs and poll with `colab_poll_job`.",json!({"code":code_string,"script_path":string,"server_id":string,"timeout_sec":timeout_sec,"background":boolean}),vec![],false),
+        define("colab_poll_job","Poll status, incremental stdout/stderr, errors, and rendered PNG plots of a background `colab_exec` job by `job_id`.",json!({"job_id":string}),vec!["job_id"],true),
+        define("colab_interrupt","Interrupt the currently running execution on a Google Colab Jupyter kernel.",json!({"server_id":string}),vec![],false),
+        define("colab_restart","Restart the Python kernel on a Google Colab server (clears Python RAM/VRAM state while preserving /content files).",json!({"server_id":string}),vec![],false),
+        define("colab_list_files","List files and directories on the connected Google Colab runtime via Jupyter Contents API (e.g. '' for /content root or 'drive/MyDrive').",json!({"remote_path":string,"server_id":string}),vec![],true),
+        define("colab_upload_file","Upload one regular file from the selected local workspace (`local_path`) to the connected Google Colab runtime (`remote_path`, relative to /content). Streams directly from disk without base64 in tool args.",json!({"local_path":string,"remote_path":string,"server_id":string}),vec!["local_path"],false),
+        define("colab_download_file","Download one file from the connected Google Colab runtime (`remote_path`, relative to /content) into the selected local workspace (`local_path`).",json!({"remote_path":string,"local_path":string,"server_id":string}),vec!["remote_path","local_path"],false),
+        define("colab_delete_file","Delete a file or empty directory on the connected Google Colab runtime (`remote_path`, relative to /content).",json!({"remote_path":string,"server_id":string}),vec!["remote_path"],false),
+        define("colab_notebook_read","Read cells (index, id, cell_type, source, execution_count, and summarized outputs) from a workspace `.ipynb` notebook.",json!({"path":string,"include_outputs":boolean}),vec!["path"],true),
+        define("colab_notebook_edit","Create or modify cells in a workspace `.ipynb` notebook. Supports actions: `create` (new notebook), `add` (insert/append cell), `replace` (update cell source/type), `delete` (remove cell), or `clear_outputs`.",json!({"path":string,"action":{"enum":["create","add","replace","delete","clear_outputs"]},"index":cell_index,"cell_type":{"enum":["code","markdown","raw"]},"source":code_string}),vec!["path","action"],false),
+        define("colab_notebook_run_cell","Execute one code cell (by `index`), a range (`index`..=`end_index`), or all code cells (`run_all: true`) of a workspace `.ipynb` notebook on the connected Google Colab kernel, saving outputs and execution counts back into the `.ipynb` file.",json!({"path":string,"index":cell_index,"end_index":cell_index,"run_all":boolean,"server_id":string,"timeout_sec":timeout_sec}),vec!["path"],false),
     ].into_iter().filter(|v|allowed(scope,current,v["name"].as_str().unwrap_or_default())).collect()
 }
 
@@ -522,6 +573,26 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
                 Ok(value) if value.get("image_base64").is_some() => {
                     json!({"content":[{"type":"image","mimeType":"image/png","data":value["image_base64"]}],"isError":false})
                 }
+                Ok(mut value)
+                    if value
+                        .get("images")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty()) =>
+                {
+                    let images: Vec<String> = value
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("images"))
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    let mut content = vec![json!({"type":"text","text":value.to_string()})];
+                    for data in images {
+                        content.push(json!({"type":"image","mimeType":"image/png","data":data}));
+                    }
+                    json!({"content":content,"isError":false})
+                }
                 Ok(value) => {
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
                 }
@@ -549,7 +620,10 @@ fn validate_arguments(args: &Value, schema: &Value) -> Result<(), String> {
             .get(key)
             .ok_or_else(|| format!("Unknown argument: {key}"))?;
         let valid = match spec["type"].as_str() {
-            Some("string") => value.as_str().is_some_and(|s| s.len() <= 16000),
+            Some("string") => {
+                let max_len = spec["maxLength"].as_u64().unwrap_or(16000) as usize;
+                value.as_str().is_some_and(|s| s.len() <= max_len)
+            }
             Some("boolean") => value.is_boolean(),
             Some("integer") => value.as_u64().is_some_and(|n| {
                 spec["minimum"].as_u64().is_none_or(|min| n >= min)
@@ -679,6 +753,14 @@ fn call(inner: &Inner, scope: &Scope, name: &str, args: &Value) -> Result<Value,
                 .call(name, args)
         }
         name if name.starts_with("native_") => crate::tool_control::native(name, args),
+        name if name.starts_with("colab_") => {
+            let handler = colab_handler_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .ok_or("Google Colab MCP bridge is not active in this VelumCode host.")?;
+            handler(name, &scope.workspace, args)
+        }
         "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" => {
             call_bonsai_swarm(name, &scope.workspace, args)
         }
@@ -694,7 +776,7 @@ pub fn agent_tools_status(app: AppHandle) -> Value {
         let configured=provider_config(provider).and_then(|p|std::fs::read(p).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["mcpServers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"]) || (provider==crate::providers::Provider::Muse && v["mcp_servers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"])));
         json!({"provider":provider,"installed":provider.resolve().is_some(),"registration":if matches!(provider, crate::providers::Provider::Codex | crate::providers::Provider::Claude | crate::providers::Provider::Bonsai | crate::providers::Provider::MiMo) {"per_turn"} else if configured {"configured"} else {"on_next_turn"}})
     }).collect();
-    json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
+    json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"colab_available":colab_available(),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
 }
 
 #[tauri::command]
@@ -730,6 +812,28 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
         if !profile_root {
             tools.push("context_pack");
         }
+        if current.colab && colab_available() {
+            tools.extend([
+                "colab_status",
+                "colab_connect",
+                "colab_remove_server",
+                "colab_exec",
+                "colab_poll_job",
+                "colab_interrupt",
+                "colab_restart",
+                "colab_list_files",
+                "colab_delete_file",
+            ]);
+            if !profile_root {
+                tools.extend([
+                    "colab_upload_file",
+                    "colab_download_file",
+                    "colab_notebook_read",
+                    "colab_notebook_edit",
+                    "colab_notebook_run_cell",
+                ]);
+            }
+        }
     }
     json!({
         "enabled": current.enabled,
@@ -739,6 +843,7 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
         "delete_file": current.enabled && current.file_delete && !profile_root,
         "vault_search": current.enabled && current.vault_search,
         "swarm": current.enabled && current.swarm && std::env::var("VELUM_SWARM_DEPTH").unwrap_or_default() != "1",
+        "colab": current.enabled && current.colab && colab_available(),
         "isolated_browser": current.enabled && current.browser && crate::tool_control::browser_available(),
         "native_screenshot": current.enabled && current.native_screenshot && cfg!(windows),
         "native_input": current.enabled && current.native_control && cfg!(windows),
@@ -805,8 +910,8 @@ pub fn stdio() -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
         let line = line.map_err(|_| "MCP input ended unexpectedly.")?;
-        if line.len() > 128 * 1024 {
-            return Err("MCP request exceeds 128 KiB.".into());
+        if line.len() > 512 * 1024 {
+            return Err("MCP request exceeds 512 KiB.".into());
         }
         let request: Value = serde_json::from_str(&line).map_err(|_| "Invalid MCP JSON.")?;
         let id = match request.get("id") {

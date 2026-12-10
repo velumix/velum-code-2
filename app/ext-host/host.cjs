@@ -509,8 +509,66 @@ let nextStatusId = 1;
 // Built-in `ms-toolsai.jupyter` server collections & active kernel sessions.
 const jupyterCollections = new Map();
 const activeKernels = new Map(); // key `${collectionId}::${serverId}` -> { kernelId, server, ws }
+const backgroundJobs = new Map(); // jobId -> { status, stdout, stderr, results, images, error, execution_count, startedAt, finishedAt, ok, timed_out, kernelId }
+let nextJobSeq = 1;
 
-function emitStatusBarSnapshot() {
+// Scoped auto-pick queue for non-interactive MCP invocations (e.g. colab_connect / colab_remove_server).
+let activeAutoPick = null;
+
+function consumeAutoPickQuickPick(normalized) {
+  if (!activeAutoPick || activeAutoPick.length === 0) return null;
+  const selectable = normalized.filter((it) => !it.separator);
+  if (selectable.length === 0) return null;
+  const next = activeAutoPick[0];
+  const hint = typeof next === 'string' ? next : (next && typeof next.match === 'string' ? next.match : '');
+  const kind = typeof next === 'object' && next && next.kind ? next.kind : 'any';
+  if (kind !== 'any' && kind !== 'quickPick') return null;
+  const q = hint.trim().toLowerCase();
+  if (!q) {
+    activeAutoPick.shift();
+    return { index: selectable[0].index };
+  }
+  const exact = selectable.find((it) => it.label.toLowerCase() === q);
+  if (exact) {
+    activeAutoPick.shift();
+    return { index: exact.index };
+  }
+  const partial = selectable.find((it) =>
+    it.label.toLowerCase().includes(q)
+    || it.description.toLowerCase().includes(q)
+    || it.detail.toLowerCase().includes(q)
+  );
+  if (partial) {
+    activeAutoPick.shift();
+    return { index: partial.index };
+  }
+  return null;
+}
+
+function consumeAutoPickInputBox(options) {
+  if (!activeAutoPick || activeAutoPick.length === 0) return null;
+  const next = activeAutoPick[0];
+  const kind = typeof next === 'object' && next && next.kind ? next.kind : 'any';
+  if (kind !== 'any' && kind !== 'inputBox') return null;
+  activeAutoPick.shift();
+  const val = typeof next === 'string' ? next : (next && typeof next.value === 'string' ? next.value : '');
+  return { cancelled: false, value: val || options.value || '' };
+}
+
+async function withAutoPick(picks, fn) {
+  if (!Array.isArray(picks) || picks.length === 0) {
+    return await fn();
+  }
+  const prev = activeAutoPick;
+  activeAutoPick = picks.slice();
+  try {
+    return await fn();
+  } finally {
+    activeAutoPick = prev;
+  }
+}
+
+function getStatusBarSnapshot() {
   const items = [];
   for (const item of statusBarItems.values()) {
     if (item._visible && item.text) {
@@ -530,7 +588,11 @@ function emitStatusBarSnapshot() {
       });
     }
   }
-  sendNotify('ui/statusBarUpdate', { items });
+  return items;
+}
+
+function emitStatusBarSnapshot() {
+  sendNotify('ui/statusBarUpdate', { items: getStatusBarSnapshot() });
 }
 
 function createStatusBarItem(idOrAlignment, alignment, priority) {
@@ -580,7 +642,8 @@ function normalizeQuickPickItems(rawItems) {
 async function showQuickPickImpl(itemsOrPromise, options = {}) {
   const rawItems = await Promise.resolve(itemsOrPromise);
   const normalized = normalizeQuickPickItems(rawItems);
-  const res = await callHost('ui/quickPick', {
+  const auto = !options.canPickMany ? consumeAutoPickQuickPick(normalized) : null;
+  const res = auto || await callHost('ui/quickPick', {
     title: options.title || '',
     placeholder: options.placeHolder || options.placeholder || '',
     canPickMany: Boolean(options.canPickMany),
@@ -634,7 +697,8 @@ function createQuickPickImpl() {
           await new Promise((r) => setTimeout(r, 50));
         }
         const normalized = normalizeQuickPickItems(qp.items);
-        const res = await callHost('ui/quickPick', {
+        const auto = !qp.canSelectMany ? consumeAutoPickQuickPick(normalized) : null;
+        const res = auto || await callHost('ui/quickPick', {
           title: qp.title || '',
           placeholder: qp.placeholder || '',
           canPickMany: Boolean(qp.canSelectMany),
@@ -684,7 +748,8 @@ function createQuickPickImpl() {
 }
 
 async function showInputBoxImpl(options = {}) {
-  const res = await callHost('ui/inputBox', {
+  const auto = consumeAutoPickInputBox(options);
+  const res = auto || await callHost('ui/inputBox', {
     title: options.title || '',
     prompt: options.prompt || '',
     placeholder: options.placeHolder || options.placeholder || '',
@@ -1299,7 +1364,7 @@ async function listJupyterServersAndCommands() {
   return { servers, commands };
 }
 
-async function runJupyterProviderCommand({ collectionId, label }) {
+async function runJupyterProviderCommand({ collectionId, label, autoPick }) {
   const col = jupyterCollections.get(collectionId);
   if (!col || !col.commandProvider) {
     throw new Error(`Jupyter server collection not found: ${collectionId}`);
@@ -1308,11 +1373,14 @@ async function runJupyterProviderCommand({ collectionId, label }) {
   try {
     const cmds = await Promise.resolve(col.commandProvider.provideCommands('', cts.token));
     const target = (cmds || []).find((c) => String(c.label) === label)
-      || (cmds || []).find((c) => String(c.label || '').replace(/\$\([^)]+\)\s*/g, '').trim() === label);
+      || (cmds || []).find((c) => String(c.label || '').replace(/\$\([^)]+\)\s*/g, '').trim() === label)
+      || (cmds || []).find((c) => String(c.label || '').toLowerCase().includes(String(label || '').toLowerCase()));
     if (!target) {
       throw new Error(`Command not found: ${label}`);
     }
-    const server = await Promise.resolve(col.commandProvider.handleCommand(target, cts.token));
+    const server = await withAutoPick(autoPick, () =>
+      Promise.resolve(col.commandProvider.handleCommand(target, cts.token))
+    );
     if (!server) {
       return { server: null };
     }
@@ -1563,6 +1631,413 @@ async function kernelLifecycleOp(op, { collectionId, serverId }) {
   return { ok: true };
 }
 
+async function resolveServerConnection(collectionId, serverId) {
+  const key = `${collectionId}::${serverId}`;
+  const cached = activeKernels.get(key);
+  if (cached && cached.baseUrl && cached.fetchFn) {
+    return cached;
+  }
+  const server = await resolveCollectionServer(collectionId, serverId);
+  const conn = server.connectionInformation;
+  if (!conn || !conn.baseUrl) {
+    throw new Error(`Server ${server.label} returned no connectionInformation.baseUrl.`);
+  }
+  const baseUrl = conn.baseUrl.toString(true).replace(/\/+$/, '');
+  const fetchFn = conn.fetch || globalThis.fetch;
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, conn.headers || {});
+  if (conn.token && !headers.Authorization) {
+    headers.Authorization = `token ${conn.token}`;
+  }
+  return {
+    baseUrl,
+    token: conn.token || '',
+    headers,
+    fetchFn,
+    WebSocketCtor: conn.WebSocket || globalThis.WebSocket,
+  };
+}
+
+function encodeContentsPath(remotePath) {
+  const clean = String(remotePath || '').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!clean) return '';
+  return clean.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+}
+
+function truncateText(text, maxChars) {
+  const s = String(text || '');
+  if (!maxChars || s.length <= maxChars) return s;
+  const head = Math.floor(maxChars * 0.65);
+  const tail = Math.max(0, maxChars - head);
+  const omitted = s.length - head - tail;
+  return `${s.slice(0, head)}\n... [${omitted} chars truncated] ...\n${s.slice(s.length - tail)}`;
+}
+
+async function getColabStatus() {
+  const listing = await listJupyterServersAndCommands();
+  const servers = listing.servers.map((srv) => {
+    const key = `${srv.collectionId}::${srv.id}`;
+    const k = activeKernels.get(key);
+    return Object.assign({}, srv, { kernelId: k ? k.kernelId : null });
+  });
+  const extensions = Array.from(loadedExtensions.values()).map((ext) => ({
+    id: ext.id,
+    active: Boolean(ext.isActive),
+    version: (ext.packageJSON && ext.packageJSON.version) || '0.0.0',
+  }));
+  return {
+    node: process.version,
+    extensions,
+    servers,
+    commands: listing.commands,
+    statusBar: getStatusBarSnapshot(),
+    registeredCommands: Array.from(registeredCommands.keys()),
+  };
+}
+
+function runKernelExec(kernel, collectionId, serverId, code, timeoutMs, maxOutputChars, jobRef) {
+  const wsBase = kernel.baseUrl.replace(/^http/, 'ws');
+  const sessionId = `velum-mcp-${Date.now()}`;
+  const qs = kernel.token
+    ? `session_id=${encodeURIComponent(sessionId)}&token=${encodeURIComponent(kernel.token)}`
+    : `session_id=${encodeURIComponent(sessionId)}`;
+  const wsUrl = `${wsBase}/api/kernels/${kernel.kernelId}/channels?${qs}`;
+  const msgId = `mcp-exec-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+
+  const WsCtor = kernel.WebSocketCtor;
+  if (!WsCtor) {
+    return Promise.reject(new Error('No WebSocket constructor available (upgrade Node.js to v22+ or use extension WebSocket).'));
+  }
+
+  const startedAt = Date.now();
+  const cap = Math.max(2048, Number(maxOutputChars) || 32768);
+  const state = jobRef || {
+    status: 'running',
+    execution_count: null,
+    stdout: '',
+    stderr: '',
+    results: [],
+    images: [],
+    error: null,
+    ok: false,
+    timed_out: false,
+    kernel_id: kernel.kernelId,
+    startedAt,
+    finishedAt: null,
+  };
+
+  return new Promise((resolve, reject) => {
+    const ws = new WsCtor(wsUrl);
+    let sawBusy = false;
+    let sawError = false;
+    let settled = false;
+    let timer = null;
+
+    const finalize = (err, timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { ws.close(); } catch (_) {}
+      state.finishedAt = Date.now();
+      state.elapsed_ms = state.finishedAt - state.startedAt;
+      state.stdout = truncateText(state.stdout, cap);
+      state.stderr = truncateText(state.stderr, cap);
+      if (timedOut) {
+        state.timed_out = true;
+        state.ok = false;
+        state.status = 'timed_out';
+        kernelLifecycleOp('interrupt', { collectionId, serverId }).catch(() => {});
+        resolve(state);
+      } else if (err) {
+        state.ok = false;
+        state.status = 'failed';
+        state.error = state.error || { ename: 'TransportError', evalue: err.message || String(err), traceback: [] };
+        reject(err);
+      } else {
+        state.ok = !sawError;
+        state.status = sawError ? 'failed' : 'completed';
+        resolve(state);
+      }
+    };
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => finalize(null, true), timeoutMs);
+    }
+
+    const onOpen = () => {
+      ws.send(JSON.stringify({
+        header: {
+          msg_id: msgId,
+          username: 'velum-mcp',
+          session: sessionId,
+          msg_type: 'execute_request',
+          version: '5.3',
+        },
+        parent_header: {},
+        metadata: {},
+        content: {
+          code,
+          silent: false,
+          store_history: true,
+          user_expressions: {},
+          allow_stdin: false,
+          stop_on_error: true,
+        },
+        buffers: [],
+        channel: 'shell',
+      }));
+    };
+
+    const onMessage = (rawEvt) => {
+      const text = typeof rawEvt === 'string'
+        ? rawEvt
+        : Buffer.isBuffer(rawEvt)
+        ? rawEvt.toString('utf8')
+        : rawEvt && rawEvt.data !== undefined
+        ? String(rawEvt.data)
+        : String(rawEvt);
+      let msg;
+      try { msg = JSON.parse(text); } catch (_) { return; }
+      if (!msg.parent_header || msg.parent_header.msg_id !== msgId) return;
+      const msgType = msg.msg_type || (msg.header && msg.header.msg_type);
+      const content = msg.content || {};
+      if (msgType === 'status') {
+        if (content.execution_state === 'busy') sawBusy = true;
+        else if (content.execution_state === 'idle' && sawBusy) finalize(null, false);
+      } else if (msgType === 'execute_input' && typeof content.execution_count === 'number') {
+        state.execution_count = content.execution_count;
+      } else if (msgType === 'stream') {
+        const joined = Array.isArray(content.text) ? content.text.join('') : String(content.text || '');
+        if ((content.name || 'stdout') === 'stderr') {
+          if (state.stderr.length < cap * 4) state.stderr += joined;
+        } else if (state.stdout.length < cap * 4) {
+          state.stdout += joined;
+        }
+      } else if (msgType === 'execute_result' || msgType === 'display_data' || msgType === 'update_display_data') {
+        const bundle = normalizeMimeBundle(content.data);
+        if (bundle.image_png && state.images.length < 4 && bundle.image_png.length <= 2_500_000) {
+          state.images.push(bundle.image_png);
+        }
+        state.results.push({
+          kind: msgType,
+          execution_count: content.execution_count ?? null,
+          text_plain: bundle.text_plain ? truncateText(bundle.text_plain, 8192) : null,
+          text_html: bundle.text_html ? truncateText(bundle.text_html, 4096) : null,
+          has_image: Boolean(bundle.image_png),
+        });
+      } else if (msgType === 'error') {
+        sawError = true;
+        const tb = Array.isArray(content.traceback) ? content.traceback.slice(-30) : [];
+        state.error = {
+          ename: content.ename || 'Error',
+          evalue: content.evalue || '',
+          traceback: tb,
+        };
+      }
+    };
+
+    if (typeof ws.on === 'function') {
+      ws.on('open', onOpen);
+      ws.on('message', onMessage);
+      ws.on('error', (err) => finalize(err, false));
+      ws.on('close', () => finalize(null, false));
+    } else {
+      ws.addEventListener('open', onOpen);
+      ws.addEventListener('message', onMessage);
+      ws.addEventListener('error', () => finalize(new Error('WebSocket error'), false));
+      ws.addEventListener('close', () => finalize(null, false));
+    }
+  });
+}
+
+async function executeJupyterSync({ collectionId, serverId, code, timeoutMs, maxOutputChars, background }) {
+  try {
+    const kernel = await ensureExtensionKernel(collectionId, serverId);
+    if (background) {
+      const jobId = `job-${Date.now()}-${nextJobSeq++}`;
+      const job = {
+        job_id: jobId,
+        collection_id: collectionId,
+        server_id: serverId,
+        kernel_id: kernel.kernelId,
+        status: 'running',
+        execution_count: null,
+        stdout: '',
+        stderr: '',
+        results: [],
+        images: [],
+        error: null,
+        ok: false,
+        timed_out: false,
+        startedAt: Date.now(),
+        finishedAt: null,
+      };
+      if (backgroundJobs.size >= 32) {
+        const oldestKey = backgroundJobs.keys().next().value;
+        if (oldestKey) backgroundJobs.delete(oldestKey);
+      }
+      backgroundJobs.set(jobId, job);
+      const bgTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 3600_000;
+      runKernelExec(kernel, collectionId, serverId, code, bgTimeout, maxOutputChars, job).catch((err) => {
+        job.status = 'failed';
+        job.ok = false;
+        job.finishedAt = Date.now();
+        job.elapsed_ms = job.finishedAt - job.startedAt;
+        job.error = job.error || { ename: 'TransportError', evalue: err && err.message ? err.message : String(err), traceback: [] };
+      });
+      return {
+        job_id: jobId,
+        status: 'running',
+        kernel_id: kernel.kernelId,
+        collection_id: collectionId,
+        server_id: serverId,
+      };
+    }
+    const syncTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 120_000;
+    return await runKernelExec(kernel, collectionId, serverId, code, syncTimeout, maxOutputChars, null);
+  } catch (err) {
+    activeKernels.delete(`${collectionId}::${serverId}`);
+    throw err;
+  }
+}
+
+function getBackgroundJobStatus({ jobId }) {
+  const job = backgroundJobs.get(String(jobId || ''));
+  if (!job) {
+    throw new Error(`Unknown Colab background job: ${jobId}`);
+  }
+  return {
+    job_id: job.job_id,
+    collection_id: job.collection_id,
+    server_id: job.server_id,
+    kernel_id: job.kernel_id,
+    status: job.status,
+    ok: job.ok,
+    timed_out: job.timed_out,
+    execution_count: job.execution_count,
+    elapsed_ms: (job.finishedAt || Date.now()) - job.startedAt,
+    stdout: job.stdout,
+    stderr: job.stderr,
+    results: job.results,
+    images: job.images,
+    error: job.error,
+  };
+}
+
+async function jupyterFsList({ collectionId, serverId, path: remotePath }) {
+  const conn = await resolveServerConnection(collectionId, serverId);
+  const encoded = encodeContentsPath(remotePath);
+  const url = `${conn.baseUrl}/api/contents/${encoded}?content=1`;
+  const resp = await conn.fetchFn(url, { method: 'GET', headers: conn.headers });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Failed to list Colab path '${remotePath || '/'}': HTTP ${resp.status} ${body}`);
+  }
+  const data = await resp.json();
+  if (data.type === 'directory' && Array.isArray(data.content)) {
+    return {
+      path: data.path || '',
+      type: 'directory',
+      entries: data.content.map((e) => ({
+        name: e.name,
+        path: e.path,
+        type: e.type,
+        size: e.size ?? null,
+        last_modified: e.last_modified || null,
+      })),
+    };
+  }
+  return {
+    path: data.path || '',
+    type: data.type || 'file',
+    size: data.size ?? null,
+    last_modified: data.last_modified || null,
+  };
+}
+
+async function jupyterFsRead({ collectionId, serverId, path: remotePath, format }) {
+  const conn = await resolveServerConnection(collectionId, serverId);
+  const encoded = encodeContentsPath(remotePath);
+  const fmt = format === 'text' ? 'text' : 'base64';
+  const url = `${conn.baseUrl}/api/contents/${encoded}?content=1&format=${fmt}`;
+  const resp = await conn.fetchFn(url, { method: 'GET', headers: conn.headers });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Failed to read Colab file '${remotePath}': HTTP ${resp.status} ${body}`);
+  }
+  const data = await resp.json();
+  if (data.type === 'directory') {
+    throw new Error(`Remote path '${remotePath}' is a directory, not a file.`);
+  }
+  return {
+    path: data.path || remotePath,
+    format: data.format || fmt,
+    mimetype: data.mimetype || null,
+    size: data.size ?? null,
+    content: data.content ?? '',
+  };
+}
+
+async function ensureRemoteParentDirs(conn, remotePath) {
+  const parts = String(remotePath || '').replace(/^\/+/, '').split('/').filter(Boolean);
+  if (parts.length <= 1) return;
+  let current = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    current = current ? `${current}/${parts[i]}` : parts[i];
+    const encoded = encodeContentsPath(current);
+    const check = await conn.fetchFn(`${conn.baseUrl}/api/contents/${encoded}?content=0`, {
+      method: 'GET',
+      headers: conn.headers,
+    });
+    if (check.ok) continue;
+    await conn.fetchFn(`${conn.baseUrl}/api/contents/${encoded}`, {
+      method: 'PUT',
+      headers: conn.headers,
+      body: JSON.stringify({ type: 'directory' }),
+    });
+  }
+}
+
+async function jupyterFsWrite({ collectionId, serverId, path: remotePath, content, format }) {
+  const conn = await resolveServerConnection(collectionId, serverId);
+  await ensureRemoteParentDirs(conn, remotePath);
+  const encoded = encodeContentsPath(remotePath);
+  const fmt = format === 'text' ? 'text' : 'base64';
+  const resp = await conn.fetchFn(`${conn.baseUrl}/api/contents/${encoded}`, {
+    method: 'PUT',
+    headers: conn.headers,
+    body: JSON.stringify({
+      type: 'file',
+      format: fmt,
+      content: String(content ?? ''),
+    }),
+  });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Failed to upload to Colab '${remotePath}': HTTP ${resp.status} ${body}`);
+  }
+  const data = await resp.json().catch(() => ({}));
+  return {
+    ok: true,
+    path: data.path || remotePath,
+    size: data.size ?? null,
+    last_modified: data.last_modified || null,
+  };
+}
+
+async function jupyterFsDelete({ collectionId, serverId, path: remotePath }) {
+  const conn = await resolveServerConnection(collectionId, serverId);
+  const encoded = encodeContentsPath(remotePath);
+  const resp = await conn.fetchFn(`${conn.baseUrl}/api/contents/${encoded}`, {
+    method: 'DELETE',
+    headers: conn.headers,
+  });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Failed to delete Colab path '${remotePath}': HTTP ${resp.status} ${body}`);
+  }
+  return { ok: true, path: remotePath };
+}
+
 // ---------------------------------------------------------------------------
 // JSON-RPC Dispatcher
 // ---------------------------------------------------------------------------
@@ -1576,7 +2051,7 @@ async function handleRequest(method, params) {
     case 'ext/executeCommand': {
       const fn = registeredCommands.get(params.command);
       if (!fn) throw new Error(`Unknown extension command: ${params.command}`);
-      const res = await fn(...(params.args || []));
+      const res = await withAutoPick(params.autoPick, () => fn(...(params.args || [])));
       return { result: res === undefined ? null : res };
     }
     case 'ext/handleUri': {
@@ -1586,6 +2061,8 @@ async function handleRequest(method, params) {
       }
       return { ok: true };
     }
+    case 'jupyter/status':
+      return await getColabStatus();
     case 'jupyter/list':
       return await listJupyterServersAndCommands();
     case 'jupyter/runCommand':
@@ -1593,10 +2070,22 @@ async function handleRequest(method, params) {
     case 'jupyter/executeCell':
       executeExtensionCell(params || {});
       return { started: true };
+    case 'jupyter/executeSync':
+      return await executeJupyterSync(params || {});
+    case 'jupyter/jobStatus':
+      return getBackgroundJobStatus(params || {});
     case 'jupyter/interrupt':
       return await kernelLifecycleOp('interrupt', params || {});
     case 'jupyter/restart':
       return await kernelLifecycleOp('restart', params || {});
+    case 'jupyter/fsList':
+      return await jupyterFsList(params || {});
+    case 'jupyter/fsRead':
+      return await jupyterFsRead(params || {});
+    case 'jupyter/fsWrite':
+      return await jupyterFsWrite(params || {});
+    case 'jupyter/fsDelete':
+      return await jupyterFsDelete(params || {});
     default:
       throw new Error(`Unknown RPC method: ${method}`);
   }

@@ -40,7 +40,9 @@ pub use crate::skills::{
     Installed as SkillInstalled, LocalDraft as SkillLocalDraft, Preview as SkillPreview,
 };
 pub use crate::subq::KeyStatus as SubqKeyStatus;
-pub use crate::tool_bridge::Permissions as ToolBridgePermissions;
+pub use crate::tool_bridge::{
+    register_colab_handler, ColabHandler, Permissions as ToolBridgePermissions,
+};
 pub use crate::usb::Device as UsbDevice;
 
 /// Serves the per-turn MCP tool adapter when this process was launched as

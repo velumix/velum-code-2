@@ -20,7 +20,9 @@ pub use velum_code_lib::headless::{
     WorkspaceAccess,
 };
 
-pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
+pub use velum_code_lib::headless::{
+    open_terminal_path, register_colab_handler, resolve_terminal_path, user_shell, ColabHandler,
+};
 
 pub type AppHandle = tauri::AppHandle;
 

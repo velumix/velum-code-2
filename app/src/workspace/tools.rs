@@ -237,6 +237,10 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s["native_available"].as_bool())
             .unwrap_or(false);
+        let colab_ok = status
+            .as_ref()
+            .and_then(|s| s["colab_available"].as_bool())
+            .unwrap_or(false);
 
         let toggle_chip =
             |id: &'static str, label: &'static str, on: bool, next: ToolBridgePermissions| {
@@ -322,6 +326,8 @@ impl Workspace {
         p_ctrl.native_control = !perms.native_control;
         let mut p_swarm = perms.clone();
         p_swarm.swarm = !perms.swarm;
+        let mut p_colab = perms.clone();
+        p_colab.colab = !perms.colab;
 
         root =
             root.child(
@@ -356,7 +362,7 @@ impl Workspace {
                             )
                             .child(div().text_xs().text_color(c::text_placeholder()).child(
                                 format!(
-                                    "Browser tool: {} · Native OS tool: {}",
+                                    "Browser: {} · Native OS: {} · Google Colab MCP: {}",
                                     if browser_ok {
                                         "available"
                                     } else {
@@ -366,7 +372,8 @@ impl Workspace {
                                         "available"
                                     } else {
                                         "unavailable"
-                                    }
+                                    },
+                                    if colab_ok { "available" } else { "unavailable" }
                                 ),
                             )),
                     )
@@ -399,6 +406,12 @@ impl Workspace {
                                 p_browser,
                             ))
                             .child(toggle_chip("mcp-swarm", "Swarm", perms.swarm, p_swarm))
+                            .child(toggle_chip(
+                                "mcp-colab",
+                                "Google Colab",
+                                perms.colab,
+                                p_colab,
+                            ))
                             .child(toggle_chip(
                                 "mcp-shot",
                                 "Screenshots",

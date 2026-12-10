@@ -2,6 +2,7 @@
 //! Velum desktop shell prototype on GPUI, styled after Zed's One Dark.
 mod backend;
 mod checkpoints;
+mod colab_mcp;
 mod diff_view;
 mod editor;
 mod explorer;
@@ -239,6 +240,8 @@ struct Workspace {
     notebook: Entity<notebook::NotebookPanel>,
     /// Scoped Node.js VS Code Extension Host sidecar (runs `Google.colab` & `.vsix` plugins).
     ext_host: Arc<ext_host::ExtHostManager>,
+    /// In-process Google Colab MCP controller exposed to all harness models via `velum_code`.
+    colab_mcp: Arc<colab_mcp::ColabMcpBridge>,
     _ext_host_pump: Task<()>,
     ext_status_items: Vec<ext_host::ExtStatusBarItem>,
     ext_progress: Option<String>,
@@ -929,6 +932,8 @@ impl Workspace {
         let (lsp_manager, mut diag_rx) = lsp::LspManager::new(PathBuf::from(&initial_workspace));
         let (ext_host, mut ext_host_rx) =
             ext_host::ExtHostManager::new(PathBuf::from(&initial_workspace));
+        let colab_mcp = colab_mcp::ColabMcpBridge::new(ext_host.clone());
+        backend::register_colab_handler(colab_mcp.into_handler());
         let ext_host_pump = cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = futures::StreamExt::next(&mut ext_host_rx).await {
                 let alive = this.update_in(cx, |this, window, cx| {
@@ -1305,6 +1310,7 @@ impl Workspace {
             editor,
             notebook,
             ext_host,
+            colab_mcp,
             _ext_host_pump: ext_host_pump,
             ext_status_items: Vec::new(),
             ext_progress: None,

@@ -520,6 +520,8 @@ impl Workspace {
     }
 
     fn select_extension_server(&mut self, srv: ExtJupyterServer, cx: &mut Context<Self>) {
+        self.colab_mcp
+            .set_active_server(srv.collection_id.clone(), srv.id.clone());
         let info = JupyterServerInfo {
             label: format!("{}: {}", srv.collection_label, srv.label),
             base_url: String::new(),
@@ -1470,6 +1472,32 @@ impl Workspace {
                                             .text_color(c::text_placeholder())
                                             .child("ACTIVE NOTEBOOK KERNEL"),
                                     )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(c::bg())
+                                            .text_xs()
+                                            .text_color(
+                                                if self.tools_permissions.enabled
+                                                    && self.tools_permissions.colab
+                                                {
+                                                    c::green()
+                                                } else {
+                                                    c::text_muted()
+                                                },
+                                            )
+                                            .child(
+                                                if self.tools_permissions.enabled
+                                                    && self.tools_permissions.colab
+                                                {
+                                                    "Agent MCP: On"
+                                                } else {
+                                                    "Agent MCP: Off"
+                                                },
+                                            ),
+                                    )
                                     .when_some(active_nb_path.clone(), |row, nb_path| {
                                         let name = nb_path
                                             .file_name()
@@ -1522,6 +1550,7 @@ impl Workspace {
                                             .xsmall()
                                             .label("Disconnect")
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.colab_mcp.clear_active_server();
                                                 this.notebook
                                                     .update(cx, |nb, cx| nb.disconnect_kernel(cx));
                                                 cx.notify();

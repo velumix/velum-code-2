@@ -246,3 +246,63 @@ fn context_matches_allowed_tools_for_project_and_profile_root() {
         assert_eq!(home_ctx["delete_file"], false);
     }
 }
+
+#[test]
+fn colab_mcp_tools_respect_registration_permissions_and_max_length() {
+    let project = std::env::temp_dir().join("velum-colab-perms-project");
+    let current = Permissions::default();
+    let scope = Scope {
+        workspace: project.clone(),
+        bot: None,
+        shared_vault: true,
+        permissions: current.clone(),
+        revoked: AtomicBool::new(false),
+        measurement: Arc::new(Mutex::new(Measurement::default())),
+        started: Mutex::new(Instant::now()),
+        searches: Mutex::new(HashMap::new()),
+    };
+
+    register_colab_handler(Arc::new(|name, _ws, args| {
+        Ok(json!({
+            "tool": name,
+            "echo": args,
+            "images": ["iVBORw0KGgo="]
+        }))
+    }));
+    assert!(colab_available());
+    assert!(allowed(&scope, &current, "colab_status"));
+    assert!(allowed(&scope, &current, "colab_exec"));
+    assert!(allowed(&scope, &current, "colab_upload_file"));
+    assert!(allowed(&scope, &current, "colab_notebook_run_cell"));
+
+    let disabled = Permissions {
+        colab: false,
+        ..current.clone()
+    };
+    assert!(!allowed(&scope, &disabled, "colab_status"));
+    assert!(!allowed(&scope, &disabled, "colab_exec"));
+
+    let defs = definitions(&scope, &current);
+    let exec_def = defs
+        .iter()
+        .find(|d| d["name"] == "colab_exec")
+        .expect("colab_exec definition");
+    let big_code = "x = 1\n".repeat(4000); // 24 KiB (> 16 KiB default, < 64 KiB maxLength)
+    assert!(validate_arguments(&json!({"code": big_code}), &exec_def["inputSchema"]).is_ok());
+
+    let ctx = context_for(&current, Some(&project));
+    assert_eq!(ctx["colab"], true);
+    let ctx_tools: Vec<&str> = ctx["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(ctx_tools.contains(&"colab_exec"));
+    assert!(ctx_tools.contains(&"colab_upload_file"));
+
+    // Reset global slot so other tests observe clean state.
+    *colab_handler_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
