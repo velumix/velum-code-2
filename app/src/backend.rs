@@ -160,11 +160,7 @@ pub fn automation_view(
     headless::automation_view(app, request)
 }
 
-pub fn automation_preview(
-    app: &AppHandle,
-    cron: &str,
-    timezone: &str,
-) -> Result<Vec<u64>, String> {
+pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result<Vec<u64>, String> {
     headless::automation_preview(app, cron, timezone)
 }
 

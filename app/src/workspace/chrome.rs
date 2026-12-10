@@ -612,9 +612,9 @@ impl Workspace {
                             self.automations_badge(),
                             self.view == ViewKind::Automations,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_view(ViewKind::Automations, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Automations, cx)),
+                        ),
                     )
                     .child(
                         nav_row(

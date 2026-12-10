@@ -209,7 +209,10 @@ impl Workspace {
             return;
         }
         if cron.is_empty() {
-            self.auto_notice = Some(("Enter a 5-field cron schedule (e.g. 0 9 * * *).".into(), true));
+            self.auto_notice = Some((
+                "Enter a 5-field cron schedule (e.g. 0 9 * * *).".into(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -319,7 +322,11 @@ impl Workspace {
             .border_b_1()
             .border_color(c::border())
             .items_center()
-            .child(Icon::new(IconName::Settings2).small().text_color(c::accent()))
+            .child(
+                Icon::new(IconName::Settings2)
+                    .small()
+                    .text_color(c::accent()),
+            )
             .child(
                 div()
                     .text_sm()
@@ -337,16 +344,19 @@ impl Workspace {
                     .border_1()
                     .border_color(c::border())
                     .items_center()
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if scheduler_enabled { c::green() } else { c::yellow() }),
-                    )
+                    .child(div().size(px(6.)).rounded_full().bg(if scheduler_enabled {
+                        c::green()
+                    } else {
+                        c::yellow()
+                    }))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(if scheduler_enabled { c::green() } else { c::yellow() })
+                            .text_color(if scheduler_enabled {
+                                c::green()
+                            } else {
+                                c::yellow()
+                            })
                             .child(if scheduler_enabled {
                                 "Scheduler Active"
                             } else {
@@ -506,22 +516,19 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(presets.into_iter().enumerate().map(|(ix, (lbl, expr))| {
-                                Button::new(("auto-preset", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(lbl)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.auto_cron_input
-                                            .update(cx, |s, cx| s.set_value(expr, window, cx));
-                                        this.preview_automation_cron(cx);
-                                    }))
-                            })),
-                    )
+                    .child(h_flex().flex_wrap().gap_1().children(
+                        presets.into_iter().enumerate().map(|(ix, (lbl, expr))| {
+                            Button::new(("auto-preset", ix))
+                                .ghost()
+                                .xsmall()
+                                .label(lbl)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.auto_cron_input
+                                        .update(cx, |s, cx| s.set_value(expr, window, cx));
+                                    this.preview_automation_cron(cx);
+                                }))
+                        }),
+                    ))
                     .when(!self.auto_cron_preview.is_empty(), |d| {
                         let summary = self
                             .auto_cron_preview
@@ -637,7 +644,10 @@ impl Workspace {
                 let next_text = if is_paused {
                     "Paused".into()
                 } else if job.next_run > 0 {
-                    format!("Next: {}", format_next_run_countdown(job.next_run, now_secs))
+                    format!(
+                        "Next: {}",
+                        format_next_run_countdown(job.next_run, now_secs)
+                    )
                 } else {
                     "Manual only".into()
                 };
@@ -707,11 +717,7 @@ impl Workspace {
                                     .disabled(self.auto_busy)
                                     .label(if is_paused { "Resume" } else { "Pause" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pause_automation_job(
-                                            id_pause.clone(),
-                                            !is_paused,
-                                            cx,
-                                        );
+                                        this.pause_automation_job(id_pause.clone(), !is_paused, cx);
                                     })),
                             )
                             .child(
@@ -748,23 +754,15 @@ impl Workspace {
                                         job.assignment.cron, job.assignment.timezone
                                     )),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
-                                    .child(format!(
-                                        "Bot: {} · {} · {} run(s) today",
-                                        job.assignment.bot_id, next_text, job.day_runs
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(c::text_placeholder()).child(
+                                format!(
+                                    "Bot: {} · {} · {} run(s) today",
+                                    job.assignment.bot_id, next_text, job.day_runs
+                                ),
+                            )),
                     )
                     .when(!job.last_error.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(c::red())
-                                .child(job.last_error),
-                        )
+                        d.child(div().text_xs().text_color(c::red()).child(job.last_error))
                     })
             }));
         }
@@ -834,17 +832,14 @@ impl Workspace {
                                     .child(run.status),
                             )
                             .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
-                                    .child(format!(
-                                        "{} ({}) · {}{tok_label}",
-                                        run.bot_name,
-                                        run.provider.label(),
-                                        relative_time(run.started_at)
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(c::text_placeholder()).child(
+                                format!(
+                                    "{} ({}) · {}{tok_label}",
+                                    run.bot_name,
+                                    run.provider.label(),
+                                    relative_time(run.started_at)
+                                ),
+                            )),
                     )
                     .when(!summary_text.is_empty(), |d| {
                         d.child(
