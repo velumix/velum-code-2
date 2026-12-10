@@ -835,9 +835,7 @@ fn webview_data_dir() -> PathBuf {
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
-    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    ca == cb
+    crate::normalize_path_key(a) == crate::normalize_path_key(b)
 }
 
 fn format_bytes(bytes: u64) -> String {

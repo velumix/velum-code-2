@@ -245,6 +245,10 @@ impl TerminalPanel {
         self.exited
     }
 
+    pub fn shell_profile(&self) -> &str {
+        &self.shell_profile
+    }
+
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.start(cx);
     }
@@ -1391,6 +1395,7 @@ struct TerminalTab {
     panel: Entity<TerminalPanel>,
     _sub: Subscription,
     split: Option<(Entity<TerminalPanel>, Subscription)>,
+    split_focused: bool,
 }
 
 /// Multi-tab bottom terminal dock hosting one or more persistent `TerminalPanel`
@@ -1452,7 +1457,38 @@ impl TerminalDock {
         this
     }
 
+    fn active_panel(&self) -> Option<Entity<TerminalPanel>> {
+        let tab = self.tabs.get(self.active)?;
+        if tab.split_focused {
+            if let Some((split, _)) = &tab.split {
+                return Some(split.clone());
+            }
+        }
+        Some(tab.panel.clone())
+    }
+
+    fn set_split_focused(&mut self, split_focused: bool) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.split_focused = split_focused && tab.split.is_some();
+        }
+    }
+
+    fn sync_split_focus_from_window(&mut self, window: &Window, cx: &App) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some((split, _)) = &tab.split {
+                if split.read(cx).focus_handle().is_focused(window) {
+                    tab.split_focused = true;
+                } else if tab.panel.read(cx).focus_handle().is_focused(window) {
+                    tab.split_focused = false;
+                }
+            } else {
+                tab.split_focused = false;
+            }
+        }
+    }
+
     pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_split_focus_from_window(window, cx);
         self.find_open = !self.find_open;
         if self.find_open {
             self.find_input.update(cx, |s, cx| s.focus(window, cx));
@@ -1478,7 +1514,7 @@ impl TerminalDock {
 
     fn run_find(&mut self, cx: &mut Context<Self>) {
         let query = self.find_input.read(cx).value().to_string();
-        let Some(panel) = self.tabs.get(self.active).map(|t| t.panel.clone()) else {
+        let Some(panel) = self.active_panel() else {
             return;
         };
         self.find_matches = panel.read(cx).find_in_scrollback(&query);
@@ -1510,7 +1546,7 @@ impl TerminalDock {
             self.find_current - 1
         };
         let hit = self.find_matches[self.find_current];
-        if let Some(panel) = self.tabs.get(self.active).map(|t| t.panel.clone()) {
+        if let Some(panel) = self.active_panel() {
             panel.update(cx, |p, cx| {
                 p.set_search_highlight(Some(hit), cx);
                 p.scroll_to_grid_line(hit.0, cx);
@@ -1550,22 +1586,25 @@ impl TerminalDock {
         };
         if tab.split.is_some() {
             tab.split = None;
+            tab.split_focused = false;
             tab.panel.read(cx).focus_handle().focus(window, cx);
             cx.notify();
             return;
         }
         let id = tab.id;
+        let profile = tab.panel.read(cx).shell_profile().to_owned();
         let workspace = self.workspace.clone();
         let app = self.app.clone();
         let font_size = self.font_size;
-        let panel =
-            cx.new(|cx| TerminalPanel::with_profile(workspace, app, "auto", false, font_size, cx));
+        let panel = cx
+            .new(|cx| TerminalPanel::with_profile(workspace, app, &profile, false, font_size, cx));
         let sub = cx.subscribe(
             &panel,
             move |this, _, event: &TerminalEvent, cx| match event {
                 TerminalEvent::Close => {
                     if let Some(t) = this.tabs.iter_mut().find(|t| t.id == id) {
                         t.split = None;
+                        t.split_focused = false;
                         cx.notify();
                     }
                 }
@@ -1584,6 +1623,7 @@ impl TerminalDock {
         );
         panel.read(cx).focus_handle().focus(window, cx);
         tab.split = Some((panel, sub));
+        tab.split_focused = true;
         cx.notify();
     }
 
@@ -1622,6 +1662,7 @@ impl TerminalDock {
             panel: panel.clone(),
             _sub: sub,
             split: None,
+            split_focused: false,
         });
         self.active = self.tabs.len() - 1;
         if let Some(window) = window {
@@ -1631,8 +1672,8 @@ impl TerminalDock {
     }
 
     pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.panel.read(cx).focus_handle().focus(window, cx);
+        if let Some(panel) = self.active_panel() {
+            panel.read(cx).focus_handle().focus(window, cx);
         }
     }
 
@@ -1652,11 +1693,7 @@ impl TerminalDock {
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
-            self.tabs[ix]
-                .panel
-                .read(cx)
-                .focus_handle()
-                .focus(window, cx);
+            self.focus_active(window, cx);
             cx.notify();
         }
     }
@@ -1670,16 +1707,19 @@ impl TerminalDock {
             cx.emit(TerminalEvent::Close);
             return;
         }
-        if self.active >= self.tabs.len() {
+        if ix < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
         cx.notify();
     }
 
     fn restart_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.panel.update(cx, |p, cx| p.restart(cx));
-            tab.panel.read(cx).focus_handle().focus(window, cx);
+        self.sync_split_focus_from_window(window, cx);
+        if let Some(panel) = self.active_panel() {
+            panel.update(cx, |p, cx| p.restart(cx));
+            panel.read(cx).focus_handle().focus(window, cx);
             cx.notify();
         }
     }
@@ -1734,7 +1774,11 @@ impl Render for TerminalDock {
                                 let is_active = ix == self.active;
                                 let panel = tab.panel.read(cx);
                                 let label = format!("{}: {}", ix + 1, panel.tab_label());
-                                let exited = panel.is_exited();
+                                let exited = panel.is_exited()
+                                    || tab
+                                        .split
+                                        .as_ref()
+                                        .is_some_and(|(p, _)| p.read(cx).is_exited());
                                 h_flex()
                                     .id(("term-tab", tab.id))
                                     .h(px(22.))
@@ -1936,10 +1980,29 @@ impl Render for TerminalDock {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .child(div().flex_1().min_w_0().h_full().child(primary))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, _| this.set_split_focused(false)),
+                                )
+                                .child(primary),
+                        )
                         .when_some(split, |row, secondary| {
-                            row.child(div().w(px(1.)).h_full().bg(c::border()))
-                                .child(div().flex_1().min_w_0().h_full().child(secondary))
+                            row.child(div().w(px(1.)).h_full().bg(c::border())).child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, _| this.set_split_focused(true)),
+                                    )
+                                    .child(secondary),
+                            )
                         }),
                 )
             })

@@ -251,6 +251,8 @@ struct Workspace {
     extensions_query: Entity<TextareaState>,
     installed_ext_query: Entity<TextareaState>,
     expanded_extension_id: Option<String>,
+    /// Cached README.md excerpts keyed by extension ID (loaded off the UI thread).
+    ext_readme_cache: HashMap<String, Option<String>>,
     extensions_results: Vec<extensions::MarketplaceItem>,
     extensions_loading: bool,
     extensions_loaded_once: bool,
@@ -273,6 +275,7 @@ struct Workspace {
     toolchain_banner_dismissed: HashSet<String>,
     /// Native Gojo Roblox Studio sync state (`place.json` / `gojo.exe`).
     gojo_installed: bool,
+    has_gojo_place_file: bool,
     gojo_menu_open: bool,
     gojo_busy: bool,
     gojo_notice: Option<(String, bool)>,
@@ -377,6 +380,8 @@ struct Workspace {
     _terminal_events: Option<Subscription>,
     /// Lightweight 250ms tick loop active only while at least one thread is running.
     _status_timer: Option<Task<()>>,
+    /// Serialized background writer for `settings.gpui` so rapid changes never race.
+    prefs_tx: std::sync::mpsc::Sender<(backend::AppHandle, serde_json::Value)>,
     /// The shell window, for restoring it from the tray.
     window_handle: AnyWindowHandle,
     /// Kept alive so the tray icon lives as long as the app.
@@ -835,6 +840,14 @@ impl Workspace {
                     this.load_branch(cx);
                     this.explorer.update(cx, |e, cx| e.refresh(cx));
                 }
+                DiffPanelEvent::WorkingTreeChanged => {
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                    this.editor
+                        .update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+                    this.editor_split
+                        .update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+                    this.load_branch(cx);
+                }
                 DiffPanelEvent::DraftCommitWithAgent(prompt) => {
                     if this.view != ViewKind::Chat {
                         this.agent_dock_open = true;
@@ -975,7 +988,7 @@ impl Workspace {
             let mut last_delta_flush = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(100))
                 .unwrap_or_else(std::time::Instant::now);
-            let mut pending_deltas: Vec<(String, String)> = Vec::new();
+            let mut pending_deltas: Vec<PendingDelta> = Vec::new();
             while let Some(first) = futures::StreamExt::next(&mut events).await {
                 let mut immediate: Vec<CoalescedEvent> = Vec::new();
                 coalesce_event(first, &mut pending_deltas, &mut immediate);
@@ -1018,6 +1031,22 @@ impl Workspace {
             }
         })
         .detach();
+
+        let (prefs_tx, prefs_rx) =
+            std::sync::mpsc::channel::<(backend::AppHandle, serde_json::Value)>();
+        let _ = std::thread::Builder::new()
+            .name("velum-prefs-save".into())
+            .spawn(move || {
+                while let Ok(mut latest) = prefs_rx.recv() {
+                    while let Ok(next) = prefs_rx.try_recv() {
+                        latest = next;
+                    }
+                    let _ = backend::save_shell_preferences(&latest.0, latest.1);
+                }
+            });
+        let has_gojo_place_file = PathBuf::from(&initial_workspace)
+            .join("place.json")
+            .is_file();
 
         let (cached_catalogs, catalog_stale) = load_catalog_cache();
         let mut this = Self {
@@ -1077,6 +1106,7 @@ impl Workspace {
             extensions_query,
             installed_ext_query,
             expanded_extension_id: None,
+            ext_readme_cache: HashMap::new(),
             extensions_results: Vec::new(),
             extensions_loading: false,
             extensions_loaded_once: false,
@@ -1095,6 +1125,7 @@ impl Workspace {
             toolchain_notice: None,
             toolchain_banner_dismissed: HashSet::new(),
             gojo_installed: toolchains::find_gojo_binary().is_some(),
+            has_gojo_place_file,
             gojo_menu_open: false,
             gojo_busy: false,
             gojo_notice: None,
@@ -1170,6 +1201,7 @@ impl Workspace {
             terminal_open: false,
             _terminal_events: None,
             _status_timer: None,
+            prefs_tx,
             window_handle: window.window_handle(),
             _tray: tray,
             _subscriptions: vec![
@@ -2112,23 +2144,95 @@ fn main() {
     });
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
+/// while preserving the path's original casing.
+pub(crate) fn strip_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else if let Some(unc) = raw.strip_prefix("//?/UNC/") {
+        PathBuf::from(format!("//{unc}"))
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Pure lexical path normalization for fast, syscall-free equality and map
+/// lookups across Windows (`\\?\` stripping, `/`→`\`, ASCII case folding) and
+/// Unix. Never touches the filesystem.
+pub(crate) fn normalize_path_key(path: &std::path::Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path);
+    let raw = stripped.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = raw.replace('/', "\\").to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = raw.into_owned();
+
+    let mut out = PathBuf::new();
+    for comp in std::path::Path::new(&normalized).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 enum CoalescedEvent {
     Agent(String, Update),
     Interactions(String),
 }
 
+enum PendingDelta {
+    Assistant {
+        session: String,
+        text: String,
+    },
+    Reasoning {
+        session: String,
+        text: String,
+    },
+    Tool {
+        session: String,
+        task_id: String,
+        text: String,
+    },
+}
+
 fn flush_pending_deltas(
-    pending_deltas: &mut Vec<(String, String)>,
+    pending_deltas: &mut Vec<PendingDelta>,
     immediate: &mut Vec<CoalescedEvent>,
 ) {
-    for (session, buf) in pending_deltas.drain(..) {
-        immediate.push(CoalescedEvent::Agent(session, Update::AssistantDelta(buf)));
+    for delta in pending_deltas.drain(..) {
+        let ev = match delta {
+            PendingDelta::Assistant { session, text } => {
+                CoalescedEvent::Agent(session, Update::AssistantDelta(text))
+            }
+            PendingDelta::Reasoning { session, text } => {
+                CoalescedEvent::Agent(session, Update::Reasoning(text))
+            }
+            PendingDelta::Tool {
+                session,
+                task_id,
+                text,
+            } => CoalescedEvent::Agent(session, Update::ToolDelta { task_id, text }),
+        };
+        immediate.push(ev);
     }
 }
 
 fn coalesce_event(
     event: BackendEvent,
-    pending_deltas: &mut Vec<(String, String)>,
+    pending_deltas: &mut Vec<PendingDelta>,
     immediate: &mut Vec<CoalescedEvent>,
 ) {
     match event {
@@ -2138,10 +2242,65 @@ fn coalesce_event(
             };
             match update {
                 Update::AssistantDelta(text) => {
-                    if let Some((_, buf)) = pending_deltas.iter_mut().find(|(s, _)| s == &session) {
+                    if let Some(PendingDelta::Assistant { text: buf, .. }) =
+                        pending_deltas.iter_mut().find(|d| {
+                            matches!(d, PendingDelta::Assistant { session: s, .. } if s == &session)
+                        })
+                    {
                         buf.push_str(&text);
                     } else {
-                        pending_deltas.push((session, text));
+                        if pending_deltas.iter().any(|d| match d {
+                            PendingDelta::Reasoning { session: s, .. }
+                            | PendingDelta::Tool { session: s, .. } => s == &session,
+                            PendingDelta::Assistant { .. } => false,
+                        }) {
+                            flush_pending_deltas(pending_deltas, immediate);
+                        }
+                        pending_deltas.push(PendingDelta::Assistant { session, text });
+                    }
+                }
+                Update::Reasoning(text) => {
+                    if let Some(PendingDelta::Reasoning { text: buf, .. }) =
+                        pending_deltas.iter_mut().find(|d| {
+                            matches!(d, PendingDelta::Reasoning { session: s, .. } if s == &session)
+                        })
+                    {
+                        buf.push_str(&text);
+                    } else {
+                        if pending_deltas.iter().any(|d| match d {
+                            PendingDelta::Assistant { session: s, .. }
+                            | PendingDelta::Tool { session: s, .. } => s == &session,
+                            PendingDelta::Reasoning { .. } => false,
+                        }) {
+                            flush_pending_deltas(pending_deltas, immediate);
+                        }
+                        pending_deltas.push(PendingDelta::Reasoning { session, text });
+                    }
+                }
+                Update::ToolDelta { task_id, text } => {
+                    if let Some(PendingDelta::Tool { text: buf, .. }) =
+                        pending_deltas.iter_mut().find(|d| {
+                            matches!(
+                                d,
+                                PendingDelta::Tool { session: s, task_id: t, .. }
+                                    if s == &session && t == &task_id
+                            )
+                        })
+                    {
+                        buf.push_str(&text);
+                    } else {
+                        if pending_deltas.iter().any(|d| match d {
+                            PendingDelta::Assistant { session: s, .. }
+                            | PendingDelta::Reasoning { session: s, .. } => s == &session,
+                            PendingDelta::Tool { .. } => false,
+                        }) {
+                            flush_pending_deltas(pending_deltas, immediate);
+                        }
+                        pending_deltas.push(PendingDelta::Tool {
+                            session,
+                            task_id,
+                            text,
+                        });
                     }
                 }
                 other => {
@@ -2160,7 +2319,7 @@ fn coalesce_event(
 fn drain_coalesced_events(
     events: &mut futures::channel::mpsc::UnboundedReceiver<BackendEvent>,
     limit: usize,
-    pending_deltas: &mut Vec<(String, String)>,
+    pending_deltas: &mut Vec<PendingDelta>,
     immediate: &mut Vec<CoalescedEvent>,
 ) {
     for _ in 0..limit {
@@ -2231,5 +2390,16 @@ mod tests {
         assert!(!migrated_stale.contains(&Provider::Muse));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_windows_verbatim_and_mixed_slash_paths_lexically() {
+        let a = std::path::Path::new(r"\\?\C:\Users\Dev\Repo\src\..\src\main.rs");
+        let b = std::path::Path::new("C:/Users/Dev/Repo/src/./main.rs");
+        assert_eq!(super::normalize_path_key(a), super::normalize_path_key(b));
+        assert_eq!(
+            super::strip_verbatim_prefix(std::path::Path::new(r"\\?\C:\Users\Dev\Repo")),
+            std::path::PathBuf::from(r"C:\Users\Dev\Repo")
+        );
     }
 }

@@ -305,17 +305,23 @@ impl Workspace {
 
     pub(crate) fn scan_toolchains(&mut self, cx: &mut Context<Self>) {
         let workspace = PathBuf::from(self.workspace_path());
+        let expected_ws = workspace.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(toolchains::scan_workspace(&workspace));
+            let has_place = workspace.join("place.json").is_file();
+            let list = toolchains::scan_workspace(&workspace);
+            let _ = tx.send((has_place, list));
         });
         cx.spawn(async move |this, cx| {
-            let Ok(list) = rx.await else {
+            let Ok((has_place, list)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.toolchains = list;
-                cx.notify();
+                if PathBuf::from(this.workspace_path()) == expected_ws {
+                    this.has_gojo_place_file = has_place;
+                    this.toolchains = list;
+                    cx.notify();
+                }
             });
         })
         .detach();

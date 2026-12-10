@@ -265,7 +265,7 @@ impl Workspace {
                                                     let swatch = rgb(theme.palette.accent);
                                                     let bg_dot = rgb(theme.palette.editor_dark);
                                                     h_flex()
-                                                        .id(("ext-apply-theme", ix * 32 + tix))
+                                                        .id(("ext-apply-theme", ix * 1024 + tix))
                                                         .gap_1()
                                                         .items_center()
                                                         .px_2()
@@ -333,7 +333,7 @@ impl Workspace {
                                                         h_flex()
                                                             .id((
                                                                 "ext-apply-icon",
-                                                                ix * 32 + iix,
+                                                                ix * 1024 + iix,
                                                             ))
                                                             .gap_1()
                                                             .items_center()
@@ -579,6 +579,7 @@ impl Workspace {
                         })
                         .children(filtered_installed.into_iter().enumerate().map(|(ix, ext)| {
                             let id_details = ext.id.clone();
+                            let dir_details = ext.install_dir.clone();
                             let id_toggle = ext.id.clone();
                             let id_remove = ext.id.clone();
                             let next_enabled = !ext.enabled;
@@ -592,7 +593,10 @@ impl Workspace {
                                 ("Static", c::text_muted())
                             };
                             let readme_preview = if is_expanded {
-                                read_extension_readme_excerpt(&ext.install_dir)
+                                self.ext_readme_cache
+                                    .get(&ext.id)
+                                    .and_then(|v| v.as_ref())
+                                    .cloned()
                             } else {
                                 None
                             };
@@ -677,6 +681,39 @@ impl Workspace {
                                                     } else {
                                                         this.expanded_extension_id =
                                                             Some(id_details.clone());
+                                                        if !this
+                                                            .ext_readme_cache
+                                                            .contains_key(&id_details)
+                                                        {
+                                                            let ext_id = id_details.clone();
+                                                            let install_dir = dir_details.clone();
+                                                            let (tx, rx) =
+                                                                futures::channel::oneshot::channel(
+                                                                );
+                                                            std::thread::spawn(move || {
+                                                                let _ = tx.send(
+                                                                    read_extension_readme_excerpt(
+                                                                        &install_dir,
+                                                                    ),
+                                                                );
+                                                            });
+                                                            cx.spawn(async move |this, cx| {
+                                                                let Ok(excerpt) = rx.await else {
+                                                                    return;
+                                                                };
+                                                                let _ = this.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.ext_readme_cache
+                                                                            .insert(
+                                                                                ext_id, excerpt,
+                                                                            );
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
+                                                            .detach();
+                                                        }
                                                     }
                                                     cx.notify();
                                                 })),
@@ -795,7 +832,7 @@ impl Workspace {
                                                     let swatch = rgb(theme.palette.accent);
                                                     let bg_dot = rgb(theme.palette.editor_dark);
                                                     h_flex()
-                                                        .id(("ext-inst-theme", ix * 32 + tix))
+                                                        .id(("ext-inst-theme", ix * 1024 + tix))
                                                         .gap_1()
                                                         .items_center()
                                                         .px_2()
@@ -860,7 +897,7 @@ impl Workspace {
                                                     let active = self.icon_theme_id.as_deref()
                                                         == Some(tid.as_str());
                                                     h_flex()
-                                                        .id(("ext-inst-icon", ix * 32 + iix))
+                                                        .id(("ext-inst-icon", ix * 1024 + iix))
                                                         .gap_1()
                                                         .items_center()
                                                         .px_2()
