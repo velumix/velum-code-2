@@ -840,16 +840,16 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(windows)]
 fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() & 1 != 0 {
+    let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
         return Err("Invalid hex length".to_owned());
     }
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char)
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi_b, lo_b] in pairs {
+        let hi = (hi_b as char)
             .to_digit(16)
             .ok_or_else(|| "Invalid hex character".to_owned())?;
-        let lo = (pair[1] as char)
+        let lo = (lo_b as char)
             .to_digit(16)
             .ok_or_else(|| "Invalid hex character".to_owned())?;
         out.push(((hi << 4) | lo) as u8);
