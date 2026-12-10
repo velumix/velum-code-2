@@ -221,10 +221,7 @@ impl Workspace {
                     (Some(rem), Some(lim)) => format!(" · {rem}/{lim} API"),
                     _ => String::new(),
                 };
-                (
-                    format!("@{} ({}){rl}", p.login, p.auth_source),
-                    c::green(),
-                )
+                (format!("@{} ({}){rl}", p.login, p.auth_source), c::green())
             }
             None if self.github_loading => ("Connecting…".into(), c::text_muted()),
             None => ("Unauthenticated".into(), c::yellow()),
@@ -459,74 +456,73 @@ impl Workspace {
                 .child(label)
         };
 
-        body = body.child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    tab_pill(
-                        "gh-tab-pulls",
-                        format!("Pull Requests ({pulls_count})"),
-                        tab == GitHubHubTab::Pulls,
+        body =
+            body.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        tab_pill(
+                            "gh-tab-pulls",
+                            format!("Pull Requests ({pulls_count})"),
+                            tab == GitHubHubTab::Pulls,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.github_tab = GitHubHubTab::Pulls;
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.github_tab = GitHubHubTab::Pulls;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    tab_pill(
-                        "gh-tab-issues",
-                        format!("Issues ({issues_count})"),
-                        tab == GitHubHubTab::Issues,
+                    .child(
+                        tab_pill(
+                            "gh-tab-issues",
+                            format!("Issues ({issues_count})"),
+                            tab == GitHubHubTab::Issues,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.github_tab = GitHubHubTab::Issues;
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.github_tab = GitHubHubTab::Issues;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    tab_pill(
-                        "gh-tab-new-issue",
-                        "+ New Issue".into(),
-                        tab == GitHubHubTab::NewIssue,
+                    .child(
+                        tab_pill(
+                            "gh-tab-new-issue",
+                            "+ New Issue".into(),
+                            tab == GitHubHubTab::NewIssue,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.github_tab = GitHubHubTab::NewIssue;
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.github_tab = GitHubHubTab::NewIssue;
-                        cx.notify();
-                    })),
-                )
-                .child(div().flex_1())
-                .when(tab != GitHubHubTab::NewIssue, |row| {
-                    row.children(GitHubStateFilter::ALL.into_iter().enumerate().map(|(ix, f)| {
-                        let active = filter == f;
-                        let btn = Button::new(("gh-filter", ix)).xsmall().label(f.label());
-                        let btn = if active { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            if this.github_filter != f {
-                                this.github_filter = f;
-                                this.load_github_hub(cx);
-                            }
-                        }))
-                    }))
-                }),
-        );
+                    .child(div().flex_1())
+                    .when(tab != GitHubHubTab::NewIssue, |row| {
+                        row.children(GitHubStateFilter::ALL.into_iter().enumerate().map(
+                            |(ix, f)| {
+                                let active = filter == f;
+                                let btn = Button::new(("gh-filter", ix)).xsmall().label(f.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.github_filter != f {
+                                        this.github_filter = f;
+                                        this.load_github_hub(cx);
+                                    }
+                                }))
+                            },
+                        ))
+                    }),
+            );
 
         match tab {
             GitHubHubTab::Pulls => {
                 if self.github_pulls.is_empty() {
-                    body = body.child(
-                        div()
-                            .py_6()
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child(if self.github_loading {
-                                "Loading pull requests…"
-                            } else {
-                                "No pull requests match the current filter."
-                            }),
-                    );
+                    body = body.child(div().py_6().text_xs().text_color(c::text_muted()).child(
+                        if self.github_loading {
+                            "Loading pull requests…"
+                        } else {
+                            "No pull requests match the current filter."
+                        },
+                    ));
                 } else {
                     body = body.children(self.github_pulls.iter().enumerate().map(|(ix, pr)| {
                         let pr_for_agent = pr.clone();
@@ -636,135 +632,134 @@ impl Workspace {
             }
             GitHubHubTab::Issues => {
                 if self.github_issues.is_empty() {
-                    body = body.child(
-                        div()
-                            .py_6()
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child(if self.github_loading {
-                                "Loading issues…"
-                            } else {
-                                "No issues match the current filter."
-                            }),
-                    );
-                } else {
-                    body = body.children(self.github_issues.iter().enumerate().map(|(ix, issue)| {
-                        let issue_for_agent = issue.clone();
-                        let url = issue.html_url.clone();
-                        let (state_text, state_color) = if issue.state == "open" {
-                            ("Open", c::green())
+                    body = body.child(div().py_6().text_xs().text_color(c::text_muted()).child(
+                        if self.github_loading {
+                            "Loading issues…"
                         } else {
-                            ("Closed", c::red())
-                        };
-                        let excerpt = issue
-                            .body
-                            .as_deref()
-                            .map(|b| trim_excerpt(b, 180))
-                            .filter(|s| !s.is_empty());
+                            "No issues match the current filter."
+                        },
+                    ));
+                } else {
+                    body =
+                        body.children(self.github_issues.iter().enumerate().map(|(ix, issue)| {
+                            let issue_for_agent = issue.clone();
+                            let url = issue.html_url.clone();
+                            let (state_text, state_color) = if issue.state == "open" {
+                                ("Open", c::green())
+                            } else {
+                                ("Closed", c::red())
+                            };
+                            let excerpt = issue
+                                .body
+                                .as_deref()
+                                .map(|b| trim_excerpt(b, 180))
+                                .filter(|s| !s.is_empty());
 
-                        v_flex()
-                            .id(("gh-issue-card", ix))
-                            .p_2p5()
-                            .gap_1p5()
-                            .rounded_md()
-                            .bg(c::surface())
-                            .border_1()
-                            .border_color(c::border())
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .font_family(MONO)
-                                            .text_xs()
-                                            .text_color(c::accent())
-                                            .child(format!("#{}", issue.number)),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(c::bg())
-                                            .border_1()
-                                            .border_color(c::border())
-                                            .text_xs()
-                                            .text_color(state_color)
-                                            .child(state_text),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(c::text())
-                                            .child(issue.title.clone()),
-                                    )
-                                    .child(
-                                        Button::new(("gh-issue-agent", ix))
-                                            .primary()
-                                            .xsmall()
-                                            .icon(IconName::Bot)
-                                            .label("Send to Agent")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_issue_to_agent(
-                                                    &issue_for_agent,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("gh-issue-open", ix))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::ExternalLink)
-                                            .on_click(move |_, _, _| {
-                                                crate::workspace::open_external_url(&url);
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
-                                            .child(format!(
-                                                "by @{} · {} comments",
-                                                issue.user_login, issue.comments
-                                            )),
-                                    )
-                                    .children(issue.labels.iter().take(6).map(|lbl| {
-                                        let color = parse_label_hex(&lbl.color);
-                                        h_flex()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .gap_1()
-                                            .rounded_full()
-                                            .bg(c::bg())
-                                            .border_1()
-                                            .border_color(c::border())
-                                            .items_center()
-                                            .child(div().size(px(6.)).rounded_full().bg(color))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c::text_muted())
-                                                    .child(lbl.name.clone()),
-                                            )
-                                    })),
-                            )
-                            .when_some(excerpt, |d, text| {
-                                d.child(div().text_xs().text_color(c::text_muted()).child(text))
-                            })
-                    }));
+                            v_flex()
+                                .id(("gh-issue-card", ix))
+                                .p_2p5()
+                                .gap_1p5()
+                                .rounded_md()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::border())
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_xs()
+                                                .text_color(c::accent())
+                                                .child(format!("#{}", issue.number)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(c::bg())
+                                                .border_1()
+                                                .border_color(c::border())
+                                                .text_xs()
+                                                .text_color(state_color)
+                                                .child(state_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(c::text())
+                                                .child(issue.title.clone()),
+                                        )
+                                        .child(
+                                            Button::new(("gh-issue-agent", ix))
+                                                .primary()
+                                                .xsmall()
+                                                .icon(IconName::Bot)
+                                                .label("Send to Agent")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.send_issue_to_agent(
+                                                            &issue_for_agent,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("gh-issue-open", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::ExternalLink)
+                                                .on_click(move |_, _, _| {
+                                                    crate::workspace::open_external_url(&url);
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c::text_placeholder())
+                                                .child(format!(
+                                                    "by @{} · {} comments",
+                                                    issue.user_login, issue.comments
+                                                )),
+                                        )
+                                        .children(issue.labels.iter().take(6).map(|lbl| {
+                                            let color = parse_label_hex(&lbl.color);
+                                            h_flex()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .gap_1()
+                                                .rounded_full()
+                                                .bg(c::bg())
+                                                .border_1()
+                                                .border_color(c::border())
+                                                .items_center()
+                                                .child(div().size(px(6.)).rounded_full().bg(color))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c::text_muted())
+                                                        .child(lbl.name.clone()),
+                                                )
+                                        })),
+                                )
+                                .when_some(excerpt, |d, text| {
+                                    d.child(div().text_xs().text_color(c::text_muted()).child(text))
+                                })
+                        }));
                 }
             }
             GitHubHubTab::NewIssue => {
