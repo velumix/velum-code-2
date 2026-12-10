@@ -12,6 +12,7 @@ use gpui_component::{
 
 use crate::languages;
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 
 /// Cap for Quick Open indexing so massive monorepos stay instant.
 const MAX_INDEXED_FILES: usize = 25_000;
@@ -650,7 +651,7 @@ impl Render for FileExplorer {
             .bg(c::surface())
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .row()
                     .flex_none()
                     .px_2p5()
                     .gap_1()
@@ -660,7 +661,7 @@ impl Render for FileExplorer {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_xs()
+                            .text_caption()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(root_name),
@@ -816,13 +817,13 @@ impl Render for FileExplorer {
                         .border_color(c::red())
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text())
                                 .child(format!("Delete \"{name}\"?")),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("It will be moved to the Recycle Bin."),
                         )
@@ -856,7 +857,7 @@ impl Render for FileExplorer {
                     div()
                         .px_3()
                         .py_2()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::red())
                         .child(err),
                 )
@@ -919,13 +920,13 @@ impl Render for FileExplorer {
 
                         h_flex()
                             .id(("tree-row", ix))
-                            .h(px(24.))
+                            .row_compact()
                             .pl(indent)
                             .pr_1()
                             .gap_1p5()
-                            .rounded_sm()
+                            .radius_control()
                             .cursor_pointer()
-                            .text_xs()
+                            .text_label()
                             .when(is_active || is_selected, |d| d.bg(c::element_selected()))
                             .when(!is_active && !is_selected, |d| {
                                 d.hover(|s| s.bg(c::element_hover()))
@@ -955,7 +956,7 @@ impl Render for FileExplorer {
                                     IconName::ChevronRight
                                 })
                                 .xsmall()
-                                .text_color(c::text_placeholder())
+                                .text_color(c::text_subtle())
                                 .into_any_element()
                             } else {
                                 div().w(px(12.)).flex_none().into_any_element()
@@ -1014,8 +1015,8 @@ impl Render for FileExplorer {
                                     div()
                                         .id(("tree-copy", ix))
                                         .p_0p5()
-                                        .rounded_sm()
-                                        .text_color(c::text_placeholder())
+                                        .radius_control()
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.bg(c::element()).text_color(c::text()))
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.stop_propagation();
@@ -1029,8 +1030,8 @@ impl Render for FileExplorer {
                                     div()
                                         .id(("tree-rename", ix))
                                         .p_0p5()
-                                        .rounded_sm()
-                                        .text_color(c::text_placeholder())
+                                        .radius_control()
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.bg(c::element()).text_color(c::text()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -1043,8 +1044,8 @@ impl Render for FileExplorer {
                                     div()
                                         .id(("tree-delete", ix))
                                         .p_0p5()
-                                        .rounded_sm()
-                                        .text_color(c::text_placeholder())
+                                        .radius_control()
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.bg(c::element()).text_color(c::red()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -1057,9 +1058,9 @@ impl Render for FileExplorer {
                                     div()
                                         .id(("tree-attach", ix))
                                         .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .radius_control()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.bg(c::element()).text_color(c::accent()))
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.stop_propagation();
@@ -1080,7 +1081,7 @@ impl Render for FileExplorer {
                     .child(
                         h_flex()
                             .id("outline-header")
-                            .h(px(26.))
+                            .row()
                             .px_2()
                             .gap_1()
                             .items_center()
@@ -1097,20 +1098,20 @@ impl Render for FileExplorer {
                                     IconName::ChevronRight
                                 })
                                 .xsmall()
-                                .text_color(c::text_placeholder()),
+                                .text_color(c::text_subtle()),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child("OUTLINE"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child(self.outline.len().to_string()),
                             ),
                     )
@@ -1127,8 +1128,8 @@ impl Render for FileExplorer {
                                         div()
                                             .px_2()
                                             .py_1()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .child(if self.outline_path.is_some() {
                                                 "No symbols in this file"
                                             } else {
@@ -1145,12 +1146,12 @@ impl Render for FileExplorer {
                                     let column = sym.column;
                                     h_flex()
                                         .id(("outline-row", ix))
-                                        .h(px(22.))
+                                        .row_compact()
                                         .px_2()
                                         .gap_1p5()
-                                        .rounded_sm()
+                                        .radius_control()
                                         .cursor_pointer()
-                                        .text_xs()
+                                        .text_label()
                                         .hover(|s| s.bg(c::element_hover()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let sym = OutlineSymbol {
@@ -1220,8 +1221,8 @@ impl Render for FileExplorer {
                         .id(id)
                         .px_2()
                         .py_1()
-                        .rounded_sm()
-                        .text_xs()
+                        .radius_control()
+                        .text_label()
                         .cursor_pointer()
                         .text_color(if danger { c::red() } else { c::text_muted() })
                         .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
@@ -1234,7 +1235,7 @@ impl Render for FileExplorer {
                         .left_2()
                         .right_2()
                         .top(px(34.))
-                        .rounded_md()
+                        .radius_control()
                         .border_1()
                         .border_color(c::border_strong())
                         .bg(c::surface())
@@ -1249,7 +1250,7 @@ impl Render for FileExplorer {
                                         .px_2()
                                         .py_1()
                                         .justify_between()
-                                        .text_xs()
+                                        .text_meta()
                                         .font_semibold()
                                         .text_color(c::text())
                                         .child(div().flex_1().truncate().child(name))
@@ -1257,7 +1258,7 @@ impl Render for FileExplorer {
                                             div()
                                                 .id("exp-ctx-close")
                                                 .cursor_pointer()
-                                                .text_color(c::text_placeholder())
+                                                .text_color(c::text_subtle())
                                                 .hover(|s| s.text_color(c::text()))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.close_context_menu(cx);

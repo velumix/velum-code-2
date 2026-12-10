@@ -10,6 +10,7 @@ use gpui_component::{
     Icon, IconName, Sizable as _,
 };
 
+use crate::ui::UiStyled as _;
 use crate::{markdown_style, palette as c, render_entry, sample::Entry, CONTENT_WIDTH};
 
 /// Emitted when the user interacts with a transcript entry (open file, diff, copy notice).
@@ -201,7 +202,7 @@ impl Render for Transcript {
                         .bg(c::surface())
                         .shadow_md()
                         .cursor_pointer()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text_muted())
                         .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                         .on_click(cx.listener(|this, _, _, cx| this.scroll_to_bottom(cx)))

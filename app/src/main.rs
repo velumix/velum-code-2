@@ -22,6 +22,7 @@ mod themes;
 mod toolchains;
 mod transcript;
 mod tray;
+mod ui;
 mod updater;
 mod watcher;
 mod workspace;
@@ -31,6 +32,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::ui::UiStyled as _;
 use backend::{
     BotProfile, BotsView, Catalog, Event as BackendEvent, KanbanBoard, MemoryView, PluginInstalled,
     PluginPreview, Provider, ProviderInfo, RunOptions, Summary, Update,
@@ -1404,11 +1406,11 @@ pub(crate) fn render_entry(
                     div()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .radius_surface()
                         .border_1()
                         .border_color(c::border_strong())
                         .bg(c::surface())
-                        .text_sm()
+                        .text_body()
                         .child(text.clone()),
                 )
                 .child(
@@ -1417,10 +1419,10 @@ pub(crate) fn render_entry(
                             .id(("user-copy", ix))
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .radius_control()
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                             .on_click(move |_, _, cx| {
                                 if let Some(t) = copy_tx.upgrade() {
@@ -1449,11 +1451,11 @@ pub(crate) fn render_entry(
                     h_flex()
                         .id(("thinking-toggle", ix))
                         .gap_1p5()
-                        .text_xs()
+                        .text_meta()
                         .text_color(if in_progress {
                             c::purple()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         })
                         .when(has_body, |d| {
                             d.cursor_pointer()
@@ -1485,11 +1487,11 @@ pub(crate) fn render_entry(
                             .overflow_y_scroll()
                             .px_2p5()
                             .py_2()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text_muted())
                             .child(body.clone()),
                     )
@@ -1499,12 +1501,8 @@ pub(crate) fn render_entry(
         Entry::Notice { text, error } => h_flex()
             .pt_3()
             .gap_1p5()
-            .text_xs()
-            .text_color(if *error {
-                c::red()
-            } else {
-                c::text_placeholder()
-            })
+            .text_meta()
+            .text_color(if *error { c::red() } else { c::text_subtle() })
             .child(
                 Icon::new(if *error {
                     IconName::CircleX
@@ -1537,7 +1535,7 @@ pub(crate) fn render_entry(
                 .pt_2()
                 .child(
                     v_flex()
-                        .rounded_md()
+                        .radius_control()
                         .border_1()
                         .border_color(c::border())
                         .overflow_hidden()
@@ -1545,10 +1543,10 @@ pub(crate) fn render_entry(
                             h_flex()
                                 .id(("tool-header", ix))
                                 .px_2()
-                                .h(px(28.))
+                                .row()
                                 .gap_1p5()
                                 .bg(c::surface())
-                                .text_xs()
+                                .text_meta()
                                 .when(has_body, |d| {
                                     d.cursor_pointer()
                                         .hover(|s| s.bg(c::element_hover()))
@@ -1566,7 +1564,7 @@ pub(crate) fn render_entry(
                                             IconName::ChevronRight
                                         })
                                         .xsmall()
-                                        .text_color(c::text_placeholder()),
+                                        .text_color(c::text_subtle()),
                                     )
                                 })
                                 .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
@@ -1586,7 +1584,7 @@ pub(crate) fn render_entry(
                                                 .id(("tool-diff", ix))
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .rounded_sm()
+                                                .radius_control()
                                                 .bg(c::element())
                                                 .text_color(c::accent())
                                                 .cursor_pointer()
@@ -1605,7 +1603,7 @@ pub(crate) fn render_entry(
                                             .id(("tool-open", ix))
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
                                             .bg(c::element())
                                             .text_color(c::text_muted())
                                             .cursor_pointer()
@@ -1629,9 +1627,9 @@ pub(crate) fn render_entry(
                                             .id(("tool-copy", ix))
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
                                             .bg(c::element())
-                                            .text_color(c::text_placeholder())
+                                            .text_color(c::text_subtle())
                                             .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(c::element_selected()).text_color(c::text())
@@ -1655,8 +1653,8 @@ pub(crate) fn render_entry(
                                     r.child(
                                         div()
                                             .font_family(MONO)
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .child(status_monitor::format_duration_ms(ms)),
                                     )
                                 })
@@ -1683,7 +1681,7 @@ pub(crate) fn render_entry(
                                     .border_t_1()
                                     .border_color(c::border())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(tail_lines(detail, 4)),
                             )
@@ -1701,7 +1699,7 @@ pub(crate) fn render_entry(
                                     .border_t_1()
                                     .border_color(c::border())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_meta()
                                     .when(!input.is_empty(), |box_el| {
                                         box_el.child(
                                             div()
@@ -1726,7 +1724,7 @@ pub(crate) fn render_entry(
             v_flex()
                 .pt_3()
                 .gap_1()
-                .text_sm()
+                .text_body()
                 .child(
                     TextView::markdown(("assistant", ix), md.clone())
                         .style(md_style.clone())
@@ -1740,10 +1738,10 @@ pub(crate) fn render_entry(
                                 .id(("asst-copy", ix))
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                                 .on_click(move |_, _, cx| {
                                     if let Some(t) = copy_md_tx.upgrade() {
@@ -1766,9 +1764,9 @@ pub(crate) fn render_entry(
                                     .id(("asst-copy-code", ix))
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .radius_control()
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::accent())
                                     .hover(|s| s.bg(c::element_hover()))
                                     .on_click(move |_, _, cx| {

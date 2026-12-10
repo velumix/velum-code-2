@@ -10,6 +10,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName as KitIcon;
 
 use super::folder_name;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, Workspace, CONTENT_WIDTH};
 
 impl Workspace {
@@ -53,7 +54,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -65,15 +66,15 @@ impl Workspace {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_xs()
+                            .text_label()
                             .text_color(c::text())
                             .child(prob.message),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(format!("{}:{}:{}", prob.rel, line, col)),
                     )
                     .into_any_element()
@@ -92,7 +93,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .child(
@@ -105,13 +106,13 @@ impl Workspace {
                         .text_color(if note.error {
                             c::red()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         }),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_label()
                             .text_color(c::text_muted())
                             .child(note.text.clone()),
                     )
@@ -151,7 +152,7 @@ impl Workspace {
                     .max_w(px(CONTENT_WIDTH))
                     .max_h(px(420.))
                     .overflow_y_scroll()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -165,7 +166,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1()
-                                .text_xs()
+                                .text_caption()
                                 .font_semibold()
                                 .text_color(c::text_muted())
                                 .child(format!("PROBLEMS ({})", problem_rows.len())),
@@ -180,7 +181,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child("NOTIFICATIONS"),
@@ -201,7 +202,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("No notifications yet."),
                         )
@@ -221,9 +222,9 @@ impl Workspace {
                 .id(id)
                 .px_2()
                 .py_1p5()
-                .rounded_md()
+                .radius_control()
                 .cursor_pointer()
-                .text_sm()
+                .text_label()
                 .hover(|s| s.bg(c::element_hover()))
                 .child(label)
         };
@@ -238,7 +239,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -284,7 +285,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(current, |d| d.bg(c::element_selected()))
                     .when(!current, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -305,19 +306,19 @@ impl Workspace {
                         .text_color(if current {
                             c::accent()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         }),
                     )
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_sm()
+                            .text_label()
                             .text_color(c::text())
                             .child(br.name.clone()),
                     )
                     .when_some(br.upstream.clone(), |d, up| {
-                        d.child(div().text_xs().text_color(c::text_placeholder()).child(up))
+                        d.child(div().text_meta().text_color(c::text_subtle()).child(up))
                     })
                     .into_any_element()
             })
@@ -337,7 +338,7 @@ impl Workspace {
             .child(
                 v_flex()
                     .w(px(340.))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -353,7 +354,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child("GIT BRANCHES"),
@@ -374,7 +375,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .rounded_md()
+                                    .radius_control()
                                     .border_1()
                                     .border_color(c::border_strong())
                                     .bg(c::bg())
@@ -397,7 +398,7 @@ impl Workspace {
                             ),
                     )
                     .when_some(self.branch_error.clone(), |d, err| {
-                        d.child(div().px_1().text_xs().text_color(c::red()).child(err))
+                        d.child(div().px_1().text_meta().text_color(c::red()).child(err))
                     })
                     .child(div().h(px(1.)).bg(c::border()))
                     .child(
@@ -411,7 +412,7 @@ impl Workspace {
                                     div()
                                         .px_2()
                                         .py_2()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child("No local branches found."),
                                 )
@@ -469,7 +470,7 @@ impl Workspace {
             .child(
                 v_flex()
                     .w(px(340.))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -485,7 +486,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::accent())
                                     .child("GOJO · ROBLOX STUDIO SYNC"),
@@ -507,7 +508,7 @@ impl Workspace {
                             .gap_2()
                             .px_2()
                             .py_1p5()
-                            .rounded_md()
+                            .radius_control()
                             .cursor_pointer()
                             .hover(|s| s.bg(c::element_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -519,12 +520,15 @@ impl Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        div().text_sm().text_color(c::text()).child(action.label()),
+                                        div()
+                                            .text_label()
+                                            .text_color(c::text())
+                                            .child(action.label()),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .truncate()
                                             .child(desc),
                                     ),
@@ -535,7 +539,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::accent())
                                 .child("Running Gojo sync…"),
                         )
@@ -545,11 +549,11 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1()
-                                .rounded_md()
+                                .radius_control()
                                 .bg(c::bg())
                                 .border_1()
                                 .border_color(if is_err { c::red() } else { c::green() })
-                                .text_xs()
+                                .text_meta()
                                 .text_color(if is_err { c::red() } else { c::green() })
                                 .child(msg),
                         )
@@ -579,7 +583,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(is_active, |d| d.bg(c::element_selected()))
                     .when(!is_active, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -596,7 +600,7 @@ impl Workspace {
                         .text_color(if is_active {
                             c::accent()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         }),
                     )
                     .child(
@@ -605,15 +609,15 @@ impl Workspace {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_label()
                                     .text_color(c::text())
                                     .truncate()
                                     .child(if name.is_empty() { ws.clone() } else { name }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .truncate()
                                     .child(ws.clone()),
                             ),
@@ -623,8 +627,8 @@ impl Workspace {
                             div()
                                 .id(("recent-ws-remove", ix))
                                 .p_0p5()
-                                .rounded_sm()
-                                .text_color(c::text_placeholder())
+                                .radius_control()
+                                .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element()).text_color(c::red()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -651,7 +655,7 @@ impl Workspace {
             .child(
                 v_flex()
                     .w(px(380.))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -667,7 +671,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child("RECENT WORKSPACES (Ctrl+Alt+O)"),
@@ -694,7 +698,7 @@ impl Workspace {
                                     div()
                                         .px_2()
                                         .py_2()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child("No recent workspaces yet."),
                                 )

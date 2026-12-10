@@ -8,6 +8,7 @@ use gpui_component::{
 };
 
 use crate::extensions;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, ExtensionsTab, Workspace};
 
 impl Workspace {
@@ -79,11 +80,11 @@ impl Workspace {
             div()
                 .px_2p5()
                 .py_1p5()
-                .rounded_md()
+                .radius_control()
                 .bg(c::surface())
                 .border_1()
                 .border_color(if is_err { c::red() } else { c::accent() })
-                .text_xs()
+                .text_meta()
                 .text_color(if is_err { c::red() } else { c::text() })
                 .child(msg)
         });
@@ -113,15 +114,15 @@ impl Workspace {
                 let cards: Vec<AnyElement> = if self.extensions_loading {
                     vec![div()
                         .py_6()
-                        .text_sm()
+                        .text_body()
                         .text_color(c::text_muted())
                         .child("Searching registry…")
                         .into_any_element()]
                 } else if self.extensions_results.is_empty() {
                     vec![div()
                         .py_6()
-                        .text_sm()
-                        .text_color(c::text_placeholder())
+                        .text_body()
+                        .text_color(c::text_subtle())
                         .child("No matching extensions found. Try another search term.")
                         .into_any_element()]
                 } else {
@@ -149,7 +150,7 @@ impl Workspace {
                                 .id(("ext-card", ix))
                                 .p_2p5()
                                 .gap_1p5()
-                                .rounded_lg()
+                                .radius_surface()
                                 .bg(c::surface())
                                 .border_1()
                                 .border_color(if is_installed {
@@ -172,7 +173,7 @@ impl Workspace {
                                                         .items_center()
                                                         .child(
                                                             div()
-                                                                .text_sm()
+                                                                .text_body()
                                                                 .font_semibold()
                                                                 .text_color(c::text())
                                                                 .truncate()
@@ -182,22 +183,22 @@ impl Workspace {
                                                             div()
                                                                 .px_1p5()
                                                                 .py_0p5()
-                                                                .rounded_sm()
+                                                                .radius_control()
                                                                 .bg(c::element())
-                                                                .text_xs()
+                                                                .text_meta()
                                                                 .text_color(c::accent())
                                                                 .child(item.source.short_badge()),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_xs()
-                                                                .text_color(c::text_placeholder())
+                                                                .text_meta()
+                                                                .text_color(c::text_subtle())
                                                                 .child(format!("v{}", item.version)),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .text_color(c::text_muted())
                                                         .truncate()
                                                         .child(if item.description.is_empty() {
@@ -234,8 +235,8 @@ impl Workspace {
                                         .flex_wrap()
                                         .gap_1p5()
                                         .items_center()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child(format!("by {}", item.author))
                                         .child("·")
                                         .child(format!(
@@ -245,7 +246,7 @@ impl Workspace {
                                         .children(item.provides.iter().map(|tag| {
                                             div()
                                                 .px_1p5()
-                                                .rounded_sm()
+                                                .radius_control()
                                                 .bg(c::bg())
                                                 .text_color(c::text_muted())
                                                 .child(tag.clone())
@@ -270,7 +271,7 @@ impl Workspace {
                                                         .items_center()
                                                         .px_2()
                                                         .py_0p5()
-                                                        .rounded_md()
+                                                        .radius_control()
                                                         .cursor_pointer()
                                                         .border_1()
                                                         .border_color(if active {
@@ -294,7 +295,7 @@ impl Workspace {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_meta()
                                                                 .text_color(if active {
                                                                     c::text()
                                                                 } else {
@@ -339,7 +340,7 @@ impl Workspace {
                                                             .items_center()
                                                             .px_2()
                                                             .py_0p5()
-                                                            .rounded_md()
+                                                            .radius_control()
                                                             .cursor_pointer()
                                                             .border_1()
                                                             .border_color(if active {
@@ -364,7 +365,7 @@ impl Workspace {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
+                                                                    .text_meta()
                                                                     .text_color(if active {
                                                                         c::text()
                                                                     } else {
@@ -402,7 +403,7 @@ impl Workspace {
 
                 v_flex()
                     .gap_2()
-                    .child(div().text_xs().text_color(c::text_placeholder()).child(source_hint))
+                    .child(div().text_meta().text_color(c::text_subtle()).child(source_hint))
                     .child(
                         h_flex()
                             .gap_2()
@@ -451,14 +452,14 @@ impl Workspace {
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
+                                .text_body()
                                 .text_color(c::text_muted())
                                 .child("No Zed or VS Code extensions installed yet."),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child("Switch to Zed Extensions or VS Code (Open VSX) above to install themes and language associations in one click."),
                         )
                         .into_any_element()
@@ -471,7 +472,7 @@ impl Workspace {
                                     .flex_wrap()
                                     .px_2p5()
                                     .py_1p5()
-                                    .rounded_md()
+                                    .radius_control()
                                     .bg(c::surface())
                                     .border_1()
                                     .border_color(c::border())
@@ -480,7 +481,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child("Extension theme / icon pack active."),
                                     )
@@ -516,7 +517,7 @@ impl Workspace {
                                 .id(("ext-inst", ix))
                                 .p_2p5()
                                 .gap_1p5()
-                                .rounded_lg()
+                                .radius_surface()
                                 .bg(c::surface())
                                 .border_1()
                                 .border_color(c::border())
@@ -535,7 +536,7 @@ impl Workspace {
                                                         .items_center()
                                                         .child(
                                                             div()
-                                                                .text_sm()
+                                                                .text_body()
                                                                 .font_semibold()
                                                                 .text_color(if ext.enabled {
                                                                     c::text()
@@ -547,16 +548,16 @@ impl Workspace {
                                                         .child(
                                                             div()
                                                                 .px_1p5()
-                                                                .rounded_sm()
+                                                                .radius_control()
                                                                 .bg(c::element())
-                                                                .text_xs()
+                                                                .text_meta()
                                                                 .text_color(c::accent())
                                                                 .child(ext.source.short_badge()),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_xs()
-                                                                .text_color(c::text_placeholder())
+                                                                .text_meta()
+                                                                .text_color(c::text_subtle())
                                                                 .child(format!(
                                                                     "v{} · by {}",
                                                                     ext.version, ext.author
@@ -565,7 +566,7 @@ impl Workspace {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .text_color(c::text_muted())
                                                         .truncate()
                                                         .child(ext.description.clone()),
@@ -603,8 +604,8 @@ impl Workspace {
                                         .collect();
                                     card.child(
                                         div()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .child(format!("File types: {}", exts.join("  "))),
                                     )
                                 })
@@ -627,7 +628,7 @@ impl Workspace {
                                                         .items_center()
                                                         .px_2()
                                                         .py_0p5()
-                                                        .rounded_md()
+                                                        .radius_control()
                                                         .cursor_pointer()
                                                         .border_1()
                                                         .border_color(if active {
@@ -651,7 +652,7 @@ impl Workspace {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_meta()
                                                                 .text_color(if active {
                                                                     c::text()
                                                                 } else {
@@ -692,7 +693,7 @@ impl Workspace {
                                                         .items_center()
                                                         .px_2()
                                                         .py_0p5()
-                                                        .rounded_md()
+                                                        .radius_control()
                                                         .cursor_pointer()
                                                         .border_1()
                                                         .border_color(if active {
@@ -717,7 +718,7 @@ impl Workspace {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_meta()
                                                                 .text_color(if active {
                                                                     c::text()
                                                                 } else {
@@ -755,8 +756,8 @@ impl Workspace {
                 .gap_2()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(c::text_placeholder())
+                        .text_meta()
+                        .text_color(c::text_subtle())
                         .child("Install sandboxed Velum command plugins (velum-plugin.json + index.js) from any public GitHub repository."),
                 )
                 .child(
@@ -796,13 +797,13 @@ impl Workspace {
                         v_flex()
                             .p_2p5()
                             .gap_1p5()
-                            .rounded_lg()
+                            .radius_surface()
                             .bg(c::surface())
                             .border_1()
                             .border_color(c::accent())
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_body()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child(format!(
@@ -814,14 +815,14 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(preview.manifest.description.clone()),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child(format!(
                                         "Permissions: {perms} · Commands: {}",
                                         cmds.join(", ")
@@ -857,8 +858,8 @@ impl Workspace {
                     d.child(
                         div()
                             .py_4()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child("No Velum command plugins installed yet."),
                     )
                 })
@@ -871,7 +872,7 @@ impl Workspace {
                         .p_2p5()
                         .gap_2()
                         .items_center()
-                        .rounded_lg()
+                        .radius_surface()
                         .bg(c::surface())
                         .border_1()
                         .border_color(c::border())
@@ -882,7 +883,7 @@ impl Workspace {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_body()
                                         .font_semibold()
                                         .text_color(if plugin.enabled {
                                             c::text()
@@ -896,7 +897,7 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .truncate()
                                         .child(plugin.manifest.description.clone()),

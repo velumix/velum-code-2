@@ -266,6 +266,59 @@ pub struct ThemeColors {
     pub base: Palette,
     pub roles: Roles,
     pub is_light: bool,
+    /// Tertiary label text: see [`subtle_text`].
+    pub text_subtle: u32,
+}
+
+impl ThemeColors {
+    pub fn new(base: Palette, roles: Roles, is_light: bool) -> Self {
+        Self {
+            text_subtle: subtle_text(&base),
+            base,
+            roles,
+            is_light,
+        }
+    }
+}
+
+/// WCAG relative luminance of `0xRRGGBB`.
+fn relative_luminance(hex: u32) -> f32 {
+    let lin = |s: u32| {
+        let c = ((hex >> s) & 0xff) as f32 / 255.;
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(16) + 0.7152 * lin(8) + 0.0722 * lin(0)
+}
+
+/// WCAG contrast ratio between two colors (1.0 to 21.0).
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Text for tertiary labels (counts, hints, section headers): the theme's
+/// placeholder color, moved toward its muted color only as far as needed to
+/// read at 4.5:1 on the chrome's backgrounds. Themes often make placeholder
+/// text too faint for labels (One Dark's is 3.6:1 on its sidebar), and
+/// `text_placeholder` stays for real placeholders and disabled text.
+pub fn subtle_text(p: &Palette) -> u32 {
+    const TARGET: f32 = 4.5;
+    let backgrounds = [p.bg, p.surface, p.editor_dark];
+    let worst = |c: u32| {
+        backgrounds
+            .iter()
+            .map(|&bg| contrast(c, bg))
+            .fold(f32::INFINITY, f32::min)
+    };
+    (0..=100)
+        .step_by(5)
+        .map(|pct| mix_rgb(p.text_placeholder, p.text_muted, pct))
+        .find(|&c| worst(c) >= TARGET)
+        .unwrap_or(p.text_muted)
 }
 
 fn luma(hex: u32) -> u32 {
@@ -402,6 +455,12 @@ fn current() -> ThemeColors {
 /// Returns `true` when the active theme (built-in or imported) is dark.
 pub fn is_dark() -> bool {
     !current().is_light
+}
+
+/// Tertiary label text that still meets 4.5:1 (see [`subtle_text`]). Use
+/// `text_placeholder` only for input placeholders and disabled text.
+pub fn text_subtle() -> Hsla {
+    rgb(current().text_subtle).into()
 }
 
 pub fn terminal_palette() -> TerminalPalette {
@@ -646,6 +705,27 @@ mod tests {
                 .count();
             assert_eq!(defined, 41, "theme {} lost syntax tokens", theme.id());
         }
+    }
+
+    #[test]
+    fn subtle_text_reads_on_every_builtin_background() {
+        for theme in AppTheme::ALL {
+            let colors = BUILTIN_COLORS[*theme as usize];
+            let p = colors.base;
+            for bg in [p.bg, p.surface, p.editor_dark] {
+                let ratio = super::contrast(colors.text_subtle, bg);
+                assert!(ratio >= 4.5, "{}: subtle text {ratio:.2}:1", theme.id());
+            }
+            // It stays dimmer than muted text, so the hierarchy survives.
+            assert!(
+                super::contrast(colors.text_subtle, p.surface)
+                    <= super::contrast(p.text_muted, p.surface)
+            );
+        }
+        // One Dark's placeholder is too faint on its sidebar, so it moves.
+        let one_dark = BUILTIN_COLORS[AppTheme::OneDark as usize];
+        assert!(super::contrast(one_dark.base.text_placeholder, one_dark.base.surface) < 4.5);
+        assert_ne!(one_dark.text_subtle, one_dark.base.text_placeholder);
     }
 
     #[test]

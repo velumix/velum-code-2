@@ -3,6 +3,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{h_flex, input::Textarea, v_flex};
 
 use crate::backend::Provider;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH};
 
 /// One runnable command-palette row.
@@ -538,17 +539,12 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(ix == selected, |d| d.bg(c::element_selected()))
                     .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                    .child(div().flex_1().truncate().text_sm().child(label))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(hint),
-                    )
+                    .child(div().flex_1().truncate().text_label().child(label))
+                    .child(div().text_meta().text_color(c::text_subtle()).child(hint))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.palette_run(item.clone(), window, cx);
                     }))
@@ -572,7 +568,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -583,7 +579,7 @@ impl Workspace {
                     .gap_1()
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
@@ -599,7 +595,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Nothing matches."),
                         )
@@ -617,8 +613,8 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child(format!("…and {} more — keep typing", total - 40)),
                         )
                     }),

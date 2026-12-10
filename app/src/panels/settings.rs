@@ -8,6 +8,7 @@ use gpui_component::{
 
 use super::excerpt;
 use crate::backend::Provider;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, ViewKind, Workspace};
 
 impl Workspace {
@@ -41,7 +42,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(selected, |d| d.bg(c::element_selected()))
                     .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -55,16 +56,16 @@ impl Workspace {
                         .text_color(if selected {
                             c::accent()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         }),
                     )
-                    .child(div().w(px(110.)).text_sm().child(provider.label()))
+                    .child(div().w(px(110.)).text_body().child(provider.label()))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(presence),
                     )
                     .on_click(
@@ -76,7 +77,7 @@ impl Workspace {
         let section = |title: &'static str| {
             div()
                 .pt_3()
-                .text_xs()
+                .text_meta()
                 .font_semibold()
                 .text_color(c::text_muted())
                 .child(title)
@@ -101,7 +102,7 @@ impl Workspace {
                             .px_2p5()
                             .py_1()
                             .gap_1p5()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(if active { c::accent() } else { c::border_strong() })
                             .bg(if active {
@@ -110,7 +111,7 @@ impl Workspace {
                                 c::surface()
                             })
                             .cursor_pointer()
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text())
                             .hover(|s| s.bg(c::element_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -148,7 +149,7 @@ impl Workspace {
                                     .px_2p5()
                                     .py_1()
                                     .gap_1p5()
-                                    .rounded_md()
+                                    .radius_control()
                                     .border_1()
                                     .border_color(if active {
                                         c::accent()
@@ -161,7 +162,7 @@ impl Workspace {
                                         c::surface()
                                     })
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text())
                                     .hover(|s| s.bg(c::element_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -226,7 +227,7 @@ impl Workspace {
                     ),
             )
             .child(section("DEFAULT PROVIDER FOR NEW CONVERSATIONS"))
-            .child(div().text_xs().text_color(c::text_placeholder()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
+            .child(div().text_meta().text_color(c::text_subtle()).child("Saved immediately. The open conversation keeps its provider — use the composer's provider menu to start one on another."))
             .children(provider_rows)
             .child(section("TOOL APPROVALS"))
             .child(
@@ -258,8 +259,8 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(
                                 "Auto-detects project languages (Roblox Luau, Rust, TS/JS, Python, Go, C/C++, Zig, C#) and installs LSP servers + Roblox type definitions into Velum's managed tools folder.",
                             ),
@@ -296,11 +297,11 @@ impl Workspace {
                     div()
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(if is_err { c::red() } else { c::green() })
-                        .text_xs()
+                        .text_meta()
                         .text_color(if is_err { c::red() } else { c::green() })
                         .child(msg),
                 )
@@ -314,14 +315,14 @@ impl Workspace {
                 } else if tc.detected_in_workspace {
                     (IconName::TriangleAlert, c::yellow())
                 } else {
-                    (IconName::Info, c::text_placeholder())
+                    (IconName::Info, c::text_subtle())
                 };
                 h_flex()
                     .id(("toolchain-row", ix))
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(if tc.detected_in_workspace && !installed {
@@ -340,15 +341,15 @@ impl Workspace {
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_body()
                                             .font_medium()
                                             .text_color(c::text())
                                             .child(tc.spec.name),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .child(tc.spec.server_name),
                                     )
                                     .when(tc.detected_in_workspace, |r| {
@@ -357,7 +358,7 @@ impl Workspace {
                                                 .px_1p5()
                                                 .rounded_full()
                                                 .bg(c::element_selected())
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::accent())
                                                 .child("Detected"),
                                         )
@@ -365,7 +366,7 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .truncate()
                                     .child(tc.detail.clone()),
@@ -483,9 +484,9 @@ impl Workspace {
                     ),
             )
             .child(section("WORKSPACE"))
-            .child(div().text_xs().text_color(c::text_muted()).child(self.workspace_path()))
+            .child(div().text_meta().text_color(c::text_muted()).child(self.workspace_path()))
             .child(
-                div().text_xs().text_color(c::text_placeholder()).child(if self.branch.is_empty() {
+                div().text_meta().text_color(c::text_subtle()).child(if self.branch.is_empty() {
                     "Not a git repository (or detached HEAD).".into()
                 } else {
                     format!("Branch: {}", self.branch)
@@ -510,7 +511,7 @@ impl Workspace {
             .child(section("UPDATES & VERSION"))
             .child(
                 div()
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::text_muted())
                     .child(format!(
                         "VelumCode 2.0 · v{} · github.com/{}",
@@ -522,7 +523,7 @@ impl Workspace {
                 let (status_line, status_color) = match &self.update_state {
                     crate::updater::UpdateState::Idle => (
                         "Automatic GitHub Release checks run on startup.".to_owned(),
-                        c::text_placeholder(),
+                        c::text_subtle(),
                     ),
                     crate::updater::UpdateState::Checking => (
                         "Checking GitHub Releases for updates…".to_owned(),
@@ -586,17 +587,17 @@ impl Workspace {
                 );
                 v_flex()
                     .gap_2()
-                    .child(div().text_xs().text_color(status_color).child(status_line))
+                    .child(div().text_meta().text_color(status_color).child(status_line))
                     .when_some(release_notes, |d, notes| {
                         d.child(
                             div()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border())
                                 .bg(c::surface())
                                 .px_2p5()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(notes),
                         )
@@ -657,8 +658,8 @@ impl Workspace {
                     )
             })
             .child(section("BACKEND"))
-            .child(div().text_xs().text_color(c::text_muted()).child(backend_line))
-            .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."))
+            .child(div().text_meta().text_color(c::text_muted()).child(backend_line))
+            .child(div().text_meta().text_color(c::text_subtle()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."))
             .into_any_element();
         self.panel_frame("Settings", content, cx)
     }

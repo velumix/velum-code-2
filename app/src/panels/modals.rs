@@ -10,6 +10,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as KitIcon;
 
+use crate::ui::UiStyled as _;
 use crate::{palette as c, SymbolMode, Workspace};
 
 impl Workspace {
@@ -38,7 +39,7 @@ impl Workspace {
                     .gap_2()
                     .px_2p5()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .when(ix == selected, |d| d.bg(c::element_selected()))
@@ -66,14 +67,14 @@ impl Workspace {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_sm()
+                            .text_label()
                             .text_color(c::text())
                             .child(rel),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(lang.label),
                     )
                     .into_any_element()
@@ -97,7 +98,7 @@ impl Workspace {
                 v_flex()
                     .w(px(580.))
                     .max_w_full()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -135,7 +136,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Indexing workspace files…"),
                         )
@@ -145,7 +146,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("No matching files in this workspace."),
                         )
@@ -203,7 +204,7 @@ impl Workspace {
                     .gap_2()
                     .px_2p5()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .when(ix == selected, |d| d.bg(c::element_selected()))
@@ -215,14 +216,14 @@ impl Workspace {
                         div()
                             .w(px(46.))
                             .flex_none()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(kind_color)
                             .child(sym.kind),
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_label()
                             .text_color(c::text())
                             .truncate()
                             .child(sym.name.clone()),
@@ -230,8 +231,8 @@ impl Workspace {
                     .when_some(sym.container.clone(), |d, container| {
                         d.child(
                             div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .truncate()
                                 .child(container),
                         )
@@ -240,8 +241,8 @@ impl Workspace {
                     .child(
                         div()
                             .flex_none()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(format!("{rel}:{line}")),
                     )
                     .into_any_element()
@@ -252,9 +253,9 @@ impl Workspace {
             h_flex()
                 .id(id)
                 .px_2()
-                .h(px(22.))
-                .rounded_sm()
-                .text_xs()
+                .row_compact()
+                .radius_control()
+                .text_meta()
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(c::element_selected())
@@ -285,7 +286,7 @@ impl Workspace {
                 v_flex()
                     .w(px(620.))
                     .max_w_full()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -335,7 +336,7 @@ impl Workspace {
                             .gap_2()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
@@ -353,7 +354,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Querying language server symbols…"),
                         )
@@ -363,7 +364,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("No matching symbols (make sure a language server is active for this file)."),
                         )
@@ -425,7 +426,7 @@ impl Workspace {
                 v_flex()
                     .w(px(640.))
                     .max_w_full()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::accent())
                     .bg(c::surface())
@@ -440,7 +441,7 @@ impl Workspace {
                             .child(Icon::new(IconName::Bot).small().text_color(c::accent()))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child("INLINE AI EDIT (Ctrl+K)"),
@@ -449,9 +450,9 @@ impl Workspace {
                                 div()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .radius_control()
                                     .bg(c::element())
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::accent())
                                     .truncate()
                                     .child(target_label),
@@ -473,19 +474,19 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1p5()
-                                .rounded_md()
+                                .radius_control()
                                 .bg(c::editor_dark())
                                 .border_1()
                                 .border_color(c::border())
                                 .font_family(crate::MONO)
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(snippet),
                         )
                     })
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
@@ -504,8 +505,8 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child(format!("Sending via {provider_hint}")),
                             )
                             .child(
@@ -559,7 +560,7 @@ impl Workspace {
                 v_flex()
                     .w(px(420.))
                     .max_w_full()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -575,7 +576,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child("GO TO LINE (Ctrl+G)"),
@@ -596,7 +597,7 @@ impl Workspace {
                             .gap_2()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
@@ -620,8 +621,8 @@ impl Workspace {
                     .child(
                         div()
                             .px_1()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(hint),
                     ),
             )
@@ -650,7 +651,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(is_sel, |d| d.bg(c::element_selected()))
                     .when(!is_sel, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -661,9 +662,9 @@ impl Workspace {
                         div()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .radius_control()
                             .bg(c::element())
-                            .text_xs()
+                            .text_meta()
                             .text_color(if item.is_preferred {
                                 c::green()
                             } else {
@@ -680,7 +681,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .text_label()
                             .text_color(c::text())
                             .child(item.title.clone()),
                     )
@@ -704,7 +705,7 @@ impl Workspace {
                 v_flex()
                     .w(px(520.))
                     .max_w(px(640.))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -719,7 +720,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child("QUICK FIX & CODE ACTIONS (Ctrl+.) · Up/Down, Enter"),
@@ -740,7 +741,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Querying language server code actions…"),
                         )
@@ -750,7 +751,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("No quick fixes or refactorings available at cursor."),
                         )

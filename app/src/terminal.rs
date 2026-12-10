@@ -30,6 +30,7 @@ use regex::Regex;
 
 use crate::backend::{self, AppHandle};
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 use crate::MONO;
 
 const DEFAULT_FONT_SIZE: f32 = 13.;
@@ -607,14 +608,14 @@ impl TerminalPanel {
             self.title.clone()
         };
         h_flex()
-            .h(px(30.))
+            .row_tall()
             .flex_none()
             .px_2()
             .gap_2()
             .bg(c::surface())
             .border_b_1()
             .border_color(c::border())
-            .text_xs()
+            .text_meta()
             .child(
                 Icon::new(IconName::SquareTerminal)
                     .xsmall()
@@ -623,7 +624,7 @@ impl TerminalPanel {
             .child(div().text_color(c::text()).child(title))
             .child(
                 div()
-                    .text_color(c::text_placeholder())
+                    .text_color(c::text_subtle())
                     .truncate()
                     .child(self.workspace.clone()),
             )
@@ -750,7 +751,7 @@ impl Render for TerminalPanel {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_scroll(cx.listener(Self::scroll))
                     .when_some(self.error.clone(), |d, error| {
-                        d.child(div().text_sm().text_color(c::red()).child(error))
+                        d.child(div().text_body().text_color(c::red()).child(error))
                     })
                     .when(self.error.is_none(), |d| d.child(grid)),
             )
@@ -770,7 +771,7 @@ impl Render for TerminalPanel {
                         .bg(c::surface())
                         .shadow_md()
                         .cursor_pointer()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text())
                         .hover(|s| s.bg(c::element_hover()))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1474,9 +1475,9 @@ impl Render for TerminalDock {
             h_flex()
                 .id(id)
                 .px_1p5()
-                .h(px(20.))
-                .rounded_sm()
-                .text_xs()
+                .row_compact()
+                .radius_control()
+                .text_meta()
                 .text_color(c::text_muted())
                 .cursor_pointer()
                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
@@ -1488,14 +1489,14 @@ impl Render for TerminalDock {
             .bg(c::editor_dark())
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .row_tall()
                     .flex_none()
                     .px_2()
                     .gap_1()
                     .bg(c::surface())
                     .border_b_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .child(
                         Icon::new(IconName::SquareTerminal)
                             .xsmall()
@@ -1515,10 +1516,10 @@ impl Render for TerminalDock {
                                 let exited = panel.is_exited();
                                 h_flex()
                                     .id(("term-tab", tab.id))
-                                    .h(px(22.))
+                                    .row_compact()
                                     .px_2()
                                     .gap_1()
-                                    .rounded_sm()
+                                    .radius_control()
                                     .cursor_pointer()
                                     .when(is_active, |d| {
                                         d.bg(c::element_selected()).text_color(c::text())
@@ -1539,8 +1540,8 @@ impl Render for TerminalDock {
                                         div()
                                             .id(("term-tab-close", tab.id))
                                             .p_0p5()
-                                            .rounded_sm()
-                                            .text_color(c::text_placeholder())
+                                            .radius_control()
+                                            .text_color(c::text_subtle())
                                             .hover(|s| s.bg(c::element()).text_color(c::text()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();

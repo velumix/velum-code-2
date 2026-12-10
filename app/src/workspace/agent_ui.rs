@@ -13,6 +13,7 @@ use crate::backend::Request;
 use crate::explorer;
 use crate::palette as c;
 use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelPhase};
+use crate::ui::UiStyled as _;
 use crate::workspace::{
     format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description, reasoning_label,
     request_button, spinner,
@@ -21,7 +22,7 @@ use crate::{SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 pub(crate) fn phase_color(phase: ModelPhase) -> Hsla {
     match phase {
-        ModelPhase::Idle => c::text_placeholder(),
+        ModelPhase::Idle => c::text_subtle(),
         ModelPhase::Connecting | ModelPhase::RunningTools => c::accent(),
         ModelPhase::Thinking => c::purple(),
         ModelPhase::Responding | ModelPhase::Completed => c::green(),
@@ -80,22 +81,19 @@ impl Workspace {
                     } else if pct >= 75.0 {
                         c::yellow()
                     } else {
-                        c::text_placeholder()
+                        c::text_subtle()
                     };
                     (
                         format!("{} / {}", format_tokens(used), format_tokens(win)),
                         color,
                     )
                 }
-                _ => (
-                    format!("{} tok", format_tokens(used)),
-                    c::text_placeholder(),
-                ),
+                _ => (format!("{} tok", format_tokens(used)), c::text_subtle()),
             };
             Some((label, color))
         });
         h_flex()
-            .h(px(34.))
+            .row_tall()
             .px_3()
             .gap_2()
             .flex_none()
@@ -106,7 +104,7 @@ impl Workspace {
                 div()
                     .flex_1()
                     .truncate()
-                    .text_sm()
+                    .text_body()
                     .font_medium()
                     .child(title),
             )
@@ -115,9 +113,9 @@ impl Workspace {
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_sm()
+                        .radius_control()
                         .bg(c::surface())
-                        .text_xs()
+                        .text_meta()
                         .text_color(color)
                         .child(label),
                 )
@@ -127,9 +125,9 @@ impl Workspace {
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_sm()
+                        .radius_control()
                         .bg(c::element())
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::yellow())
                         .child(format!("+{queued} queued")),
                 )
@@ -140,11 +138,11 @@ impl Workspace {
                         .gap_1p5()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_sm()
+                        .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(c::border())
-                        .text_xs()
+                        .text_meta()
                         .text_color(color)
                         .child(phase_indicator("toolbar-working", phase))
                         .child(div().font_family(MONO).child(label)),
@@ -228,7 +226,7 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(selected, |d| d.bg(c::element_selected()))
                     .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -242,7 +240,7 @@ impl Workspace {
                         .text_color(if selected {
                             c::accent()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         }),
                     )
                     .child(
@@ -251,7 +249,7 @@ impl Workspace {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_body()
                                     .text_color(if info.installed {
                                         c::text()
                                     } else {
@@ -262,8 +260,8 @@ impl Workspace {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child(subtitle),
                             ),
                     )
@@ -285,7 +283,7 @@ impl Workspace {
                     .max_w(px(CONTENT_WIDTH))
                     .max_h(px(260.))
                     .overflow_y_scroll()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -330,7 +328,7 @@ impl Workspace {
                         .gap_2()
                         .px_2()
                         .py_1p5()
-                        .rounded_md()
+                        .radius_control()
                         .cursor_pointer()
                         .when(selected, |d| d.bg(c::element_selected()))
                         .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -344,7 +342,7 @@ impl Workspace {
                             .text_color(if selected {
                                 c::accent()
                             } else {
-                                c::text_placeholder()
+                                c::text_subtle()
                             }),
                         )
                         .child(
@@ -353,15 +351,15 @@ impl Workspace {
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_body()
                                         .text_color(c::text())
                                         .child(model.label.clone()),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child(description),
                                 ),
                         )
@@ -384,7 +382,7 @@ impl Workspace {
                     .max_w(px(CONTENT_WIDTH))
                     .max_h(px(260.))
                     .overflow_y_scroll()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -421,7 +419,7 @@ impl Workspace {
                         .gap_2()
                         .px_2()
                         .py_1p5()
-                        .rounded_md()
+                        .radius_control()
                         .cursor_pointer()
                         .when(selected, |d| d.bg(c::element_selected()))
                         .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -435,7 +433,7 @@ impl Workspace {
                             .text_color(if selected {
                                 c::accent()
                             } else {
-                                c::text_placeholder()
+                                c::text_subtle()
                             }),
                         )
                         .child(
@@ -444,15 +442,15 @@ impl Workspace {
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_body()
                                         .text_color(c::text())
                                         .child(reasoning_label(&effort)),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child(reasoning_description(&effort)),
                                 ),
                         )
@@ -477,7 +475,7 @@ impl Workspace {
                     .max_w(px(CONTENT_WIDTH))
                     .max_h(px(260.))
                     .overflow_y_scroll()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -531,7 +529,7 @@ impl Workspace {
     ) -> AnyElement {
         let details = request.details.clone();
         let mut card = v_flex()
-            .rounded_lg()
+            .radius_surface()
             .border_1()
             .border_color(c::yellow())
             .bg(c::surface())
@@ -553,14 +551,14 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
+                            .text_body()
                             .font_semibold()
                             .child(request.title.clone()),
                     )
                     .when(!request.tool.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(request.tool.clone()),
                         )
@@ -572,11 +570,11 @@ impl Workspace {
                         .id(("request-details", ix))
                         .max_h(px(220.))
                         .overflow_y_scroll()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::editor_dark())
                         .p_2()
                         .font_family(MONO)
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text_muted())
                         .child(details),
                 )
@@ -586,9 +584,9 @@ impl Workspace {
             card = card.child(
                 h_flex()
                     .gap_1p5()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
-                    .child(spinner(("request-wait", ix), c::text_placeholder()))
+                    .text_meta()
+                    .text_color(c::text_subtle())
+                    .child(spinner(("request-wait", ix), c::text_subtle()))
                     .child("Waiting for confirmation…"),
             );
         } else if request.kind == "approval" {
@@ -608,7 +606,7 @@ impl Workspace {
             for (qi, question) in request.questions.iter().enumerate() {
                 card = card.child(
                     div()
-                        .text_sm()
+                        .text_body()
                         .text_color(c::text())
                         .child(question.question.clone()),
                 );
@@ -636,7 +634,7 @@ impl Workspace {
                 } else if question.free_text {
                     card = card.child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::editor_dark())
@@ -697,7 +695,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -707,7 +705,7 @@ impl Workspace {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(Icon::new(IconName::Check).xsmall().text_color(c::accent()))
@@ -719,9 +717,9 @@ impl Workspace {
                         h_flex()
                             .id(("agent-todo", ix))
                             .gap_1p5()
-                            .text_xs()
+                            .text_meta()
                             .text_color(if is_done {
-                                c::text_placeholder()
+                                c::text_subtle()
                             } else if is_active {
                                 c::text()
                             } else {
@@ -777,11 +775,11 @@ impl Workspace {
                         .px_2p5()
                         .py_1()
                         .gap_2()
-                        .rounded_lg()
+                        .radius_surface()
                         .border_1()
                         .border_color(c::border())
                         .bg(c::surface())
-                        .text_xs()
+                        .text_meta()
                         .child(phase_indicator("monitor-done-icon", monitor.phase))
                         .child(
                             div()
@@ -795,9 +793,9 @@ impl Workspace {
                                 .id("monitor-summary-dismiss")
                                 .px_1()
                                 .py_0p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .cursor_pointer()
-                                .text_color(c::text_placeholder())
+                                .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(t) = this.threads.get_mut(this.active) {
@@ -850,7 +848,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(color.opacity(0.45))
                     .bg(c::surface())
@@ -877,9 +875,9 @@ impl Workspace {
                                         div()
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
                                             .bg(c::element())
-                                            .text_xs()
+                                            .text_meta()
                                             .font_semibold()
                                             .text_color(color)
                                             .child(badge),
@@ -889,7 +887,7 @@ impl Workspace {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_xs()
+                                            .text_meta()
                                             .font_medium()
                                             .text_color(c::text())
                                             .child(headline),
@@ -898,10 +896,10 @@ impl Workspace {
                                         div()
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
                                             .bg(c::element())
                                             .font_family(MONO)
-                                            .text_xs()
+                                            .text_meta()
                                             .font_semibold()
                                             .text_color(color)
                                             .child(elapsed_str.clone()),
@@ -913,7 +911,7 @@ impl Workspace {
                                             IconName::ChevronRight
                                         })
                                         .xsmall()
-                                        .text_color(c::text_placeholder()),
+                                        .text_color(c::text_subtle()),
                                     ),
                             )
                             .when_some(subline, |card, line| {
@@ -921,8 +919,8 @@ impl Workspace {
                                     div()
                                         .pl(px(20.))
                                         .truncate()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child(line),
                                 )
                             }),
@@ -973,7 +971,7 @@ impl Workspace {
                                 .bg(c::editor_dark())
                                 .border_t_1()
                                 .border_color(c::border())
-                                .text_xs()
+                                .text_meta()
                                 .child(
                                     h_flex()
                                         .gap_1p5()
@@ -984,7 +982,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .font_family(MONO)
-                                        .text_color(c::text_placeholder())
+                                        .text_color(c::text_subtle())
                                         .child(stats.join(" · ")),
                                 )
                                 .when(!active_tools.is_empty(), |tray| {
@@ -995,7 +993,7 @@ impl Workspace {
                                                 .gap_1p5()
                                                 .px_2()
                                                 .py_0p5()
-                                                .rounded_sm()
+                                                .radius_control()
                                                 .bg(c::surface())
                                                 .child(spinner(
                                                     ("monitor-tool-spin", ix),
@@ -1057,7 +1055,7 @@ impl Workspace {
                     v_flex()
                         .w_full()
                         .max_w(px(CONTENT_WIDTH))
-                        .rounded_lg()
+                        .radius_surface()
                         .border_1()
                         .border_color(c::border_strong())
                         .bg(c::surface())
@@ -1071,7 +1069,7 @@ impl Workspace {
                                 .px_2()
                                 .py_1()
                                 .gap_2()
-                                .rounded_md()
+                                .radius_control()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(c::element_hover()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1083,7 +1081,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .font_family(MONO)
-                                        .text_xs()
+                                        .text_meta()
                                         .font_semibold()
                                         .text_color(c::accent())
                                         .child(cmd),
@@ -1092,7 +1090,7 @@ impl Workspace {
                                     div()
                                         .flex_1()
                                         .truncate()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child(desc),
                                 )
@@ -1123,7 +1121,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -1138,7 +1136,7 @@ impl Workspace {
                             .px_2()
                             .py_1()
                             .gap_2()
-                            .rounded_md()
+                            .radius_control()
                             .cursor_pointer()
                             .hover(|s| s.bg(c::element_hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1164,7 +1162,7 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text())
                                     .child(rel),
                             )
@@ -1194,7 +1192,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -1218,10 +1216,10 @@ impl Workspace {
                                     .id(("context-chip", ix))
                                     .gap_1()
                                     .px_1p5()
-                                    .h(px(20.))
+                                    .row_compact()
                                     .rounded_full()
                                     .bg(c::element())
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c::element_hover()))
@@ -1254,9 +1252,9 @@ impl Workspace {
                                     .id("approval-mode")
                                     .gap_1()
                                     .px_2()
-                                    .h(px(24.))
-                                    .rounded_md()
-                                    .text_xs()
+                                    .row_compact()
+                                    .radius_control()
+                                    .text_meta()
                                     .cursor_pointer()
                                     .text_color(if self.yolo {
                                         c::yellow()
@@ -1282,9 +1280,9 @@ impl Workspace {
                                     .id("provider")
                                     .gap_1()
                                     .px_2()
-                                    .h(px(24.))
-                                    .rounded_md()
-                                    .text_xs()
+                                    .row_compact()
+                                    .radius_control()
+                                    .text_meta()
                                     .text_color(if self.provider_menu {
                                         c::text()
                                     } else {
@@ -1307,9 +1305,9 @@ impl Workspace {
                                     .id("model")
                                     .gap_1()
                                     .px_2()
-                                    .h(px(24.))
-                                    .rounded_md()
-                                    .text_xs()
+                                    .row_compact()
+                                    .radius_control()
+                                    .text_meta()
                                     .text_color(if self.model_menu {
                                         c::text()
                                     } else {
@@ -1334,9 +1332,9 @@ impl Workspace {
                                         .id("reasoning")
                                         .gap_1()
                                         .px_2()
-                                        .h(px(24.))
-                                        .rounded_md()
-                                        .text_xs()
+                                        .row_compact()
+                                        .radius_control()
+                                        .text_meta()
                                         .text_color(if self.reasoning_menu {
                                             c::accent()
                                         } else {

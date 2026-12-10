@@ -30,6 +30,7 @@ use gpui_component::{
 use crate::backend::{AgentEvent, Catalog, Provider};
 use crate::palette as c;
 use crate::sample::{self, Entry, ToolState};
+use crate::ui::UiStyled as _;
 
 pub(crate) fn icon_button(id: &'static str, icon: IconName, tip: &'static str) -> Button {
     Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
@@ -50,7 +51,7 @@ pub(crate) fn menu_note(text: String) -> AnyElement {
     div()
         .px_2()
         .py_2()
-        .text_xs()
+        .text_meta()
         .text_color(c::text_muted())
         .child(text)
         .into_any_element()
@@ -250,9 +251,9 @@ pub(crate) fn pill(id: &'static str, icon: IconName, label: &'static str) -> Sta
         .id(id)
         .gap_1()
         .px_2()
-        .h(px(24.))
-        .rounded_md()
-        .text_xs()
+        .row_compact()
+        .radius_control()
+        .text_label()
         .text_color(c::text_muted())
         .cursor_pointer()
         .hover(|s| s.bg(c::element_hover()))
@@ -265,8 +266,8 @@ pub(crate) fn chip(id: &'static str, icon: IconName, label: String, color: Hsla)
         .id(id)
         .gap_1()
         .px_1p5()
-        .h(px(22.))
-        .rounded_md()
+        .row_compact()
+        .radius_control()
         .hover(|s| s.bg(c::element_hover()))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
@@ -280,8 +281,8 @@ pub(crate) fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
         .id(id)
         .gap_0p5()
         .px_1p5()
-        .h(px(22.))
-        .rounded_md()
+        .row_compact()
+        .radius_control()
         .font_medium()
         .hover(|s| s.bg(c::element_hover()))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -306,9 +307,9 @@ pub(crate) fn nav_row(
         .id(id)
         .gap_2()
         .px_2()
-        .h(px(28.))
-        .rounded_md()
-        .text_sm()
+        .row()
+        .radius_control()
+        .text_label()
         .text_color(if active { c::text() } else { c::text_muted() })
         .cursor_pointer()
         .when(active, |d| d.bg(c::element_selected()))
@@ -323,7 +324,7 @@ pub(crate) fn nav_row(
                     .px_1p5()
                     .rounded_full()
                     .bg(c::element())
-                    .text_xs()
+                    .text_meta()
                     .child(b),
             )
         })

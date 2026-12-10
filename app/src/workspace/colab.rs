@@ -20,6 +20,7 @@ use crate::extensions;
 use crate::jupyter::{JupyterServerInfo, KernelSource};
 use crate::notebook::NotebookEvent;
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 use crate::{Notification, ViewKind, Workspace};
 
 #[derive(Clone)]
@@ -535,7 +536,7 @@ impl Workspace {
                 v_flex()
                     .w(px(520.))
                     .max_h(px(460.))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::surface())
@@ -553,7 +554,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_sm()
+                                    .text_body()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child("Select Notebook Kernel (Google Colab / Jupyter)"),
@@ -594,7 +595,7 @@ impl Workspace {
                                     h_flex()
                                         .p_2p5()
                                         .gap_2()
-                                        .rounded_md()
+                                        .radius_control()
                                         .border_1()
                                         .border_color(c::accent())
                                         .bg(c::editor_dark())
@@ -604,14 +605,14 @@ impl Workspace {
                                                 .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .font_semibold()
                                                         .text_color(c::text())
                                                         .child("Google Colab Extension (Open VSX)"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .text_color(c::text_muted())
                                                         .child("Install Google.colab .vsix for Colab GPUs & TPUs."),
                                                 ),
@@ -632,7 +633,7 @@ impl Workspace {
                                 d.child(
                                     div()
                                         .p_2()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::accent())
                                         .child("Loading Jupyter & Colab providers…"),
                                 )
@@ -641,9 +642,9 @@ impl Workspace {
                                 d.child(
                                     div()
                                         .p_2()
-                                        .rounded_md()
+                                        .radius_control()
                                         .bg(c::red().opacity(0.08))
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::red())
                                         .child(msg),
                                 )
@@ -653,9 +654,9 @@ impl Workspace {
                                     div()
                                         .px_2()
                                         .pt_1()
-                                        .text_xs()
+                                        .text_meta()
                                         .font_semibold()
-                                        .text_color(c::text_placeholder())
+                                        .text_color(c::text_subtle())
                                         .child("ASSIGNED SERVERS"),
                                 )
                                 .children(servers.into_iter().enumerate().map(|(ix, srv)| {
@@ -665,7 +666,7 @@ impl Workspace {
                                         .px_2p5()
                                         .py_1p5()
                                         .gap_2()
-                                        .rounded_md()
+                                        .radius_control()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(c::element_hover()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -677,14 +678,14 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::text())
                                                 .child(srv.label),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
+                                                .text_meta()
+                                                .text_color(c::text_subtle())
                                                 .child(srv.collection_label),
                                         )
                                 }))
@@ -694,9 +695,9 @@ impl Workspace {
                                     div()
                                         .px_2()
                                         .pt_1()
-                                        .text_xs()
+                                        .text_meta()
                                         .font_semibold()
-                                        .text_color(c::text_placeholder())
+                                        .text_color(c::text_subtle())
                                         .child("COLAB & EXTENSION ACTIONS"),
                                 )
                                 .children(commands.into_iter().enumerate().map(|(ix, cmd)| {
@@ -706,7 +707,7 @@ impl Workspace {
                                         .px_2p5()
                                         .py_1p5()
                                         .gap_2()
-                                        .rounded_md()
+                                        .radius_control()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(c::element_hover()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -722,23 +723,23 @@ impl Workspace {
                                                 .flex_1()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .text_color(c::text())
                                                         .child(cmd.clean_label),
                                                 )
                                                 .when(!cmd.description.is_empty(), |col| {
                                                     col.child(
                                                         div()
-                                                            .text_xs()
-                                                            .text_color(c::text_placeholder())
+                                                            .text_meta()
+                                                            .text_color(c::text_subtle())
                                                             .child(cmd.description),
                                                     )
                                                 }),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
+                                                .text_meta()
+                                                .text_color(c::text_subtle())
                                                 .child(cmd.collection_label),
                                         )
                                 }))
@@ -772,9 +773,9 @@ impl Workspace {
                         .px_2()
                         .pt_1p5()
                         .pb_0p5()
-                        .text_xs()
+                        .text_meta()
                         .font_semibold()
-                        .text_color(c::text_placeholder())
+                        .text_color(c::text_subtle())
                         .child(item.label)
                         .into_any_element();
                 }
@@ -786,7 +787,7 @@ impl Workspace {
                     .px_2p5()
                     .py_1p5()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(is_sel, |d| d.bg(c::element_selected()))
                     .when(!is_sel, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -801,12 +802,12 @@ impl Workspace {
                     .child(
                         v_flex()
                             .flex_1()
-                            .child(div().text_xs().text_color(c::text()).child(item.label))
+                            .child(div().text_meta().text_color(c::text()).child(item.label))
                             .when(!item.detail.is_empty(), |col| {
                                 col.child(
                                     div()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child(item.detail),
                                 )
                             }),
@@ -814,7 +815,7 @@ impl Workspace {
                     .when(!item.description.is_empty(), |row| {
                         row.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(item.description),
                         )
@@ -843,7 +844,7 @@ impl Workspace {
                 v_flex()
                     .w(px(520.))
                     .max_h(px(440.))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::accent())
                     .bg(c::surface())
@@ -862,7 +863,7 @@ impl Workspace {
                                     .flex_1()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_body()
                                             .font_semibold()
                                             .text_color(c::text())
                                             .child(title),
@@ -870,8 +871,8 @@ impl Workspace {
                                     .when(!placeholder.is_empty(), |col| {
                                         col.child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
+                                                .text_meta()
+                                                .text_color(c::text_subtle())
                                                 .child(placeholder),
                                         )
                                     }),
@@ -930,7 +931,7 @@ impl Workspace {
                     .w(px(460.))
                     .p_3()
                     .gap_2()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::accent())
                     .bg(c::surface())
@@ -939,19 +940,19 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .text_sm()
+                            .text_body()
                             .font_semibold()
                             .text_color(c::text())
                             .child(title),
                     )
                     .when(!prompt.is_empty(), |d| {
-                        d.child(div().text_xs().text_color(c::text_muted()).child(prompt))
+                        d.child(div().text_meta().text_color(c::text_muted()).child(prompt))
                     })
                     .child(
                         div()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::editor_dark())
@@ -1017,7 +1018,7 @@ impl Workspace {
                     .w(px(460.))
                     .p_3()
                     .gap_2()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(accent)
                     .bg(c::surface())
@@ -1026,13 +1027,13 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .text_sm()
+                            .text_body()
                             .font_medium()
                             .text_color(c::text())
                             .child(message),
                     )
                     .when(!detail.is_empty(), |d| {
-                        d.child(div().text_xs().text_color(c::text_muted()).child(detail))
+                        d.child(div().text_meta().text_color(c::text_muted()).child(detail))
                     })
                     .child(
                         h_flex()

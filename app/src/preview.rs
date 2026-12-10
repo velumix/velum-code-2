@@ -21,6 +21,7 @@ use wry::{dpi, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 use crate::lsp;
 use crate::markdown_style;
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"];
 
@@ -352,14 +353,14 @@ impl PreviewPane {
                 let pct = format!("{}%", (zoom * 100.).round() as i32);
                 let size_label = format_bytes(*file_size);
                 h_flex()
-                    .h(px(34.))
+                    .row_tall()
                     .flex_none()
                     .px_2p5()
                     .gap_1p5()
                     .bg(c::surface())
                     .border_b_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .child(Icon::new(IconName::Eye).xsmall().text_color(c::accent()))
                     .child(
                         div()
@@ -370,7 +371,7 @@ impl PreviewPane {
                             .text_color(c::text())
                             .child(title.clone()),
                     )
-                    .child(div().text_color(c::text_placeholder()).child(size_label))
+                    .child(div().text_color(c::text_subtle()).child(size_label))
                     .child(
                         Button::new("img-zoom-out")
                             .ghost()
@@ -434,14 +435,14 @@ impl PreviewPane {
                     .into_any_element()
             }
             PreviewContent::Markdown { title, .. } => h_flex()
-                .h(px(34.))
+                .row_tall()
                 .flex_none()
                 .px_2p5()
                 .gap_2()
                 .bg(c::surface())
                 .border_b_1()
                 .border_color(c::border())
-                .text_xs()
+                .text_meta()
                 .child(
                     Icon::new(IconName::BookOpen)
                         .xsmall()
@@ -483,9 +484,9 @@ impl PreviewPane {
                     h_flex()
                         .id(id)
                         .px_1p5()
-                        .h(px(20.))
-                        .rounded_sm()
-                        .text_xs()
+                        .row_compact()
+                        .radius_control()
+                        .text_meta()
                         .cursor_pointer()
                         .when(active, |d| {
                             d.bg(c::element_selected())
@@ -505,7 +506,7 @@ impl PreviewPane {
                     .border_color(c::border())
                     .child(
                         h_flex()
-                            .h(px(34.))
+                            .row_tall()
                             .px_2()
                             .gap_1()
                             .child(
@@ -538,7 +539,7 @@ impl PreviewPane {
                                     .min_w_0()
                                     .px_2()
                                     .py_0p5()
-                                    .rounded_md()
+                                    .radius_control()
                                     .border_1()
                                     .border_color(c::border_strong())
                                     .bg(c::editor_dark())
@@ -580,7 +581,7 @@ impl PreviewPane {
                     )
                     .child(
                         h_flex()
-                            .h(px(26.))
+                            .row()
                             .px_2()
                             .gap_1()
                             .border_t_1()
@@ -588,8 +589,8 @@ impl PreviewPane {
                             .child(Icon::new(IconName::Globe).xsmall().text_color(c::accent()))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child("Viewport:"),
                             )
                             .child(
@@ -680,7 +681,7 @@ impl Render for PreviewPane {
                     .bg(c::bg())
                     .p_6()
                     .child(
-                        div().w_full().max_w(px(740.)).text_sm().child(
+                        div().w_full().max_w(px(740.)).text_body().child(
                             TextView::markdown("split-md-preview", source.clone())
                                 .style(md_style)
                                 .selectable(true),
@@ -715,7 +716,7 @@ impl Render for PreviewPane {
                                         .large()
                                         .text_color(c::yellow()),
                                 )
-                                .child(div().text_xs().text_color(c::text_muted()).child(msg)),
+                                .child(div().text_meta().text_color(c::text_muted()).child(msg)),
                         )
                     })
                     .child(

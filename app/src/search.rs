@@ -16,6 +16,7 @@ use regex::{NoExpand, RegexBuilder};
 use crate::explorer;
 use crate::languages;
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 use crate::MONO;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -321,9 +322,9 @@ impl Render for SearchPanel {
             h_flex()
                 .id(id)
                 .px_1p5()
-                .h(px(20.))
-                .rounded_sm()
-                .text_xs()
+                .row_compact()
+                .radius_control()
+                .text_meta()
                 .font_family(MONO)
                 .cursor_pointer()
                 .when(active, |d| {
@@ -349,7 +350,7 @@ impl Render for SearchPanel {
                     .border_color(c::border())
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::editor_dark())
@@ -364,7 +365,7 @@ impl Render for SearchPanel {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .rounded_md()
+                                        .radius_control()
                                         .border_1()
                                         .border_color(c::border_strong())
                                         .bg(c::editor_dark())
@@ -399,11 +400,11 @@ impl Render for SearchPanel {
                                 .px_2()
                                 .py_1()
                                 .gap_1p5()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::yellow())
                                 .bg(c::editor_dark())
-                                .text_xs()
+                                .text_meta()
                                 .child(
                                     div()
                                         .flex_1()
@@ -442,7 +443,7 @@ impl Render for SearchPanel {
                     .when(self.filter_open, |d| {
                         d.child(
                             div()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::editor_dark())
@@ -509,12 +510,12 @@ impl Render for SearchPanel {
                             ),
                     )
                     .when_some(self.notice.clone(), |d, msg| {
-                        d.child(div().text_xs().text_color(c::green()).child(msg))
+                        d.child(div().text_meta().text_color(c::green()).child(msg))
                     })
                     .when(self.searching, |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::accent())
                                 .child("Searching workspace…"),
                         )
@@ -522,8 +523,8 @@ impl Render for SearchPanel {
                     .when(!self.searching && self.total_hits > 0, |d| {
                         d.child(
                             div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child(format!(
                                     "{}{} match{} in {} file{}",
                                     self.total_hits,
@@ -540,7 +541,7 @@ impl Render for SearchPanel {
                     div()
                         .px_2()
                         .py_1p5()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::red())
                         .child(err),
                 )
@@ -563,7 +564,7 @@ impl Render for SearchPanel {
                                 div()
                                     .px_2()
                                     .py_3()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child("No matches found."),
                             )
@@ -582,7 +583,7 @@ impl Render for SearchPanel {
                                     .px_1p5()
                                     .py_0p5()
                                     .gap_1()
-                                    .rounded_sm()
+                                    .radius_control()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c::element_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -591,7 +592,7 @@ impl Render for SearchPanel {
                                         }
                                         cx.notify();
                                     }))
-                                    .text_xs()
+                                    .text_label()
                                     .font_medium()
                                     .text_color(c::text())
                                     .child(
@@ -601,7 +602,7 @@ impl Render for SearchPanel {
                                             IconName::ChevronDown
                                         })
                                         .xsmall()
-                                        .text_color(c::text_placeholder()),
+                                        .text_color(c::text_subtle()),
                                     )
                                     .child(
                                         div()
@@ -631,9 +632,9 @@ impl Render for SearchPanel {
                                             div()
                                                 .id(("replace-file", file_ix))
                                                 .p_0p5()
-                                                .rounded_sm()
+                                                .radius_control()
                                                 .cursor_pointer()
-                                                .text_color(c::text_placeholder())
+                                                .text_color(c::text_subtle())
                                                 .hover(|s| {
                                                     s.bg(c::element()).text_color(c::accent())
                                                 })
@@ -661,9 +662,9 @@ impl Render for SearchPanel {
                                         .pr_1p5()
                                         .py_0p5()
                                         .gap_1p5()
-                                        .rounded_sm()
+                                        .radius_control()
                                         .cursor_pointer()
-                                        .text_xs()
+                                        .text_label()
                                         .hover(|s| s.bg(c::element_hover()))
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.emit(SearchEvent::OpenLocation {
@@ -677,7 +678,7 @@ impl Render for SearchPanel {
                                                 .w(px(46.))
                                                 .flex_none()
                                                 .font_family(MONO)
-                                                .text_color(c::text_placeholder())
+                                                .text_color(c::text_subtle())
                                                 .child(format!("{row}:{col}")),
                                         )
                                         .child(
@@ -692,7 +693,7 @@ impl Render for SearchPanel {
                                                     r.child(
                                                         div()
                                                             .px_0p5()
-                                                            .rounded_sm()
+                                                            .radius_control()
                                                             .bg(c::accent().opacity(0.24))
                                                             .text_color(c::text())
                                                             .child(matched),

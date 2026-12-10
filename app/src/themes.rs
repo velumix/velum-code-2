@@ -62,13 +62,12 @@ impl InstalledTheme {
     }
 
     pub fn colors(&self) -> ThemeColors {
-        ThemeColors {
-            base: self.palette,
-            roles: self
-                .roles
+        ThemeColors::new(
+            self.palette,
+            self.roles
                 .unwrap_or_else(|| Roles::derive(&self.palette, self.is_light)),
-            is_light: self.is_light,
-        }
+            self.is_light,
+        )
     }
 }
 

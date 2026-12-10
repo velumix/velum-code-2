@@ -8,6 +8,7 @@ use gpui_component::{
 
 use crate::palette as c;
 use crate::sample::Entry;
+use crate::ui::UiStyled as _;
 use crate::updater;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
 use crate::workspace::{chip, chip_button, dot, icon_button, nav_row, pulse_dot, relative_time};
@@ -66,7 +67,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap_1()
-                    .text_sm()
+                    .text_label()
                     .child(
                         chip(
                             "velum-mark",
@@ -79,7 +80,7 @@ impl Workspace {
                             cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
                         ),
                     )
-                    .child(div().text_color(c::text_placeholder()).child("/"))
+                    .child(div().text_color(c::text_subtle()).child("/"))
                     .child(
                         chip_button("project", project)
                             .cursor_pointer()
@@ -156,7 +157,7 @@ impl Workspace {
                             )
                         },
                     )
-                    .child(div().pl_3().text_color(c::text_placeholder()).child(title)),
+                    .child(div().pl_3().text_color(c::text_subtle()).child(title)),
             )
             .child(
                 h_flex()
@@ -241,7 +242,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::bg())
                             .cursor_pointer()
@@ -264,11 +265,11 @@ impl Workspace {
             h_flex()
                 .id(id)
                 .flex_1()
-                .h(px(24.))
+                .row()
                 .justify_center()
                 .gap_1()
-                .rounded_md()
-                .text_xs()
+                .radius_control()
+                .text_label()
                 .font_semibold()
                 .cursor_pointer()
                 .when(active, |d| {
@@ -286,7 +287,7 @@ impl Workspace {
             .bg(c::surface())
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .row_tall()
                     .px_1p5()
                     .gap_1()
                     .flex_none()
@@ -368,7 +369,7 @@ impl Workspace {
                             .px_2()
                             .py_1p5()
                             .gap_0p5()
-                            .rounded_md()
+                            .radius_control()
                             .cursor_pointer()
                             .when(active, |d| d.bg(c::element_selected()))
                             .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
@@ -380,13 +381,13 @@ impl Workspace {
                                         pulse_dot(("thread-dot", ix), phase_color(t.monitor.phase))
                                             .into_any_element()
                                     } else {
-                                        dot(c::text_placeholder()).into_any_element()
+                                        dot(c::text_subtle()).into_any_element()
                                     })
                                     .child(
                                         div()
                                             .flex_1()
                                             .truncate()
-                                            .text_sm()
+                                            .text_label()
                                             .text_color(if active {
                                                 c::text()
                                             } else {
@@ -399,11 +400,11 @@ impl Workspace {
                                 h_flex()
                                     .pl(px(15.))
                                     .gap_1()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(if t.running {
                                         phase_color(t.monitor.phase)
                                     } else {
-                                        c::text_placeholder()
+                                        c::text_subtle()
                                     })
                                     .child(t.bot.clone())
                                     .child("·")
@@ -532,7 +533,7 @@ impl Workspace {
                     .px_2()
                     .py_1p5()
                     .gap_0p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
@@ -542,13 +543,13 @@ impl Workspace {
                             .child(
                                 Icon::new(IconName::Inbox)
                                     .xsmall()
-                                    .text_color(c::text_placeholder()),
+                                    .text_color(c::text_subtle()),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .text_sm()
+                                    .text_label()
                                     .text_color(c::text_muted())
                                     .child(saved.title.clone()),
                             ),
@@ -557,8 +558,8 @@ impl Workspace {
                         h_flex()
                             .pl(px(22.))
                             .gap_1()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(folder)
                             .child("·")
                             .child(relative_time(saved.modified)),
@@ -575,9 +576,9 @@ impl Workspace {
             .px_2()
             .child(
                 div()
-                    .text_xs()
+                    .text_caption()
                     .font_semibold()
-                    .text_color(c::text_placeholder())
+                    .text_color(c::text_subtle())
                     .child("HISTORY"),
             )
             .into_any_element()];
@@ -588,14 +589,14 @@ impl Workspace {
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editor_status = self.active_editor().read(cx).active_status(cx);
         h_flex()
-            .h(px(26.))
+            .row()
             .flex_none()
             .px_2()
             .gap_3()
             .bg(c::surface())
             .border_t_1()
             .border_color(c::border())
-            .text_xs()
+            .text_meta()
             .text_color(c::text_muted())
             .child(
                 icon_button(
@@ -710,12 +711,12 @@ impl Workspace {
                     div()
                         .id("status-wrap")
                         .px_1()
-                        .rounded_sm()
+                        .radius_control()
                         .cursor_pointer()
                         .text_color(if self.soft_wrap {
                             c::accent()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         })
                         .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -723,18 +724,14 @@ impl Workspace {
                         }))
                         .child(if self.soft_wrap { "Wrap" } else { "NoWrap" }),
                 )
-                .child(
-                    div()
-                        .text_color(c::text_placeholder())
-                        .child(status.line_ending),
-                )
+                .child(div().text_color(c::text_subtle()).child(status.line_ending))
                 .child(
                     h_flex()
                         .id("status-language")
                         .gap_1()
                         .px_1p5()
-                        .h(px(20.))
-                        .rounded_sm()
+                        .row_compact()
+                        .radius_control()
                         .cursor_pointer()
                         .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -772,8 +769,8 @@ impl Workspace {
                             .id("status-model-monitor")
                             .gap_1p5()
                             .px_1p5()
-                            .h(px(20.))
-                            .rounded_sm()
+                            .row_compact()
+                            .radius_control()
                             .bg(c::element())
                             .cursor_pointer()
                             .text_color(color)

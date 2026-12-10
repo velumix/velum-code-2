@@ -10,6 +10,7 @@ use gpui_component::{
 
 use super::{bot_color, excerpt, COLUMNS};
 use crate::backend::{self, KanbanRequest, MemoryRequest};
+use crate::ui::UiStyled as _;
 use crate::{markdown_style, palette as c, Workspace};
 
 impl Workspace {
@@ -262,7 +263,7 @@ impl Workspace {
         let columns: AnyElement = match &self.board {
             None => div()
                 .p_4()
-                .text_sm()
+                .text_body()
                 .text_color(c::text_muted())
                 .child("Loading board…")
                 .into_any_element(),
@@ -297,7 +298,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .rounded_lg()
+                            .radius_surface()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
@@ -306,7 +307,7 @@ impl Workspace {
                                     .px_2()
                                     .py_1p5()
                                     .gap_1()
-                                    .text_xs()
+                                    .text_meta()
                                     .font_semibold()
                                     .text_color(c::text_muted())
                                     .child(div().flex_1().child(*label))
@@ -347,7 +348,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::surface())
@@ -399,14 +400,14 @@ impl Workspace {
             .collect();
         let priority_color = match card.priority.as_str() {
             "high" => c::red(),
-            "low" => c::text_placeholder(),
+            "low" => c::text_subtle(),
             _ => c::yellow(),
         };
         let id_left = card.id.clone();
         let id_right = card.id.clone();
         let id_delete = card.id.clone();
         v_flex()
-            .rounded_md()
+            .radius_control()
             .border_1()
             .border_color(c::border())
             .bg(c::bg())
@@ -414,14 +415,14 @@ impl Workspace {
             .gap_1()
             .child(
                 div()
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::text())
                     .child(card.title.clone()),
             )
             .when(!card.description.trim().is_empty(), |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text_muted())
                         .child(excerpt(&card.description, 140)),
                 )
@@ -429,7 +430,7 @@ impl Workspace {
             .when(!blockers.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::yellow())
                         .child(format!("Waiting on: {}", blockers.join(", "))),
                 )
@@ -437,7 +438,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap_1()
-                    .text_xs()
+                    .text_meta()
                     .child(
                         div()
                             .text_color(priority_color)
@@ -446,7 +447,7 @@ impl Workspace {
                     .when_some(card.due_date.clone(), |d, due| {
                         d.child(
                             div()
-                                .text_color(c::text_placeholder())
+                                .text_color(c::text_subtle())
                                 .child(format!("due {due}")),
                         )
                     })
@@ -493,13 +494,13 @@ impl Workspace {
         let list: AnyElement = match &self.bots_view {
             None => div()
                 .p_4()
-                .text_sm()
+                .text_body()
                 .text_color(c::text_muted())
                 .child("Loading bots…")
                 .into_any_element(),
             Some(view) if view.profiles.is_empty() => div()
                 .p_4()
-                .text_sm()
+                .text_body()
                 .text_color(c::text_muted())
                 .child("No bots yet. Create one in the WebView Bots panel.")
                 .into_any_element(),
@@ -528,7 +529,7 @@ impl Workspace {
                     h_flex()
                         .gap_3()
                         .p_3()
-                        .rounded_lg()
+                        .radius_surface()
                         .border_1()
                         .border_color(c::border())
                         .bg(c::surface())
@@ -540,7 +541,7 @@ impl Workspace {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_sm()
+                                .text_body()
                                 .child(bot.avatar.clone()),
                         )
                         .child(
@@ -548,22 +549,17 @@ impl Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().font_semibold().child(bot.name.clone()))
+                                .child(div().text_body().font_semibold().child(bot.name.clone()))
                                 .when(!bot.role.is_empty(), |d| {
                                     d.child(
                                         div()
                                             .truncate()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child(bot.role.clone()),
                                     )
                                 })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
-                                        .child(meta),
-                                ),
+                                .child(div().text_meta().text_color(c::text_subtle()).child(meta)),
                         )
                         .child(
                             Button::new(("bot-chat", ix))
@@ -603,7 +599,7 @@ impl Workspace {
                     .py_2()
                     .gap_2()
                     .flex_none()
-                    .child(div().flex_1().text_xs().text_color(c::text_muted()).child("Starting a chat runs the conversation as that bot, on its own provider and model."))
+                    .child(div().flex_1().text_meta().text_color(c::text_muted()).child("Starting a chat runs the conversation as that bot, on its own provider and model."))
                     .child(
                         Button::new("bots-refresh")
                             .small()
@@ -622,13 +618,13 @@ impl Workspace {
         let list: AnyElement = match &self.memory_view {
             None => div()
                 .p_4()
-                .text_sm()
+                .text_body()
                 .text_color(c::text_muted())
                 .child("Loading memory…")
                 .into_any_element(),
             Some(view) if view.notes.is_empty() => div()
                 .p_4()
-                .text_sm()
+                .text_body()
                 .text_color(c::text_muted())
                 .child("No notes match. Add the first one below.")
                 .into_any_element(),
@@ -655,7 +651,7 @@ impl Workspace {
                     );
                     let mut row = v_flex()
                         .id(("note", ix))
-                        .rounded_lg()
+                        .radius_surface()
                         .border_1()
                         .border_color(if expanded {
                             c::border_strong()
@@ -677,20 +673,15 @@ impl Workspace {
                         }))
                         .child(
                             div()
-                                .text_sm()
+                                .text_body()
                                 .font_semibold()
                                 .child(note.meta.title.clone()),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
-                                .child(meta),
-                        );
+                        .child(div().text_meta().text_color(c::text_subtle()).child(meta));
                     if expanded {
                         row = row
                             .child(
-                                div().text_sm().child(
+                                div().text_body().child(
                                     TextView::markdown(("note-body", ix), note.body.clone())
                                         .style(md_style.clone())
                                         .selectable(true),
@@ -709,7 +700,7 @@ impl Workspace {
                     } else if !note.body.trim().is_empty() {
                         row = row.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(excerpt(&note.body, 180)),
                         );
@@ -740,7 +731,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::surface())
@@ -772,8 +763,8 @@ impl Workspace {
             .child(
                 div()
                     .px_3()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
+                    .text_meta()
+                    .text_color(c::text_subtle())
                     .child(settings_line),
             )
             .child(list)
@@ -786,14 +777,14 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child("NEW NOTE"),
                     )
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::surface())
@@ -802,7 +793,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::surface())
