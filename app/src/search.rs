@@ -1201,7 +1201,7 @@ mod tests {
             whole_word: false,
         };
         let sample = "alpha;\r\nbeta;\r\ngamma;";
-        let (out, count) = replace_in_text(sample, r"^(\w+);$", "$1_ok;", re).unwrap();
+        let (out, count) = replace_in_text(sample, r"^(\w+);$", "${1}_ok;", re).unwrap();
         assert_eq!(count, 3);
         assert_eq!(out, "alpha_ok;\r\nbeta_ok;\r\ngamma_ok;");
     }
