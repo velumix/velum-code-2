@@ -417,6 +417,7 @@ impl Workspace {
         self.provider_menu = false;
         self.model_menu = false;
         self.reasoning_menu = false;
+        self.skills_menu = false;
         self.modal_selected_index = 0;
         self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
         self.editor_split

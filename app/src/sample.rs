@@ -68,6 +68,8 @@ pub struct Thread {
     pub queued_count: usize,
     /// File/folder paths attached to the next message in this thread.
     pub pending_context: Vec<String>,
+    /// Active Velum skill IDs attached to this conversation (applied per turn).
+    pub skill_ids: Vec<String>,
     /// Live Antigravity-style status monitor & elapsed timer for this thread.
     pub monitor: RunMonitor,
 }
@@ -106,6 +108,7 @@ pub fn live_thread(
         todos: Vec::new(),
         queued_count: 0,
         pending_context: Vec::new(),
+        skill_ids: Vec::new(),
         monitor: RunMonitor::default(),
     }
 }

@@ -17,7 +17,7 @@ use crate::workspace::{
     format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description, reasoning_label,
     request_button, spinner,
 };
-use crate::{SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
+use crate::{ExtensionsTab, SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 pub(crate) fn phase_color(phase: ModelPhase) -> Hsla {
     match phase {
@@ -234,6 +234,126 @@ impl Workspace {
                     },
                 )),
             )
+    }
+
+    /// Active-conversation skills popover, shown above the composer while open.
+    pub(crate) fn skills_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.skills_menu {
+            return div().into_any_element();
+        }
+        let selected_ids: Vec<String> = self
+            .threads
+            .get(self.active)
+            .map(|t| t.skill_ids.clone())
+            .unwrap_or_default();
+        let enabled_skills: Vec<_> = self
+            .velum_skills
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+        let mut rows: Vec<AnyElement> = vec![menu_note(
+            "Skills apply on the next turn for this conversation.".into(),
+        )];
+        if enabled_skills.is_empty() {
+            rows.push(menu_note(
+                "No enabled skills yet — install or create one in Extensions → Skills.".into(),
+            ));
+        } else {
+            for (ix, skill) in enabled_skills.into_iter().enumerate() {
+                let id = skill.manifest.id.clone();
+                let active = selected_ids.iter().any(|s| s == &id);
+                rows.push(
+                    h_flex()
+                        .id(("skill-choice", ix))
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(c::element_selected()))
+                        .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                        .child(
+                            Icon::new(if active {
+                                IconName::Check
+                            } else {
+                                IconName::BookOpen
+                            })
+                            .xsmall()
+                            .text_color(if active {
+                                c::accent()
+                            } else {
+                                c::text_placeholder()
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(c::text())
+                                        .child(skill.manifest.name),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(skill.manifest.description),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_thread_skill(id.clone(), cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        rows.push(
+            h_flex()
+                .pt_1()
+                .border_t_1()
+                .border_color(c::border())
+                .child(
+                    Button::new("skills-menu-manage")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Settings)
+                        .label("Manage Skills & Catalog…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.skills_menu = false;
+                            this.extensions_tab = ExtensionsTab::Skills;
+                            this.open_view(ViewKind::Extensions, cx);
+                        })),
+                )
+                .into_any_element(),
+        );
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .id("skills-menu-scroll")
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     /// The provider list, shown above the composer while open.
@@ -1343,6 +1463,52 @@ impl Workspace {
                                         cx.notify();
                                     })),
                             )
+                            .child(
+                                h_flex()
+                                    .id("skills-picker")
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color({
+                                        let count = self
+                                            .threads
+                                            .get(self.active)
+                                            .map_or(0, |t| t.skill_ids.len());
+                                        if count > 0 {
+                                            c::accent()
+                                        } else if self.skills_menu {
+                                            c::text()
+                                        } else {
+                                            c::text_muted()
+                                        }
+                                    })
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .child(Icon::new(IconName::BookOpen).xsmall())
+                                    .child({
+                                        let count = self
+                                            .threads
+                                            .get(self.active)
+                                            .map_or(0, |t| t.skill_ids.len());
+                                        if count > 0 {
+                                            format!("Skills ({count})")
+                                        } else {
+                                            "Skills".into()
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.skills_menu = !this.skills_menu;
+                                        this.provider_menu = false;
+                                        this.model_menu = false;
+                                        this.reasoning_menu = false;
+                                        if this.skills_menu {
+                                            this.load_velum_skills(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .child(div().flex_1())
                             .child(
                                 h_flex()
@@ -1366,6 +1532,7 @@ impl Workspace {
                                         this.provider_menu = !this.provider_menu;
                                         this.model_menu = false;
                                         this.reasoning_menu = false;
+                                        this.skills_menu = false;
                                         cx.notify();
                                     })),
                             )
@@ -1391,6 +1558,7 @@ impl Workspace {
                                         this.model_menu = !this.model_menu;
                                         this.provider_menu = false;
                                         this.reasoning_menu = false;
+                                        this.skills_menu = false;
                                         cx.notify();
                                     })),
                             )
@@ -1458,6 +1626,7 @@ impl Workspace {
             .child(self.todos_panel(cx))
             .child(self.status_monitor_panel(cx))
             .child(self.composer_suggestions(cx))
+            .child(self.skills_menu(cx))
             .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
             .child(self.reasoning_menu(cx))

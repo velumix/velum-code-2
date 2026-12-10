@@ -16,21 +16,21 @@ use tauri::Manager;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    repository: String,
-    commit: String,
-    manifest: Manifest,
+    pub repository: String,
+    pub commit: String,
+    pub manifest: Manifest,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Catalog {
-    schema_version: u32,
-    plugins: Vec<Entry>,
+    pub schema_version: u32,
+    pub plugins: Vec<Entry>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct View {
-    catalog: Catalog,
-    fetched_at: u64,
-    notice: Option<String>,
+    pub catalog: Catalog,
+    pub fetched_at: u64,
+    pub notice: Option<String>,
 }
 #[derive(Default)]
 struct Cache {
@@ -139,6 +139,9 @@ impl Store {
         };
         cache.view = Some(view.clone());
         view
+    }
+    pub(crate) fn get_sync(&self, refresh: bool) -> View {
+        self.get(refresh, plugin_github::directory)
     }
 }
 pub fn setup(app: &tauri::AppHandle) {

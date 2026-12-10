@@ -15,6 +15,7 @@ pub use crate::history::Summary;
 pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
 pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
 pub use crate::memory::{Note as MemoryNote, Request as MemoryRequest, View as MemoryView};
+pub use crate::plugin_catalog::View as PluginCatalogView;
 pub use crate::plugins::{
     Command as PluginCommand, Installed as PluginInstalled, Manifest as PluginManifest,
     Preview as PluginPreview,
@@ -25,6 +26,11 @@ pub use crate::provider_auth::{
 pub use crate::provider_models::{Catalog, Model, RunOptions};
 pub use crate::providers::Provider;
 pub use crate::runner::NewInfo;
+pub use crate::skill_catalog::View as SkillCatalogView;
+pub use crate::skill_github::GitHubRepoResult as SkillGitHubRepo;
+pub use crate::skills::{
+    Installed as SkillInstalled, LocalDraft as SkillLocalDraft, Preview as SkillPreview,
+};
 pub use crate::subq::KeyStatus as SubqKeyStatus;
 
 /// Serves the per-turn MCP tool adapter when this process was launched as
@@ -566,4 +572,72 @@ pub fn github_create_issue(
 /// Uninstalls a Velum plugin by id.
 pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
     crate::plugins::plugins_remove(app.state(), id.to_owned())
+}
+
+/// Curated Velum plugin directory. Blocking: call from a worker thread.
+pub fn plugins_catalog(app: &AppHandle, refresh: bool) -> PluginCatalogView {
+    app.state::<crate::plugin_catalog::Store>()
+        .get_sync(refresh)
+}
+
+/// Lists installed Velum skills (`velum-skill.json`).
+pub fn skills_list(app: &AppHandle) -> Vec<SkillInstalled> {
+    crate::skills::skills_list(app.state())
+}
+
+/// Curated Velum skill directory. Blocking: call from a worker thread.
+pub fn skills_catalog(app: &AppHandle, refresh: bool) -> SkillCatalogView {
+    app.state::<crate::skill_catalog::Store>().get_sync(refresh)
+}
+
+/// Searches GitHub repositories for Velum skills. Blocking: call from a worker thread.
+pub fn skills_search_github(query: &str) -> Result<Vec<SkillGitHubRepo>, String> {
+    crate::skill_github::search(query)
+}
+
+/// Fetches and validates a GitHub Velum skill (`owner/repo`) for review before install.
+pub fn skills_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<SkillPreview, String> {
+    app.state::<crate::skills::SkillState>()
+        .preview_sync(repository, commit)
+}
+
+/// Installs a previously reviewed GitHub Velum skill by its digest.
+pub fn skills_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    app.state::<crate::skills::SkillState>()
+        .install(repository, reviewed_digest)
+}
+
+/// Enables or disables an installed Velum skill.
+pub fn skills_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    crate::skills::skills_enable(app.state(), id.to_owned(), enabled)
+}
+
+/// Removes an installed Velum skill.
+pub fn skills_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::skills::skills_remove(app.state(), id.to_owned())
+}
+
+/// Saves or updates a local Velum skill on disk.
+pub fn skills_save_local(
+    app: &AppHandle,
+    draft: SkillLocalDraft,
+) -> Result<SkillInstalled, String> {
+    crate::skills::skills_save_local(app.state(), draft)
+}
+
+/// Replaces the active skill selection on a conversation tab (applied on next turn).
+pub fn configure_skills(
+    app: &AppHandle,
+    tab_id: &str,
+    skill_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    crate::runner::agent_configure_skills(app.clone(), app.state(), tab_id.to_owned(), skill_ids)
 }

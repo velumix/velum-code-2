@@ -58,6 +58,7 @@ impl Workspace {
         // Sidebar badges come from the real board and bot list.
         self.load_board(cx);
         self.load_bots(cx);
+        self.load_velum_skills(cx);
         self.refresh_provider_auth(cx);
         if self.auto_check_updates {
             self.check_for_updates(false, cx);
