@@ -314,7 +314,12 @@ impl DiffPanel {
 
     fn unstage_file(&mut self, path: String, cx: &mut Context<Self>) {
         self.run_git_action_with_reload(
-            vec!["restore".into(), "--staged".into(), "--".into(), path.clone()],
+            vec![
+                "restore".into(),
+                "--staged".into(),
+                "--".into(),
+                path.clone(),
+            ],
             Some(vec!["rm".into(), "--cached".into(), "--".into(), path]),
             None,
             false,
@@ -1948,7 +1953,11 @@ fn extract_diff_chunk_path(chunk: &str) -> Option<String> {
             break;
         }
     }
-    let first = chunk.lines().next()?.strip_prefix("diff --git ")?.trim_end();
+    let first = chunk
+        .lines()
+        .next()?
+        .strip_prefix("diff --git ")?
+        .trim_end();
     if let Some(rest) = first.strip_prefix("a/") {
         if rest.len() > 3 {
             let mid = rest.len() / 2;

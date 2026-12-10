@@ -323,8 +323,10 @@ impl FileExplorer {
             return;
         };
         let to = parent.join(&new_name);
-        let case_only =
-            cfg!(windows) && from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy());
+        let case_only = cfg!(windows)
+            && from
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&to.to_string_lossy());
         if !case_only && to.exists() {
             self.error = Some(format!("{new_name} already exists."));
             cx.notify();
@@ -954,10 +956,9 @@ impl Render for FileExplorer {
                             .replace('\\', "/");
                         let is_dir = row.entry.is_dir;
                         let is_active = !is_dir
-                            && self
-                                .active_file
-                                .as_ref()
-                                .is_some_and(|active| normalize_path(active) == normalize_path(&path));
+                            && self.active_file.as_ref().is_some_and(|active| {
+                                normalize_path(active) == normalize_path(&path)
+                            });
                         let is_selected = self
                             .selected
                             .as_ref()
@@ -1481,8 +1482,9 @@ fn validate_create_relative_path(raw: &str) -> Result<PathBuf, String> {
             std::path::Component::ParentDir
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_) => {
-                return Err("Path cannot escape the workspace root (avoid '..' or drive paths)."
-                    .into());
+                return Err(
+                    "Path cannot escape the workspace root (avoid '..' or drive paths).".into(),
+                );
             }
         }
     }
@@ -2126,7 +2128,10 @@ mod tests {
         let root = PathBuf::from(r"C:\Users\Dev\Repo");
         let target = PathBuf::from(r"\\?\c:\users\dev\repo\app\src\main.rs");
         let (resolved, ancestors) = resolve_reveal_ancestors(&root, &target).unwrap();
-        assert_eq!(resolved, PathBuf::from(r"C:\Users\Dev\Repo\app\src\main.rs"));
+        assert_eq!(
+            resolved,
+            PathBuf::from(r"C:\Users\Dev\Repo\app\src\main.rs")
+        );
         assert_eq!(
             ancestors,
             vec![
