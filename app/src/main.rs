@@ -131,6 +131,7 @@ enum ViewKind {
     Diff,
     Chat,
     Kanban,
+    Automations,
     Bots,
     Memory,
     Extensions,
@@ -384,6 +385,18 @@ struct Workspace {
     remote_invite: Option<backend::RemoteInvitation>,
     remote_busy: bool,
     remote_notice: Option<(String, bool)>,
+    /// Automations & Scheduled Agent Jobs state.
+    automation_view: Option<backend::AutomationView>,
+    auto_loading: bool,
+    auto_busy: bool,
+    auto_notice: Option<(String, bool)>,
+    auto_create_open: bool,
+    auto_selected_bot: Option<String>,
+    auto_cron_preview: Vec<u64>,
+    auto_title_input: Entity<TextareaState>,
+    auto_desc_input: Entity<TextareaState>,
+    auto_cron_input: Entity<TextareaState>,
+    auto_tz_input: Entity<TextareaState>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
@@ -748,6 +761,10 @@ impl Workspace {
         );
         let github_issue_title = input("Issue title…", 1, window, cx);
         let github_issue_body = input("Describe the issue (Markdown supported)…", 6, window, cx);
+        let auto_title_input = input("Job title (e.g. Nightly Test & Audit)", 1, window, cx);
+        let auto_desc_input = input("Instructions for the bot on each run…", 4, window, cx);
+        let auto_cron_input = input("5-field cron (e.g. 0 9 * * *)", 1, window, cx);
+        let auto_tz_input = input("Timezone (e.g. UTC, America/Denver)", 1, window, cx);
         let thread_search = input("Filter threads & history…", 1, window, cx);
         let thread_search_events = cx.subscribe_in(
             &thread_search,
@@ -1229,6 +1246,9 @@ impl Workspace {
                             CoalescedEvent::RemoteChanged => {
                                 this.sync_remote_snapshot(cx);
                             }
+                            CoalescedEvent::AutomationChanged => {
+                                this.load_automations(cx);
+                            }
                         }
                     }
                 });
@@ -1389,6 +1409,17 @@ impl Workspace {
             remote_invite: None,
             remote_busy: false,
             remote_notice: None,
+            automation_view: None,
+            auto_loading: false,
+            auto_busy: false,
+            auto_notice: None,
+            auto_create_open: false,
+            auto_selected_bot: None,
+            auto_cron_preview: Vec::new(),
+            auto_title_input,
+            auto_desc_input,
+            auto_cron_input,
+            auto_tz_input,
             thread_search,
             sidebar_width: 250.,
             agent_width: 430.,
@@ -1558,6 +1589,10 @@ impl Render for Workspace {
             ViewKind::Kanban => v_flex()
                 .size_full()
                 .child(self.kanban_panel(cx))
+                .into_any_element(),
+            ViewKind::Automations => v_flex()
+                .size_full()
+                .child(self.automations_panel(cx))
                 .into_any_element(),
             ViewKind::Bots => v_flex()
                 .size_full()
@@ -2455,6 +2490,7 @@ enum CoalescedEvent {
     Agent(String, Update),
     Interactions(String),
     RemoteChanged,
+    AutomationChanged,
 }
 
 enum PendingDelta {
@@ -2581,6 +2617,10 @@ fn coalesce_event(
         BackendEvent::RemoteChanged => {
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::RemoteChanged);
+        }
+        BackendEvent::AutomationChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::AutomationChanged);
         }
     }
 }

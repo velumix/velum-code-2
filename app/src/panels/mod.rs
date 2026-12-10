@@ -62,6 +62,7 @@ impl Workspace {
                 ViewKind::GitHub => self.load_github_hub(cx),
                 ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
                 ViewKind::Kanban => self.load_board(cx),
+                ViewKind::Automations => self.load_automations(cx),
                 ViewKind::Bots => self.load_bots(cx),
                 ViewKind::Memory => self.load_memory(cx),
                 ViewKind::Extensions => self.refresh_extensions_view(cx),

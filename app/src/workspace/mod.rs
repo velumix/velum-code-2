@@ -3,6 +3,7 @@
 mod agent;
 mod agent_ui;
 mod auth;
+mod automation;
 mod chrome;
 mod colab;
 mod editor_ops;

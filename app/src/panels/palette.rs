@@ -431,6 +431,11 @@ impl Workspace {
             PaletteItem::Show(ViewKind::GitHub),
         );
         push(
+            "Automations: Open Scheduled Agent Jobs".into(),
+            "Automations",
+            PaletteItem::Show(ViewKind::Automations),
+        );
+        push(
             "Google Colab: New Colab Notebook (.ipynb)".into(),
             "Colab",
             PaletteItem::NewColabNotebook,

@@ -5,6 +5,9 @@
 //! arrive through [`on_agent_event`] exactly as the WebView receives them.
 use tauri::{AppHandle, Listener, Manager};
 
+pub use crate::automation::{
+    Assignment as AutomationAssignment, Request as AutomationRequest, View as AutomationView,
+};
 pub use crate::bots::{Profile as BotProfile, View as BotsView};
 pub use crate::events::AgentEvent;
 pub use crate::github::{
@@ -95,6 +98,11 @@ pub fn on_agent_interactions(app: &AppHandle, f: impl Fn(&str) + Send + 'static)
 /// Calls `f` whenever remote companion status changes (`remote-status` event).
 pub fn on_remote_status(app: &AppHandle, f: impl Fn() + Send + 'static) {
     app.listen_any("remote-status", move |_| f());
+}
+
+/// Calls `f` whenever automation jobs or runs change (`automation-changed` event).
+pub fn on_automation_changed(app: &AppHandle, f: impl Fn() + Send + 'static) {
+    app.listen_any("automation-changed", move |_| f());
 }
 
 /// Registers a session; see `agent_new` for the WebView equivalent.
@@ -260,6 +268,61 @@ pub fn kanban_create(app: &AppHandle, workspace: &str, title: &str) -> Result<Ka
             card: Box::new(card),
         },
     )
+}
+
+/// Creates a scheduled Kanban card with an automation assignment and syncs the scheduler.
+pub fn kanban_create_scheduled(
+    app: &AppHandle,
+    workspace: &str,
+    title: &str,
+    description: &str,
+    assignment: AutomationAssignment,
+) -> Result<KanbanBoard, String> {
+    let board = kanban(app, workspace, KanbanRequest::Load {})?;
+    let card = KanbanCard {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: title.to_owned(),
+        description: description.to_owned(),
+        column: "backlog".into(),
+        priority: "normal".into(),
+        assignment: Some(assignment),
+        ..Default::default()
+    };
+    kanban(
+        app,
+        workspace,
+        KanbanRequest::Save {
+            revision: board.revision,
+            card: Box::new(card),
+        },
+    )
+}
+
+/// Executes an automation scheduler request (list, configure, pause, run, stop, set_automatic).
+pub fn automation_view(
+    app: &AppHandle,
+    request: AutomationRequest,
+) -> Result<AutomationView, String> {
+    let val = crate::automation::request(app, request)?;
+    serde_json::from_value::<AutomationView>(val).map_err(|e| e.to_string())
+}
+
+/// Validates a cron expression + IANA timezone and returns the next 3 upcoming Unix timestamps.
+pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result<Vec<u64>, String> {
+    let val = crate::automation::request(
+        app,
+        AutomationRequest::Preview {
+            cron: cron.to_owned(),
+            timezone: timezone.to_owned(),
+        },
+    )?;
+    let times = val["times"]
+        .as_array()
+        .ok_or("Unexpected cron preview response.")?
+        .iter()
+        .filter_map(serde_json::Value::as_u64)
+        .collect();
+    Ok(times)
 }
 
 /// Every bot profile with the vault root and load warnings.
