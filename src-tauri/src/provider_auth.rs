@@ -46,7 +46,10 @@ struct Session {
     _master: Mutex<Box<dyn MasterPty + Send>>,
 }
 fn is_active_phase(phase: &str) -> bool {
-    matches!(phase, "starting" | "browser" | "device" | "code" | "verifying")
+    matches!(
+        phase,
+        "starting" | "browser" | "device" | "code" | "verifying"
+    )
 }
 impl Session {
     fn active(&self) -> bool {
@@ -1212,7 +1215,8 @@ fn extract_allowed_https_url(screen: &str, allowed_hosts: &[&str]) -> Option<Str
                 break;
             }
         }
-        let cleaned = raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '"' | '\''));
+        let cleaned =
+            raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '"' | '\''));
         if let Ok(parsed) = tauri::Url::parse(cleaned) {
             if parsed.scheme() == "https"
                 && parsed.username().is_empty()
@@ -1759,7 +1763,8 @@ mod tests {
 
     #[test]
     fn parses_auth_store_json_providers_and_oauth_flag() {
-        let opencode = br#"{"anthropic":{"type":"oauth","refresh":"r1"},"openai":{"type":"api","key":"k1"}}"#;
+        let opencode =
+            br#"{"anthropic":{"type":"oauth","refresh":"r1"},"openai":{"type":"api","key":"k1"}}"#;
         let (providers, has_oauth) = parse_auth_store_json(opencode).unwrap();
         assert_eq!(providers, vec!["anthropic", "openai"]);
         assert!(has_oauth);
@@ -1791,11 +1796,10 @@ mod tests {
             &["auth.openai.com"]
         )
         .is_none());
-        assert!(extract_allowed_https_url(
-            "https://user@github.com/login/device",
-            &["github.com"]
-        )
-        .is_none());
+        assert!(
+            extract_allowed_https_url("https://user@github.com/login/device", &["github.com"])
+                .is_none()
+        );
     }
 
     #[test]
