@@ -308,11 +308,7 @@ pub fn automation_view(
 }
 
 /// Validates a cron expression + IANA timezone and returns the next 3 upcoming Unix timestamps.
-pub fn automation_preview(
-    app: &AppHandle,
-    cron: &str,
-    timezone: &str,
-) -> Result<Vec<u64>, String> {
+pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result<Vec<u64>, String> {
     let val = crate::automation::request(
         app,
         AutomationRequest::Preview {
