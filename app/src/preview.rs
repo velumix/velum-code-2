@@ -121,7 +121,8 @@ pub enum PreviewContent {
 
 pub enum PreviewEvent {
     Close,
-    OpenExternal(String),
+    OpenExternalUrl(String),
+    OpenLocalFile(PathBuf),
 }
 
 impl EventEmitter<PreviewEvent> for PreviewPane {}
@@ -348,7 +349,7 @@ impl PreviewPane {
                 zoom,
                 light_bg,
             } => {
-                let open_path = path.display().to_string();
+                let open_path = path.clone();
                 let pct = format!("{}%", (zoom * 100.).round() as i32);
                 let size_label = format_bytes(*file_size);
                 h_flex()
@@ -420,7 +421,7 @@ impl PreviewPane {
                             .icon(IconName::ExternalLink)
                             .tooltip("Open in default viewer")
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(PreviewEvent::OpenExternal(open_path.clone()));
+                                cx.emit(PreviewEvent::OpenLocalFile(open_path.clone()));
                             })),
                     )
                     .child(
@@ -563,7 +564,7 @@ impl PreviewPane {
                                     .icon(IconName::ExternalLink)
                                     .tooltip("Open in external browser")
                                     .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(PreviewEvent::OpenExternal(ext_url.clone()));
+                                        cx.emit(PreviewEvent::OpenExternalUrl(ext_url.clone()));
                                     })),
                             )
                             .child(

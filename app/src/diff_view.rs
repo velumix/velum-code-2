@@ -2408,17 +2408,25 @@ pub fn parse_unified_zero_hunks(patch: &str) -> Vec<GitHunk> {
             continue;
         }
         if let Some(h) = current.as_mut() {
-            if let Some(removed) = line.strip_prefix('-') {
-                if !line.starts_with("--- ") {
-                    h.removed_lines.push(removed.to_owned());
-                }
-            } else if let Some(added) = line.strip_prefix('+') {
-                if !line.starts_with("+++ ") {
-                    h.added_lines.push(added.to_owned());
-                }
-            } else if line.starts_with("diff --git ") {
+            if line.starts_with("diff --git ") {
                 if let Some(done) = current.take() {
                     hunks.push(done);
+                }
+            } else if let Some(removed) = line.strip_prefix('-') {
+                if h.removed_lines.len() < h.old_count {
+                    h.removed_lines.push(removed.to_owned());
+                } else if line.starts_with("--- ") {
+                    if let Some(done) = current.take() {
+                        hunks.push(done);
+                    }
+                }
+            } else if let Some(added) = line.strip_prefix('+') {
+                if h.added_lines.len() < h.new_count {
+                    h.added_lines.push(added.to_owned());
+                } else if line.starts_with("+++ ") {
+                    if let Some(done) = current.take() {
+                        hunks.push(done);
+                    }
                 }
             }
         }
@@ -2626,5 +2634,26 @@ mod tests {
             draft_conventional_commit(&added, &std::collections::HashMap::new()),
             "feat(lsp): add lsp.rs"
         );
+    }
+
+    #[test]
+    fn parse_unified_zero_hunks_preserves_removed_double_dash_comments() {
+        let patch = concat!(
+            "diff --git a/script.lua b/script.lua\n",
+            "--- a/script.lua\n",
+            "+++ b/script.lua\n",
+            "@@ -1,2 +1,1 @@\n",
+            "--- header comment\n",
+            "-local a = 1\n",
+            "+local a = 2\n",
+        );
+        let hunks = parse_unified_zero_hunks(patch);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].removed_lines,
+            vec!["-- header comment".to_owned(), "local a = 1".to_owned()]
+        );
+        let reverted = revert_hunk_in_text("local a = 2\n", &hunks[0]);
+        assert_eq!(reverted, "-- header comment\nlocal a = 1\n");
     }
 }

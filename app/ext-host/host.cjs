@@ -363,10 +363,11 @@ class PersistentStore {
       this.data = {};
     }
   }
-  _save() {
+  _save(mode) {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf8');
+      const opts = mode ? { encoding: 'utf8', mode } : 'utf8';
+      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), opts);
     } catch (_) {}
   }
   keys() {
@@ -375,15 +376,61 @@ class PersistentStore {
   get(key, defaultValue) {
     return Object.prototype.hasOwnProperty.call(this.data, key) ? this.data[key] : defaultValue;
   }
-  async update(key, value) {
+  async update(key, value, mode) {
     if (value === undefined) {
       delete this.data[key];
     } else {
       this.data[key] = value;
     }
-    this._save();
+    this._save(mode);
   }
   setKeysForSync() {}
+}
+
+let cachedFallbackKey = null;
+function getFallbackSecretKey() {
+  if (cachedFallbackKey) return cachedFallbackKey;
+  const keyFile = path.join(STATE_DIR, '.secret.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const buf = fs.readFileSync(keyFile);
+      if (buf.length === 32) {
+        cachedFallbackKey = buf;
+        return cachedFallbackKey;
+      }
+    }
+  } catch (_) {}
+  const key = crypto.randomBytes(32);
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(keyFile, key, { mode: 0o600 });
+  } catch (_) {}
+  cachedFallbackKey = key;
+  return cachedFallbackKey;
+}
+
+function aesEncryptSecret(plaintext) {
+  const key = getFallbackSecretKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    __enc: 'aes-256-gcm',
+    iv: iv.toString('hex'),
+    tag: tag.toString('hex'),
+    v: enc.toString('hex'),
+  };
+}
+
+function aesDecryptSecret(entry) {
+  const key = getFallbackSecretKey();
+  const iv = Buffer.from(entry.iv, 'hex');
+  const tag = Buffer.from(entry.tag, 'hex');
+  const data = Buffer.from(entry.v, 'hex');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
 
 class SecretStore {
@@ -392,16 +439,52 @@ class SecretStore {
     this._emitter = new EventEmitter();
     this.onDidChange = this._emitter.event;
   }
+  async _encrypt(plaintext) {
+    try {
+      const res = await callHost('host/protectSecret', { plaintext: String(plaintext) });
+      if (res && typeof res.ciphertext === 'string') {
+        return { __enc: 'dpapi', v: res.ciphertext };
+      }
+    } catch (_) {}
+    return aesEncryptSecret(plaintext);
+  }
   async get(key) {
-    const v = this._store.get(key, undefined);
-    return typeof v === 'string' ? v : undefined;
+    const raw = this._store.get(key, undefined);
+    if (raw === undefined) return undefined;
+    if (typeof raw === 'string') {
+      // Transparently migrate legacy plaintext secrets to encrypted storage.
+      try {
+        const encrypted = await this._encrypt(raw);
+        await this._store.update(key, encrypted, 0o600);
+      } catch (_) {}
+      return raw;
+    }
+    if (raw && typeof raw === 'object') {
+      if (raw.__enc === 'dpapi' && typeof raw.v === 'string') {
+        try {
+          const res = await callHost('host/unprotectSecret', { ciphertext: raw.v });
+          return res && typeof res.plaintext === 'string' ? res.plaintext : undefined;
+        } catch (_) {
+          return undefined;
+        }
+      }
+      if (raw.__enc === 'aes-256-gcm' && typeof raw.v === 'string') {
+        try {
+          return aesDecryptSecret(raw);
+        } catch (_) {
+          return undefined;
+        }
+      }
+    }
+    return undefined;
   }
   async store(key, value) {
-    await this._store.update(key, String(value));
+    const encrypted = await this._encrypt(String(value));
+    await this._store.update(key, encrypted, 0o600);
     this._emitter.fire({ key });
   }
   async delete(key) {
-    await this._store.update(key, undefined);
+    await this._store.update(key, undefined, 0o600);
     this._emitter.fire({ key });
   }
 }
@@ -1084,9 +1167,20 @@ async function activateExtension({ id, installDir, mainRel }) {
   if (!entryRel) {
     throw new Error(`Extension ${id} has no main entrypoint.`);
   }
-  const entryPath = path.resolve(extRoot, entryRel);
+  const resolvedExtRoot = path.resolve(extRoot);
+  const entryPath = path.resolve(resolvedExtRoot, entryRel);
+  const relToRoot = path.relative(resolvedExtRoot, entryPath);
+  if (relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) {
+    throw new Error(`Extension ${id} entrypoint escapes extension root: ${entryRel}`);
+  }
   if (!fs.existsSync(entryPath)) {
     throw new Error(`Extension entrypoint not found: ${entryPath}`);
+  }
+  const realRoot = fs.realpathSync(resolvedExtRoot);
+  const realEntry = fs.realpathSync(entryPath);
+  const realRel = path.relative(realRoot, realEntry);
+  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    throw new Error(`Extension ${id} entrypoint resolves outside extension root: ${entryRel}`);
   }
 
   const extSlug = safeSlug(id);

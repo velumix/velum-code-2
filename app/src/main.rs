@@ -804,9 +804,23 @@ impl Workspace {
                     this.preview.update(cx, |p, cx| p.set_obscured(true, cx));
                     cx.notify();
                 }
-                PreviewEvent::OpenExternal(target) => {
-                    if let Some(app) = this.app_handle() {
-                        let _ = backend::open_path(&app, target);
+                PreviewEvent::OpenExternalUrl(target) => {
+                    if !crate::workspace::open_external_url(target) {
+                        this.push(
+                            this.active,
+                            Entry::Notice {
+                                text: format!("Blocked unsupported external URL: {target}").into(),
+                                error: true,
+                            },
+                            cx,
+                        );
+                    }
+                }
+                PreviewEvent::OpenLocalFile(path) => {
+                    if path.is_file() {
+                        if let Some(app) = this.app_handle() {
+                            let _ = backend::open_path(&app, &path.display().to_string());
+                        }
                     }
                 }
             });
@@ -839,6 +853,19 @@ impl Workspace {
             |this, _, event: &SearchEvent, window, cx| match event {
                 SearchEvent::OpenLocation { path, row, column } => {
                     this.open_in_editor(path.clone(), Some(*row), Some(*column), window, cx);
+                }
+                SearchEvent::RequestReplace { paths, is_all } => {
+                    let mut dirty = this.editor.read(cx).dirty_tab_paths();
+                    dirty.extend(this.editor_split.read(cx).dirty_tab_paths());
+                    let paths = paths.clone();
+                    let is_all = *is_all;
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.search_panel
+                                .update(cx, |s, cx| s.execute_replace(paths, is_all, dirty, cx));
+                        });
+                    })
+                    .detach();
                 }
                 SearchEvent::FilesReplaced(paths) => {
                     for path in paths {

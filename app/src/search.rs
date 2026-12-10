@@ -57,6 +57,10 @@ pub enum SearchEvent {
         row: u32,
         column: u32,
     },
+    RequestReplace {
+        paths: Vec<PathBuf>,
+        is_all: bool,
+    },
     FilesReplaced(Vec<PathBuf>),
 }
 
@@ -79,6 +83,8 @@ pub struct SearchPanel {
     truncated: bool,
     total_hits: usize,
     results: Vec<FileMatches>,
+    last_search_query: String,
+    last_search_options: SearchOptions,
     collapsed_files: HashSet<PathBuf>,
     notice: Option<String>,
     error: Option<String>,
@@ -146,6 +152,8 @@ impl SearchPanel {
             truncated: false,
             total_hits: 0,
             results: Vec::new(),
+            last_search_query: String::new(),
+            last_search_options: SearchOptions::default(),
             collapsed_files: HashSet::new(),
             notice: None,
             error: None,
@@ -167,7 +175,10 @@ impl SearchPanel {
             return;
         }
         self.workspace = workspace;
+        self.generation = self.generation.wrapping_add(1);
+        self.searching = false;
         self.results.clear();
+        self.last_search_query.clear();
         self.collapsed_files.clear();
         self.has_searched = false;
         self.total_hits = 0;
@@ -192,13 +203,59 @@ impl SearchPanel {
         cx.notify();
     }
 
-    fn replace_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let raw = self.query.read(cx).value().trim().to_owned();
+    fn request_replace_files(&mut self, paths: Vec<PathBuf>, is_all: bool, cx: &mut Context<Self>) {
+        if paths.is_empty() || self.replacing {
+            return;
+        }
+        cx.emit(SearchEvent::RequestReplace { paths, is_all });
+    }
+
+    pub fn execute_replace(
+        &mut self,
+        paths: Vec<PathBuf>,
+        is_all: bool,
+        dirty_open_paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let (raw, options) = if !self.last_search_query.is_empty() {
+            (self.last_search_query.clone(), self.last_search_options)
+        } else {
+            let current = self
+                .query
+                .read(cx)
+                .value()
+                .trim_matches(['\r', '\n'])
+                .to_owned();
+            (current, self.search_options())
+        };
         if raw.is_empty() || paths.is_empty() || self.replacing {
             return;
         }
+        let dirty_keys: HashSet<String> = dirty_open_paths
+            .iter()
+            .map(|p| normalize_cmp_path(p))
+            .collect();
+        let mut clean_paths = Vec::with_capacity(paths.len());
+        let mut skipped_dirty = 0usize;
+        for path in paths {
+            if dirty_keys.contains(&normalize_cmp_path(&path)) {
+                skipped_dirty += 1;
+            } else {
+                clean_paths.push(path);
+            }
+        }
+        if clean_paths.is_empty() {
+            self.confirm_replace_all = false;
+            self.error = Some(format!(
+                "Save {} unsaved open file{} before replacing so edits aren't overwritten.",
+                skipped_dirty,
+                if skipped_dirty == 1 { "" } else { "s" },
+            ));
+            cx.notify();
+            return;
+        }
         let replacement = self.replace_input.read(cx).value().to_string();
-        let options = self.search_options();
+        let was_truncated = is_all && self.truncated;
         self.replacing = true;
         self.confirm_replace_all = false;
         self.notice = None;
@@ -207,7 +264,7 @@ impl SearchPanel {
 
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(replace_in_files(&paths, &raw, &replacement, options));
+            let _ = tx.send(replace_in_files(&clean_paths, &raw, &replacement, options));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -217,11 +274,23 @@ impl SearchPanel {
                 this.replacing = false;
                 match result {
                     Ok((files_changed, count, changed_paths)) => {
-                        this.notice = Some(format!(
+                        let mut msg = format!(
                             "Replaced {count} occurrence{} across {files_changed} file{}.",
                             if count == 1 { "" } else { "s" },
                             if files_changed == 1 { "" } else { "s" },
-                        ));
+                        );
+                        if skipped_dirty > 0 {
+                            msg.push_str(&format!(
+                                " Skipped {skipped_dirty} unsaved open file{} (save first).",
+                                if skipped_dirty == 1 { "" } else { "s" },
+                            ));
+                        }
+                        if was_truncated {
+                            msg.push_str(
+                                " Results were capped at 2,000 hits — search again for remaining files.",
+                            );
+                        }
+                        this.notice = Some(msg);
                         if !changed_paths.is_empty() {
                             cx.emit(SearchEvent::FilesReplaced(changed_paths));
                         }
@@ -239,7 +308,7 @@ impl SearchPanel {
 
     pub fn replace_all(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self.results.iter().map(|g| g.path.clone()).collect();
-        self.replace_files(paths, cx);
+        self.request_replace_files(paths, true, cx);
     }
 
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
@@ -249,13 +318,19 @@ impl SearchPanel {
 
     fn run_search_keep_notice(&mut self, cx: &mut Context<Self>) {
         self.confirm_replace_all = false;
-        let raw = self.query.read(cx).value().trim().to_owned();
+        let raw = self
+            .query
+            .read(cx)
+            .value()
+            .trim_matches(['\r', '\n'])
+            .to_owned();
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
         if raw.is_empty() {
             self.searching = false;
             self.has_searched = false;
             self.results.clear();
+            self.last_search_query.clear();
             self.collapsed_files.clear();
             self.total_hits = 0;
             self.truncated = false;
@@ -266,6 +341,7 @@ impl SearchPanel {
 
         let workspace = self.workspace.clone();
         let options = self.search_options();
+        let query_snapshot = raw.clone();
         let filter_raw = if self.filter_open {
             self.files_filter.read(cx).value().trim().to_owned()
         } else {
@@ -299,10 +375,13 @@ impl SearchPanel {
                         this.results = outcome.files;
                         this.total_hits = outcome.total_hits;
                         this.truncated = outcome.truncated;
+                        this.last_search_query = query_snapshot;
+                        this.last_search_options = options;
                         this.error = None;
                     }
                     Err(err) => {
                         this.results.clear();
+                        this.last_search_query.clear();
                         this.total_hits = 0;
                         this.truncated = false;
                         this.error = Some(err);
@@ -639,7 +718,11 @@ impl Render for SearchPanel {
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.replace_files(vec![file_path.clone()], cx);
+                                                    this.request_replace_files(
+                                                        vec![file_path.clone()],
+                                                        false,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(Icon::new(IconName::Replace).xsmall()),
                                         )
@@ -772,6 +855,19 @@ impl FileGlobFilter {
     }
 }
 
+fn normalize_cmp_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    #[cfg(windows)]
+    {
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_owned()
+    }
+}
+
 fn build_search_regex(query: &str, options: SearchOptions) -> Result<regex::Regex, String> {
     let base = if options.use_regex {
         query.to_owned()
@@ -785,6 +881,8 @@ fn build_search_regex(query: &str, options: SearchOptions) -> Result<regex::Rege
     };
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
+        .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|e| format!("Invalid search pattern: {e}"))
 }
@@ -1093,5 +1191,18 @@ mod tests {
         let h = &hits[0];
         assert!(h.preview.starts_with('…'));
         assert_eq!(&h.preview[h.match_start..h.match_end], "NEEDLE_TOKEN");
+    }
+
+    #[test]
+    fn multiline_regex_replace_matches_line_anchors_on_lf_and_crlf() {
+        let re = SearchOptions {
+            case_sensitive: true,
+            use_regex: true,
+            whole_word: false,
+        };
+        let sample = "alpha;\r\nbeta;\r\ngamma;";
+        let (out, count) = replace_in_text(sample, r"^(\w+);$", "${1}_ok;", re).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(out, "alpha_ok;\r\nbeta_ok;\r\ngamma_ok;");
     }
 }
