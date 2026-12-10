@@ -10,7 +10,7 @@ pub use crate::automation::{
     Assignment as AutomationAssignment, Request as AutomationRequest, View as AutomationView,
 };
 pub use crate::bots::{Profile as BotProfile, View as BotsView};
-pub use crate::events::AgentEvent;
+pub use crate::events::{AgentEvent, LimitWindow};
 pub use crate::github::{
     GitHubAuthStatus, GitHubIssue, GitHubLabel, GitHubPullRequest, GitHubRepoDetails,
     GitHubUserProfile,
@@ -19,6 +19,9 @@ pub use crate::history::Summary;
 pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
 pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
 pub use crate::memory::{Note as MemoryNote, Request as MemoryRequest, View as MemoryView};
+pub use crate::message_queue::{
+    Message as QueueMessage, Request as QueueRequest, Snapshot as QueueSnapshot,
+};
 pub use crate::plugin_catalog::View as PluginCatalogView;
 pub use crate::plugins::{
     Command as PluginCommand, Installed as PluginInstalled, Manifest as PluginManifest,
@@ -831,4 +834,13 @@ pub fn set_permissions(
 pub fn check_access(app: &AppHandle, session_id: &str, yolo: bool) -> Result<(), String> {
     crate::runner::agent_check_access(app.clone(), app.state(), session_id.to_owned(), yolo)
         .map(|_| ())
+}
+
+/// Manages a conversation's pending message queue (load, pause, resume, remove, edit, clear).
+pub fn queue_request(
+    app: &AppHandle,
+    session_id: &str,
+    request: QueueRequest,
+) -> Result<QueueSnapshot, String> {
+    crate::runner::agent_queue(app.clone(), session_id.to_owned(), request)
 }
