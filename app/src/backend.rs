@@ -13,8 +13,9 @@ pub use velum_code_lib::headless::{
     CodexAuthStatus, Decision, GitHubIssue, GitHubPullRequest, GitHubRepoDetails,
     GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
     PluginCatalogView, PluginInstalled, PluginPreview, Provider, ProviderAccountStatus,
-    ProviderAuthOverview, ProviderInfo, Request, RunOptions, SkillCatalogView, SkillGitHubRepo,
-    SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary,
+    ProviderAuthOverview, ProviderInfo, RemoteInvitation, RemoteStatus, Request, RunOptions,
+    SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot,
+    SubqKeyStatus, Summary, UsbDevice,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -27,6 +28,8 @@ pub enum Event {
     Agent(String),
     /// A change to a conversation's pending approvals/questions.
     Interactions(String),
+    /// Remote companion access status changed (LAN/Tailscale/Tunnel/USB/pairing).
+    RemoteChanged,
 }
 
 /// Starts the backend thread. Resolves to its handle once setup finishes;
@@ -41,6 +44,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 let events = event_tx.clone();
                 headless::on_agent_event(&app, move |payload| {
                     let _ = events.unbounded_send(Event::Agent(payload.to_owned()));
+                });
+                let remote_events = event_tx.clone();
+                headless::on_remote_status(&app, move || {
+                    let _ = remote_events.unbounded_send(Event::RemoteChanged);
                 });
                 headless::on_agent_interactions(&app, move |payload| {
                     let _ = event_tx.unbounded_send(Event::Interactions(payload.to_owned()));
@@ -250,6 +257,66 @@ pub fn configure_skills(
     skill_ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
     headless::configure_skills(app, tab_id, skill_ids)
+}
+
+pub fn remote_status(app: &AppHandle) -> RemoteStatus {
+    headless::remote_status(app)
+}
+
+pub fn remote_lan_check(app: &AppHandle) -> RemoteStatus {
+    headless::remote_lan_check(app)
+}
+
+pub fn remote_lan_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    headless::remote_lan_enable(app, enabled)
+}
+
+pub fn remote_lan_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    headless::remote_lan_pair(app)
+}
+
+pub fn remote_check_tailscale(app: &AppHandle) -> RemoteStatus {
+    headless::remote_check_tailscale(app)
+}
+
+pub fn remote_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    headless::remote_enable(app, enabled)
+}
+
+pub fn remote_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    headless::remote_pair(app)
+}
+
+pub fn remote_tunnel_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    headless::remote_tunnel_enable(app, enabled)
+}
+
+pub fn remote_tunnel_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    headless::remote_tunnel_pair(app)
+}
+
+pub fn remote_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    headless::remote_usb_devices()
+}
+
+pub fn remote_usb_connect(app: &AppHandle, serial: &str) -> Result<RemoteStatus, String> {
+    headless::remote_usb_connect(app, serial)
+}
+
+pub fn remote_usb_disconnect(app: &AppHandle) -> RemoteStatus {
+    headless::remote_usb_disconnect(app)
+}
+
+pub fn remote_approve(app: &AppHandle, code: &str, control: bool) -> Result<(), String> {
+    headless::remote_approve(app, code, control)
+}
+
+pub fn remote_cancel_pairing(app: &AppHandle) {
+    headless::remote_cancel_pairing(app);
+}
+
+pub fn remote_revoke(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::remote_revoke(app, id)
 }
 
 pub fn new_auth_session_id() -> String {

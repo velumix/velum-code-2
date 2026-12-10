@@ -150,21 +150,21 @@ impl WebState {
 
 #[derive(Clone, Serialize)]
 pub struct Status {
-    enabled: bool,
-    url: Option<String>,
-    tailscale: tailscale::Status,
-    devices: Vec<Device>,
-    pending: Option<Pending>,
-    error: Option<String>,
-    usb: Option<usb::Device>,
-    lan_enabled: bool,
-    lan_url: Option<String>,
-    lan_error: Option<String>,
-    lan: lan::Status,
-    tunnel_enabled: bool,
-    tunnel_url: Option<String>,
-    tunnel_error: Option<String>,
-    tunnel: tunnel::Status,
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub tailscale: tailscale::Status,
+    pub devices: Vec<Device>,
+    pub pending: Option<Pending>,
+    pub error: Option<String>,
+    pub usb: Option<usb::Device>,
+    pub lan_enabled: bool,
+    pub lan_url: Option<String>,
+    pub lan_error: Option<String>,
+    pub lan: lan::Status,
+    pub tunnel_enabled: bool,
+    pub tunnel_url: Option<String>,
+    pub tunnel_error: Option<String>,
+    pub tunnel: tunnel::Status,
 }
 
 type ApiResult = Result<Json<Value>, ApiError>;
@@ -432,12 +432,12 @@ pub fn shutdown(app: &AppHandle) {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Invitation {
-    url: String,
-    svg: String,
-    code: String,
-    expires_at: u64,
+    pub url: String,
+    pub svg: String,
+    pub code: String,
+    pub expires_at: u64,
 }
 
 #[tauri::command]

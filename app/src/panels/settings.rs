@@ -60,6 +60,12 @@ impl Workspace {
             &query,
             "tool approvals yolo auto approve ask safety permission",
         );
+        let show_remote = settings_section_visible(
+            active_cat,
+            SettingsCategory::RemoteAccess,
+            &query,
+            "remote mobile companion lan wifi tailscale tunnel cloudflare usb adb pair device qr",
+        );
         let show_theme = settings_section_visible(
             active_cat,
             SettingsCategory::Appearance,
@@ -149,6 +155,7 @@ impl Workspace {
         let any_section = show_providers
             || show_integrations
             || show_approvals
+            || show_remote
             || show_theme
             || show_icons
             || show_toolchains
@@ -248,6 +255,8 @@ impl Workspace {
                                     }
                                     if cat == SettingsCategory::ProvidersAuth {
                                         this.refresh_provider_auth(cx);
+                                    } else if cat == SettingsCategory::RemoteAccess {
+                                        this.refresh_remote_status(cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1115,6 +1124,12 @@ impl Workspace {
                         }))
                     }),
             );
+        }
+
+        if show_remote {
+            body = body
+                .child(section("REMOTE & MOBILE COMPANION ACCESS"))
+                .child(self.remote_access_section(cx));
         }
 
         if show_theme {

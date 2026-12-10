@@ -25,6 +25,7 @@ pub use crate::provider_auth::{
 };
 pub use crate::provider_models::{Catalog, Model, RunOptions};
 pub use crate::providers::Provider;
+pub use crate::remote::{Invitation as RemoteInvitation, Status as RemoteStatus};
 pub use crate::runner::NewInfo;
 pub use crate::skill_catalog::View as SkillCatalogView;
 pub use crate::skill_github::GitHubRepoResult as SkillGitHubRepo;
@@ -32,6 +33,7 @@ pub use crate::skills::{
     Installed as SkillInstalled, LocalDraft as SkillLocalDraft, Preview as SkillPreview,
 };
 pub use crate::subq::KeyStatus as SubqKeyStatus;
+pub use crate::usb::Device as UsbDevice;
 
 /// Serves the per-turn MCP tool adapter when this process was launched as
 /// one (`--velum-tool-stdio`) and returns true. Native shells must call this
@@ -88,6 +90,11 @@ pub fn on_agent_event(app: &AppHandle, f: impl Fn(&str) + Send + 'static) {
 /// `{"id": session, "snapshot": {"generation", "revision", "active", "requests": [...]}}`.
 pub fn on_agent_interactions(app: &AppHandle, f: impl Fn(&str) + Send + 'static) {
     app.listen_any("agent-interactions", move |event| f(event.payload()));
+}
+
+/// Calls `f` whenever remote companion status changes (`remote-status` event).
+pub fn on_remote_status(app: &AppHandle, f: impl Fn() + Send + 'static) {
+    app.listen_any("remote-status", move |_| f());
 }
 
 /// Registers a session; see `agent_new` for the WebView equivalent.
@@ -640,4 +647,68 @@ pub fn configure_skills(
     skill_ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
     crate::runner::agent_configure_skills(app.clone(), app.state(), tab_id.to_owned(), skill_ids)
+}
+
+/// Snapshot of LAN, Tailscale, Tunnel, USB, paired devices & pending approvals.
+pub fn remote_status(app: &AppHandle) -> RemoteStatus {
+    crate::remote::remote_status(app.state())
+}
+
+pub fn remote_lan_check(app: &AppHandle) -> RemoteStatus {
+    crate::remote::remote_lan_check(app.clone())
+}
+
+pub fn remote_lan_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    tauri::async_runtime::block_on(crate::remote::remote_lan_enable(app.clone(), enabled))
+}
+
+pub fn remote_lan_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    crate::remote::remote_lan_pair(app.clone())
+}
+
+pub fn remote_check_tailscale(app: &AppHandle) -> RemoteStatus {
+    tauri::async_runtime::block_on(crate::remote::remote_check_tailscale(app.clone()))
+}
+
+pub fn remote_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    tauri::async_runtime::block_on(crate::remote::remote_enable(app.clone(), enabled))
+}
+
+pub fn remote_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    crate::remote::remote_pair(app.clone())
+}
+
+pub fn remote_tunnel_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    tauri::async_runtime::block_on(crate::remote::remote_tunnel_enable(app.clone(), enabled))
+}
+
+pub fn remote_tunnel_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    crate::remote::remote_tunnel_pair(app.clone())
+}
+
+pub fn remote_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    tauri::async_runtime::block_on(crate::remote::remote_usb_devices())
+}
+
+pub fn remote_usb_connect(app: &AppHandle, serial: &str) -> Result<RemoteStatus, String> {
+    tauri::async_runtime::block_on(crate::remote::remote_usb_connect(
+        app.clone(),
+        serial.to_owned(),
+    ))
+}
+
+pub fn remote_usb_disconnect(app: &AppHandle) -> RemoteStatus {
+    tauri::async_runtime::block_on(crate::remote::remote_usb_disconnect(app.clone()))
+}
+
+pub fn remote_approve(app: &AppHandle, code: &str, control: bool) -> Result<(), String> {
+    crate::remote::remote_approve(app.clone(), code.to_owned(), control)
+}
+
+pub fn remote_cancel_pairing(app: &AppHandle) {
+    crate::remote::remote_cancel_pairing(app.clone());
+}
+
+pub fn remote_revoke(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::remote::remote_revoke(app.clone(), id.to_owned())
 }
