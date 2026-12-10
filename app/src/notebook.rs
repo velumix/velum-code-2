@@ -657,7 +657,7 @@ impl NotebookPanel {
     }
 
     pub fn kernel_state(&self) -> KernelState {
-        self.kernel_state
+        self.kernel_state.clone()
     }
 
     pub fn disconnect_kernel(&mut self, cx: &mut Context<Self>) {

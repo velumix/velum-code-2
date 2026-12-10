@@ -1062,7 +1062,7 @@ impl Workspace {
         let trimmed = raw.trim_start();
         if trimmed.starts_with('/') && !trimmed.contains(' ') {
             let needle = trimmed.to_ascii_lowercase();
-            let cmds: [(&str, &str); 7] = [
+            let cmds: [(&str, &str); 8] = [
                 ("/new", "Start a new agent thread"),
                 ("/diff", "Open Source Control & Git Diff"),
                 ("/terminal", "Toggle docked terminal"),
