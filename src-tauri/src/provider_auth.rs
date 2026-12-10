@@ -30,11 +30,11 @@ impl vt100::Callbacks for TerminalReplies {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
-    phase: &'static str,
-    url: Option<String>,
-    message: &'static str,
+    pub phase: &'static str,
+    pub url: Option<String>,
+    pub message: &'static str,
 }
 struct Session {
     id: String,
@@ -115,7 +115,7 @@ impl Session {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeAuthStatus {
     #[serde(default)]
@@ -505,6 +505,79 @@ fn read_claude_auth_status(path: &std::path::Path) -> Result<ClaudeAuthStatus, S
 
 pub(crate) fn claude_is_authenticated(path: &std::path::Path) -> bool {
     read_claude_auth_status(path).is_ok_and(|s| s.logged_in)
+}
+
+pub fn claude_auth_status_sync() -> Result<ClaudeAuthStatus, String> {
+    let path = crate::providers::Provider::Claude
+        .resolve()
+        .ok_or("Install the Claude CLI first.")?;
+    read_claude_auth_status(&path)
+}
+
+pub fn claude_auth_logout_sync() -> Result<ClaudeAuthStatus, String> {
+    let path = crate::providers::Provider::Claude
+        .resolve()
+        .ok_or("Install the Claude CLI first.")?;
+    let mut cmd = hidden_command(&path);
+    cmd.args(["auth", "logout"]);
+    let child = cmd
+        .spawn()
+        .map_err(|_| "Could not run Claude sign-out.".to_string())?;
+    let output = wait_for_output(child, Duration::from_secs(6))
+        .ok_or_else(|| "Timed out signing out of Claude.".to_string())?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Could not sign out of Claude.".to_string()
+        } else {
+            err
+        });
+    }
+    crate::provider_models::invalidate(crate::providers::Provider::Claude);
+    read_claude_auth_status(&path)
+}
+
+/// Checks whether Antigravity CLI already has a valid account in its keyring.
+pub fn antigravity_is_authenticated_sync() -> bool {
+    let Some(path) = crate::providers::Provider::Antigravity.resolve() else {
+        return false;
+    };
+    let mut cmd = hidden_command(&path);
+    cmd.arg("models");
+    let Ok(child) = cmd.spawn() else {
+        return false;
+    };
+    wait_for_output(child, Duration::from_secs(4)).is_some_and(|out| out.status.success())
+}
+
+/// Heuristic check for Codex CLI credentials (`OPENAI_API_KEY` or `~/.codex/auth.json`).
+pub fn codex_is_authenticated_sync() -> bool {
+    if std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+        return true;
+    }
+    let home = crate::pty::home_dir();
+    let auth_file = home.join(".codex").join("auth.json");
+    std::fs::metadata(auth_file).is_ok_and(|m| m.is_file() && m.len() > 2)
+}
+
+/// Heuristic check for OpenCode credentials (saved SubQ key, OpenCode auth store, or API env).
+pub fn opencode_is_authenticated_sync() -> bool {
+    if crate::subq::effective_key().is_some() {
+        return true;
+    }
+    for var in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"] {
+        if std::env::var(var).is_ok_and(|k| !k.trim().is_empty()) {
+            return true;
+        }
+    }
+    let home = crate::pty::home_dir();
+    let candidates = [
+        home.join(".local/share/opencode/auth.json"),
+        home.join(".config/opencode/auth.json"),
+    ];
+    candidates
+        .into_iter()
+        .any(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 2))
 }
 
 fn claude_authorization_url(screen: &str) -> Option<String> {

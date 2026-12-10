@@ -135,6 +135,31 @@ impl Provider {
             prompt.into()
         }
     }
+    pub fn setup_url(self) -> &'static str {
+        match self {
+            Provider::Muse => "https://github.com/velumix/VelumCode#providers",
+            Provider::Codex => "https://developers.openai.com/codex/cli/",
+            Provider::Claude => "https://code.claude.com/docs/en/overview",
+            Provider::Antigravity => "https://antigravity.google/docs/getting-started?tab=cli",
+            Provider::Bonsai => "http://localhost:8080",
+            Provider::OpenCode => "https://opencode.ai/docs",
+            Provider::SubQ => "https://console.subq.ai/api-keys",
+            Provider::MiMo => "https://platform.xiaomimimo.com",
+            Provider::SillyTavern => "https://docs.sillytavern.app/",
+        }
+    }
+
+    pub fn login_cli_command(self) -> Option<&'static str> {
+        match self {
+            Provider::Muse => Some("muse login"),
+            Provider::Codex => Some("codex login"),
+            Provider::Claude => Some("claude auth login"),
+            Provider::Antigravity => Some("agy"),
+            Provider::OpenCode => Some("opencode auth login"),
+            Provider::MiMo => Some("mimo auth login"),
+            Provider::Bonsai | Provider::SubQ | Provider::SillyTavern => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -154,17 +179,7 @@ pub fn provider_status() -> Vec<Info> {
             name: id.label(),
             command: id.command(),
             installed: id.resolve().is_some(),
-            setup_url: match id {
-                Provider::Muse => "https://github.com/velumix/VelumCode#providers",
-                Provider::Codex => "https://developers.openai.com/codex/cli/",
-                Provider::Claude => "https://code.claude.com/docs/en/overview",
-                Provider::Antigravity => "https://antigravity.google/docs/getting-started?tab=cli",
-                Provider::Bonsai => "http://localhost:8080",
-                Provider::OpenCode => "https://opencode.ai/docs",
-                Provider::SubQ => "https://console.subq.ai/api-keys",
-                Provider::MiMo => "https://platform.xiaomimimo.com",
-                Provider::SillyTavern => "https://docs.sillytavern.app/",
-            },
+            setup_url: id.setup_url(),
         })
         .collect()
 }
@@ -812,5 +827,25 @@ mod tests {
         std::fs::write(dir.join(".muse-version"), "../evil").unwrap();
         assert_eq!(resolve_native_muse_binary(&shim), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_setup_urls_and_cli_login_commands_are_valid() {
+        for provider in Provider::ALL {
+            let url = provider.setup_url();
+            assert!(
+                url.starts_with("https://") || url.starts_with("http://"),
+                "{provider:?} setup_url should be http(s): {url}"
+            );
+            if let Some(cmd) = provider.login_cli_command() {
+                assert!(
+                    !cmd.trim().is_empty(),
+                    "{provider:?} login_cli_command must not be blank"
+                );
+            }
+        }
+        assert_eq!(Provider::Claude.login_cli_command(), Some("claude auth login"));
+        assert_eq!(Provider::Codex.login_cli_command(), Some("codex login"));
+        assert_eq!(Provider::SubQ.login_cli_command(), None);
     }
 }

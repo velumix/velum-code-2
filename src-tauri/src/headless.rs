@@ -7,6 +7,7 @@ use tauri::{AppHandle, Listener, Manager};
 
 pub use crate::bots::{Profile as BotProfile, View as BotsView};
 pub use crate::events::AgentEvent;
+pub use crate::github::{GitHubAuthStatus, GitHubUserProfile};
 pub use crate::history::Summary;
 pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
 pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
@@ -15,9 +16,11 @@ pub use crate::plugins::{
     Command as PluginCommand, Installed as PluginInstalled, Manifest as PluginManifest,
     Preview as PluginPreview,
 };
+pub use crate::provider_auth::{ClaudeAuthStatus, Snapshot as AuthSnapshot};
 pub use crate::provider_models::{Catalog, Model, RunOptions};
 pub use crate::providers::Provider;
 pub use crate::runner::NewInfo;
+pub use crate::subq::KeyStatus as SubqKeyStatus;
 
 /// Serves the per-turn MCP tool adapter when this process was launched as
 /// one (`--velum-tool-stdio`) and returns true. Native shells must call this
@@ -353,6 +356,108 @@ pub fn plugins_install(
 /// Enables or disables an installed Velum plugin.
 pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
     crate::plugins::plugins_enable(app.state(), id.to_owned(), enabled)
+}
+
+/// Aggregated authentication status across providers and GitHub for Settings.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderAuthOverview {
+    pub claude: Option<ClaudeAuthStatus>,
+    pub antigravity_signed_in: bool,
+    pub codex_signed_in: bool,
+    pub opencode_signed_in: bool,
+    pub subq: SubqKeyStatus,
+    pub github: GitHubAuthStatus,
+}
+
+/// Scans provider & GitHub authentication state. Blocking: call from a worker thread.
+pub fn provider_auth_overview(app: &AppHandle) -> ProviderAuthOverview {
+    let claude = crate::provider_auth::claude_auth_status_sync().ok();
+    let antigravity_signed_in = crate::provider_auth::antigravity_is_authenticated_sync();
+    let codex_signed_in = crate::provider_auth::codex_is_authenticated_sync();
+    let opencode_signed_in = crate::provider_auth::opencode_is_authenticated_sync();
+    let subq = crate::subq::key_status();
+    let github = crate::github::auth_status_sync(&app.state::<crate::github::GitHubState>());
+    ProviderAuthOverview {
+        claude,
+        antigravity_signed_in,
+        codex_signed_in,
+        opencode_signed_in,
+        subq,
+        github,
+    }
+}
+
+pub fn new_auth_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn claude_auth_status() -> Result<ClaudeAuthStatus, String> {
+    crate::provider_auth::claude_auth_status_sync()
+}
+
+pub fn claude_auth_logout() -> Result<ClaudeAuthStatus, String> {
+    crate::provider_auth::claude_auth_logout_sync()
+}
+
+pub fn claude_login_start(
+    app: &AppHandle,
+    id: &str,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    crate::provider_auth::claude_login_start(
+        app.clone(),
+        app.state(),
+        id.to_owned(),
+        mode.map(str::to_owned),
+    )
+}
+
+pub fn claude_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    crate::provider_auth::claude_login_status(app.state(), id.to_owned())
+}
+
+pub fn claude_login_cancel(app: &AppHandle, id: &str) {
+    crate::provider_auth::claude_login_cancel(app.state(), id.to_owned());
+}
+
+pub fn antigravity_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::antigravity_login_start(app.clone(), app.state(), id.to_owned())
+}
+
+pub fn antigravity_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    crate::provider_auth::antigravity_login_status(app.state(), id.to_owned())
+}
+
+pub fn antigravity_login_submit(app: &AppHandle, id: &str, code: &str) -> Result<(), String> {
+    crate::provider_auth::antigravity_login_submit(app.state(), id.to_owned(), code.to_owned())
+}
+
+pub fn antigravity_login_cancel(app: &AppHandle, id: &str) {
+    crate::provider_auth::antigravity_login_cancel(app.state(), id.to_owned());
+}
+
+pub fn subq_key_status() -> SubqKeyStatus {
+    crate::subq::key_status()
+}
+
+pub fn subq_key_save(app: &AppHandle, key: &str) -> Result<SubqKeyStatus, String> {
+    crate::subq::save_key_sync(&app.state::<crate::subq::SubqStore>(), key)
+}
+
+pub fn subq_key_clear(app: &AppHandle) -> Result<SubqKeyStatus, String> {
+    crate::subq::clear_key_sync(&app.state::<crate::subq::SubqStore>())
+}
+
+pub fn github_auth_status(app: &AppHandle) -> GitHubAuthStatus {
+    crate::github::auth_status_sync(&app.state::<crate::github::GitHubState>())
+}
+
+pub fn github_save_pat(app: &AppHandle, token: &str) -> Result<GitHubUserProfile, String> {
+    crate::github::save_pat_sync(&app.state::<crate::github::GitHubState>(), token)
+}
+
+pub fn github_clear_pat(app: &AppHandle) -> Result<(), String> {
+    crate::github::clear_pat_sync(&app.state::<crate::github::GitHubState>())
 }
 
 /// Uninstalls a Velum plugin by id.
