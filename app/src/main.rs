@@ -373,6 +373,12 @@ struct Workspace {
     /// Short-lived messages in the bottom-right corner; see `workspace::toast`.
     toasts: Vec<workspace::Toast>,
     next_toast_id: u64,
+    /// Holds keyboard focus when nothing inside the window does. GPUI sends
+    /// keystrokes along the focused element's path; with no focus, or focus on
+    /// an element no longer drawn, that path is only the window root, which
+    /// never reaches the `on_action` handlers on this view: every global
+    /// shortcut would be dead.
+    focus_handle: FocusHandle,
     palette_open: bool,
     notifications_open: bool,
     more_menu: bool,
@@ -1140,6 +1146,7 @@ impl Workspace {
             notifications: Vec::new(),
             toasts: Vec::new(),
             next_toast_id: 0,
+            focus_handle: cx.focus_handle(),
             palette_open: false,
             notifications_open: false,
             more_menu: false,
@@ -1186,6 +1193,16 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Once this frame is drawn, take focus back if it sits outside the
+        // drawn tree: after launch, or when a closed dialog's input still
+        // holds it. Checked after the draw, since `contains_focused` reads
+        // the last rendered frame.
+        let focus = self.focus_handle.clone();
+        window.defer(cx, move |window, cx| {
+            if !focus.contains_focused(window, cx) {
+                window.focus(&focus, cx);
+            }
+        });
         let preview_obscured =
             !self.preview_open || self.view != ViewKind::Editor || self.has_any_overlay_open();
         self.preview
@@ -1314,6 +1331,7 @@ impl Render for Workspace {
             .size_full()
             .bg(c::bg())
             .text_color(c::text())
+            .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_modal_capture_key))
             .on_action(
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
