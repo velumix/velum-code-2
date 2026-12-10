@@ -340,7 +340,7 @@ impl Render for SearchPanel {
 
         v_flex()
             .size_full()
-            .bg(c::surface())
+            .bg(c::panel())
             .child(
                 v_flex()
                     .p_2()

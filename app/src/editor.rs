@@ -2441,7 +2441,7 @@ impl EditorPane {
                             .text_color(c::text_subtle())
                             .child(format!(
                                 "Tree-sitter syntax highlighting across 36 languages · {}",
-                                c::active().label()
+                                c::theme_name()
                             )),
                     ),
             )

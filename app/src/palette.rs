@@ -414,19 +414,37 @@ pub fn terminal_palette_for_custom(p: Palette) -> TerminalPalette {
 
 static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(AppTheme::OneDark as usize);
 static CUSTOM_COLORS: RwLock<Option<ThemeColors>> = RwLock::new(None);
+/// The imported theme's display name, kept beside its colors.
+static CUSTOM_NAME: RwLock<Option<String>> = RwLock::new(None);
 
 pub fn set_active(theme: AppTheme) {
     if let Ok(mut guard) = CUSTOM_COLORS.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = CUSTOM_NAME.write() {
         *guard = None;
     }
     ACTIVE_THEME.store(theme as usize, Ordering::Relaxed);
 }
 
 /// Switches to an imported theme's colors (or back to the built-in, on `None`).
-pub fn set_custom_colors(colors: Option<ThemeColors>) {
+pub fn set_custom_colors(colors: Option<(ThemeColors, String)>) {
+    let (colors, name) = colors.unzip();
     if let Ok(mut guard) = CUSTOM_COLORS.write() {
         *guard = colors;
     }
+    if let Ok(mut guard) = CUSTOM_NAME.write() {
+        *guard = name;
+    }
+}
+
+/// The name of the theme in use: the imported one if any, else the built-in.
+pub fn theme_name() -> String {
+    CUSTOM_NAME
+        .read()
+        .ok()
+        .and_then(|name| name.clone())
+        .unwrap_or_else(|| active().label().to_owned())
 }
 
 pub fn preview_swatches(theme: AppTheme) -> [u32; 4] {
@@ -544,20 +562,26 @@ fn hsla_to_hex(color: Hsla) -> u32 {
     (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
 }
 
-/// `color` if it reads on the status bar (3:1, as for icons), else the
-/// status bar's own text color. A theme that paints the status bar (VS Code's
-/// blue `statusBar.background`) would otherwise drown green or red signals.
+/// `color` made readable on the status bar (3:1, as for icons). A signal
+/// that is too faint is blended toward the bar's text color only as far as it
+/// needs, so green stays green: darker on a light bar, paler on a colored one
+/// like VS Code's blue `statusBar.background`.
 pub fn on_status_bar(color: Hsla) -> Hsla {
     let roles = current().roles;
     signal_on(color, roles.status_bar, roles.status_bar_fg)
 }
 
 fn signal_on(color: Hsla, bar: u32, bar_fg: u32) -> Hsla {
-    if contrast(hsla_to_hex(color), bar) >= 3.0 {
-        color
-    } else {
-        rgb(bar_fg).into()
+    const TARGET: f32 = 3.0;
+    let hex = hsla_to_hex(color);
+    if contrast(hex, bar) >= TARGET {
+        return color;
     }
+    (5..=100)
+        .step_by(5)
+        .map(|pct| mix_rgb(hex, bar_fg, pct))
+        .find(|&c| contrast(c, bar) >= TARGET)
+        .map_or_else(|| rgb(bar_fg).into(), |c| rgb(c).into())
 }
 
 #[allow(dead_code)]
@@ -734,11 +758,23 @@ mod tests {
     }
 
     #[test]
-    fn status_signals_fall_back_to_bar_text_on_colored_bars() {
+    fn status_signals_stay_readable_and_keep_their_hue() {
         let green: Hsla = rgb(0x3fb950).into();
-        // A dark bar keeps the green; VS Code's blue bar swaps it for white.
+        // A dark bar keeps the green untouched.
         assert_eq!(hsla_to_hex(signal_on(green, 0x161b22, 0xe6edf3)), 0x3fb950);
-        assert_eq!(hsla_to_hex(signal_on(green, 0x007acc, 0xffffff)), 0xffffff);
+        // VS Code's blue bar (white text) and One Light's pale bar (dark
+        // text): blended just far enough to read, still greener than gray.
+        let one_light_green: Hsla = rgb(0x50a14f).into();
+        for (color, bar, fg) in [
+            (green, 0x007acc, 0xffffff),
+            (one_light_green, 0xeaeaeb, 0x383a42),
+        ] {
+            let out = hsla_to_hex(signal_on(color, bar, fg));
+            assert!(super::contrast(out, bar) >= 3.0, "{out:06x} on {bar:06x}");
+            assert_ne!(out, fg, "fell all the way back to the bar text");
+            let (r, g, b) = ((out >> 16) & 0xff, (out >> 8) & 0xff, out & 0xff);
+            assert!(g > r && g > b, "{out:06x} lost its green");
+        }
     }
 
     #[test]

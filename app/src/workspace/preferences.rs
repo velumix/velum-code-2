@@ -478,7 +478,7 @@ impl Workspace {
                 extensions::find_installed_theme(&self.installed_extensions, custom_id)
             {
                 if let Ok(config) = serde_json::from_str::<ThemeConfig>(&custom.theme_config_json) {
-                    palette::set_custom_colors(Some(custom.colors()));
+                    palette::set_custom_colors(Some((custom.colors(), custom.name.clone())));
                     Theme::change(custom.mode(), None, cx);
                     Theme::global_mut(cx).apply_config(&Rc::new(config));
                     return;

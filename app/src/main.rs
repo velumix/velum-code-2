@@ -1688,6 +1688,7 @@ pub(crate) fn render_entry(
         Entry::Notice { text, error } => h_flex()
             .pt_3()
             .gap_1p5()
+            .items_start()
             .text_meta()
             .text_color(if *error { c::red() } else { c::text_subtle() })
             .child(
@@ -1696,9 +1697,12 @@ pub(crate) fn render_entry(
                 } else {
                     IconName::Info
                 })
-                .xsmall(),
+                .xsmall()
+                .flex_none()
+                .mt(px(2.)),
             )
-            .child(text.clone())
+            // Long errors (request ids, paths) wrap inside the panel.
+            .child(div().flex_1().min_w_0().child(text.clone()))
             .into_any_element(),
         Entry::Tool {
             icon,

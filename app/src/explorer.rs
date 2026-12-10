@@ -693,7 +693,7 @@ impl Render for FileExplorer {
         v_flex()
             .relative()
             .size_full()
-            .bg(c::surface())
+            .bg(c::panel())
             .child(
                 h_flex()
                     .row()

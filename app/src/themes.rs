@@ -38,7 +38,7 @@ use crate::palette::{readable_on, shift, Palette, Roles, TerminalPalette, ThemeC
 /// Bumped when conversion changes, so installed extensions re-convert their
 /// themes from disk on the next start (`extensions::load_installed`).
 /// 2: named roles, alpha compositing, Zed border/status key order.
-pub const THEME_SCHEMA: u32 = 2;
+pub const THEME_SCHEMA: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledTheme {
@@ -568,12 +568,14 @@ fn vscode_base_palette(colors: &Map<String, Value>, is_light: bool) -> Palette {
         180,
     )
     .unwrap_or_else(|| shift(editor_dark, if is_light { -6 } else { 8 }));
+    // Not `activityBar.background`: that is the activity bar's own role now,
+    // and VS Code's light themes keep it dark beside a light sidebar.
     let surface = pick_opaque_color(
         colors,
         &[
-            "activityBar.background",
-            "titleBar.activeBackground",
             "sideBar.background",
+            "editorWidget.background",
+            "titleBar.activeBackground",
         ],
         180,
     )
@@ -620,12 +622,11 @@ fn vscode_base_palette(colors: &Map<String, Value>, is_light: bool) -> Palette {
         140,
     )
     .unwrap_or_else(|| shift(text, if is_light { 42 } else { -46 }));
-    let text_placeholder = pick_opaque_color(
-        colors,
-        &["input.placeholderForeground", "editorLineNumber.foreground"],
-        100,
-    )
-    .unwrap_or_else(|| shift(text_muted, if is_light { 26 } else { -30 }));
+    // Not `editorLineNumber.foreground`: line numbers have their own role,
+    // and themes tint them (VS Code's Light+ uses teal), which would tint
+    // every hint and caption.
+    let text_placeholder = pick_opaque_color(colors, &["input.placeholderForeground"], 100)
+        .unwrap_or_else(|| shift(text_muted, if is_light { 26 } else { -30 }));
     let accent = pick_opaque_color(
         colors,
         &[
@@ -1296,6 +1297,38 @@ mod tests {
         assert!(theme.is_light);
         assert_eq!(theme.roles.unwrap(), Roles::derive(&theme.palette, true));
         config(&theme);
+    }
+
+    /// VS Code's light themes pair a dark activity bar with a light sidebar:
+    /// the dark bar must stay the activity bar's own color, not the surface
+    /// every panel and menu is painted with.
+    #[test]
+    fn vscode_light_theme_keeps_light_panels_beside_a_dark_activity_bar() {
+        let raw = r##"{ "colors": {
+            "editor.background": "#ffffff",
+            "sideBar.background": "#f3f3f3",
+            "activityBar.background": "#2c2c2c",
+            "statusBar.background": "#007acc"
+        } }"##;
+        let theme = convert_vscode_theme("vsx:light", "Light", "vs", raw).unwrap();
+        let roles = theme.roles.unwrap();
+        assert_eq!(theme.palette.surface, 0xf3f3f3);
+        assert_eq!(roles.panel, 0xf3f3f3);
+        assert_eq!(roles.activity_bar, 0x2c2c2c);
+        config(&theme);
+    }
+
+    /// Hints and captions stay neutral when only the line numbers are tinted.
+    #[test]
+    fn vscode_placeholder_text_ignores_tinted_line_numbers() {
+        let raw = r##"{ "colors": {
+            "editor.background": "#ffffff",
+            "editor.foreground": "#000000",
+            "editorLineNumber.foreground": "#237893"
+        } }"##;
+        let theme = convert_vscode_theme("vsx:light", "Light", "vs", raw).unwrap();
+        assert_ne!(theme.palette.text_placeholder, 0x237893);
+        assert_eq!(theme.roles.unwrap().line_number, 0x237893);
     }
 
     /// Registries written before roles existed have no `roles` field.
