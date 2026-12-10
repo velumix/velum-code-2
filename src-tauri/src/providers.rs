@@ -160,6 +160,33 @@ impl Provider {
             Provider::Bonsai | Provider::SubQ | Provider::SillyTavern => None,
         }
     }
+
+    pub fn logout_cli_command(self) -> Option<&'static str> {
+        match self {
+            Provider::Muse => Some("muse logout"),
+            Provider::Codex => Some("codex logout"),
+            Provider::Claude => Some("claude auth logout"),
+            Provider::OpenCode => Some("opencode auth logout"),
+            Provider::MiMo => Some("mimo auth logout"),
+            Provider::Antigravity | Provider::Bonsai | Provider::SubQ | Provider::SillyTavern => {
+                None
+            }
+        }
+    }
+
+    pub fn auth_kind_label(self) -> &'static str {
+        match self {
+            Provider::Claude => "OAuth",
+            Provider::Antigravity => "Google OAuth",
+            Provider::Codex => "ChatGPT OAuth",
+            Provider::Muse => "Meta OAuth",
+            Provider::MiMo => "MiMo OAuth",
+            Provider::OpenCode => "Multi-Provider OAuth",
+            Provider::SubQ => "API Key",
+            Provider::Bonsai => "Local Runtime",
+            Provider::SillyTavern => "Local Bridge",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -849,6 +876,15 @@ mod tests {
             Some("claude auth login")
         );
         assert_eq!(Provider::Codex.login_cli_command(), Some("codex login"));
+        assert_eq!(Provider::Codex.logout_cli_command(), Some("codex logout"));
+        assert_eq!(Provider::Muse.logout_cli_command(), Some("muse logout"));
+        assert_eq!(
+            Provider::MiMo.logout_cli_command(),
+            Some("mimo auth logout")
+        );
         assert_eq!(Provider::SubQ.login_cli_command(), None);
+        assert_eq!(Provider::SubQ.auth_kind_label(), "API Key");
+        assert_eq!(Provider::Codex.auth_kind_label(), "ChatGPT OAuth");
+        assert_eq!(Provider::Bonsai.auth_kind_label(), "Local Runtime");
     }
 }

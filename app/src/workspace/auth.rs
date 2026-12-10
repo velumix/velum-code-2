@@ -1,7 +1,8 @@
 //! Provider & GitHub authentication flows for the Settings panel:
 //! live auth status scanning, Claude Code OAuth, Antigravity Google OAuth,
-//! encrypted SubQ API key verification/storage, GitHub PAT management, and
-//! embedded-terminal CLI sign-in launchers.
+//! OpenAI Codex OAuth (browser + device code), Muse Meta OAuth, MiMo OAuth,
+//! GitHub OAuth device flow + encrypted PAT, encrypted SubQ API key storage,
+//! and interactive terminal CLI auth launchers (e.g. OpenCode multi-provider OAuth).
 use std::time::Duration;
 
 use gpui::*;
@@ -9,12 +10,19 @@ use gpui::*;
 use crate::backend::{self, AuthSnapshot, Provider};
 use crate::{Notification, Workspace};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OAuthTarget {
+    Provider(Provider),
+    GitHub,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveOAuthFlow {
-    pub provider: Provider,
+    pub target: OAuthTarget,
     pub session_id: String,
     pub phase: String,
     pub url: Option<String>,
+    pub device_code: Option<String>,
     pub message: String,
 }
 
@@ -22,14 +30,14 @@ impl ActiveOAuthFlow {
     pub(crate) fn is_running(&self) -> bool {
         matches!(
             self.phase.as_str(),
-            "starting" | "browser" | "code" | "verifying"
+            "starting" | "browser" | "device" | "code" | "verifying"
         )
     }
 }
 
 impl Workspace {
     /// Refreshes CLI installation status and live authentication state across
-    /// all providers (Claude, Antigravity, Codex, OpenCode, SubQ) and GitHub.
+    /// all providers (Claude, Antigravity, Codex, Muse, OpenCode, MiMo, SubQ) and GitHub.
     pub(crate) fn refresh_provider_auth(&mut self, cx: &mut Context<Self>) {
         if self.auth_loading {
             return;
@@ -60,7 +68,13 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn start_claude_login(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+    fn begin_oauth_flow(
+        &mut self,
+        target: OAuthTarget,
+        starting_msg: &'static str,
+        launcher: impl FnOnce(backend::AppHandle, String) -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(app) = self.app_handle() else {
             self.auth_notice = Some(("Agent backend is still starting.".into(), true));
             cx.notify();
@@ -69,31 +83,27 @@ impl Workspace {
         self.cancel_active_oauth(cx);
         let session_id = backend::new_auth_session_id();
         self.active_oauth = Some(ActiveOAuthFlow {
-            provider: Provider::Claude,
+            target,
             session_id: session_id.clone(),
             phase: "starting".into(),
             url: None,
-            message: "Launching Claude Code sign-in…".into(),
+            device_code: None,
+            message: starting_msg.into(),
         });
         self.auth_notice = None;
         cx.notify();
 
-        let app_start = app.clone();
         let id_start = session_id.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(backend::claude_login_start(
-                &app_start,
-                &id_start,
-                Some(mode),
-            ));
+            let _ = tx.send(launcher(app, id_start));
         });
         cx.spawn(async move |this, cx| {
             let Ok(res) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| match res {
-                Ok(()) => this.poll_oauth_session(Provider::Claude, session_id, cx),
+                Ok(()) => this.poll_oauth_session(target, session_id, cx),
                 Err(err) => {
                     this.active_oauth = None;
                     this.auth_notice = Some((err, true));
@@ -102,6 +112,15 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn start_claude_login(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        self.begin_oauth_flow(
+            OAuthTarget::Provider(Provider::Claude),
+            "Launching Claude Code OAuth…",
+            move |app, id| backend::claude_login_start(&app, &id, Some(mode)),
+            cx,
+        );
     }
 
     pub(crate) fn logout_claude(&mut self, cx: &mut Context<Self>) {
@@ -138,43 +157,12 @@ impl Workspace {
     }
 
     pub(crate) fn start_antigravity_login(&mut self, cx: &mut Context<Self>) {
-        let Some(app) = self.app_handle() else {
-            self.auth_notice = Some(("Agent backend is still starting.".into(), true));
-            cx.notify();
-            return;
-        };
-        self.cancel_active_oauth(cx);
-        let session_id = backend::new_auth_session_id();
-        self.active_oauth = Some(ActiveOAuthFlow {
-            provider: Provider::Antigravity,
-            session_id: session_id.clone(),
-            phase: "starting".into(),
-            url: None,
-            message: "Preparing Antigravity Google sign-in…".into(),
-        });
-        self.auth_notice = None;
-        cx.notify();
-
-        let app_start = app.clone();
-        let id_start = session_id.clone();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(backend::antigravity_login_start(&app_start, &id_start));
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(()) => this.poll_oauth_session(Provider::Antigravity, session_id, cx),
-                Err(err) => {
-                    this.active_oauth = None;
-                    this.auth_notice = Some((err, true));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.begin_oauth_flow(
+            OAuthTarget::Provider(Provider::Antigravity),
+            "Preparing Antigravity Google OAuth…",
+            move |app, id| backend::antigravity_login_start(&app, &id),
+            cx,
+        );
     }
 
     pub(crate) fn submit_antigravity_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,7 +172,7 @@ impl Workspace {
         let Some(flow) = self
             .active_oauth
             .as_ref()
-            .filter(|f| f.provider == Provider::Antigravity)
+            .filter(|f| f.target == OAuthTarget::Provider(Provider::Antigravity))
         else {
             return;
         };
@@ -216,15 +204,192 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn start_codex_login(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        let msg = if mode == "device" {
+            "Starting Codex device-code OAuth…"
+        } else {
+            "Launching OpenAI Codex OAuth…"
+        };
+        self.begin_oauth_flow(
+            OAuthTarget::Provider(Provider::Codex),
+            msg,
+            move |app, id| backend::codex_login_start(&app, &id, Some(mode)),
+            cx,
+        );
+    }
+
+    pub(crate) fn logout_codex(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        self.auth_notice = None;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::codex_auth_logout());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.auth_busy = false;
+                match res {
+                    Ok(status) => {
+                        this.auth_overview.codex = status;
+                        this.auth_notice = Some(("Signed out of Codex.".into(), false));
+                    }
+                    Err(err) => {
+                        this.auth_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_muse_login(&mut self, cx: &mut Context<Self>) {
+        self.begin_oauth_flow(
+            OAuthTarget::Provider(Provider::Muse),
+            "Launching Muse OAuth sign-in…",
+            move |app, id| backend::muse_login_start(&app, &id),
+            cx,
+        );
+    }
+
+    pub(crate) fn logout_muse(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        self.auth_notice = None;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::muse_auth_logout());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.auth_busy = false;
+                match res {
+                    Ok(status) => {
+                        this.auth_overview.muse = status;
+                        this.auth_notice = Some(("Signed out of Muse.".into(), false));
+                    }
+                    Err(err) => {
+                        this.auth_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_mimo_login(&mut self, cx: &mut Context<Self>) {
+        self.begin_oauth_flow(
+            OAuthTarget::Provider(Provider::MiMo),
+            "Launching MiMo OAuth sign-in…",
+            move |app, id| backend::mimo_login_start(&app, &id),
+            cx,
+        );
+    }
+
+    pub(crate) fn logout_mimo(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        self.auth_notice = None;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::mimo_auth_logout());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.auth_busy = false;
+                match res {
+                    Ok(status) => {
+                        this.auth_overview.mimo = status;
+                        this.auth_notice = Some(("Signed out of MiMo.".into(), false));
+                    }
+                    Err(err) => {
+                        this.auth_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_github_oauth(&mut self, cx: &mut Context<Self>) {
+        self.begin_oauth_flow(
+            OAuthTarget::GitHub,
+            "Starting GitHub OAuth device flow…",
+            move |app, id| backend::github_oauth_start(&app, &id),
+            cx,
+        );
+    }
+
+    pub(crate) fn logout_github_cli(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        self.auth_notice = None;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::github_cli_logout());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.auth_busy = false;
+                match res {
+                    Ok(()) => {
+                        this.auth_notice = Some(("Signed out of GitHub CLI OAuth.".into(), false));
+                        this.refresh_provider_auth(cx);
+                    }
+                    Err(err) => {
+                        this.auth_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn cancel_active_oauth(&mut self, cx: &mut Context<Self>) {
         let Some(flow) = self.active_oauth.take() else {
             return;
         };
         if let Some(app) = self.app_handle() {
-            match flow.provider {
-                Provider::Claude => backend::claude_login_cancel(&app, &flow.session_id),
-                Provider::Antigravity => backend::antigravity_login_cancel(&app, &flow.session_id),
-                _ => {}
+            match flow.target {
+                OAuthTarget::Provider(Provider::Claude) => {
+                    backend::claude_login_cancel(&app, &flow.session_id);
+                }
+                OAuthTarget::Provider(Provider::Antigravity) => {
+                    backend::antigravity_login_cancel(&app, &flow.session_id);
+                }
+                _ => backend::oauth_login_cancel(&app, &flow.session_id),
             }
         }
         cx.notify();
@@ -232,7 +397,7 @@ impl Workspace {
 
     fn poll_oauth_session(
         &mut self,
-        provider: Provider,
+        target: OAuthTarget,
         session_id: String,
         cx: &mut Context<Self>,
     ) {
@@ -245,10 +410,14 @@ impl Workspace {
                 cx.background_executor()
                     .timer(Duration::from_millis(600))
                     .await;
-                let snap: Result<AuthSnapshot, String> = match provider {
-                    Provider::Claude => backend::claude_login_status(&app, &session_id),
-                    Provider::Antigravity => backend::antigravity_login_status(&app, &session_id),
-                    _ => break,
+                let snap: Result<AuthSnapshot, String> = match target {
+                    OAuthTarget::Provider(Provider::Claude) => {
+                        backend::claude_login_status(&app, &session_id)
+                    }
+                    OAuthTarget::Provider(Provider::Antigravity) => {
+                        backend::antigravity_login_status(&app, &session_id)
+                    }
+                    _ => backend::oauth_login_status(&app, &session_id),
                 };
                 let mut keep_polling = false;
                 let updated = this.update(cx, |this, cx| {
@@ -269,13 +438,14 @@ impl Workspace {
                             }
                             let is_active = matches!(
                                 snapshot.phase,
-                                "starting" | "browser" | "code" | "verifying"
+                                "starting" | "browser" | "device" | "code" | "verifying"
                             );
                             if is_active {
                                 keep_polling = true;
                                 if let Some(flow) = this.active_oauth.as_mut() {
                                     flow.phase = snapshot.phase.to_owned();
                                     flow.url = snapshot.url;
+                                    flow.device_code = snapshot.device_code;
                                     flow.message = snapshot.message.to_owned();
                                 }
                             } else {
@@ -289,7 +459,9 @@ impl Workspace {
                                         error: false,
                                     });
                                     this.refresh_provider_auth(cx);
-                                    this.ensure_catalog(provider, cx);
+                                    if let OAuthTarget::Provider(provider) = target {
+                                        this.ensure_catalog(provider, cx);
+                                    }
                                 }
                             }
                         }
@@ -340,12 +512,13 @@ impl Workspace {
                 match res {
                     Ok(status) => {
                         this.auth_overview.subq = status;
-                        this.auth_overview.opencode_signed_in = true;
+                        this.auth_overview.opencode.signed_in = true;
                         this.auth_notice = Some((
                             "SubQ API key verified and saved (encrypted). Also feeds OpenCode."
                                 .into(),
                             false,
                         ));
+                        this.refresh_provider_auth(cx);
                     }
                     Err(err) => {
                         this.auth_notice = Some((err, true));
@@ -461,6 +634,30 @@ impl Workspace {
         self.auth_notice = Some((
             format!(
                 "Opened `{cmd}` in the terminal below. Click Refresh Auth once sign-in finishes."
+            ),
+            false,
+        ));
+        cx.notify();
+    }
+
+    /// Launches a provider's interactive CLI logout inside Velum's docked terminal.
+    pub(crate) fn launch_provider_cli_logout(
+        &mut self,
+        provider: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = provider.logout_cli_command() else {
+            return;
+        };
+        self.new_terminal_tab(window, cx);
+        if let Some(dock) = &self.terminal {
+            let line = format!("{cmd}\r");
+            dock.update(cx, |d, cx| d.send_input_to_active(&line, window, cx));
+        }
+        self.auth_notice = Some((
+            format!(
+                "Opened `{cmd}` in the terminal below. Click Refresh Auth once sign-out finishes."
             ),
             false,
         ));

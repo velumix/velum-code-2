@@ -10,6 +10,7 @@ use gpui_component::{
 
 use super::excerpt;
 use crate::backend::Provider;
+use crate::workspace::{ActiveOAuthFlow, OAuthTarget};
 use crate::{palette as c, SettingsCategory, ViewKind, Workspace, MONO};
 
 impl Workspace {
@@ -281,12 +282,12 @@ impl Workspace {
             );
         }
 
-        if show_providers {
-            let oauth_running = self
-                .active_oauth
-                .as_ref()
-                .is_some_and(|flow| flow.is_running());
+        let oauth_running = self
+            .active_oauth
+            .as_ref()
+            .is_some_and(|flow| flow.is_running());
 
+        if show_providers {
             let provider_cards: Vec<AnyElement> = Provider::ALL
                 .into_iter()
                 .enumerate()
@@ -299,13 +300,17 @@ impl Workspace {
                     let active_flow = self
                         .active_oauth
                         .as_ref()
-                        .filter(|f| f.provider == provider)
+                        .filter(|f| f.target == OAuthTarget::Provider(provider))
                         .cloned();
                     let claude_logged_in = self
                         .auth_overview
                         .claude
                         .as_ref()
                         .is_some_and(|s| s.logged_in);
+                    let codex_logged_in = self.auth_overview.codex.logged_in;
+                    let muse_signed_in = self.auth_overview.muse.signed_in;
+                    let opencode_signed_in = self.auth_overview.opencode.signed_in;
+                    let mimo_signed_in = self.auth_overview.mimo.signed_in;
 
                     let mut card = v_flex()
                         .id(("settings-provider-card", ix))
@@ -320,7 +325,7 @@ impl Workspace {
                             c::border()
                         });
 
-                    // Top row: provider identity, command badge, live auth status pill, Default + Docs buttons.
+                    // Top row: provider identity, command pill, auth kind pill, live status badge, Default + Docs.
                     card = card.child(
                         h_flex()
                             .gap_2()
@@ -356,6 +361,18 @@ impl Workspace {
                                     .text_xs()
                                     .text_color(c::text_muted())
                                     .child(provider.command()),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(c::bg())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child(provider.auth_kind_label()),
                             )
                             .child(
                                 h_flex()
@@ -414,7 +431,7 @@ impl Workspace {
                             let mut row = h_flex().flex_wrap().gap_1p5().items_center();
                             let claude_ai_btn = Button::new("auth-claude-ai")
                                 .xsmall()
-                                .label("Sign in (Claude.ai)")
+                                .label("Sign in with Claude.ai (OAuth)")
                                 .disabled(oauth_running || self.auth_busy);
                             let claude_ai_btn = if !claude_logged_in {
                                 claude_ai_btn.primary()
@@ -429,7 +446,7 @@ impl Workspace {
                                     Button::new("auth-claude-console")
                                         .ghost()
                                         .xsmall()
-                                        .label("Sign in (API Console)")
+                                        .label("API Console (OAuth)")
                                         .disabled(oauth_running || self.auth_busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.start_claude_login("console", cx);
@@ -449,42 +466,18 @@ impl Workspace {
                             }
                             card = card.child(row);
                             if let Some(flow) = active_flow {
-                                card = card.child(
-                                    h_flex()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .gap_2()
-                                        .rounded_md()
-                                        .bg(c::bg())
-                                        .border_1()
-                                        .border_color(c::accent())
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_xs()
-                                                .text_color(c::text())
-                                                .child(flow.message),
-                                        )
-                                        .child(
-                                            Button::new("auth-claude-cancel")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("Cancel")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_active_oauth(cx);
-                                                })),
-                                        ),
-                                );
+                                card = card.child(self.render_oauth_status_box(
+                                    "claude", flow, false, cx,
+                                ));
                             }
                         }
                         Provider::Antigravity if cli_installed => {
                             let agy_btn = Button::new("auth-agy-login")
                                 .xsmall()
                                 .label(if self.auth_overview.antigravity_signed_in {
-                                    "Re-authenticate Google"
+                                    "Re-authenticate Google (OAuth)"
                                 } else {
-                                    "Sign in with Google"
+                                    "Sign in with Google (OAuth)"
                                 })
                                 .disabled(oauth_running);
                             let agy_btn = if !self.auth_overview.antigravity_signed_in {
@@ -500,87 +493,186 @@ impl Workspace {
                                 )),
                             );
                             if let Some(flow) = active_flow {
-                                let flow_url = flow.url.clone();
-                                let needs_code = flow.phase == "code";
-                                let mut box_el = v_flex()
-                                    .p_2()
-                                    .gap_2()
-                                    .rounded_md()
-                                    .bg(c::bg())
-                                    .border_1()
-                                    .border_color(c::accent())
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_xs()
-                                                    .text_color(c::text())
-                                                    .child(flow.message),
-                                            )
-                                            .when_some(flow_url, |r, url| {
-                                                r.child(
-                                                    Button::new("auth-agy-open-url")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::ExternalLink)
-                                                        .label("Open Browser")
-                                                        .on_click(move |_, _, _| {
-                                                            crate::workspace::open_external_url(
-                                                                &url,
-                                                            );
-                                                        }),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new("auth-agy-cancel")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cancel_active_oauth(cx);
-                                                    })),
-                                            ),
-                                    );
-                                if needs_code {
-                                    box_el = box_el.child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(c::border_strong())
-                                                    .bg(c::surface())
-                                                    .child(
-                                                        Textarea::new(&self.auth_code_input)
-                                                            .appearance(false)
-                                                            .bordered(false),
-                                                    ),
-                                            )
-                                            .child(
-                                                Button::new("auth-agy-submit-code")
-                                                    .primary()
-                                                    .xsmall()
-                                                    .label("Verify Code")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.submit_antigravity_code(
-                                                                window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    );
-                                }
-                                card = card.child(box_el);
+                                card = card.child(self.render_oauth_status_box(
+                                    "agy", flow, true, cx,
+                                ));
                             }
+                        }
+                        Provider::Codex if cli_installed => {
+                            let mut row = h_flex().flex_wrap().gap_1p5().items_center();
+                            let codex_btn = Button::new("auth-codex-browser")
+                                .xsmall()
+                                .label("Sign in with ChatGPT (OAuth)")
+                                .disabled(oauth_running || self.auth_busy);
+                            let codex_btn = if !codex_logged_in {
+                                codex_btn.primary()
+                            } else {
+                                codex_btn.ghost()
+                            };
+                            row = row
+                                .child(codex_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_codex_login("browser", cx);
+                                })))
+                                .child(
+                                    Button::new("auth-codex-device")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Device Code OAuth")
+                                        .disabled(oauth_running || self.auth_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_codex_login("device", cx);
+                                        })),
+                                );
+                            if codex_logged_in {
+                                row = row.child(
+                                    Button::new("auth-codex-logout")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Sign Out")
+                                        .disabled(self.auth_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.logout_codex(cx);
+                                        })),
+                                );
+                            }
+                            card = card.child(row);
+                            if let Some(flow) = active_flow {
+                                card = card.child(self.render_oauth_status_box(
+                                    "codex", flow, false, cx,
+                                ));
+                            }
+                        }
+                        Provider::Muse if cli_installed => {
+                            let mut row = h_flex().flex_wrap().gap_1p5().items_center();
+                            let muse_btn = Button::new("auth-muse-oauth")
+                                .xsmall()
+                                .label("Sign in with Meta (OAuth)")
+                                .disabled(oauth_running || self.auth_busy);
+                            let muse_btn = if !muse_signed_in {
+                                muse_btn.primary()
+                            } else {
+                                muse_btn.ghost()
+                            };
+                            row = row
+                                .child(muse_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_muse_login(cx);
+                                })))
+                                .child(
+                                    Button::new("auth-muse-term")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::SquareTerminal)
+                                        .label("Terminal Login")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.launch_provider_cli_login(
+                                                Provider::Muse,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                            if muse_signed_in {
+                                row = row.child(
+                                    Button::new("auth-muse-logout")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Sign Out")
+                                        .disabled(self.auth_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.logout_muse(cx);
+                                        })),
+                                );
+                            }
+                            card = card.child(row);
+                            if let Some(flow) = active_flow {
+                                card = card.child(self.render_oauth_status_box(
+                                    "muse", flow, false, cx,
+                                ));
+                            }
+                        }
+                        Provider::MiMo if cli_installed => {
+                            let mut row = h_flex().flex_wrap().gap_1p5().items_center();
+                            let mimo_btn = Button::new("auth-mimo-oauth")
+                                .xsmall()
+                                .label("Sign in with MiMo (OAuth)")
+                                .disabled(oauth_running || self.auth_busy);
+                            let mimo_btn = if !mimo_signed_in {
+                                mimo_btn.primary()
+                            } else {
+                                mimo_btn.ghost()
+                            };
+                            row = row
+                                .child(mimo_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_mimo_login(cx);
+                                })))
+                                .child(
+                                    Button::new("auth-mimo-term")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::SquareTerminal)
+                                        .label("Terminal Login")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.launch_provider_cli_login(
+                                                Provider::MiMo,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                            if mimo_signed_in {
+                                row = row.child(
+                                    Button::new("auth-mimo-logout")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Sign Out")
+                                        .disabled(self.auth_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.logout_mimo(cx);
+                                        })),
+                                );
+                            }
+                            card = card.child(row);
+                            if let Some(flow) = active_flow {
+                                card = card.child(self.render_oauth_status_box(
+                                    "mimo", flow, false, cx,
+                                ));
+                            }
+                        }
+                        Provider::OpenCode if cli_installed => {
+                            let mut row = h_flex().flex_wrap().gap_1p5().items_center();
+                            let oc_btn = Button::new("auth-opencode-login")
+                                .xsmall()
+                                .icon(IconName::SquareTerminal)
+                                .label("Connect Provider OAuth / API");
+                            let oc_btn = if !opencode_signed_in {
+                                oc_btn.primary()
+                            } else {
+                                oc_btn.ghost()
+                            };
+                            row = row.child(oc_btn.on_click(cx.listener(|this, _, window, cx| {
+                                this.launch_provider_cli_login(Provider::OpenCode, window, cx);
+                            })));
+                            if opencode_signed_in {
+                                row = row.child(
+                                    Button::new("auth-opencode-logout")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Sign Out (Terminal)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.launch_provider_cli_logout(
+                                                Provider::OpenCode,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                            }
+                            card = card.child(row).child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child("Interactive multi-provider OAuth & API menu (Anthropic, OpenAI, GitHub Copilot, OpenRouter, or shared SubQ key)."),
+                            );
                         }
                         Provider::SubQ => {
                             let has_saved = self.auth_overview.subq.source == "settings";
@@ -631,26 +723,16 @@ impl Workspace {
                                     div()
                                         .text_xs()
                                         .text_color(c::text_placeholder())
-                                        .child("Stored encrypted in subq.json. Automatically shared with OpenCode when set."),
+                                        .child("SubQ uses API keys (no OAuth). Stored encrypted in subq.json and automatically shared with OpenCode."),
                                 );
                         }
-                        other if cli_installed => {
-                            if let Some(cli_cmd) = other.login_cli_command() {
-                                card = card.child(
-                                    h_flex().gap_2().items_center().child(
-                                        Button::new(("auth-cli-login", ix))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::SquareTerminal)
-                                            .label(format!("Sign in in Terminal (`{cli_cmd}`)"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.launch_provider_cli_login(
-                                                    other, window, cx,
-                                                );
-                                            })),
-                                    ),
-                                );
-                            }
+                        Provider::Bonsai | Provider::SillyTavern if cli_installed => {
+                            card = card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child("Runs locally on your machine — no cloud OAuth sign-in required."),
+                            );
                         }
                         _ => {}
                     }
@@ -738,6 +820,11 @@ impl Workspace {
 
         if show_integrations {
             let gh = &self.auth_overview.github;
+            let gh_oauth_flow = self
+                .active_oauth
+                .as_ref()
+                .filter(|f| f.target == OAuthTarget::GitHub)
+                .cloned();
             let (gh_label, gh_color) = match gh.active_source.as_str() {
                 "cli" => {
                     let acct = gh
@@ -745,7 +832,7 @@ impl Workspace {
                         .as_deref()
                         .map(|a| format!(" · @{a}"))
                         .unwrap_or_default();
-                    (format!("Connected{acct} (gh CLI)"), c::green())
+                    (format!("Connected{acct} (gh OAuth)"), c::green())
                 }
                 "pat" => {
                     let acct = gh
@@ -772,109 +859,156 @@ impl Workspace {
                 ("Ready · DPAPI-secured OAuth", c::accent())
             };
 
-            body = body
-                .child(section("GITHUB & CLOUD INTEGRATIONS"))
+            let mut gh_card = v_flex()
+                .p_2p5()
+                .gap_2()
+                .rounded_md()
+                .bg(c::surface())
+                .border_1()
+                .border_color(c::border())
                 .child(
-                    v_flex()
-                        .p_2p5()
+                    h_flex()
                         .gap_2()
-                        .rounded_md()
-                        .bg(c::surface())
-                        .border_1()
-                        .border_color(c::border())
+                        .items_center()
+                        .flex_wrap()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(c::text())
-                                        .child("GitHub Account"),
-                                )
-                                .child(
-                                    h_flex()
-                                        .px_2()
-                                        .py_0p5()
-                                        .gap_1()
-                                        .rounded_full()
-                                        .bg(c::bg())
-                                        .border_1()
-                                        .border_color(c::border())
-                                        .items_center()
-                                        .child(div().size(px(6.)).rounded_full().bg(gh_color))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(gh_color)
-                                                .child(gh_label),
-                                        ),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("auth-gh-tokens-page")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ExternalLink)
-                                        .label("Create PAT")
-                                        .on_click(|_, _, _| {
-                                            crate::workspace::open_external_url(
-                                                "https://github.com/settings/tokens",
-                                            );
-                                        }),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(c::border_strong())
-                                        .bg(c::bg())
-                                        .child(
-                                            Textarea::new(&self.github_pat_input)
-                                                .appearance(false)
-                                                .bordered(false),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("auth-gh-save")
-                                        .primary()
-                                        .xsmall()
-                                        .label("Verify & Save PAT")
-                                        .disabled(self.auth_busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_github_pat(window, cx);
-                                        })),
-                                )
-                                .when(gh.has_pat, |r| {
-                                    r.child(
-                                        Button::new("auth-gh-clear")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Clear PAT")
-                                            .disabled(self.auth_busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_github_pat(cx);
-                                            })),
-                                    )
-                                }),
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(c::text())
+                                .child("GitHub Account"),
                         )
                         .child(
                             div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(c::bg())
+                                .border_1()
+                                .border_color(c::border())
                                 .text_xs()
                                 .text_color(c::text_placeholder())
-                                .child("Powers GitHub PRs, Issues, and plugin previews. Stored encrypted in github.json (or falls back to `gh` CLI)."),
+                                .child("OAuth / PAT"),
+                        )
+                        .child(
+                            h_flex()
+                                .px_2()
+                                .py_0p5()
+                                .gap_1()
+                                .rounded_full()
+                                .bg(c::bg())
+                                .border_1()
+                                .border_color(c::border())
+                                .items_center()
+                                .child(div().size(px(6.)).rounded_full().bg(gh_color))
+                                .child(div().text_xs().text_color(gh_color).child(gh_label)),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("auth-gh-tokens-page")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ExternalLink)
+                                .label("Create PAT")
+                                .on_click(|_, _, _| {
+                                    crate::workspace::open_external_url(
+                                        "https://github.com/settings/tokens",
+                                    );
+                                }),
                         ),
+                );
+            if gh.gh_cli_installed {
+                let oauth_btn = Button::new("auth-gh-oauth")
+                    .xsmall()
+                    .label(if gh.has_cli {
+                        "Re-authenticate GitHub (OAuth)"
+                    } else {
+                        "Sign in with GitHub (OAuth)"
+                    })
+                    .disabled(oauth_running || self.auth_busy);
+                let oauth_btn = if !gh.has_cli && !gh.has_pat {
+                    oauth_btn.primary()
+                } else {
+                    oauth_btn.ghost()
+                };
+                gh_card = gh_card.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(oauth_btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.start_github_oauth(cx);
+                        })))
+                        .when(gh.has_cli, |r| {
+                            r.child(
+                                Button::new("auth-gh-cli-logout")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Sign Out (`gh`)")
+                                    .disabled(self.auth_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logout_github_cli(cx);
+                                    })),
+                            )
+                        }),
+                );
+            }
+            if let Some(flow) = gh_oauth_flow {
+                gh_card = gh_card.child(self.render_oauth_status_box("github", flow, false, cx));
+            }
+            gh_card = gh_card
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .child(
+                                    Textarea::new(&self.github_pat_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                        )
+                        .child(
+                            Button::new("auth-gh-save")
+                                .primary()
+                                .xsmall()
+                                .label("Verify & Save PAT")
+                                .disabled(self.auth_busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_github_pat(window, cx);
+                                })),
+                        )
+                        .when(gh.has_pat, |r| {
+                            r.child(
+                                Button::new("auth-gh-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear PAT")
+                                    .disabled(self.auth_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_github_pat(cx);
+                                    })),
+                            )
+                        }),
                 )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_placeholder())
+                        .child("Powers GitHub PRs, Issues, and plugin previews. Authenticate via GitHub OAuth (`gh` CLI) or save an encrypted PAT."),
+                );
+
+            body = body
+                .child(section("GITHUB & CLOUD INTEGRATIONS"))
+                .child(gh_card)
                 .child(
                     h_flex()
                         .p_2p5()
@@ -1724,6 +1858,138 @@ impl Workspace {
         self.panel_frame("Settings", content, cx)
     }
 
+    fn render_oauth_status_box(
+        &self,
+        id_prefix: &'static str,
+        flow: ActiveOAuthFlow,
+        show_code_input: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let flow_url = flow.url.clone();
+        let device_code = flow.device_code.clone();
+        let needs_code = show_code_input && flow.phase == "code";
+
+        let mut box_el = v_flex()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .bg(c::bg())
+            .border_1()
+            .border_color(c::accent())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(c::text())
+                            .child(flow.message),
+                    )
+                    .when_some(flow_url, |r, url| {
+                        r.child(
+                            Button::new((id_prefix, 1usize))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ExternalLink)
+                                .label("Open Browser")
+                                .on_click(move |_, _, _| {
+                                    crate::workspace::open_external_url(&url);
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new((id_prefix, 2usize))
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_active_oauth(cx);
+                            })),
+                    ),
+            );
+
+        if let Some(code) = device_code {
+            let copy_val = code.clone();
+            box_el = box_el.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c::text_muted())
+                            .child("One-time code:"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(c::accent())
+                            .font_family(MONO)
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child(code),
+                    )
+                    .child(
+                        Button::new((id_prefix, 3usize))
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label("Copy Code")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                                this.auth_notice = Some((
+                                    format!("Copied one-time code `{copy_val}` to clipboard."),
+                                    false,
+                                ));
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if needs_code {
+            box_el = box_el.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::surface())
+                            .child(
+                                Textarea::new(&self.auth_code_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                    )
+                    .child(
+                        Button::new((id_prefix, 4usize))
+                            .primary()
+                            .xsmall()
+                            .label("Verify Code")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_antigravity_code(window, cx);
+                            })),
+                    ),
+            );
+        }
+
+        box_el.into_any_element()
+    }
+
     fn provider_auth_badge(&self, provider: Provider, installed: Option<bool>) -> (String, Hsla) {
         if installed == Some(false) && provider != Provider::SubQ {
             return ("CLI not installed".into(), c::text_placeholder());
@@ -1765,6 +2031,66 @@ impl Workspace {
                     ("Sign in required".into(), c::yellow())
                 }
             }
+            Provider::Codex => {
+                if self.auth_overview.codex.logged_in {
+                    let detail = self
+                        .auth_overview
+                        .codex
+                        .detail
+                        .as_deref()
+                        .unwrap_or("Authenticated");
+                    (format!("Signed in · {detail}"), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Not signed in".into(), c::yellow())
+                }
+            }
+            Provider::Muse => {
+                if self.auth_overview.muse.signed_in {
+                    let detail = self
+                        .auth_overview
+                        .muse
+                        .detail
+                        .as_deref()
+                        .unwrap_or("Signed in");
+                    (detail.to_owned(), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Not signed in".into(), c::yellow())
+                }
+            }
+            Provider::OpenCode => {
+                if self.auth_overview.opencode.signed_in {
+                    let detail = self
+                        .auth_overview
+                        .opencode
+                        .detail
+                        .as_deref()
+                        .unwrap_or("Configured");
+                    (format!("Connected · {detail}"), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Not configured".into(), c::yellow())
+                }
+            }
+            Provider::MiMo => {
+                if self.auth_overview.mimo.signed_in {
+                    let detail = self
+                        .auth_overview
+                        .mimo
+                        .detail
+                        .as_deref()
+                        .unwrap_or("Signed in");
+                    (format!("Signed in · {detail}"), c::green())
+                } else if self.auth_loading {
+                    ("Checking…".into(), c::text_muted())
+                } else {
+                    ("Not signed in".into(), c::yellow())
+                }
+            }
             Provider::SubQ => {
                 if self.auth_overview.subq.configured {
                     let label = if self.auth_overview.subq.source == "settings" {
@@ -1777,26 +2103,8 @@ impl Workspace {
                     ("API key needed".into(), c::yellow())
                 }
             }
-            Provider::Codex => {
-                if self.auth_overview.codex_signed_in {
-                    ("Authenticated".into(), c::green())
-                } else if self.auth_loading {
-                    ("Checking…".into(), c::text_muted())
-                } else {
-                    ("Sign in needed".into(), c::yellow())
-                }
-            }
-            Provider::OpenCode => {
-                if self.auth_overview.opencode_signed_in {
-                    ("Credentials ready".into(), c::green())
-                } else if self.auth_loading {
-                    ("Checking…".into(), c::text_muted())
-                } else {
-                    ("Use SubQ key or CLI auth".into(), c::yellow())
-                }
-            }
-            Provider::Muse | Provider::MiMo | Provider::Bonsai | Provider::SillyTavern => {
-                ("CLI ready".into(), c::green())
+            Provider::Bonsai | Provider::SillyTavern => {
+                ("Local ready · No OAuth".into(), c::green())
             }
         }
     }

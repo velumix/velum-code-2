@@ -16,7 +16,9 @@ pub use crate::plugins::{
     Command as PluginCommand, Installed as PluginInstalled, Manifest as PluginManifest,
     Preview as PluginPreview,
 };
-pub use crate::provider_auth::{ClaudeAuthStatus, Snapshot as AuthSnapshot};
+pub use crate::provider_auth::{
+    ClaudeAuthStatus, CodexAuthStatus, ProviderAccountStatus, Snapshot as AuthSnapshot,
+};
 pub use crate::provider_models::{Catalog, Model, RunOptions};
 pub use crate::providers::Provider;
 pub use crate::runner::NewInfo;
@@ -363,8 +365,10 @@ pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), St
 pub struct ProviderAuthOverview {
     pub claude: Option<ClaudeAuthStatus>,
     pub antigravity_signed_in: bool,
-    pub codex_signed_in: bool,
-    pub opencode_signed_in: bool,
+    pub codex: CodexAuthStatus,
+    pub muse: ProviderAccountStatus,
+    pub opencode: ProviderAccountStatus,
+    pub mimo: ProviderAccountStatus,
     pub subq: SubqKeyStatus,
     pub github: GitHubAuthStatus,
 }
@@ -373,15 +377,19 @@ pub struct ProviderAuthOverview {
 pub fn provider_auth_overview(app: &AppHandle) -> ProviderAuthOverview {
     let claude = crate::provider_auth::claude_auth_status_sync().ok();
     let antigravity_signed_in = crate::provider_auth::antigravity_is_authenticated_sync();
-    let codex_signed_in = crate::provider_auth::codex_is_authenticated_sync();
-    let opencode_signed_in = crate::provider_auth::opencode_is_authenticated_sync();
+    let codex = crate::provider_auth::codex_auth_status_sync();
+    let muse = crate::provider_auth::muse_auth_status_sync();
+    let opencode = crate::provider_auth::opencode_auth_status_sync();
+    let mimo = crate::provider_auth::mimo_auth_status_sync();
     let subq = crate::subq::key_status();
     let github = crate::github::auth_status_sync(&app.state::<crate::github::GitHubState>());
     ProviderAuthOverview {
         claude,
         antigravity_signed_in,
-        codex_signed_in,
-        opencode_signed_in,
+        codex,
+        muse,
+        opencode,
+        mimo,
         subq,
         github,
     }
@@ -430,6 +438,46 @@ pub fn antigravity_login_submit(app: &AppHandle, id: &str, code: &str) -> Result
 
 pub fn antigravity_login_cancel(app: &AppHandle, id: &str) {
     crate::provider_auth::antigravity_login_cancel(app.state(), id.to_owned());
+}
+
+pub fn codex_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    crate::provider_auth::codex_login_start(app, app.state(), id.to_owned(), mode)
+}
+
+pub fn codex_auth_logout() -> Result<CodexAuthStatus, String> {
+    crate::provider_auth::codex_auth_logout_sync()
+}
+
+pub fn muse_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::muse_login_start(app, app.state(), id.to_owned())
+}
+
+pub fn muse_auth_logout() -> Result<ProviderAccountStatus, String> {
+    crate::provider_auth::muse_auth_logout_sync()
+}
+
+pub fn mimo_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::mimo_login_start(app, app.state(), id.to_owned())
+}
+
+pub fn mimo_auth_logout() -> Result<ProviderAccountStatus, String> {
+    crate::provider_auth::mimo_auth_logout_sync()
+}
+
+pub fn github_oauth_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::github_oauth_start(app, app.state(), id.to_owned())
+}
+
+pub fn github_cli_logout() -> Result<(), String> {
+    crate::github::cli_logout_sync()
+}
+
+pub fn oauth_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    crate::provider_auth::oauth_login_status(app.state(), id.to_owned())
+}
+
+pub fn oauth_login_cancel(app: &AppHandle, id: &str) {
+    crate::provider_auth::oauth_login_cancel(app.state(), id.to_owned());
 }
 
 pub fn subq_key_status() -> SubqKeyStatus {

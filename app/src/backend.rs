@@ -9,10 +9,11 @@ use serde_json::Value;
 use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
-    AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus, Decision,
-    GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
-    PluginInstalled, PluginPreview, Provider, ProviderAuthOverview, ProviderInfo, Request,
-    RunOptions, Snapshot, SubqKeyStatus, Summary,
+    AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus,
+    CodexAuthStatus, Decision, GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest,
+    MemoryRequest, MemoryView, NewInfo, PluginInstalled, PluginPreview, Provider,
+    ProviderAccountStatus, ProviderAuthOverview, ProviderInfo, Request, RunOptions, Snapshot,
+    SubqKeyStatus, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -233,6 +234,46 @@ pub fn antigravity_login_submit(app: &AppHandle, id: &str, code: &str) -> Result
 
 pub fn antigravity_login_cancel(app: &AppHandle, id: &str) {
     headless::antigravity_login_cancel(app, id);
+}
+
+pub fn codex_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    headless::codex_login_start(app, id, mode)
+}
+
+pub fn codex_auth_logout() -> Result<CodexAuthStatus, String> {
+    headless::codex_auth_logout()
+}
+
+pub fn muse_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::muse_login_start(app, id)
+}
+
+pub fn muse_auth_logout() -> Result<ProviderAccountStatus, String> {
+    headless::muse_auth_logout()
+}
+
+pub fn mimo_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::mimo_login_start(app, id)
+}
+
+pub fn mimo_auth_logout() -> Result<ProviderAccountStatus, String> {
+    headless::mimo_auth_logout()
+}
+
+pub fn github_oauth_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::github_oauth_start(app, id)
+}
+
+pub fn github_cli_logout() -> Result<(), String> {
+    headless::github_cli_logout()
+}
+
+pub fn oauth_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    headless::oauth_login_status(app, id)
+}
+
+pub fn oauth_login_cancel(app: &AppHandle, id: &str) {
+    headless::oauth_login_cancel(app, id);
 }
 
 pub fn subq_key_save(app: &AppHandle, key: &str) -> Result<SubqKeyStatus, String> {
