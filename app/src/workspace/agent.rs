@@ -1598,11 +1598,7 @@ impl Workspace {
     }
 
     /// Applies a queue control action (pause, resume, remove, clear) to the active thread.
-    pub(crate) fn queue_action(
-        &mut self,
-        request: backend::QueueRequest,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn queue_action(&mut self, request: backend::QueueRequest, cx: &mut Context<Self>) {
         let Some(session) = self
             .threads
             .get(self.active)
