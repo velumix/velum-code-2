@@ -10,7 +10,7 @@ use crate::sample::{self, Entry, ToolState};
 use crate::status_monitor;
 use crate::terminal::{TerminalDock, TerminalEvent};
 use crate::tray;
-use crate::workspace::{relative_time, restored_entries, save_catalog_entry};
+use crate::workspace::{relative_time, restored_entries, save_catalog_entry, ToastKind};
 use crate::{title_from, Backend, Notification, ViewKind, Workspace};
 
 impl Workspace {
@@ -936,6 +936,21 @@ impl Workspace {
             Update::TurnEnd { status, error } => {
                 self.finalize_open_thinking(ix, cx);
                 self.threads[ix].running = false;
+                // A turn that ends out of sight gets a toast; one on screen
+                // already shows its own result.
+                let on_screen =
+                    ix == self.active && (self.view == ViewKind::Chat || self.agent_dock_open);
+                if !on_screen {
+                    let title = self.threads[ix].title.clone();
+                    let (text, kind) = match (&error, status.as_str()) {
+                        (Some(_), _) | (None, "failed") => {
+                            (format!("“{title}” failed"), ToastKind::Error)
+                        }
+                        (None, "cancelled") => (format!("“{title}” stopped"), ToastKind::Info),
+                        (None, _) => (format!("“{title}” finished"), ToastKind::Success),
+                    };
+                    self.toast(text, kind, cx);
+                }
                 self.threads[ix].tools.clear();
                 self.threads[ix]
                     .monitor

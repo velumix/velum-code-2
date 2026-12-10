@@ -1808,7 +1808,7 @@ impl EditorPane {
         h_flex()
             .row_tall()
             .flex_none()
-            .bg(c::surface())
+            .bg(c::tab_bar())
             .border_b_1()
             .border_color(c::border())
             .child(
@@ -1844,19 +1844,19 @@ impl EditorPane {
                             .cursor_pointer()
                             .text_label()
                             .when(is_active, |d| {
-                                d.bg(c::editor_dark()).text_color(c::text()).child(
+                                d.bg(c::tab_active()).text_color(c::tab_active_fg()).child(
                                     div()
                                         .absolute()
                                         .top_0()
                                         .left_0()
                                         .right_0()
                                         .h(px(2.))
-                                        .bg(c::accent()),
+                                        .bg(c::tab_indicator()),
                                 )
                             })
                             .when(!is_active, |d| {
-                                d.bg(c::surface())
-                                    .text_color(c::text_muted())
+                                d.bg(c::tab_inactive())
+                                    .text_color(c::tab_inactive_fg())
                                     .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2204,7 +2204,7 @@ impl EditorPane {
             .radius_control()
             .border_1()
             .border_color(c::border_strong())
-            .bg(c::surface())
+            .bg(c::elevated())
             .shadow_lg()
             .occlude()
             .p_1()
@@ -2380,7 +2380,7 @@ impl Render for EditorPane {
                 cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Focused)),
             )
             .when(self.is_focused_group, |d| {
-                d.border_t_1().border_color(c::accent())
+                d.border_t_1().border_color(c::border_focused())
             })
             .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
             .when_some(pending_close, |d, (ix, title)| {
@@ -2621,7 +2621,7 @@ impl EditorPane {
             .radius_control()
             .border_1()
             .border_color(c::border_strong())
-            .bg(c::surface())
+            .bg(c::elevated())
             .shadow_lg()
             .occlude()
             .p_1()

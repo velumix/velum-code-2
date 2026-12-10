@@ -538,6 +538,28 @@ role_getters!(
     cursor,
 );
 
+fn hsla_to_hex(color: Hsla) -> u32 {
+    let c = color.to_rgb();
+    let ch = |v: f32| ((v.clamp(0., 1.) * 255.).round() as u32) & 0xff;
+    (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
+}
+
+/// `color` if it reads on the status bar (3:1, as for icons), else the
+/// status bar's own text color. A theme that paints the status bar (VS Code's
+/// blue `statusBar.background`) would otherwise drown green or red signals.
+pub fn on_status_bar(color: Hsla) -> Hsla {
+    let roles = current().roles;
+    signal_on(color, roles.status_bar, roles.status_bar_fg)
+}
+
+fn signal_on(color: Hsla, bar: u32, bar_fg: u32) -> Hsla {
+    if contrast(hsla_to_hex(color), bar) >= 3.0 {
+        color
+    } else {
+        rgb(bar_fg).into()
+    }
+}
+
 #[allow(dead_code)]
 pub fn selection() -> Hsla {
     rgba(current().roles.selection_rgba).into()
@@ -550,9 +572,13 @@ pub fn overlay() -> Hsla {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{rgb, Hsla};
     use gpui_component::ThemeConfig;
 
-    use super::{terminal_palette_for_custom, AppTheme, Palette, TerminalPalette, BUILTIN_COLORS};
+    use super::{
+        hsla_to_hex, signal_on, terminal_palette_for_custom, AppTheme, Palette, TerminalPalette,
+        BUILTIN_COLORS,
+    };
 
     /// The 16 base colors and terminal palettes the built-ins had before they
     /// became Zed-format files. Converting the files must reproduce them, so
@@ -705,6 +731,14 @@ mod tests {
                 .count();
             assert_eq!(defined, 41, "theme {} lost syntax tokens", theme.id());
         }
+    }
+
+    #[test]
+    fn status_signals_fall_back_to_bar_text_on_colored_bars() {
+        let green: Hsla = rgb(0x3fb950).into();
+        // A dark bar keeps the green; VS Code's blue bar swaps it for white.
+        assert_eq!(hsla_to_hex(signal_on(green, 0x161b22, 0xe6edf3)), 0x3fb950);
+        assert_eq!(hsla_to_hex(signal_on(green, 0x007acc, 0xffffff)), 0xffffff);
     }
 
     #[test]

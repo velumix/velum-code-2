@@ -112,11 +112,7 @@ impl Workspace {
                     }
                 };
                 let cards: Vec<AnyElement> = if self.extensions_loading {
-                    vec![div()
-                        .py_6()
-                        .text_body()
-                        .text_color(c::text_muted())
-                        .child("Searching registry…")
+                    vec![crate::motion::loading_rows("extensions-loading", "Searching registry…", 6)
                         .into_any_element()]
                 } else if self.extensions_results.is_empty() {
                     vec![div()

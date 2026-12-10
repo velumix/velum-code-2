@@ -1238,7 +1238,7 @@ impl Render for FileExplorer {
                         .radius_control()
                         .border_1()
                         .border_color(c::border_strong())
-                        .bg(c::surface())
+                        .bg(c::elevated())
                         .shadow_lg()
                         .occlude()
                         .p_1()

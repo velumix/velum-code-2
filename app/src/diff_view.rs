@@ -584,6 +584,11 @@ impl Render for DiffPanel {
         v_flex()
             .size_full()
             .bg(c::editor_dark())
+            .child(crate::motion::busy_line(
+                "diff-refresh",
+                self.loading,
+                c::accent(),
+            ))
             .child(
                 h_flex()
                     .row_tall()
@@ -1310,12 +1315,12 @@ impl Render for DiffPanel {
                         {
                             div()
                                 .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_body()
-                                .text_color(c::text_muted())
-                                .child("Loading git diff…")
+                                .p_3()
+                                .child(crate::motion::loading_rows(
+                                    "diff-loading",
+                                    "Loading git diff…",
+                                    8,
+                                ))
                                 .into_any_element()
                         } else if self.left_tab == LeftTab::Changes && self.all_files.is_empty() {
                             v_flex()

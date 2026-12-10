@@ -559,7 +559,7 @@ impl Workspace {
             .flex()
             .items_start()
             .justify_center()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
@@ -571,7 +571,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

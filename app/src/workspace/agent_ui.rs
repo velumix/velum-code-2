@@ -11,12 +11,14 @@ use gpui_kit_assets::IconName as KitIcon;
 
 use crate::backend::Request;
 use crate::explorer;
+use crate::motion;
 use crate::palette as c;
+use crate::sample::Entry;
 use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelPhase};
 use crate::ui::UiStyled as _;
 use crate::workspace::{
-    format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description, reasoning_label,
-    request_button, spinner,
+    dot, format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description,
+    reasoning_label, request_button, spinner,
 };
 use crate::{SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
@@ -286,7 +288,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_md()
                     .p_1()
                     .gap_0p5()
@@ -385,7 +387,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_md()
                     .p_1()
                     .gap_0p5()
@@ -478,7 +480,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_md()
                     .p_1()
                     .gap_0p5()
@@ -532,7 +534,7 @@ impl Workspace {
             .radius_surface()
             .border_1()
             .border_color(c::yellow())
-            .bg(c::surface())
+            .bg(c::elevated())
             .shadow_md()
             .p_3()
             .gap_2()
@@ -851,8 +853,9 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(color.opacity(0.45))
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .overflow_hidden()
+                    .child(motion::sweep_line("status-monitor-sweep", color))
                     .child(
                         v_flex()
                             .id("status-monitor-header")
@@ -1058,7 +1061,7 @@ impl Workspace {
                         .radius_surface()
                         .border_1()
                         .border_color(c::border_strong())
-                        .bg(c::surface())
+                        .bg(c::elevated())
                         .shadow_md()
                         .p_1()
                         .gap_0p5()
@@ -1124,7 +1127,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_md()
                     .p_1()
                     .gap_0p5()
@@ -1171,7 +1174,13 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(crate) fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let live_color = self
+            .threads
+            .get(self.active)
+            .filter(|t| t.running)
+            .map(|t| phase_color(t.monitor.phase));
         let pending_context = self
             .threads
             .get(self.active)
@@ -1188,15 +1197,19 @@ impl Workspace {
             .pt_1()
             .flex()
             .justify_center()
-            .child(
-                v_flex()
+            .child({
+                let card = v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
                     .radius_surface()
                     .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::surface())
-                    .shadow_md()
+                    .border_color(if composer_focused {
+                        c::border_focused()
+                    } else {
+                        c::border_strong()
+                    })
+                    .bg(c::elevated())
+                    .shadow_lg()
                     .child(
                         div()
                             .px_1()
@@ -1370,21 +1383,162 @@ impl Workspace {
                                         cx.listener(|this, _, window, cx| this.send(window, cx)),
                                     )
                             }),
-                    ),
+                    );
+                match live_color {
+                    // A running turn makes the composer border breathe in the
+                    // phase color, so the message box itself shows that work is on.
+                    Some(color) => motion::breathe("composer-live", card, color, |el, col| {
+                        el.border_color(col)
+                    })
+                    .into_any_element(),
+                    None => card.into_any_element(),
+                }
+            })
+    }
+
+    /// True until the active thread has anything but status notices in it.
+    fn conversation_is_empty(&self) -> bool {
+        self.threads.get(self.active).is_some_and(|t| {
+            !t.running && t.entries.iter().all(|e| matches!(e, Entry::Notice { .. }))
+        })
+    }
+
+    /// Shown in place of an empty transcript: what the agent is connected to
+    /// and a few starting prompts that fill the composer.
+    fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const STARTERS: [(&str, &str); 4] = [
+            ("Explain this codebase", "Give me a tour of this codebase: its layout, main modules and how they fit together."),
+            ("Find and fix a bug", "Look for a bug in the open file, explain it, and propose a fix."),
+            ("Write tests", "Write tests for the code in the open file."),
+            ("Review my changes", "Review my uncommitted changes for bugs and anything that could be simpler."),
+        ];
+        let notices: Vec<(SharedString, bool)> = self
+            .threads
+            .get(self.active)
+            .map(|t| {
+                t.entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        Entry::Notice { text, error } => Some((text.clone(), *error)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let folder = self
+            .threads
+            .get(self.active)
+            .map(|t| t.workspace.clone())
+            .unwrap_or_default();
+        let folder = folder
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        v_flex()
+            .id("agent-welcome")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .bg(c::bg())
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child("What should we work on?"),
+                            )
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(c::text_muted())
+                                    .child(if folder.is_empty() {
+                                        "Ask the agent to read, change or run anything in your workspace.".to_string()
+                                    } else {
+                                        format!("Ask the agent to read, change or run anything in {folder}.")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex().flex_wrap().gap_2().children(STARTERS.iter().enumerate().map(
+                            |(ix, (label, prompt))| {
+                                let prompt = *prompt;
+                                h_flex()
+                                    .id(("welcome-starter", ix))
+                                    .gap_1p5()
+                                    .px_3()
+                                    .row()
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .bg(c::elevated())
+                                    .text_label()
+                                    .text_color(c::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.border_color(c::border_focused()).text_color(c::text())
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.composer.update(cx, |s, cx| {
+                                            s.set_value(prompt, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::ArrowRight)
+                                            .xsmall()
+                                            .text_color(c::text_accent()),
+                                    )
+                                    .child(*label)
+                            },
+                        )),
+                    )
+                    .children(notices.into_iter().map(|(text, error)| {
+                        h_flex()
+                            .gap_1p5()
+                            .text_meta()
+                            .text_color(if error { c::error() } else { c::text_subtle() })
+                            .child(dot(if error { c::error() } else { c::success() }))
+                            .child(text)
+                    })),
             )
     }
 
-    pub(crate) fn agent_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn agent_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // The transcript is a cached view; tell it (next tick) when the agent
+        // starts or stops so its working dots follow along.
+        let running = self.threads.get(self.active).is_some_and(|t| t.running);
+        if self.transcript.read(cx).busy() != running {
+            let transcript = self.transcript.clone();
+            cx.defer(move |cx| transcript.update(cx, |t, cx| t.set_busy(running, cx)));
+        }
         v_flex()
             .size_full()
             .bg(c::bg())
             .child(self.agent_toolbar(cx))
             .child(self.more_menu_panel(cx))
-            .child(
+            .child(if self.conversation_is_empty() {
+                self.welcome(cx).into_any_element()
+            } else {
                 self.transcript
                     .clone()
-                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
-            )
+                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
+                    .into_any_element()
+            })
             .child(self.approval_panel(cx))
             .child(self.todos_panel(cx))
             .child(self.status_monitor_panel(cx))
@@ -1392,7 +1546,7 @@ impl Workspace {
             .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
             .child(self.reasoning_menu(cx))
-            .child(self.composer(cx))
+            .child(self.composer(window, cx))
             .into_any_element()
     }
 }

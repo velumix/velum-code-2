@@ -10,6 +10,7 @@ mod extensions;
 mod jupyter;
 mod languages;
 mod lsp;
+mod motion;
 mod notebook;
 mod palette;
 mod panels;
@@ -334,6 +335,9 @@ struct Workspace {
     question_input: Entity<TextareaState>,
     selected_note: Option<String>,
     notifications: Vec<Notification>,
+    /// Short-lived messages in the bottom-right corner; see `workspace::toast`.
+    toasts: Vec<workspace::Toast>,
+    next_toast_id: u64,
     palette_open: bool,
     notifications_open: bool,
     more_menu: bool,
@@ -383,12 +387,8 @@ impl Workspace {
                     this.show_view(ViewKind::Diff, cx);
                 }
                 TranscriptEvent::Notice(text) => {
-                    this.notifications.push(Notification {
-                        tab: None,
-                        text: text.clone(),
-                        error: false,
-                    });
-                    cx.notify();
+                    // "Copied … to clipboard": confirm it briefly, don't file it.
+                    this.toast(text.clone(), workspace::ToastKind::Success, cx);
                 }
             },
         );
@@ -1001,6 +1001,8 @@ impl Workspace {
             question_input,
             selected_note: None,
             notifications: Vec::new(),
+            toasts: Vec::new(),
+            next_toast_id: 0,
             palette_open: false,
             notifications_open: false,
             more_menu: false,
@@ -1042,7 +1044,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let preview_obscured = !self.preview_open
             || self.view != ViewKind::Editor
             || self.palette_open
@@ -1111,7 +1113,7 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.diff_panel.clone())
                 .into_any_element(),
-            ViewKind::Chat => self.agent_panel(cx),
+            ViewKind::Chat => self.agent_panel(window, cx),
             ViewKind::Kanban => v_flex()
                 .size_full()
                 .child(self.kanban_panel(cx))
@@ -1160,7 +1162,7 @@ impl Render for Workspace {
                     .size_range(px(280.)..px(780.))
                     .fixed()
                     .visible(show_agent_dock)
-                    .child(self.agent_panel(cx)),
+                    .child(self.agent_panel(window, cx)),
             );
 
         let body: AnyElement = v_resizable("workspace-v-split")
@@ -1372,7 +1374,28 @@ impl Render for Workspace {
                 this.open_view(ViewKind::Settings, cx);
             }))
             .child(self.title_bar(cx))
-            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(
+                h_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.activity_bar(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    // Background work (backend start, registry, installs) shows
+                    // as a sweep along the top edge, over the content.
+                    .when(self.background_busy(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .child(motion::sweep_line("global-busy", c::accent())),
+                        )
+                    })
+                    .child(self.toast_layer(cx)),
+            )
             .child(self.status_bar(cx))
             .child(self.quick_open_panel(cx))
             .child(self.symbol_picker_panel(cx))
@@ -1477,7 +1500,18 @@ pub(crate) fn render_entry(
                             .xsmall()
                             .into_any_element()
                         })
-                        .child(label.clone()),
+                        .child(if in_progress {
+                            // The label breathes while the model is still reasoning.
+                            motion::breathe(
+                                ("thinking-label", ix),
+                                div().child(label.clone()),
+                                c::purple(),
+                                |el, col| el.text_color(col),
+                            )
+                            .into_any_element()
+                        } else {
+                            label.clone().into_any_element()
+                        }),
                 )
                 .when(has_body && expanded, |d| {
                     d.child(
@@ -1531,13 +1565,18 @@ pub(crate) fn render_entry(
             } else {
                 detail.to_string()
             };
+            let tool_running = *state == ToolState::Running;
             div()
                 .pt_2()
                 .child(
                     v_flex()
                         .radius_control()
                         .border_1()
-                        .border_color(c::border())
+                        .border_color(if tool_running {
+                            c::accent().opacity(0.55)
+                        } else {
+                            c::border()
+                        })
                         .overflow_hidden()
                         .child(
                             h_flex()
@@ -1672,6 +1711,9 @@ pub(crate) fn render_entry(
                                     }
                                 }),
                         )
+                        .when(tool_running, |d| {
+                            d.child(motion::sweep_line(("tool-sweep", ix), c::accent()))
+                        })
                         .when(show_preview, |d| {
                             d.child(
                                 div()

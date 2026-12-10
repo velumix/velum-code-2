@@ -10,6 +10,8 @@ use gpui_component::{
     Icon, IconName, Sizable as _,
 };
 
+use crate::motion;
+use crate::sample::ToolState;
 use crate::ui::UiStyled as _;
 use crate::{markdown_style, palette as c, render_entry, sample::Entry, CONTENT_WIDTH};
 
@@ -26,6 +28,9 @@ pub struct Transcript {
     entries: Rc<Vec<Entry>>,
     expanded_rows: Rc<HashSet<usize>>,
     scroller: Entity<MessageScrollerState>,
+    /// The agent is working on this thread: the last row shows working dots
+    /// unless it already shows its own spinner.
+    busy: bool,
 }
 
 impl Transcript {
@@ -35,7 +40,29 @@ impl Transcript {
             entries: Rc::new(entries),
             expanded_rows: Rc::new(HashSet::new()),
             scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+            busy: false,
         }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.busy == busy {
+            return;
+        }
+        self.busy = busy;
+        let count = self.entries.len();
+        if count > 0 {
+            self.scroller.update(cx, |s, cx| {
+                s.remeasure_items(count - 1..count, cx);
+                if busy {
+                    s.scroll_to_end(cx);
+                }
+            });
+        }
+        cx.notify();
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
@@ -157,6 +184,19 @@ impl Render for Transcript {
         let entries = self.entries.clone();
         let expanded_rows = self.expanded_rows.clone();
         let show_jump = self.entries.len() > 2;
+        // Working dots only where nothing else shows activity: a running tool
+        // or an unfinished thinking row already has its own spinner.
+        let show_dots = self.busy
+            && !matches!(
+                self.entries.last(),
+                Some(Entry::Tool {
+                    state: ToolState::Running,
+                    ..
+                }) | Some(Entry::Thinking {
+                    duration_ms: None,
+                    ..
+                })
+            );
         let entity = cx.entity().downgrade();
         // The scroller pads every row (px_3, 32px below); entries own their spacing.
         let mut rows = StyleRefinement::default();
@@ -170,19 +210,36 @@ impl Render for Transcript {
             .child(
                 MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, _| {
                     let expanded = expanded_rows.contains(&ix);
-                    div()
+                    let is_last = ix + 1 == entries.len();
+                    let body = div()
                         .w_full()
-                        .flex()
-                        .justify_center()
-                        .px_6()
-                        .when(ix + 1 == entries.len(), |d| d.pb_4())
-                        .child(div().w_full().max_w(px(CONTENT_WIDTH)).child(render_entry(
+                        .max_w(px(CONTENT_WIDTH))
+                        .child(render_entry(
                             ix,
                             &entries[ix],
                             expanded,
                             &md_style,
                             entity.clone(),
-                        )))
+                        ))
+                        .when(is_last && show_dots, |d| {
+                            d.child(
+                                div()
+                                    .pt_3()
+                                    .child(motion::working_dots("transcript-working", c::accent())),
+                            )
+                        });
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .when(is_last, |d| d.pb_4())
+                        .child(if is_last {
+                            // The newest row fades in; earlier ones are already settled.
+                            motion::fade_in(("transcript-row-in", ix), body).into_any_element()
+                        } else {
+                            body.into_any_element()
+                        })
                 })
                 .with_row_style(rows)
                 .with_bottom_fade(c::bg()),
@@ -199,7 +256,7 @@ impl Render for Transcript {
                         .rounded_full()
                         .border_1()
                         .border_color(c::border_strong())
-                        .bg(c::surface())
+                        .bg(c::elevated())
                         .shadow_md()
                         .cursor_pointer()
                         .text_meta()

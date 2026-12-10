@@ -89,7 +89,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .px_6()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_quick_open(window, cx)),
@@ -101,7 +101,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -132,14 +132,11 @@ impl Workspace {
                     )
                     .child(div().h(px(1.)).bg(c::border()))
                     .when(self.quick_open_loading && rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("Indexing workspace files…"),
-                        )
+                        d.child(crate::motion::loading_rows(
+                            "quick-open-loading",
+                            "Indexing workspace files…",
+                            4,
+                        ))
                     })
                     .when(!self.quick_open_loading && rows.is_empty(), |d| {
                         d.child(
@@ -277,7 +274,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .px_6()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_symbol_picker(window, cx)),
@@ -289,7 +286,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -351,12 +348,7 @@ impl Workspace {
                     )
                     .when(self.symbol_loading && rows.is_empty(), |d| {
                         d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("Querying language server symbols…"),
+                            crate::motion::loading_rows("symbol-loading", "Querying language server symbols…", 4),
                         )
                     })
                     .when(!self.symbol_loading && rows.is_empty(), |d| {
@@ -417,7 +409,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .px_6()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_inline_edit(window, cx)),
@@ -429,7 +421,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::accent())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -551,7 +543,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .px_6()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_goto_line(window, cx)),
@@ -563,7 +555,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -696,7 +688,7 @@ impl Workspace {
             .flex()
             .items_start()
             .justify_center()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
@@ -708,7 +700,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -737,14 +729,11 @@ impl Workspace {
                             ),
                     )
                     .when(self.quick_fix_loading, |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("Querying language server code actions…"),
-                        )
+                        d.child(crate::motion::loading_rows(
+                            "quick-fix-loading",
+                            "Querying language server code actions…",
+                            3,
+                        ))
                     })
                     .when(!self.quick_fix_loading && rows.is_empty(), |d| {
                         d.child(

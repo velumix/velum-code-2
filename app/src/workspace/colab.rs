@@ -454,6 +454,11 @@ impl Workspace {
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        this.toast(
+                            format!("Colab / Jupyter command failed: {err}"),
+                            crate::workspace::ToastKind::Error,
+                            cx,
+                        );
                         this.notifications.push(Notification {
                             tab: None,
                             text: format!("Colab / Jupyter command failed: {err}"),
@@ -523,7 +528,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .pt(px(56.))
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.45))
+            .bg(c::overlay())
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -539,7 +544,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -831,7 +836,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .pt(px(56.))
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.45))
+            .bg(c::overlay())
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -847,7 +852,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::accent())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -920,7 +925,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .pt(px(64.))
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.45))
+            .bg(c::overlay())
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -934,7 +939,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(c::accent())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1007,7 +1012,7 @@ impl Workspace {
             .items_start()
             .justify_center()
             .pt(px(72.))
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.45))
+            .bg(c::overlay())
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1021,7 +1026,7 @@ impl Workspace {
                     .radius_surface()
                     .border_1()
                     .border_color(accent)
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
