@@ -4,7 +4,7 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    h_flex, v_flex, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
 
 use crate::backend;
