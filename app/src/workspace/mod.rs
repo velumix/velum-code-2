@@ -12,6 +12,7 @@ mod github;
 mod navigation;
 mod preferences;
 mod remote;
+mod tools;
 
 pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};

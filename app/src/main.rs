@@ -142,6 +142,7 @@ enum ViewKind {
 pub(crate) enum SettingsCategory {
     All,
     ProvidersAuth,
+    ToolsMcp,
     RemoteAccess,
     Appearance,
     EditorLsp,
@@ -151,9 +152,10 @@ pub(crate) enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::All,
         Self::ProvidersAuth,
+        Self::ToolsMcp,
         Self::RemoteAccess,
         Self::Appearance,
         Self::EditorLsp,
@@ -166,6 +168,7 @@ impl SettingsCategory {
         match self {
             Self::All => "All",
             Self::ProvidersAuth => "Providers & Auth",
+            Self::ToolsMcp => "Tools & MCP",
             Self::RemoteAccess => "Remote Access",
             Self::Appearance => "Appearance",
             Self::EditorLsp => "Editor & LSP",
@@ -397,6 +400,13 @@ struct Workspace {
     auto_desc_input: Entity<TextareaState>,
     auto_cron_input: Entity<TextareaState>,
     auto_tz_input: Entity<TextareaState>,
+    /// Agent Tools / MCP Bridge permissions, workspace access probe, and diagnostics.
+    tools_permissions: backend::ToolBridgePermissions,
+    tools_status: Option<serde_json::Value>,
+    workspace_access: Option<backend::WorkspaceAccess>,
+    diagnostics_json: Option<String>,
+    tools_loading: bool,
+    tools_notice: Option<(String, bool)>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
@@ -1420,6 +1430,12 @@ impl Workspace {
             auto_desc_input,
             auto_cron_input,
             auto_tz_input,
+            tools_permissions: backend::ToolBridgePermissions::default(),
+            tools_status: None,
+            workspace_access: None,
+            diagnostics_json: None,
+            tools_loading: false,
+            tools_notice: None,
             thread_search,
             sidebar_width: 250.,
             agent_width: 430.,

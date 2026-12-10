@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{fs, io::Read, path::Path};
 use tauri::Manager;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Access {
     pub path: String,
     pub checked_at: u64,
@@ -85,6 +85,23 @@ pub async fn git_file_diff(workspace: String, base: String, path: String) -> Res
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+pub fn workspace_check_sync(
+    app: &tauri::AppHandle,
+    workspace: &str,
+    write: bool,
+    id: Option<&str>,
+) -> Access {
+    let result = probe(Path::new(workspace), write);
+    if let Some(id) = id {
+        app.state::<crate::runner::AgentState>().record_host(
+            id,
+            Path::new(workspace),
+            result.report.clone(),
+        );
+    }
+    result
 }
 
 #[tauri::command]
