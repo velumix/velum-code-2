@@ -289,7 +289,7 @@ impl Workspace {
 
     pub(crate) fn automations_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = self.automation_view.clone();
-        let scheduler_enabled = view.as_ref().map_or(true, |v| v.snapshot.enabled);
+        let scheduler_enabled = view.as_ref().is_none_or(|v| v.snapshot.enabled);
         let jobs = view
             .as_ref()
             .map(|v| v.snapshot.jobs.clone())
