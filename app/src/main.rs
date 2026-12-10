@@ -472,6 +472,8 @@ struct Workspace {
     board: Option<KanbanBoard>,
     /// Bot profiles, once loaded.
     bots_view: Option<BotsView>,
+    /// Native Bots Studio & Bot Creation Workbench state.
+    bot_studio: workspace::BotStudioState,
     /// Memory vault contents for the active workspace, once loaded.
     memory_view: Option<MemoryView>,
     /// The last panel load/action failure, shown in the open panel.
@@ -954,6 +956,7 @@ impl Workspace {
                 }
             },
         );
+        let bot_studio = workspace::BotStudioState::new(window, cx);
         let colab_url_input = input(
             "Direct Jupyter / Colab Runtime URL (e.g. http://127.0.0.1:8888/?token=…) — Enter",
             1,
@@ -1493,6 +1496,7 @@ impl Workspace {
             history: Vec::new(),
             board: None,
             bots_view: None,
+            bot_studio,
             memory_view: None,
             panel_error: None,
             pending_bot: None,
@@ -1627,7 +1631,7 @@ impl Render for Workspace {
                 .into_any_element(),
             ViewKind::Bots => v_flex()
                 .size_full()
-                .child(self.bots_panel(cx))
+                .child(self.bots_studio_panel(cx))
                 .into_any_element(),
             ViewKind::Memory => v_flex()
                 .size_full()

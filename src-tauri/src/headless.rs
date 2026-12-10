@@ -332,10 +332,75 @@ pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result
     Ok(times)
 }
 
+/// Generates a valid UUID v4 identifier for a new bot profile.
+pub fn new_bot_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Every bot profile with the vault root and load warnings.
 pub fn bots(app: &AppHandle) -> Result<BotsView, String> {
     app.state::<crate::bots::Store>()
         .request(crate::bots::Request::List {})
+}
+
+/// Creates or updates a bot profile and broadcasts `bots-changed`.
+pub fn bots_save(app: &AppHandle, profile: BotProfile) -> Result<BotsView, String> {
+    let view = app
+        .state::<crate::bots::Store>()
+        .request(crate::bots::Request::Save {
+            profile: Box::new(profile),
+        })?;
+    crate::bots::changed(app);
+    Ok(view)
+}
+
+/// Removes a bot registration (keeping its Markdown/memory files on disk).
+pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView, String> {
+    let view = app
+        .state::<crate::bots::Store>()
+        .request(crate::bots::Request::Delete {
+            id: id.to_owned(),
+            revision: revision.to_owned(),
+        })?;
+    crate::bots::changed(app);
+    Ok(view)
+}
+
+/// Runs a memory request against one bot's private vault for `workspace`.
+pub fn bots_memory(
+    app: &AppHandle,
+    id: &str,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
+    let resolved = crate::runner::resolve_workspace(Some(workspace.to_owned()))?;
+    let writing = !matches!(&request, crate::memory::Request::List { .. });
+    let view = app
+        .state::<crate::bots::Store>()
+        .memory(id)?
+        .request(&resolved.display().to_string(), request)?;
+    if writing {
+        crate::memory::changed(app);
+    }
+    Ok(view)
+}
+
+/// Renders the exact `<velum-bot>` identity block that will be injected for a profile.
+pub fn bots_context(app: &AppHandle, profile: &BotProfile) -> Result<String, String> {
+    app.state::<crate::bots::Store>().context(profile)
+}
+
+/// Returns `(soul.md, agent.md)` paths on disk so the IDE can open them in tabs.
+pub fn bots_files(
+    app: &AppHandle,
+    id: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    app.state::<crate::bots::Store>().profile_files(id)
+}
+
+/// Validates a bot's 5-field cron schedule + IANA timezone and returns the next due Unix timestamp.
+pub fn bots_next_due(cron: &str, timezone: &str) -> Result<u64, String> {
+    crate::automation::next_due(cron, timezone, crate::automation::now())
 }
 
 /// Opens a bot's profile files (or its memory vault) in the file manager.

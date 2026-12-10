@@ -4,6 +4,7 @@ mod agent;
 mod agent_ui;
 mod auth;
 mod automation;
+mod bots;
 mod chrome;
 mod colab;
 mod editor_ops;
@@ -15,6 +16,7 @@ mod remote;
 mod tools;
 
 pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
+pub(crate) use bots::BotStudioState;
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 pub(crate) use github::{GitHubHubTab, GitHubStateFilter};
 

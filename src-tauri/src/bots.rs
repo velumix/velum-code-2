@@ -209,6 +209,15 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.read_profile(id)
     }
+    pub fn profile_files(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.read_profile(id)?;
+        let dir = self.folder(id)?;
+        Ok((dir.join("soul.md"), dir.join("agent.md")))
+    }
     fn list_inner(&self) -> Result<View, String> {
         let mut profiles = vec![];
         let mut warnings = vec![];

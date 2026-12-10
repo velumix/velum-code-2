@@ -168,9 +168,52 @@ pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result
     headless::automation_preview(app, cron, timezone)
 }
 
+/// Generates a valid UUID v4 identifier for a new bot profile.
+pub fn new_bot_id() -> String {
+    headless::new_bot_id()
+}
+
 /// Every bot profile; blocking file IO, so call it from a worker.
 pub fn bots(app: &AppHandle) -> Result<BotsView, String> {
     headless::bots(app)
+}
+
+/// Creates or updates a bot profile; blocking file IO, so call it from a worker.
+pub fn bots_save(app: &AppHandle, profile: BotProfile) -> Result<BotsView, String> {
+    headless::bots_save(app, profile)
+}
+
+/// Removes a bot registration; blocking file IO, so call it from a worker.
+pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView, String> {
+    headless::bots_delete(app, id, revision)
+}
+
+/// Queries or mutates one bot's private memory vault; blocking file IO.
+pub fn bots_memory(
+    app: &AppHandle,
+    id: &str,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
+    headless::bots_memory(app, id, workspace, request)
+}
+
+/// Renders the exact `<velum-bot>` identity prompt injected for a bot profile.
+pub fn bots_context(app: &AppHandle, profile: &BotProfile) -> Result<String, String> {
+    headless::bots_context(app, profile)
+}
+
+/// Returns `(soul.md, agent.md)` paths on disk so Velum can open them in the code editor.
+pub fn bots_files(
+    app: &AppHandle,
+    id: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    headless::bots_files(app, id)
+}
+
+/// Validates a bot cron schedule + IANA timezone, returning next due Unix seconds.
+pub fn bots_next_due(cron: &str, timezone: &str) -> Result<u64, String> {
+    headless::bots_next_due(cron, timezone)
 }
 
 /// Opens a bot's files (or memory vault) in Explorer.

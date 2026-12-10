@@ -44,7 +44,7 @@ pub(super) fn folder_name(path: &str) -> String {
 }
 
 /// Parses a bot profile's `#rrggbb` color, falling back to the accent.
-pub(super) fn bot_color(color: &str) -> Hsla {
+pub(crate) fn bot_color(color: &str) -> Hsla {
     let hex = color.trim_start_matches('#');
     u32::from_str_radix(hex, 16)
         .map(|value| rgb(value).into())
@@ -78,7 +78,7 @@ impl Workspace {
     }
 
     /// Panel chrome: header with title, folder context and a way back.
-    pub(super) fn panel_frame(
+    pub(crate) fn panel_frame(
         &self,
         title: &'static str,
         content: AnyElement,

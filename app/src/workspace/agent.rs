@@ -171,6 +171,7 @@ impl Workspace {
         if let Some(profile) = &bot {
             thread.bot = profile.name.clone().into();
             thread.bot_id = Some(profile.id.clone());
+            thread.skill_ids = profile.skill_ids.clone();
         }
         match backend::new_session(app, &id, workspace, provider, options, bot_id) {
             Ok(info) => {
