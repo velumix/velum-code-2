@@ -199,7 +199,7 @@ impl Workspace {
             .or_else(|| {
                 self.bots_view
                     .as_ref()
-                    .and_then(|v| v.bots.first().map(|b| b.id.clone()))
+                    .and_then(|v| v.profiles.first().map(|b| b.id.clone()))
             })
             .unwrap_or_default();
 
@@ -302,7 +302,7 @@ impl Workspace {
         let bots = self
             .bots_view
             .as_ref()
-            .map(|v| v.bots.clone())
+            .map(|v| v.profiles.clone())
             .unwrap_or_default();
         let active_bot = self
             .auto_selected_bot
