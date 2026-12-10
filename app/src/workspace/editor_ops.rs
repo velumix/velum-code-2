@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use gpui::*;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, Icon, IconName, Sizable as _,
+    h_flex, v_flex, Icon, IconName, Sizable as _,
 };
 use gpui_kit_assets::IconName as KitIcon;
 
@@ -138,6 +138,15 @@ impl Workspace {
                 self.open_file_preview(path.clone(), content.clone(), window, cx);
             }
             EditorEvent::TextChanged { path, content } => {
+                if self.editor_split_open {
+                    let sibling = match group {
+                        EditorGroup::Primary => self.editor_split.clone(),
+                        EditorGroup::Secondary => self.editor.clone(),
+                    };
+                    sibling.update(cx, |e, cx| {
+                        e.sync_external_edit(path, content, window, cx);
+                    });
+                }
                 if self.preview_open {
                     self.preview.update(cx, |p, cx| {
                         p.update_markdown_if_matching(path, content.clone(), cx);
@@ -710,57 +719,196 @@ impl Workspace {
         }
         let count = cp.touched_files.len();
         let label = cp.label.clone();
+        let ws = cp.workspace.clone();
+        let expanded = self.checkpoint_review_expanded;
+        let file_rows: Vec<AnyElement> = if expanded {
+            cp.touched_files
+                .iter()
+                .take(12)
+                .enumerate()
+                .map(|(ix, path)| {
+                    let rel = path
+                        .strip_prefix(&ws)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let open_path = path.clone();
+                    let keep_path = path.clone();
+                    let revert_path = path.clone();
+                    h_flex()
+                        .id(("cp-file-row", ix))
+                        .px_3()
+                        .py_0p5()
+                        .gap_1p5()
+                        .text_meta()
+                        .border_t_1()
+                        .border_color(c::border())
+                        .child(
+                            div()
+                                .id(("cp-file-open", ix))
+                                .flex_1()
+                                .truncate()
+                                .cursor_pointer()
+                                .text_color(c::text_muted())
+                                .hover(|s| s.text_color(c::accent()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_in_editor(open_path.clone(), None, None, window, cx);
+                                }))
+                                .child(rel),
+                        )
+                        .child(
+                            Button::new(("cp-file-keep", ix))
+                                .ghost()
+                                .xsmall()
+                                .label("Keep")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.keep_checkpoint_file(keep_path.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("cp-file-revert", ix))
+                                .ghost()
+                                .xsmall()
+                                .label("Revert")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.revert_checkpoint_file(
+                                        revert_path.clone(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Some(
-            h_flex()
-                .row_tall()
+            v_flex()
                 .flex_none()
-                .px_3()
-                .gap_2()
                 .bg(c::surface())
                 .border_b_1()
                 .border_color(c::accent())
-                .text_meta()
-                .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
                 .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_color(c::text())
-                        .child(format!(
-                            "Agent checkpoint · {count} file{} changed ({label})",
-                            if count == 1 { "" } else { "s" }
-                        )),
+                    h_flex()
+                        .row_tall()
+                        .px_3()
+                        .gap_2()
+                        .text_meta()
+                        .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(c::text())
+                                .child(format!(
+                                    "Agent checkpoint · {count} file{} changed ({label})",
+                                    if count == 1 { "" } else { "s" }
+                                )),
+                        )
+                        .child(
+                            Button::new("checkpoint-toggle-files")
+                                .ghost()
+                                .xsmall()
+                                .label(if expanded {
+                                    "Hide Files"
+                                } else {
+                                    "Review Files"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.checkpoint_review_expanded =
+                                        !this.checkpoint_review_expanded;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("checkpoint-view-diff")
+                                .ghost()
+                                .xsmall()
+                                .label("Diff")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_view(ViewKind::Diff, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("checkpoint-restore")
+                                .danger()
+                                .xsmall()
+                                .label("Revert All")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.restore_last_checkpoint(Some(window), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("checkpoint-keep")
+                                .primary()
+                                .xsmall()
+                                .label("Keep All")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.checkpoint_banner_dismissed = true;
+                                    this.checkpoint_review_expanded = false;
+                                    cx.notify();
+                                })),
+                        ),
                 )
-                .child(
-                    Button::new("checkpoint-view-diff")
-                        .ghost()
-                        .xsmall()
-                        .label("Diff")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_view(ViewKind::Diff, cx);
-                        })),
-                )
-                .child(
-                    Button::new("checkpoint-restore")
-                        .danger()
-                        .xsmall()
-                        .label("Restore Checkpoint")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.restore_last_checkpoint(Some(window), cx);
-                        })),
-                )
-                .child(
-                    Button::new("checkpoint-keep")
-                        .primary()
-                        .xsmall()
-                        .label("Keep")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.checkpoint_banner_dismissed = true;
-                            cx.notify();
-                        })),
-                )
+                .children(file_rows)
                 .into_any_element(),
         )
+    }
+
+    pub(crate) fn keep_checkpoint_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(cp) = self.checkpoints.latest_mut() {
+            cp.touched_files.retain(|p| p != &path);
+            if cp.touched_files.is_empty() {
+                self.checkpoint_banner_dismissed = true;
+                self.checkpoint_review_expanded = false;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn revert_checkpoint_file(
+        &mut self,
+        path: PathBuf,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cp) = self.checkpoints.latest().cloned() else {
+            return;
+        };
+        let display = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        match checkpoints::restore_single_file(&cp, &path) {
+            Ok(removed) => {
+                if let Some(latest) = self.checkpoints.latest_mut() {
+                    latest.touched_files.retain(|p| p != &path);
+                    if latest.touched_files.is_empty() {
+                        self.checkpoint_banner_dismissed = true;
+                        self.checkpoint_review_expanded = false;
+                    }
+                }
+                self.sync_disk_changes(window, cx);
+                let action = if removed { "Removed" } else { "Reverted" };
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: format!("{action} {display} to pre-turn checkpoint."),
+                    error: false,
+                });
+            }
+            Err(err) => {
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: err,
+                    error: true,
+                });
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn restore_last_checkpoint(
@@ -781,6 +929,7 @@ impl Workspace {
         match checkpoints::restore_checkpoint(&cp) {
             Ok(summary) => {
                 self.checkpoint_banner_dismissed = true;
+                self.checkpoint_review_expanded = false;
                 self.inline_edit_diff_ready = None;
                 self.sync_disk_changes(window, cx);
                 self.notifications.push(Notification {
@@ -862,6 +1011,171 @@ impl Workspace {
             });
         }
         cx.notify();
+    }
+
+    /// Queries LSP `textDocument/references` at the active cursor (`Shift+F12`).
+    pub(crate) fn open_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, lang_id, start, _)) =
+            self.active_editor().read(cx).active_cursor_lsp_context(cx)
+        else {
+            return;
+        };
+        self.close_all_overlays(window, cx);
+        self.references_open = true;
+        self.references_loading = true;
+        self.references_items.clear();
+        self.modal_selected_index = 0;
+        self.modal_scroll.scroll_to_item(0);
+        cx.notify();
+
+        let Some(rx) = self.lsp.request_references(&path, &lang_id, start) else {
+            self.references_loading = false;
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.references_loading = false;
+                if let Ok(items) = result {
+                    this.references_items = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn jump_reference(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.references_items.get(ix).cloned() else {
+            return;
+        };
+        self.references_open = false;
+        self.modal_selected_index = 0;
+        self.open_in_editor(item.path, Some(item.line), Some(item.column), window, cx);
+    }
+
+    /// Toggles the floating Workspace Problems Panel (`Ctrl+Shift+M`).
+    pub(crate) fn toggle_problems_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = !self.problems_open;
+        self.close_all_overlays(window, cx);
+        if opening {
+            self.problems_open = true;
+            self.modal_selected_index = 0;
+            self.modal_scroll.scroll_to_item(0);
+            self.problems_query.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    /// Collects deduplicated diagnostics across the primary and split editor panes.
+    pub(crate) fn all_workspace_problems(&self, cx: &App) -> Vec<editor::ProblemItem> {
+        let mut all = self.editor.read(cx).problems();
+        if self.editor_split_open {
+            for p in self.editor_split.read(cx).problems() {
+                if !all.iter().any(|existing| {
+                    existing.path == p.path
+                        && existing.line == p.line
+                        && existing.column == p.column
+                        && existing.message == p.message
+                }) {
+                    all.push(p);
+                }
+            }
+        }
+        all
+    }
+
+    /// Collects deduplicated workspace diagnostics filtered by `problems_filter` and `problems_query`.
+    pub(crate) fn collect_problems(&self, cx: &App) -> Vec<editor::ProblemItem> {
+        let all = self.all_workspace_problems(cx);
+        let q = self
+            .problems_query
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        all.into_iter()
+            .filter(|p| match self.problems_filter {
+                crate::ProblemsFilter::All => true,
+                crate::ProblemsFilter::Errors => {
+                    p.severity == gpui_component::highlighter::DiagnosticSeverity::Error
+                }
+                crate::ProblemsFilter::Warnings => {
+                    p.severity == gpui_component::highlighter::DiagnosticSeverity::Warning
+                }
+            })
+            .filter(|p| {
+                q.is_empty()
+                    || p.rel.to_ascii_lowercase().contains(&q)
+                    || p.message.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub(crate) fn problems_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.collect_problems(cx);
+        if items.is_empty() {
+            return;
+        }
+        let ix = self.modal_selected_index.min(items.len() - 1);
+        let prob = items[ix].clone();
+        self.problems_open = false;
+        self.modal_selected_index = 0;
+        self.open_in_editor(prob.path, Some(prob.line), Some(prob.column), window, cx);
+    }
+
+    /// Sends a targeted diagnostic-fix request to the Velum Agent in one click.
+    pub(crate) fn fix_problem_with_agent(
+        &mut self,
+        prob: editor::ProblemItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_overlays(window, cx);
+        if self.view != ViewKind::Chat {
+            self.agent_dock_open = true;
+        }
+        let sev = match prob.severity {
+            gpui_component::highlighter::DiagnosticSeverity::Error => "error",
+            gpui_component::highlighter::DiagnosticSeverity::Warning => "warning",
+            _ => "diagnostic",
+        };
+        let prompt = format!(
+            "@{}:L{}\n\nFix this {sev} at `{}:{}:{}`:\n> {}\n\nInspect surrounding code and apply a minimal, clean fix.",
+            prob.rel, prob.line, prob.rel, prob.line, prob.column, prob.message
+        );
+        self.composer
+            .update(cx, |s, cx| s.set_value(prompt, window, cx));
+        self.send(window, cx);
+    }
+
+    /// Reopens the most recently closed editor tab (`Ctrl+Shift+T`), checking
+    /// the focused pane first and falling back to the split pane.
+    pub(crate) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let primary = self.active_editor();
+        let reopened = primary.update(cx, |e, cx| e.reopen_closed_tab(window, cx)) || {
+            let fallback = match self.focused_editor {
+                EditorGroup::Primary => self.editor_split.clone(),
+                EditorGroup::Secondary => self.editor.clone(),
+            };
+            fallback.update(cx, |e, cx| e.reopen_closed_tab(window, cx))
+        };
+        if reopened {
+            self.view = ViewKind::Editor;
+            self.sync_session_tabs_and_save(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn inline_edit_diff_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

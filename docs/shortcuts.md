@@ -12,6 +12,8 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+T` | Go to Symbol across workspace (LSP `workspace/symbol`) |
 | `Ctrl+Shift+P` | Command Palette (commands, themes, threads, history) |
 | `Ctrl+Alt+O` | Recent Workspaces Switcher popover |
+| `Ctrl+Shift+X` | Open Extensions & Plugins marketplace |
+| `Ctrl+,` | Open Settings & Keyboard Shortcuts reference |
 | `Esc` | Close active modal, popover, or menu |
 
 ## Code Editor & Panes
@@ -21,6 +23,7 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+S` | Save active file (runs LSP Format-on-Save when enabled) |
 | `Ctrl+Shift+S` | Save all dirty buffers |
 | `Ctrl+W` | Close active tab (with Save/Discard/Cancel guard when dirty) |
+| `Ctrl+Shift+T` | Reopen most recently closed editor tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous editor tab |
 | `Ctrl+\` | Toggle side-by-side Split Editor pane |
 | `Ctrl+Shift+V` | Toggle Antigravity-style Split Preview (Images/SVG, Markdown, WebView2) |
@@ -40,6 +43,9 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | --- | --- |
 | `Shift+Alt+F` | Format document via active language server |
 | `Ctrl+.` | Open floating LSP Quick Fix & Code Actions modal |
+| `Shift+F12` | Find All References across workspace via LSP |
+| `Ctrl+Shift+Space` | Trigger LSP call Signature Help tooltip |
+| `Ctrl+Shift+M` | Open Problems panel (severity filters + one-click Fix with Agent) |
 | `F2` | Rename symbol across open & workspace files (or rename item in Explorer) |
 | Hover / `Ctrl+Click` | LSP hover documentation & go-to-definition |
 
@@ -57,3 +63,10 @@ Every floating modal (`Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+T`) suppor
 | `Ctrl+Shift+A` | Toggle Right Velum Agent dock |
 | `Ctrl+L` | Attach highlighted line range (`file:Lstart-Lend`) or file to Agent |
 | `Ctrl+K` | Open floating Inline AI Edit prompt with post-turn Quick Diff jump |
+
+## Notebooks (`.ipynb`)
+
+| Shortcut | Action |
+| --- | --- |
+| `Shift+Enter` | Run active cell and advance to the next cell |
+| `Ctrl+Enter` | Run active cell in place |

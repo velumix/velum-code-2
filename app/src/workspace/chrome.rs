@@ -3,7 +3,9 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    h_flex,
+    input::Textarea,
+    v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
 };
 
 use crate::palette as c;
@@ -161,7 +163,14 @@ impl Workspace {
                             )
                         },
                     )
-                    .child(div().pl_3().text_color(c::text_subtle()).child(title)),
+                    .child(
+                        div()
+                            .pl_3()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_color(c::text_subtle())
+                            .child(title),
+                    ),
             )
             .child(
                 h_flex()
@@ -195,49 +204,86 @@ impl Workspace {
                     )
                     .child(group_divider())
                     .child(
-                        icon_button(
-                            "toggle-split-editor-btn",
-                            IconName::Frame,
-                            "Toggle Split Editor Pane (Ctrl+\\)",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_split_editor(window, cx);
-                        })),
+                        div()
+                            .radius_control()
+                            .when(self.editor_split_open, |d| d.bg(c::element_selected()))
+                            .child(
+                                icon_button(
+                                    "toggle-split-editor-btn",
+                                    IconName::Frame,
+                                    "Toggle Split Editor Pane (Ctrl+\\)",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_split_editor(window, cx);
+                                    },
+                                )),
+                            ),
                     )
                     .child(
-                        icon_button(
-                            "toggle-preview-btn",
-                            IconName::Globe,
-                            "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_preview(window, cx);
-                        })),
+                        div()
+                            .radius_control()
+                            .when(self.preview_open, |d| d.bg(c::element_selected()))
+                            .child(
+                                icon_button(
+                                    "toggle-preview-btn",
+                                    IconName::Globe,
+                                    "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_preview(window, cx);
+                                    },
+                                )),
+                            ),
                     )
                     .child(
-                        icon_button(
-                            "toggle-agent-dock",
-                            IconName::PanelRight,
-                            "Toggle Agent Panel (Ctrl+Shift+A)",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
+                        div()
+                            .radius_control()
+                            .when(self.agent_dock_open, |d| d.bg(c::element_selected()))
+                            .child(
+                                icon_button(
+                                    "toggle-agent-dock",
+                                    IconName::PanelRight,
+                                    "Toggle Agent Panel (Ctrl+Shift+A)",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
+                            ),
                     )
                     .child(group_divider())
                     .child(
-                        icon_button(
-                            "bell",
-                            IconName::Bell,
-                            if errors > 0 {
-                                "Notifications — errors waiting"
-                            } else {
-                                "Notifications"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notifications_open = !this.notifications_open;
-                            this.palette_open = false;
-                            cx.notify();
-                        })),
+                        div()
+                            .relative()
+                            .child(
+                                icon_button(
+                                    "bell",
+                                    IconName::Bell,
+                                    if errors > 0 {
+                                        "Notifications — errors waiting"
+                                    } else {
+                                        "Notifications"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let opening = !this.notifications_open;
+                                        this.close_all_overlays(window, cx);
+                                        this.notifications_open = opening;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(errors > 0 || !self.notifications.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(2.))
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(if errors > 0 { c::red() } else { c::accent() }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -469,73 +515,142 @@ impl Workspace {
                     .w_full()
                     .child(self.search_panel.clone())
                     .into_any_element(),
-                SidebarMode::Threads => v_flex()
-                    .id("thread-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_1p5()
-                    .gap_0p5()
-                    .children(self.threads.iter().enumerate().map(|(ix, t)| {
-                        let active = ix == self.active;
-                        v_flex()
-                            .id(("thread", ix))
-                            .px_2()
-                            .py_1p5()
-                            .gap_0p5()
-                            .radius_control()
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(c::element_selected()))
-                            .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
-                            .child(
+                SidebarMode::Threads => {
+                    let thread_filter = self
+                        .thread_search
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            h_flex().flex_none().px_1p5().pt_1p5().pb_1().child(
                                 h_flex()
-                                    .gap_2()
-                                    .child(if t.running {
-                                        pulse_dot(("thread-dot", ix), phase_color(t.monitor.phase))
-                                            .into_any_element()
-                                    } else {
-                                        dot(c::text_subtle()).into_any_element()
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_label()
-                                            .text_color(if active {
-                                                c::text()
-                                            } else {
-                                                c::text_muted()
-                                            })
-                                            .child(t.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .pl(px(15.))
+                                    .flex_1()
                                     .gap_1()
-                                    .text_meta()
-                                    .text_color(if t.running {
-                                        phase_color(t.monitor.phase)
-                                    } else {
-                                        c::text_subtle()
-                                    })
-                                    .child(t.bot.clone())
-                                    .child("·")
-                                    .child(if t.running {
-                                        t.monitor.compact_label().into()
-                                    } else {
-                                        t.when.clone()
+                                    .px_1p5()
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .bg(c::bg())
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .text_color(c::text_subtle()),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Textarea::new(&self.thread_search)
+                                                .appearance(false)
+                                                .bordered(false),
+                                        ),
+                                    )
+                                    .when(!thread_filter.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("thread-search-clear")
+                                                .cursor_pointer()
+                                                .text_color(c::text_subtle())
+                                                .hover(|s| s.text_color(c::text()))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.thread_search.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        )
                                     }),
-                            )
-                    }))
-                    .children(self.history_section(cx))
-                    .into_any_element(),
+                            ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("thread-list")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_1p5()
+                                .gap_0p5()
+                                .children(self.threads.iter().enumerate().filter_map(|(ix, t)| {
+                                    if !thread_filter.is_empty()
+                                        && !t.title.to_ascii_lowercase().contains(&thread_filter)
+                                        && !t.bot.to_ascii_lowercase().contains(&thread_filter)
+                                    {
+                                        return None;
+                                    }
+                                    let active = ix == self.active;
+                                    Some(
+                                        v_flex()
+                                            .id(("thread", ix))
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_0p5()
+                                            .radius_control()
+                                            .cursor_pointer()
+                                            .when(active, |d| d.bg(c::element_selected()))
+                                            .when(!active, |d| {
+                                                d.hover(|s| s.bg(c::element_hover()))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select(ix, cx)
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(if t.running {
+                                                        pulse_dot(
+                                                            ("thread-dot", ix),
+                                                            phase_color(t.monitor.phase),
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        dot(c::text_subtle()).into_any_element()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_body()
+                                                            .text_color(if active {
+                                                                c::text()
+                                                            } else {
+                                                                c::text_muted()
+                                                            })
+                                                            .child(t.title.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .pl(px(15.))
+                                                    .gap_1()
+                                                    .text_meta()
+                                                    .text_color(if t.running {
+                                                        phase_color(t.monitor.phase)
+                                                    } else {
+                                                        c::text_subtle()
+                                                    })
+                                                    .child(t.bot.clone())
+                                                    .child("·")
+                                                    .child(if t.running {
+                                                        t.monitor.compact_label().into()
+                                                    } else {
+                                                        t.when.clone()
+                                                    }),
+                                            ),
+                                    )
+                                }))
+                                .children(self.history_section(&thread_filter, cx)),
+                        )
+                        .into_any_element()
+                }
             })
     }
 
     /// Saved conversations from earlier sessions, below the live threads.
-    pub(crate) fn history_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn history_section(&self, filter: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let open: std::collections::HashSet<&str> = self
             .threads
             .iter()
@@ -545,9 +660,15 @@ impl Workspace {
             .history
             .iter()
             .filter(|saved| !open.contains(saved.tab.as_str()))
+            .filter(|saved| {
+                filter.is_empty()
+                    || saved.title.to_ascii_lowercase().contains(filter)
+                    || saved.workspace.to_ascii_lowercase().contains(filter)
+            })
             .take(30)
             .map(|saved| {
                 let tab = saved.tab.clone();
+                let forget_tab = saved.tab.clone();
                 let folder = saved
                     .workspace
                     .trim_end_matches(['\\', '/'])
@@ -566,7 +687,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 Icon::new(IconName::Inbox)
                                     .xsmall()
@@ -579,6 +700,19 @@ impl Workspace {
                                     .text_label()
                                     .text_color(c::text_muted())
                                     .child(saved.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id((ElementId::from("history-forget"), forget_tab.clone()))
+                                    .p_0p5()
+                                    .radius_control()
+                                    .text_color(c::text_subtle())
+                                    .hover(|s| s.bg(c::element()).text_color(c::red()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.forget_history(forget_tab.clone(), cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
                             ),
                     )
                     .child(
@@ -694,11 +828,8 @@ impl Workspace {
                     .hover(|s| s.opacity(0.8))
                     .child(Icon::new(icon).xsmall().text_color(c::on_status_bar(color)))
                     .child(label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notifications_open = !this.notifications_open;
-                        this.palette_open = false;
-                        this.quick_open_open = false;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_problems_panel(window, cx);
                     }))
             })
             .child(div().flex_1())
@@ -733,39 +864,50 @@ impl Workspace {
                 }
             }))
             .when_some(editor_status, |d, status| {
-                d.child(div().child(format!("Ln {}, Col {}", status.line, status.column)))
-                    .child(
-                        div()
-                            .id("status-wrap")
-                            .px_1()
-                            .radius_control()
-                            .cursor_pointer()
-                            .when(!self.soft_wrap, |d| d.opacity(0.7))
-                            .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)).opacity(1.))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_soft_wrap(window, cx);
-                            }))
-                            .child(if self.soft_wrap { "Wrap" } else { "NoWrap" }),
-                    )
-                    .child(div().opacity(0.7).child(status.line_ending))
-                    .child(
-                        h_flex()
-                            .id("status-language")
-                            .gap_1()
-                            .px_1p5()
-                            .row_compact()
-                            .radius_control()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view = ViewKind::Editor;
-                                this.active_editor()
-                                    .update(cx, |e, cx| e.toggle_language_picker(cx));
-                                cx.notify();
-                            }))
-                            .child(dot(status.language.hsla()))
-                            .child(status.language.label),
-                    )
+                d.child(
+                    div()
+                        .id("status-goto-line")
+                        .px_1()
+                        .radius_control()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_goto_line(window, cx);
+                        }))
+                        .child(format!("Ln {}, Col {}", status.line, status.column)),
+                )
+                .child(
+                    div()
+                        .id("status-wrap")
+                        .px_1()
+                        .radius_control()
+                        .cursor_pointer()
+                        .when(!self.soft_wrap, |d| d.opacity(0.7))
+                        .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)).opacity(1.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_soft_wrap(window, cx);
+                        }))
+                        .child(if self.soft_wrap { "Wrap" } else { "NoWrap" }),
+                )
+                .child(div().opacity(0.7).child(status.line_ending))
+                .child(
+                    h_flex()
+                        .id("status-language")
+                        .gap_1()
+                        .px_1p5()
+                        .row_compact()
+                        .radius_control()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view = ViewKind::Editor;
+                            this.active_editor()
+                                .update(cx, |e, cx| e.toggle_language_picker(cx));
+                            cx.notify();
+                        }))
+                        .child(dot(status.language.hsla()))
+                        .child(status.language.label),
+                )
             })
             .when_some(
                 {
@@ -823,9 +965,10 @@ impl Workspace {
                     .child(format!("Velum runner · {}", self.active_provider().label())),
                 Backend::Failed(error) => h_flex()
                     .gap_1p5()
+                    .max_w(px(280.))
                     .text_color(c::on_status_bar(c::error()))
                     .child(dot(c::on_status_bar(c::error())))
-                    .child(error.clone()),
+                    .child(div().truncate().child(error.clone())),
             })
             .child(
                 icon_button(

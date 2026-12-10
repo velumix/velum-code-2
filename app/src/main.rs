@@ -83,6 +83,9 @@ actions!(
         FormatDocument,
         RenameSymbol,
         QuickFix,
+        FindReferences,
+        TriggerSignatureHelp,
+        OpenProblems,
         ToggleLineComment,
         MoveLineUp,
         MoveLineDown,
@@ -94,6 +97,7 @@ actions!(
         SaveFile,
         SaveAllFiles,
         CloseEditorTab,
+        ReopenClosedTab,
         NextEditorTab,
         PrevEditorTab,
         OpenCommandPalette,
@@ -163,6 +167,13 @@ pub(crate) enum SymbolMode {
     Workspace,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProblemsFilter {
+    All,
+    Errors,
+    Warnings,
+}
+
 /// A surfaced notice, kept for the notifications panel.
 struct Notification {
     tab: Option<String>,
@@ -205,6 +216,8 @@ struct Workspace {
     focused_editor: EditorGroup,
     format_on_save: bool,
     soft_wrap: bool,
+    tab_size: u32,
+    auto_save: bool,
     editor_font_size: f32,
     /// Antigravity-style split preview pane (images, SVG, live Markdown, WebView2).
     preview: Entity<PreviewPane>,
@@ -240,6 +253,8 @@ struct Workspace {
     installed_extensions: Vec<extensions::InstalledExtension>,
     extensions_tab: ExtensionsTab,
     extensions_query: Entity<TextareaState>,
+    installed_ext_query: Entity<TextareaState>,
+    expanded_extension_id: Option<String>,
     extensions_results: Vec<extensions::MarketplaceItem>,
     extensions_loading: bool,
     extensions_loaded_once: bool,
@@ -279,6 +294,17 @@ struct Workspace {
     goto_line_query: Entity<TextareaState>,
     /// Keyboard selection cursor shared across Quick Open, Symbol Picker, and Command Palette.
     modal_selected_index: usize,
+    /// Shared scroll handle so Up/Down arrow navigation scrolls active picker rows into view.
+    modal_scroll: ScrollHandle,
+    /// Live search query input for the Settings panel.
+    settings_query: Entity<TextareaState>,
+    /// Live filter input for the Threads & History sidebar.
+    thread_search: Entity<TextareaState>,
+    /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
+    sidebar_width: f32,
+    agent_width: f32,
+    terminal_height: f32,
+    terminal_maximized: bool,
     /// MRU recent workspace folders persisted under `settings.gpui.recent_workspaces`.
     recent_workspaces: Vec<String>,
     synced_workspace: String,
@@ -293,10 +319,19 @@ struct Workspace {
     /// Pre-turn file checkpoints for one-click agent rollback.
     checkpoints: checkpoints::CheckpointStore,
     checkpoint_banner_dismissed: bool,
+    checkpoint_review_expanded: bool,
     /// Floating `Ctrl+.` LSP Quick Fix / Code Actions modal state.
     quick_fix_open: bool,
     quick_fix_loading: bool,
     quick_fix_items: Vec<lsp::QuickFixItem>,
+    /// Floating `Shift+F12` LSP Find All References modal state.
+    references_open: bool,
+    references_loading: bool,
+    references_items: Vec<lsp::ReferenceItem>,
+    /// Floating `Ctrl+Shift+M` Workspace Problems panel state.
+    problems_open: bool,
+    problems_filter: ProblemsFilter,
+    problems_query: Entity<TextareaState>,
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
@@ -468,7 +503,7 @@ impl Workspace {
             },
         );
         let quick_open_query = input(
-            "Type a filename or path to open — Up/Down selects, Enter opens",
+            "Quick open file…  (> commands · @ symbols · :line)",
             1,
             window,
             cx,
@@ -476,9 +511,26 @@ impl Workspace {
         let quick_open_events = cx.subscribe_in(
             &quick_open_query,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(rest) = val.strip_prefix('>') {
+                        let initial = rest.to_owned();
+                        this.open_palette_with_query(initial, window, cx);
+                        return;
+                    }
+                    if let Some(rest) = val.strip_prefix('@') {
+                        let initial = rest.to_owned();
+                        this.open_symbol_picker_with_query(
+                            SymbolMode::Document,
+                            initial,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift: false, .. } => {
@@ -499,6 +551,7 @@ impl Workspace {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
                     if this.symbol_picker_mode == SymbolMode::Workspace {
                         this.query_symbols(cx);
                     } else {
@@ -511,14 +564,72 @@ impl Workspace {
                 _ => {}
             },
         );
-        let branch_input = input("New branch name — Enter creates", 1, window, cx);
+        let branch_input = input(
+            "Filter branches or type new name — Up/Down selects, Enter runs",
+            1,
+            window,
+            cx,
+        );
         let branch_input_events = cx.subscribe_in(
             &branch_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.create_new_branch(window, cx);
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
+                    this.branch_error = None;
+                    cx.notify();
                 }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.branch_menu_run_selected(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let settings_query = input("Filter settings & shortcuts…", 1, window, cx);
+        let settings_query_events = cx.subscribe_in(
+            &settings_query,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let thread_search = input("Filter threads & history…", 1, window, cx);
+        let thread_search_events = cx.subscribe_in(
+            &thread_search,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let installed_ext_query = input("Filter installed extensions…", 1, window, cx);
+        let installed_ext_query_events = cx.subscribe_in(
+            &installed_ext_query,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let problems_query = input("Filter problems by message or file…", 1, window, cx);
+        let problems_query_events = cx.subscribe_in(
+            &problems_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.modal_selected_index = 0;
+                    this.modal_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.problems_run_selected(window, cx);
+                }
+                _ => {}
             },
         );
         let inline_edit_input = input(
@@ -713,6 +824,14 @@ impl Workspace {
                     this.load_branch(cx);
                     this.explorer.update(cx, |e, cx| e.refresh(cx));
                 }
+                DiffPanelEvent::DraftCommitWithAgent(prompt) => {
+                    if this.view != ViewKind::Chat {
+                        this.agent_dock_open = true;
+                    }
+                    this.composer
+                        .update(cx, |s, cx| s.set_value(prompt.clone(), window, cx));
+                    this.send(window, cx);
+                }
             },
         );
 
@@ -906,6 +1025,8 @@ impl Workspace {
             focused_editor: EditorGroup::Primary,
             format_on_save: false,
             soft_wrap: false,
+            tab_size: 4,
+            auto_save: false,
             editor_font_size: 13.,
             preview,
             preview_open: false,
@@ -930,6 +1051,8 @@ impl Workspace {
             installed_extensions,
             extensions_tab: ExtensionsTab::BrowseZed,
             extensions_query,
+            installed_ext_query,
+            expanded_extension_id: None,
             extensions_results: Vec::new(),
             extensions_loading: false,
             extensions_loaded_once: false,
@@ -961,6 +1084,13 @@ impl Workspace {
             goto_line_open: false,
             goto_line_query,
             modal_selected_index: 0,
+            modal_scroll: ScrollHandle::new(),
+            settings_query,
+            thread_search,
+            sidebar_width: 250.,
+            agent_width: 430.,
+            terminal_height: 280.,
+            terminal_maximized: false,
             recent_workspaces: vec![initial_workspace.clone()],
             synced_workspace: initial_workspace,
             workspace_menu_open: false,
@@ -971,9 +1101,16 @@ impl Workspace {
             update_state: updater::UpdateState::Idle,
             checkpoints: checkpoints::CheckpointStore::new(),
             checkpoint_banner_dismissed: false,
+            checkpoint_review_expanded: false,
             quick_fix_open: false,
             quick_fix_loading: false,
             quick_fix_items: Vec::new(),
+            references_open: false,
+            references_loading: false,
+            references_items: Vec::new(),
+            problems_open: false,
+            problems_filter: ProblemsFilter::All,
+            problems_query,
             transcript,
             composer,
             backend: Backend::Starting,
@@ -1022,6 +1159,10 @@ impl Workspace {
                 quick_open_events,
                 symbol_picker_events,
                 branch_input_events,
+                settings_query_events,
+                thread_search_events,
+                installed_ext_query_events,
+                problems_query_events,
                 inline_edit_events,
                 goto_line_events,
                 extensions_query_events,
@@ -1045,26 +1186,8 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview_obscured = !self.preview_open
-            || self.view != ViewKind::Editor
-            || self.palette_open
-            || self.quick_open_open
-            || self.symbol_picker_open
-            || self.branch_menu_open
-            || self.gojo_menu_open
-            || self.inline_edit_open
-            || self.goto_line_open
-            || self.quick_fix_open
-            || self.workspace_menu_open
-            || self.notifications_open
-            || self.more_menu
-            || self.provider_menu
-            || self.model_menu
-            || self.reasoning_menu
-            || self.kernel_picker_open
-            || self.ext_quick_pick.is_some()
-            || self.ext_input_box.is_some()
-            || self.ext_message.is_some();
+        let preview_obscured =
+            !self.preview_open || self.view != ViewKind::Editor || self.has_any_overlay_open();
         self.preview
             .update(cx, |p, cx| p.set_obscured(preview_obscured, cx));
 
@@ -1145,7 +1268,7 @@ impl Render for Workspace {
         let main_row = h_resizable("workspace-h-split")
             .child(
                 resizable_panel()
-                    .size(px(250.))
+                    .size(px(self.sidebar_width))
                     .size_range(px(180.)..px(480.))
                     .fixed()
                     .visible(self.sidebar_open)
@@ -1158,13 +1281,18 @@ impl Render for Workspace {
             )
             .child(
                 resizable_panel()
-                    .size(px(430.))
+                    .size(px(self.agent_width))
                     .size_range(px(280.)..px(780.))
                     .fixed()
                     .visible(show_agent_dock)
                     .child(self.agent_panel(window, cx)),
             );
 
+        let effective_term_height = if self.terminal_maximized {
+            560.
+        } else {
+            self.terminal_height
+        };
         let body: AnyElement = v_resizable("workspace-v-split")
             .child(
                 resizable_panel()
@@ -1173,7 +1301,7 @@ impl Render for Workspace {
             )
             .child(
                 resizable_panel()
-                    .size(px(280.))
+                    .size(px(effective_term_height))
                     .size_range(px(140.)..px(760.))
                     .fixed()
                     .visible(terminal_visible)
@@ -1235,6 +1363,12 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &WorkspaceSearch, window, cx| {
+                if this.is_terminal_focused(window, cx) {
+                    if let Some(dock) = &this.terminal {
+                        dock.update(cx, |d, cx| d.toggle_find(window, cx));
+                    }
+                    return;
+                }
                 this.open_workspace_search(window, cx);
             }))
             .on_action(cx.listener(|this, _: &WorkspaceReplace, window, cx| {
@@ -1288,6 +1422,20 @@ impl Render for Workspace {
                 if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
                     this.open_quick_fix(window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &FindReferences, window, cx| {
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.open_references(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TriggerSignatureHelp, window, cx| {
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.active_editor()
+                        .update(cx, |e, cx| e.trigger_signature_help(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenProblems, window, cx| {
+                this.toggle_problems_panel(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
                 if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
@@ -1349,6 +1497,9 @@ impl Render for Workspace {
                         .update(cx, |e, cx| e.close_active(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.reopen_closed_tab(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NextEditorTab, window, cx| {
                 this.active_editor()
                     .update(cx, |e, cx| e.next_tab(window, cx));
@@ -1404,6 +1555,8 @@ impl Render for Workspace {
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))
+            .child(self.references_panel(cx))
+            .child(self.problems_panel(cx))
             .child(self.workspace_menu_panel(cx))
             .child(self.render_ext_host_overlays(cx))
             .child(self.palette_panel(cx))
@@ -1931,6 +2084,9 @@ fn main() {
             KeyBinding::new("shift-alt-f", FormatDocument, None),
             KeyBinding::new("f2", RenameSymbol, None),
             KeyBinding::new("ctrl-.", QuickFix, None),
+            KeyBinding::new("shift-f12", FindReferences, None),
+            KeyBinding::new("ctrl-shift-space", TriggerSignatureHelp, None),
+            KeyBinding::new("ctrl-shift-m", OpenProblems, None),
             KeyBinding::new("ctrl-/", ToggleLineComment, None),
             KeyBinding::new("alt-up", MoveLineUp, None),
             KeyBinding::new("alt-down", MoveLineDown, None),
@@ -1942,6 +2098,7 @@ fn main() {
             KeyBinding::new("ctrl-s", SaveFile, None),
             KeyBinding::new("ctrl-shift-s", SaveAllFiles, None),
             KeyBinding::new("ctrl-w", CloseEditorTab, None),
+            KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-tab", NextEditorTab, None),
             KeyBinding::new("ctrl-shift-tab", PrevEditorTab, None),
             KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),

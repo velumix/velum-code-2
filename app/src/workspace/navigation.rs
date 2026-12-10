@@ -335,6 +335,8 @@ impl Workspace {
         self.goto_line_open = false;
         self.goto_line_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.problems_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.restore_primary_focus(window, cx);
         cx.notify();
     }
@@ -379,6 +381,8 @@ impl Workspace {
             || self.inline_edit_open
             || self.goto_line_open
             || self.quick_fix_open
+            || self.references_open
+            || self.problems_open
             || self.branch_menu_open
             || self.gojo_menu_open
             || self.workspace_menu_open
@@ -402,6 +406,8 @@ impl Workspace {
         self.inline_edit_target = None;
         self.goto_line_open = false;
         self.quick_fix_open = false;
+        self.references_open = false;
+        self.problems_open = false;
         self.branch_menu_open = false;
         self.gojo_menu_open = false;
         self.workspace_menu_open = false;
@@ -424,6 +430,8 @@ impl Workspace {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.goto_line_query
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.problems_query
+            .update(cx, |s, cx| s.set_value("", window, cx));
         if was_open {
             self.restore_primary_focus(window, cx);
         }
@@ -437,12 +445,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.has_any_overlay_open() {
-            if event.keystroke.key == "escape"
-                && self.view == ViewKind::Chat
-                && self.threads.get(self.active).is_some_and(|t| t.running)
-            {
-                self.stop(cx);
-                cx.stop_propagation();
+            if event.keystroke.key == "escape" {
+                if self.view == ViewKind::Chat
+                    && self.threads.get(self.active).is_some_and(|t| t.running)
+                {
+                    self.stop(cx);
+                    cx.stop_propagation();
+                } else if self.view == ViewKind::Editor {
+                    self.editor.update(cx, |e, cx| e.dismiss_signature_help(cx));
+                    self.editor_split
+                        .update(cx, |e, cx| e.dismiss_signature_help(cx));
+                }
             }
             return;
         }
@@ -460,6 +473,21 @@ impl Workspace {
                 self.apply_quick_fix(ix, window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if key == "enter" && self.references_open {
+            if !self.references_items.is_empty() {
+                let ix = self
+                    .modal_selected_index
+                    .min(self.references_items.len() - 1);
+                self.jump_reference(ix, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "enter" && self.problems_open {
+            self.problems_run_selected(window, cx);
+            cx.stop_propagation();
             return;
         }
         if key == "enter" && self.ext_quick_pick.is_some() {
@@ -489,15 +517,24 @@ impl Workspace {
             return;
         }
         let count = if self.quick_open_open {
-            let q = self.quick_open_query.read(cx).value().to_string();
-            explorer::filter_files(&self.workspace_files, &q, 18).len()
+            if self.quick_open_query.read(cx).value().starts_with(':') {
+                1
+            } else {
+                self.quick_open_matches(cx).len()
+            }
         } else if self.symbol_picker_open {
             let q = self.symbol_picker_query.read(cx).value().to_string();
             lsp::filter_symbols(&self.symbol_items, &q, 24).len()
         } else if self.palette_open {
             self.palette_visible_count(cx)
+        } else if self.branch_menu_open {
+            self.filtered_branches(cx).len()
         } else if self.quick_fix_open {
             self.quick_fix_items.len()
+        } else if self.references_open {
+            self.references_items.len()
+        } else if self.problems_open {
+            self.collect_problems(cx).len()
         } else if let Some(qp) = &self.ext_quick_pick {
             qp.items.iter().filter(|item| !item.separator).count()
         } else {
@@ -515,7 +552,25 @@ impl Workspace {
                 self.modal_selected_index - 1
             };
         }
+        self.modal_scroll.scroll_to_item(self.modal_selected_index);
         cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn open_palette_with_query(
+        &mut self,
+        initial_query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_overlays(window, cx);
+        self.palette_open = true;
+        self.modal_selected_index = 0;
+        self.modal_scroll.scroll_to_item(0);
+        self.palette_query.update(cx, |s, cx| {
+            s.set_value(initial_query, window, cx);
+            s.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -523,6 +578,7 @@ impl Workspace {
         self.close_all_overlays(window, cx);
         self.quick_open_open = true;
         self.modal_selected_index = 0;
+        self.modal_scroll.scroll_to_item(0);
         self.quick_open_query.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -539,12 +595,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_symbol_picker_with_query(mode, String::new(), window, cx);
+    }
+
+    pub(crate) fn open_symbol_picker_with_query(
+        &mut self,
+        mode: SymbolMode,
+        initial_query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_all_overlays(window, cx);
         self.symbol_picker_open = true;
         self.symbol_picker_mode = mode;
         self.modal_selected_index = 0;
+        self.modal_scroll.scroll_to_item(0);
         self.symbol_picker_query.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(initial_query, window, cx);
             s.focus(window, cx);
         });
         self.query_symbols(cx);
@@ -628,6 +695,8 @@ impl Workspace {
         self.close_all_overlays(window, cx);
         self.branch_menu_open = true;
         self.branch_error = None;
+        self.modal_selected_index = 0;
+        self.modal_scroll.scroll_to_item(0);
         self.branch_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -693,6 +762,35 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn filtered_branches(&self, cx: &App) -> Vec<diff_view::GitBranch> {
+        let filter = self
+            .branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        self.branches
+            .iter()
+            .filter(|br| filter.is_empty() || br.name.to_ascii_lowercase().contains(&filter))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn branch_menu_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filtered = self.filtered_branches(cx);
+        if !filtered.is_empty() {
+            let ix = self.modal_selected_index.min(filtered.len() - 1);
+            let branch = &filtered[ix];
+            if branch.is_current {
+                self.close_branch_menu(window, cx);
+            } else {
+                self.checkout_git_branch(branch.name.clone(), window, cx);
+            }
+        } else {
+            self.create_new_branch(window, cx);
+        }
+    }
+
     pub(crate) fn create_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.branch_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
@@ -731,14 +829,38 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quick_open_matches(&self, cx: &App) -> Vec<&explorer::IndexedFile> {
         let query = self.quick_open_query.read(cx).value().to_string();
-        let matches = explorer::filter_files(&self.workspace_files, &query, 18);
-        let chosen = if matches.is_empty() {
-            None
+        if query.trim().is_empty() {
+            let mut open_tabs = self.editor.read(cx).open_tab_paths();
+            open_tabs.extend(self.editor_split.read(cx).open_tab_paths());
+            explorer::filter_files_with_priority(&self.workspace_files, "", &open_tabs, 18)
         } else {
-            let ix = self.modal_selected_index.min(matches.len() - 1);
-            Some(matches[ix].path.clone())
+            explorer::filter_files(&self.workspace_files, &query, 18)
+        }
+    }
+
+    pub(crate) fn quick_open_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_query = self.quick_open_query.read(cx).value().to_string();
+        if raw_query.trim_start().starts_with(':') {
+            let target = crate::editor::parse_goto_line(&raw_query);
+            self.close_quick_open(window, cx);
+            if let Some((line, col)) = target {
+                self.view = ViewKind::Editor;
+                self.active_editor()
+                    .update(cx, |e, cx| e.jump_active(line, col, window, cx));
+                cx.notify();
+            }
+            return;
+        }
+        let chosen = {
+            let matches = self.quick_open_matches(cx);
+            if matches.is_empty() {
+                None
+            } else {
+                let ix = self.modal_selected_index.min(matches.len() - 1);
+                Some(matches[ix].path.clone())
+            }
         };
         self.close_quick_open(window, cx);
         if let Some(path) = chosen {

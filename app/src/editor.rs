@@ -173,6 +173,7 @@ struct EditorTab {
     gutter_decorations: GutterDecorationCollection,
     saved_text: String,
     dirty: bool,
+    pinned: bool,
     banner: Option<(String, bool)>,
     _sub: Subscription,
 }
@@ -190,6 +191,8 @@ pub struct EditorPane {
     is_focused_group: bool,
     font_size: f32,
     soft_wrap: bool,
+    tab_size: u32,
+    auto_save: bool,
     tabs: Vec<EditorTab>,
     active: Option<usize>,
     next_id: u64,
@@ -213,8 +216,12 @@ pub struct EditorPane {
     /// On-demand git blame summary for the active cursor line.
     active_blame: Option<(PathBuf, u32, String)>,
     blame_loading: bool,
+    /// Active LSP call signature help tooltip (`Ctrl+Shift+Space`).
+    signature_help: Option<lsp::SignatureHelpInfo>,
     /// Tracks the most recently added `Ctrl+D` multi-cursor range so 3+ cursors advance cleanly.
     last_occurrence: Option<(u64, std::ops::Range<usize>)>,
+    /// Recently closed tab paths for `Ctrl+Shift+T` (Reopen Closed Tab).
+    closed_tabs: Vec<PathBuf>,
 }
 
 impl EditorPane {
@@ -245,6 +252,8 @@ impl EditorPane {
             is_focused_group: !is_secondary,
             font_size: 13.,
             soft_wrap: false,
+            tab_size: 4,
+            auto_save: false,
             tabs: Vec::new(),
             active: None,
             next_id: 1,
@@ -263,7 +272,9 @@ impl EditorPane {
             tab_context_menu: None,
             active_blame: None,
             blame_loading: false,
+            signature_help: None,
             last_occurrence: None,
+            closed_tabs: Vec::new(),
         }
     }
 
@@ -292,6 +303,14 @@ impl EditorPane {
                 .update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
         }
         cx.notify();
+    }
+
+    pub fn set_tab_size(&mut self, tab_size: u32) {
+        self.tab_size = tab_size.clamp(2, 8);
+    }
+
+    pub fn set_auto_save(&mut self, auto_save: bool) {
+        self.auto_save = auto_save;
     }
 
     pub fn set_workspace(&mut self, workspace: String, cx: &mut Context<Self>) {
@@ -423,6 +442,38 @@ impl EditorPane {
     }
 
     /// Syncs an open tab when the same file was saved in the sibling split pane.
+    /// Live-mirrors unsaved edits made in the sibling split pane for the same file,
+    /// avoiding echo loops by only updating when the buffer text actually differs.
+    pub fn sync_external_edit(
+        &mut self,
+        edited_path: &Path,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_path(edited_path);
+        let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| normalize_path(&t.path) == key)
+        else {
+            return;
+        };
+        let current = self.tabs[ix].state.read(cx).value().to_string();
+        if current == content {
+            return;
+        }
+        let state = self.tabs[ix].state.clone();
+        state.update(cx, |s, cx| {
+            let pos = s.cursor_position();
+            s.set_value(content.to_owned(), window, cx);
+            s.set_cursor_position(pos, window, cx);
+        });
+        let tab = &mut self.tabs[ix];
+        tab.dirty = content != tab.saved_text;
+        cx.notify();
+    }
+
     pub fn sync_external_save(
         &mut self,
         saved_path: &Path,
@@ -724,6 +775,7 @@ impl EditorPane {
             gutter_decorations,
             saved_text,
             dirty: false,
+            pinned: false,
             banner: None,
             _sub: sub,
         });
@@ -771,6 +823,13 @@ impl EditorPane {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.auto_save {
+            if let Some(prev) = self.active {
+                if prev != ix && self.tabs.get(prev).is_some_and(|t| t.dirty) {
+                    self.save_tab(prev, cx);
+                }
+            }
+        }
         self.active = Some(ix);
         self.language_picker_open = false;
         self.tab_context_menu = None;
@@ -782,6 +841,7 @@ impl EditorPane {
         cx.emit(EditorEvent::Focused);
         cx.emit(EditorEvent::ActiveFileChanged(Some(path.clone())));
         self.active_blame = None;
+        self.signature_help = None;
         self.refresh_active_git_stat(path, cx);
         cx.notify();
     }
@@ -1224,7 +1284,7 @@ impl EditorPane {
         }
     }
 
-    /// Closes all non-dirty tabs other than the active tab.
+    /// Closes all non-dirty, non-pinned tabs other than the active tab.
     pub fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active_id) = self.active.and_then(|ix| self.tabs.get(ix)).map(|t| t.id) else {
             return;
@@ -1232,7 +1292,7 @@ impl EditorPane {
         let mut skipped_dirty = 0usize;
         let mut ix = 0;
         while ix < self.tabs.len() {
-            if self.tabs[ix].id == active_id {
+            if self.tabs[ix].id == active_id || self.tabs[ix].pinned {
                 ix += 1;
             } else if self.tabs[ix].dirty {
                 skipped_dirty += 1;
@@ -1248,16 +1308,47 @@ impl EditorPane {
         }
     }
 
-    /// Closes all saved (non-dirty) tabs in this editor pane.
+    /// Closes all saved (non-dirty, non-pinned) tabs in this editor pane.
     pub fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut ix = 0;
         while ix < self.tabs.len() {
-            if self.tabs[ix].dirty {
+            if self.tabs[ix].dirty || self.tabs[ix].pinned {
                 ix += 1;
             } else {
                 self.close_tab(ix, window, cx);
             }
         }
+    }
+
+    /// Pins or unpins a tab, grouping pinned tabs at the left edge of the strip.
+    pub fn toggle_pin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        let active_id = self.active.and_then(|a| self.tabs.get(a)).map(|t| t.id);
+        let new_pinned = !self.tabs[ix].pinned;
+        let mut tab = self.tabs.remove(ix);
+        tab.pinned = new_pinned;
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        self.tabs.insert(pinned_count, tab);
+        if let Some(aid) = active_id {
+            self.active = self.tabs.iter().position(|t| t.id == aid);
+        }
+        self.tab_context_menu = None;
+        cx.notify();
+    }
+
+    /// Reopens the most recently closed tab that still exists on disk (`Ctrl+Shift+T`).
+    pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        while let Some(path) = self.closed_tabs.pop() {
+            let key = normalize_path(&path);
+            let already_open = self.tabs.iter().any(|t| normalize_path(&t.path) == key);
+            if !already_open && path.is_file() {
+                self.open_file(path, None, None, window, cx);
+                return true;
+            }
+        }
+        false
     }
 
     /// Copies the active tab's workspace-relative path to the system clipboard.
@@ -1286,6 +1377,7 @@ impl EditorPane {
         if self.pending_close_tab == Some(removed.id) {
             self.pending_close_tab = None;
         }
+        push_closed_tab(&mut self.closed_tabs, removed.path.clone());
         self.lsp
             .did_close(removed.path, removed.language.id.to_owned());
         self.language_picker_open = false;
@@ -1332,7 +1424,10 @@ impl EditorPane {
         let tab_id = tab.id;
         let path = tab.path.clone();
         let lang_id = tab.language.id.to_owned();
-        let Some(rx) = self.lsp.request_formatting(&path, &lang_id, 4, true) else {
+        let Some(rx) = self
+            .lsp
+            .request_formatting(&path, &lang_id, self.tab_size, true)
+        else {
             self.save_tab(ix, cx);
             return;
         };
@@ -1359,6 +1454,35 @@ impl EditorPane {
         .detach();
     }
 
+    /// Requests LSP `textDocument/signatureHelp` at the active cursor (`Ctrl+Shift+Space`).
+    pub fn trigger_signature_help(&mut self, cx: &mut Context<Self>) {
+        let Some((path, lang_id, pos, _)) = self.active_cursor_lsp_context(cx) else {
+            return;
+        };
+        let Some(rx) = self.lsp.request_signature_help(&path, &lang_id, pos) else {
+            self.signature_help = None;
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.signature_help = result.ok().flatten();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_signature_help(&mut self, cx: &mut Context<Self>) {
+        if self.signature_help.is_some() {
+            self.signature_help = None;
+            cx.notify();
+        }
+    }
+
     /// Formats the active tab via LSP `textDocument/formatting` (`Shift+Alt+F`).
     pub fn format_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
@@ -1370,7 +1494,10 @@ impl EditorPane {
         let tab_id = tab.id;
         let path = tab.path.clone();
         let lang_id = tab.language.id.to_owned();
-        let Some(rx) = self.lsp.request_formatting(&path, &lang_id, 4, true) else {
+        let Some(rx) = self
+            .lsp
+            .request_formatting(&path, &lang_id, self.tab_size, true)
+        else {
             self.global_banner = Some((
                 format!(
                     "No active language server available to format {}.",
@@ -1822,6 +1949,7 @@ impl EditorPane {
                         let is_active = self.active == Some(ix);
                         let lang_color = tab.language.hsla();
                         let dirty = tab.dirty;
+                        let pinned = tab.pinned;
                         let duplicate_title =
                             title_counts.get(tab.title.as_ref()).copied().unwrap_or(0) > 1;
                         let disambig_parent = duplicate_title.then(|| {
@@ -1907,20 +2035,39 @@ impl EditorPane {
                                         .flex_none(),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id(("editor-tab-close", tab.id))
-                                    .ml_1()
-                                    .p_0p5()
-                                    .radius_control()
-                                    .text_color(c::text_subtle())
-                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.request_close_tab(ix, window, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).xsmall()),
-                            )
+                            .when(pinned, |d| {
+                                d.child(
+                                    div()
+                                        .id(("editor-tab-unpin", tab.id))
+                                        .ml_1()
+                                        .px_1()
+                                        .radius_control()
+                                        .text_meta()
+                                        .text_color(c::accent())
+                                        .hover(|s| s.bg(c::element()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_pin_tab(ix, cx);
+                                        }))
+                                        .child("●"),
+                                )
+                            })
+                            .when(!pinned, |d| {
+                                d.child(
+                                    div()
+                                        .id(("editor-tab-close", tab.id))
+                                        .ml_1()
+                                        .p_0p5()
+                                        .radius_control()
+                                        .text_color(c::text_subtle())
+                                        .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_tab(ix, window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).xsmall()),
+                                )
+                            })
                     })),
             )
             .when(self.active.is_some(), |d| {
@@ -2520,6 +2667,61 @@ impl Render for EditorPane {
                     .min_h_0()
                     .w_full()
                     .child(self.breadcrumb_bar(tab, cx))
+                    .when_some(self.signature_help.clone(), |d, sig| {
+                        let active_param = sig
+                            .active_parameter
+                            .and_then(|ix| sig.parameters.get(ix))
+                            .cloned();
+                        d.child(
+                            h_flex()
+                                .px_3()
+                                .py_1()
+                                .gap_2()
+                                .bg(c::surface())
+                                .border_b_1()
+                                .border_color(c::accent())
+                                .text_meta()
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::text())
+                                        .truncate()
+                                        .child(sig.label),
+                                )
+                                .when_some(active_param, |bar, param| {
+                                    bar.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .radius_control()
+                                            .bg(c::element_selected())
+                                            .font_family(MONO)
+                                            .text_color(c::accent())
+                                            .child(param),
+                                    )
+                                })
+                                .when_some(sig.documentation, |bar, doc| {
+                                    bar.child(
+                                        div()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(c::text_muted())
+                                            .child(doc),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("dismiss-sig-help")
+                                        .cursor_pointer()
+                                        .text_color(c::text_subtle())
+                                        .hover(|s| s.text_color(c::text()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dismiss_signature_help(cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).xsmall()),
+                                ),
+                        )
+                    })
                     .when_some(blame_bar, |d, (line, text)| {
                         d.child(
                             h_flex()
@@ -2592,6 +2794,7 @@ impl EditorPane {
             return div().into_any_element();
         };
         let path = tab.path.clone();
+        let pinned = tab.pinned;
         let can_left = ix > 0;
         let can_right = ix + 1 < self.tabs.len();
         let rel = path
@@ -2648,6 +2851,16 @@ impl EditorPane {
                                     }))
                                     .child(Icon::new(IconName::Close).xsmall()),
                             ),
+                    )
+                    .child(
+                        row_btn(
+                            "tab-ctx-pin",
+                            if pinned { "Unpin Tab" } else { "Pin Tab" },
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_pin_tab(ix, cx);
+                        })),
                     )
                     .when(can_left, |d| {
                         d.child(
@@ -3052,14 +3265,25 @@ fn read_text_file(path: PathBuf) -> Result<LoadedFile, String> {
     })
 }
 
+/// Records a closed file path in the MRU reopen stack (deduplicated, capped at 32).
+fn push_closed_tab(stack: &mut Vec<PathBuf>, path: PathBuf) {
+    let key = normalize_path(&path);
+    stack.retain(|existing| normalize_path(existing) != key);
+    stack.push(path);
+    if stack.len() > 32 {
+        let excess = stack.len() - 32;
+        stack.drain(..excess);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
         build_inline_edit_prompt, delete_lines, duplicate_lines, find_next_occurrence,
-        format_selection_ref, move_lines, parse_goto_line, toggle_line_comments, InlineEditTarget,
-        LineEnding,
+        format_selection_ref, move_lines, parse_goto_line, push_closed_tab, toggle_line_comments,
+        InlineEditTarget, LineEnding,
     };
 
     #[test]
@@ -3154,5 +3378,18 @@ mod tests {
         assert!(!initial2);
         assert_eq!(&code[s1..e1], "foo");
         assert!(s1 > e0);
+    }
+
+    #[test]
+    fn closed_tab_stack_deduplicates_and_caps_at_32() {
+        let mut stack = Vec::new();
+        for ix in 0..40 {
+            push_closed_tab(&mut stack, PathBuf::from(format!("src/f_{ix}.rs")));
+        }
+        assert_eq!(stack.len(), 32);
+        assert_eq!(stack.last(), Some(&PathBuf::from("src/f_39.rs")));
+        push_closed_tab(&mut stack, PathBuf::from("src/f_20.rs"));
+        assert_eq!(stack.len(), 32);
+        assert_eq!(stack.last(), Some(&PathBuf::from("src/f_20.rs")));
     }
 }

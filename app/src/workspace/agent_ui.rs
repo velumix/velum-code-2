@@ -65,6 +65,16 @@ impl Workspace {
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Velum Code".into());
         let running = thread.is_some_and(|t| t.running);
+        let has_reply = thread.is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!(e, crate::sample::Entry::Assistant(s) if !s.trim().is_empty()))
+        });
+        let has_prompt = thread.is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!(e, crate::sample::Entry::User(s) if !s.trim().is_empty()))
+        });
         let running_badge = thread.filter(|t| t.running).map(|t| {
             (
                 t.monitor.phase,
@@ -148,6 +158,28 @@ impl Workspace {
                         .text_color(color)
                         .child(phase_indicator("toolbar-working", phase))
                         .child(div().font_family(MONO).child(label)),
+                )
+            })
+            .when(!running && has_reply, |d| {
+                d.child(
+                    icon_button(
+                        "agent-copy-reply",
+                        IconName::Copy,
+                        "Copy last assistant reply",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_last_reply(cx))),
+                )
+            })
+            .when(!running && has_prompt, |d| {
+                d.child(
+                    Button::new("agent-regenerate")
+                        .ghost()
+                        .xsmall()
+                        .icon(KitIcon::RotateCcw)
+                        .tooltip("Regenerate last turn")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.regenerate_last_turn(window, cx);
+                        })),
                 )
             })
             .when(running, |d| {
@@ -1214,6 +1246,16 @@ impl Workspace {
                         div()
                             .px_1()
                             .pt_1()
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.modifiers.control
+                                    && !event.keystroke.modifiers.alt
+                                    && !event.keystroke.modifiers.shift
+                                    && event.keystroke.key.eq_ignore_ascii_case("v")
+                                    && this.attach_clipboard_media(cx)
+                                {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .child(Textarea::new(&self.composer).appearance(false)),
                     )
                     .when(!pending_context.is_empty(), |d| {
@@ -1260,6 +1302,18 @@ impl Workspace {
                                 pill("context", IconName::Plus, "Add context")
                                     .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
                             )
+                            .child(pill("paste-clip", IconName::Copy, "Paste image").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.attach_clipboard_media(cx) {
+                                        this.notifications.push(crate::Notification {
+                                            tab: None,
+                                            text: "No image or file on clipboard to attach.".into(),
+                                            error: false,
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
                             .child(
                                 h_flex()
                                     .id("approval-mode")

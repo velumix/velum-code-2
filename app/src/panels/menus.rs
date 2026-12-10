@@ -273,13 +273,25 @@ impl Workspace {
         if !self.branch_menu_open {
             return div().into_any_element();
         }
-        let rows: Vec<AnyElement> = self
-            .branches
-            .iter()
+        let filter = self
+            .branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered = self.filtered_branches(cx);
+        let selected = if filtered.is_empty() {
+            0
+        } else {
+            self.modal_selected_index.min(filtered.len() - 1)
+        };
+        let rows: Vec<AnyElement> = filtered
+            .into_iter()
             .enumerate()
             .map(|(ix, br)| {
                 let name = br.name.clone();
                 let current = br.is_current;
+                let is_sel = ix == selected;
                 h_flex()
                     .id(("branch-row", ix))
                     .gap_2()
@@ -287,8 +299,8 @@ impl Workspace {
                     .py_1p5()
                     .radius_control()
                     .cursor_pointer()
-                    .when(current, |d| d.bg(c::element_selected()))
-                    .when(!current, |d| d.hover(|s| s.bg(c::element_hover())))
+                    .when(is_sel, |d| d.bg(c::element_selected()))
+                    .when(!is_sel, |d| d.hover(|s| s.bg(c::element_hover())))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !current {
                             this.checkout_git_branch(name.clone(), window, cx);
@@ -406,15 +418,21 @@ impl Workspace {
                             .id("branch-menu-scroll")
                             .max_h(px(280.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .gap_0p5()
                             .when(rows.is_empty(), |d| {
+                                let msg = if filter.is_empty() {
+                                    "No local branches found."
+                                } else {
+                                    "No matching branches — press Enter or New to create."
+                                };
                                 d.child(
                                     div()
                                         .px_2()
                                         .py_2()
                                         .text_meta()
                                         .text_color(c::text_muted())
-                                        .child("No local branches found."),
+                                        .child(msg),
                                 )
                             })
                             .children(rows),

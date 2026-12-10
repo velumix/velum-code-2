@@ -104,6 +104,10 @@ pub fn history(app: &AppHandle, limit: usize) -> Vec<Summary> {
     headless::history(app, limit)
 }
 
+pub fn history_forget(app: &AppHandle, tab_id: &str) -> Result<(), String> {
+    headless::history_forget(app, tab_id)
+}
+
 /// Answers an approval or question on a conversation.
 pub fn respond(app: &AppHandle, id: &str, decision: Decision) -> Result<Snapshot, String> {
     headless::respond(app, id, decision)

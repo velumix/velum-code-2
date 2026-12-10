@@ -4,7 +4,7 @@ use gpui_component::{h_flex, input::Textarea, v_flex};
 
 use crate::backend::Provider;
 use crate::ui::UiStyled as _;
-use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH};
+use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 /// One runnable command-palette row.
 #[derive(Clone)]
@@ -25,6 +25,9 @@ enum PaletteItem {
     FormatDocument,
     RenameSymbol,
     QuickFix,
+    FindReferences,
+    TriggerSignatureHelp,
+    OpenProblems,
     ToggleLineComment,
     MoveLineUp,
     MoveLineDown,
@@ -36,6 +39,7 @@ enum PaletteItem {
     RevertHunk,
     RestoreLastCheckpoint,
     SaveFile,
+    ReopenClosedTab,
     CloseOtherTabs,
     CloseSavedTabs,
     CopyActivePath,
@@ -72,10 +76,15 @@ impl Workspace {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let mut items: Vec<(String, String, PaletteItem)> = Vec::new();
+        let mut scored: Vec<(i32, usize, String, String, PaletteItem)> = Vec::new();
+        let mut order = 0usize;
         let mut push = |label: String, hint: &str, item: PaletteItem| {
-            if query.is_empty() || label.to_ascii_lowercase().contains(&query) {
-                items.push((label, hint.into(), item));
+            let idx = order;
+            order += 1;
+            if query.is_empty() {
+                scored.push((0, idx, label, hint.into(), item));
+            } else if let Some(score) = palette_item_score(&label, hint, &query) {
+                scored.push((score, idx, label, hint.into(), item));
             }
         };
         push(
@@ -166,6 +175,21 @@ impl Workspace {
             PaletteItem::RenameSymbol,
         );
         push(
+            "Find All References via LSP (Shift+F12)".into(),
+            "LSP",
+            PaletteItem::FindReferences,
+        );
+        push(
+            "Trigger Signature Help via LSP (Ctrl+Shift+Space)".into(),
+            "LSP",
+            PaletteItem::TriggerSignatureHelp,
+        );
+        push(
+            "Open Problems Panel (Ctrl+Shift+M)".into(),
+            "LSP",
+            PaletteItem::OpenProblems,
+        );
+        push(
             "Open Git Diff & Commit History (Ctrl+Shift+G)".into(),
             "Git",
             PaletteItem::Show(ViewKind::Diff),
@@ -184,6 +208,11 @@ impl Workspace {
             "Save Active File (Ctrl+S)".into(),
             "Editor",
             PaletteItem::SaveFile,
+        );
+        push(
+            "Reopen Closed Tab (Ctrl+Shift+T)".into(),
+            "Editor",
+            PaletteItem::ReopenClosedTab,
         );
         push(
             "Close Other Saved Tabs".into(),
@@ -402,7 +431,13 @@ impl Workspace {
                 PaletteItem::ExtCommand(cmd.clone()),
             );
         }
-        items
+        if !query.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        scored
+            .into_iter()
+            .map(|(_, _, label, hint, item)| (label, hint, item))
+            .collect()
     }
 
     /// Runs the selected palette row (Enter in the palette input).
@@ -447,6 +482,11 @@ impl Workspace {
             PaletteItem::FormatDocument => self.format_active_file(window, cx),
             PaletteItem::RenameSymbol => self.rename_symbol(window, cx),
             PaletteItem::QuickFix => self.open_quick_fix(window, cx),
+            PaletteItem::FindReferences => self.open_references(window, cx),
+            PaletteItem::TriggerSignatureHelp => self
+                .active_editor()
+                .update(cx, |e, cx| e.trigger_signature_help(cx)),
+            PaletteItem::OpenProblems => self.toggle_problems_panel(window, cx),
             PaletteItem::ToggleLineComment => self
                 .active_editor()
                 .update(cx, |e, cx| e.toggle_line_comment(window, cx)),
@@ -476,6 +516,7 @@ impl Workspace {
                 .update(cx, |e, cx| e.revert_active_hunk(window, cx)),
             PaletteItem::RestoreLastCheckpoint => self.restore_last_checkpoint(Some(window), cx),
             PaletteItem::SaveFile => self.save_active_file(window, cx),
+            PaletteItem::ReopenClosedTab => self.reopen_closed_tab(window, cx),
             PaletteItem::CloseOtherTabs => self
                 .active_editor()
                 .update(cx, |e, cx| e.close_other_tabs(window, cx)),
@@ -534,6 +575,7 @@ impl Workspace {
             .take(40)
             .enumerate()
             .map(|(ix, (label, hint, item))| {
+                let (title, shortcut) = split_shortcut_label(&label);
                 h_flex()
                     .id(("palette-row", ix))
                     .gap_2()
@@ -543,7 +585,20 @@ impl Workspace {
                     .cursor_pointer()
                     .when(ix == selected, |d| d.bg(c::element_selected()))
                     .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                    .child(div().flex_1().truncate().text_label().child(label))
+                    .child(div().flex_1().truncate().text_label().child(title))
+                    .when_some(shortcut, |d, keys| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .radius_control()
+                                .bg(c::element())
+                                .font_family(MONO)
+                                .text_meta()
+                                .text_color(c::text_muted())
+                                .child(keys),
+                        )
+                    })
                     .child(div().text_meta().text_color(c::text_subtle()).child(hint))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.palette_run(item.clone(), window, cx);
@@ -605,6 +660,7 @@ impl Workspace {
                             .id("palette-scroll")
                             .max_h(px(360.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.modal_scroll)
                             .gap_0p5()
                             .children(rows),
                     )
@@ -620,5 +676,105 @@ impl Workspace {
                     }),
             )
             .into_any_element()
+    }
+}
+
+/// Scores a palette row against both its command `label` and category `hint`,
+/// preferring label matches on ties while letting strong category matches beat
+/// weak scattered label subsequences.
+fn palette_item_score(label: &str, hint: &str, query: &str) -> Option<i32> {
+    let label_score = palette_fuzzy_score(label, query);
+    let hint_score = palette_fuzzy_score(hint, query).map(|s| s - 25);
+    match (label_score, hint_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Scores `candidate` against lowercase `query` with prefix, word-boundary, and
+/// consecutive-match bonuses (matching VS Code / Zed command palette feel).
+fn palette_fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let hay = candidate.to_ascii_lowercase();
+    if let Some(pos) = hay.find(query) {
+        let boundary = pos == 0 || !hay.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let bonus = if pos == 0 {
+            60
+        } else if boundary {
+            30
+        } else {
+            0
+        };
+        return Some(200 + bonus - pos as i32);
+    }
+    let mut score = 0i32;
+    let mut prev_end: Option<usize> = None;
+    let mut search_from = 0usize;
+    let hay_bytes = hay.as_bytes();
+    for qch in query.chars() {
+        let rel = hay[search_from..].find(qch)?;
+        let pos = search_from + rel;
+        let is_boundary = pos == 0 || !hay_bytes[pos - 1].is_ascii_alphanumeric();
+        score += 10;
+        if is_boundary {
+            score += 18;
+        }
+        if prev_end == Some(pos) {
+            score += 12;
+        }
+        let next = pos + qch.len_utf8();
+        prev_end = Some(next);
+        search_from = next;
+    }
+    Some(score - (hay.len() as i32 / 8))
+}
+
+/// Splits a trailing shortcut suffix like `"Quick Open File… (Ctrl+P)"` into
+/// `("Quick Open File…", Some("Ctrl+P"))`.
+fn split_shortcut_label(label: &str) -> (String, Option<String>) {
+    if let Some(open) = label.rfind(" (") {
+        if let Some(inner) = label[open + 2..].strip_suffix(')') {
+            let looks_like_key = inner.contains("Ctrl")
+                || inner.contains("Alt")
+                || inner.contains("Shift")
+                || inner == "F2";
+            if looks_like_key {
+                return (label[..open].to_owned(), Some(inner.to_owned()));
+            }
+        }
+    }
+    (label.to_owned(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{palette_fuzzy_score, palette_item_score, split_shortcut_label};
+
+    #[test]
+    fn fuzzy_ranks_initials_and_splits_shortcut_badges() {
+        let s_exact = palette_fuzzy_score("Select Notebook Kernel", "select").unwrap();
+        let s_fuzzy = palette_fuzzy_score("Select Notebook Kernel", "snk").unwrap();
+        assert!(s_exact > s_fuzzy);
+        assert!(palette_fuzzy_score("Select Notebook Kernel", "zzz").is_none());
+
+        let exact_cat = palette_item_score("Open Something", "Theme", "theme").unwrap();
+        let scattered = palette_item_score("Toggle Header Edge Mode", "Editor", "theme").unwrap();
+        assert!(exact_cat > scattered);
+
+        assert_eq!(
+            split_shortcut_label("Quick Open File… (Ctrl+P)"),
+            ("Quick Open File…".into(), Some("Ctrl+P".into()))
+        );
+        assert_eq!(
+            split_shortcut_label("Select Notebook Kernel (Google Colab / Jupyter)…"),
+            (
+                "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
+                None
+            )
+        );
     }
 }

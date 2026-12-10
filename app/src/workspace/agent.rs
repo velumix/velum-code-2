@@ -182,6 +182,110 @@ impl Workspace {
         self.select(0, cx);
     }
 
+    /// Permanently deletes a saved conversation from history.
+    pub(crate) fn forget_history(&mut self, tab: String, cx: &mut Context<Self>) {
+        self.history.retain(|s| s.tab != tab);
+        if let Some(app) = self.app_handle() {
+            let tab_id = tab.clone();
+            std::thread::spawn(move || {
+                let _ = backend::history_forget(&app, &tab_id);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Copies the latest assistant message on the active thread to the clipboard.
+    pub(crate) fn copy_last_reply(&mut self, cx: &mut Context<Self>) {
+        let reply = self.threads.get(self.active).and_then(|t| {
+            t.entries.iter().rev().find_map(|e| match e {
+                Entry::Assistant(text) if !text.trim().is_empty() => Some(text.to_string()),
+                _ => None,
+            })
+        });
+        if let Some(text) = reply {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.notifications.push(Notification {
+                tab: None,
+                text: "Copied last assistant reply to clipboard.".into(),
+                error: false,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Attaches an image or copied file(s) from the system clipboard into the
+    /// active thread's pending context. Returns `true` if media/files were attached.
+    pub(crate) fn attach_clipboard_media(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut attached = 0usize;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(img) => {
+                    let ext = match img.format {
+                        ImageFormat::Png => "png",
+                        ImageFormat::Jpeg => "jpg",
+                        ImageFormat::Gif => "gif",
+                        ImageFormat::Svg => "svg",
+                        ImageFormat::Webp => "webp",
+                        _ => "png",
+                    };
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let dest = std::env::temp_dir().join(format!("velum-clip-{ts}.{ext}"));
+                    if std::fs::write(&dest, img.bytes()).is_ok() {
+                        self.attach_context_path(dest.display().to_string());
+                        attached += 1;
+                    }
+                }
+                ClipboardEntry::ExternalPaths(ext) => {
+                    for path in ext.paths() {
+                        if path.exists() {
+                            self.attach_context_path(path.display().to_string());
+                            attached += 1;
+                        }
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if attached > 0 {
+            self.notifications.push(Notification {
+                tab: None,
+                text: format!(
+                    "Attached {attached} clipboard item{} to Agent context.",
+                    if attached == 1 { "" } else { "s" }
+                ),
+                error: false,
+            });
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-sends the most recent user prompt on the active thread when idle.
+    pub(crate) fn regenerate_last_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.threads.get(self.active).and_then(|t| {
+            if t.running {
+                return None;
+            }
+            t.entries.iter().rev().find_map(|e| match e {
+                Entry::User(text) if !text.trim().is_empty() => Some(text.to_string()),
+                _ => None,
+            })
+        });
+        if let Some(text) = prompt {
+            self.composer
+                .update(cx, |s, cx| s.set_value(text, window, cx));
+            self.send(window, cx);
+        }
+    }
+
     /// Continues a saved conversation under its durable tab id.
     pub(crate) fn resume(&mut self, tab: String, cx: &mut Context<Self>) {
         // Already open in this window: just switch to it.
@@ -454,7 +558,8 @@ impl Workspace {
                 None => {
                     let (workspace, app) = (self.workspace_path(), self.app_handle());
                     let font_size = self.editor_font_size;
-                    let dock = cx.new(|cx| TerminalDock::new(workspace, app, font_size, cx));
+                    let dock =
+                        cx.new(|cx| TerminalDock::new(workspace, app, font_size, window, cx));
                     self._terminal_events = Some(cx.subscribe_in(
                         &dock,
                         window,
@@ -462,7 +567,12 @@ impl Workspace {
                             TerminalEvent::Close => {
                                 this.terminal = None;
                                 this.terminal_open = false;
+                                this.terminal_maximized = false;
                                 this._terminal_events = None;
+                                cx.notify();
+                            }
+                            TerminalEvent::ToggleMaximize => {
+                                this.terminal_maximized = !this.terminal_maximized;
                                 cx.notify();
                             }
                             TerminalEvent::OpenLocation { path, row, column } => {

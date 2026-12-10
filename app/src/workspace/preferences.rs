@@ -24,10 +24,18 @@ impl Workspace {
         }
         self.apply_theme_to_cx(cx);
         let font_size = self.editor_font_size;
-        self.editor
-            .update(cx, |e, cx| e.set_font_size(font_size, cx));
-        self.editor_split
-            .update(cx, |e, cx| e.set_font_size(font_size, cx));
+        let tab_size = self.tab_size;
+        let auto_save = self.auto_save;
+        self.editor.update(cx, |e, cx| {
+            e.set_font_size(font_size, cx);
+            e.set_tab_size(tab_size);
+            e.set_auto_save(auto_save);
+        });
+        self.editor_split.update(cx, |e, cx| {
+            e.set_font_size(font_size, cx);
+            e.set_tab_size(tab_size);
+            e.set_auto_save(auto_save);
+        });
         self.notebook
             .update(cx, |n, cx| n.set_font_size(font_size, cx));
         if let Some(dock) = &self.terminal {
@@ -106,11 +114,32 @@ impl Workspace {
         if let Some(wrap) = gpui.get("soft_wrap").and_then(serde_json::Value::as_bool) {
             self.soft_wrap = wrap;
         }
+        if let Some(ts) = gpui.get("tab_size").and_then(serde_json::Value::as_u64) {
+            self.tab_size = (ts as u32).clamp(2, 8);
+        }
+        if let Some(auto) = gpui.get("auto_save").and_then(serde_json::Value::as_bool) {
+            self.auto_save = auto;
+        }
         if let Some(size) = gpui
             .get("editor_font_size")
             .and_then(serde_json::Value::as_f64)
         {
             self.editor_font_size = (size as f32).clamp(9., 28.);
+        }
+        if let Some(w) = gpui
+            .get("sidebar_width")
+            .and_then(serde_json::Value::as_f64)
+        {
+            self.sidebar_width = (w as f32).clamp(180., 480.);
+        }
+        if let Some(w) = gpui.get("agent_width").and_then(serde_json::Value::as_f64) {
+            self.agent_width = (w as f32).clamp(280., 780.);
+        }
+        if let Some(h) = gpui
+            .get("terminal_height")
+            .and_then(serde_json::Value::as_f64)
+        {
+            self.terminal_height = (h as f32).clamp(140., 760.);
         }
         if let Some(theme_id) = gpui.get("theme").and_then(serde_json::Value::as_str) {
             self.theme = palette::AppTheme::from_id(theme_id);
@@ -196,7 +225,12 @@ impl Workspace {
             "editor_split_open": self.editor_split_open,
             "format_on_save": self.format_on_save,
             "soft_wrap": self.soft_wrap,
+            "tab_size": self.tab_size,
+            "auto_save": self.auto_save,
             "editor_font_size": self.editor_font_size,
+            "sidebar_width": self.sidebar_width,
+            "agent_width": self.agent_width,
+            "terminal_height": self.terminal_height,
             "theme": self.theme.id(),
             "custom_theme": self.custom_theme_id,
             "icon_theme": self.icon_theme_id,

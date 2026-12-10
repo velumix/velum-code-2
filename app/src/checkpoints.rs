@@ -321,6 +321,41 @@ pub fn restore_checkpoint(cp: &TurnCheckpoint) -> Result<RestoreSummary, String>
     Ok(summary)
 }
 
+/// Restores (or deletes if newly created) a single touched file back to the
+/// exact pre-turn state captured in `cp`. Returns `Ok(true)` if the file was
+/// removed and `Ok(false)` if its previous contents were written back.
+pub fn restore_single_file(cp: &TurnCheckpoint, target: &Path) -> Result<bool, String> {
+    let rel = rel_slash(&cp.workspace, target)
+        .ok_or_else(|| format!("Path is outside workspace: {}", target.display()))?;
+    let full = cp.workspace.join(&rel);
+
+    if let Some(pre) = cp.saved_files.get(&rel) {
+        if let Some(parent) = full.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&full, pre).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
+        return Ok(false);
+    }
+
+    if let Some(head) = &cp.git_head {
+        let head_spec = format!("{head}:{rel}");
+        if let Some(bytes) = run_git_bytes(&cp.workspace, &["show", &head_spec]) {
+            if let Some(parent) = full.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&full, &bytes).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
+            return Ok(false);
+        }
+    }
+
+    if !cp.pre_existing_untracked.contains(&rel) && full.is_file() {
+        fs::remove_file(&full).map_err(|e| format!("Failed removing {rel}: {e}"))?;
+        return Ok(true);
+    }
+
+    Err(format!("No pre-turn snapshot available for {rel}."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +391,38 @@ mod tests {
             "fn main() { println!(\"v1\"); }\n"
         );
         assert!(!file_b.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restores_single_file_without_touching_sibling_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "velum-checkpoint-single-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a.rs");
+        let file_b = dir.join("b.rs");
+        fs::write(&file_a, "v1 a\n").unwrap();
+        fs::write(&file_b, "v1 b\n").unwrap();
+
+        let cp = capture_checkpoint(&dir, "Edit both".into(), &[file_a.clone(), file_b.clone()]);
+        fs::write(&file_a, "v2 a\n").unwrap();
+        fs::write(&file_b, "v2 b\n").unwrap();
+        let file_c = dir.join("c.rs");
+        fs::write(&file_c, "new c\n").unwrap();
+
+        assert!(!restore_single_file(&cp, &file_a).unwrap());
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "v1 a\n");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "v2 b\n");
+
+        assert!(restore_single_file(&cp, &file_c).unwrap());
+        assert!(!file_c.exists());
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "v2 b\n");
 
         let _ = fs::remove_dir_all(&dir);
     }
