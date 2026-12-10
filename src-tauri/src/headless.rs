@@ -7,7 +7,10 @@ use tauri::{AppHandle, Listener, Manager};
 
 pub use crate::bots::{Profile as BotProfile, View as BotsView};
 pub use crate::events::AgentEvent;
-pub use crate::github::{GitHubAuthStatus, GitHubUserProfile};
+pub use crate::github::{
+    GitHubAuthStatus, GitHubIssue, GitHubLabel, GitHubPullRequest, GitHubRepoDetails,
+    GitHubUserProfile,
+};
 pub use crate::history::Summary;
 pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
 pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
@@ -502,6 +505,62 @@ pub fn github_save_pat(app: &AppHandle, token: &str) -> Result<GitHubUserProfile
 
 pub fn github_clear_pat(app: &AppHandle) -> Result<(), String> {
     crate::github::clear_pat_sync(&app.state::<crate::github::GitHubState>())
+}
+
+pub fn github_user_profile(app: &AppHandle) -> Result<GitHubUserProfile, String> {
+    crate::github::user_profile_sync(&app.state::<crate::github::GitHubState>())
+}
+
+pub fn github_repo_details(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+) -> Result<GitHubRepoDetails, String> {
+    crate::github::repo_details_sync(&app.state::<crate::github::GitHubState>(), workspace, repo)
+}
+
+pub fn github_repo_pulls(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubPullRequest>, String> {
+    crate::github::repo_pulls_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        state_filter,
+    )
+}
+
+pub fn github_repo_issues(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubIssue>, String> {
+    crate::github::repo_issues_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        state_filter,
+    )
+}
+
+pub fn github_create_issue(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    title: &str,
+    body: &str,
+) -> Result<GitHubIssue, String> {
+    crate::github::create_issue_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        title,
+        body,
+    )
 }
 
 /// Uninstalls a Velum plugin by id.

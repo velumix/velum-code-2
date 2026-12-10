@@ -10,10 +10,10 @@ use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
     AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus,
-    CodexAuthStatus, Decision, GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest,
-    MemoryRequest, MemoryView, NewInfo, PluginInstalled, PluginPreview, Provider,
-    ProviderAccountStatus, ProviderAuthOverview, ProviderInfo, Request, RunOptions, Snapshot,
-    SubqKeyStatus, Summary,
+    CodexAuthStatus, Decision, GitHubIssue, GitHubPullRequest, GitHubRepoDetails,
+    GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
+    PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
+    ProviderInfo, Request, RunOptions, Snapshot, SubqKeyStatus, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -290,6 +290,46 @@ pub fn github_save_pat(app: &AppHandle, token: &str) -> Result<GitHubUserProfile
 
 pub fn github_clear_pat(app: &AppHandle) -> Result<(), String> {
     headless::github_clear_pat(app)
+}
+
+pub fn github_user_profile(app: &AppHandle) -> Result<GitHubUserProfile, String> {
+    headless::github_user_profile(app)
+}
+
+pub fn github_repo_details(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+) -> Result<GitHubRepoDetails, String> {
+    headless::github_repo_details(app, workspace, repo)
+}
+
+pub fn github_repo_pulls(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubPullRequest>, String> {
+    headless::github_repo_pulls(app, workspace, repo, state_filter)
+}
+
+pub fn github_repo_issues(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubIssue>, String> {
+    headless::github_repo_issues(app, workspace, repo, state_filter)
+}
+
+pub fn github_create_issue(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    title: &str,
+    body: &str,
+) -> Result<GitHubIssue, String> {
+    headless::github_create_issue(app, workspace, repo, title, body)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

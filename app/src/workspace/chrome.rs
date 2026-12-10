@@ -19,6 +19,8 @@ impl Workspace {
     pub(crate) fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title: SharedString = if self.view == ViewKind::Colab {
             "Google Colab".into()
+        } else if self.view == ViewKind::GitHub {
+            "GitHub Hub".into()
         } else if self.view == ViewKind::Notebook {
             let nb = self.notebook.read(cx);
             let name = nb
@@ -564,6 +566,18 @@ impl Workspace {
                         )
                         .on_click(
                             cx.listener(|this, _, _, cx| this.open_view(ViewKind::Colab, cx)),
+                        ),
+                    )
+                    .child(
+                        nav_row(
+                            "nav-github",
+                            IconName::Github,
+                            "GitHub",
+                            None,
+                            self.view == ViewKind::GitHub,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::GitHub, cx)),
                         ),
                     )
                     .child(

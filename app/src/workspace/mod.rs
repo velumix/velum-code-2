@@ -7,11 +7,13 @@ mod chrome;
 mod colab;
 mod editor_ops;
 mod extensions;
+mod github;
 mod navigation;
 mod preferences;
 
 pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
+pub(crate) use github::{GitHubHubTab, GitHubStateFilter};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

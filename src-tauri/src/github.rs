@@ -584,6 +584,264 @@ pub fn github_clear_pat(state: State<'_, GitHubState>) -> Result<(), String> {
     state.save_credentials(&creds)
 }
 
+pub fn user_profile_sync(state: &GitHubState) -> Result<GitHubUserProfile, String> {
+    let creds = state.load_credentials();
+    let (token, source) = resolve_token(&creds);
+    if token.is_none() {
+        return Err("No GitHub credentials detected. Sign in with GitHub OAuth or save a Personal Access Token in Settings.".into());
+    }
+    let client = build_client(token.as_deref())?;
+    fetch_user(&client, &source)
+}
+
+pub fn repo_details_sync(
+    state: &GitHubState,
+    workspace: &str,
+    repo: Option<&str>,
+) -> Result<GitHubRepoDetails, String> {
+    let repo_name = resolve_repo_name(workspace, repo)?;
+    let creds = state.load_credentials();
+    let (token, _) = resolve_token(&creds);
+    let client = build_client(token.as_deref())?;
+    let url = format!("https://api.github.com/repos/{repo_name}");
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Failed to reach GitHub API: {e}"))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "Repository '{repo_name}' not found on GitHub or access is restricted."
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub API returned HTTP {status}"));
+    }
+
+    let val: Value = parse_json_response(resp)?;
+
+    let topics = val["topics"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(GitHubRepoDetails {
+        owner: val["owner"]["login"].as_str().unwrap_or("").to_string(),
+        name: val["name"].as_str().unwrap_or("").to_string(),
+        full_name: val["full_name"].as_str().unwrap_or(&repo_name).to_string(),
+        description: val["description"].as_str().map(|s| s.to_string()),
+        private: val["private"].as_bool().unwrap_or(false),
+        fork: val["fork"].as_bool().unwrap_or(false),
+        html_url: val["html_url"].as_str().unwrap_or("").to_string(),
+        clone_url: val["clone_url"].as_str().unwrap_or("").to_string(),
+        ssh_url: val["ssh_url"].as_str().unwrap_or("").to_string(),
+        stars: val["stargazers_count"].as_u64().unwrap_or(0),
+        forks: val["forks_count"].as_u64().unwrap_or(0),
+        open_issues_count: val["open_issues_count"].as_u64().unwrap_or(0),
+        default_branch: val["default_branch"].as_str().unwrap_or("main").to_string(),
+        topics,
+        permissions: val["permissions"].clone(),
+        visibility: val["visibility"].as_str().unwrap_or("public").to_string(),
+    })
+}
+
+pub fn repo_pulls_sync(
+    state: &GitHubState,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubPullRequest>, String> {
+    let repo_name = resolve_repo_name(workspace, repo)?;
+    let creds = state.load_credentials();
+    let filter = match state_filter {
+        Some("closed") => "closed",
+        Some("all") => "all",
+        _ => "open",
+    };
+    let (token, _) = resolve_token(&creds);
+    let client = build_client(token.as_deref())?;
+    let url = format!("https://api.github.com/repos/{repo_name}/pulls?state={filter}&per_page=25");
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Failed to reach GitHub API: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let val: Value = parse_json_response(resp)?;
+    let arr = val
+        .as_array()
+        .ok_or("Expected JSON array from GitHub pulls")?;
+
+    let pulls = arr
+        .iter()
+        .map(|item| GitHubPullRequest {
+            number: item["number"].as_u64().unwrap_or(0),
+            title: item["title"].as_str().unwrap_or("").to_string(),
+            body: item["body"].as_str().map(|s| s.to_string()),
+            user_login: item["user"]["login"].as_str().unwrap_or("").to_string(),
+            user_avatar: item["user"]["avatar_url"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            state: item["state"].as_str().unwrap_or("").to_string(),
+            draft: item["draft"].as_bool().unwrap_or(false),
+            html_url: item["html_url"].as_str().unwrap_or("").to_string(),
+            created_at: item["created_at"].as_str().unwrap_or("").to_string(),
+            updated_at: item["updated_at"].as_str().unwrap_or("").to_string(),
+            head_ref: item["head"]["ref"].as_str().unwrap_or("").to_string(),
+            base_ref: item["base"]["ref"].as_str().unwrap_or("").to_string(),
+        })
+        .collect();
+
+    Ok(pulls)
+}
+
+pub fn repo_issues_sync(
+    state: &GitHubState,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubIssue>, String> {
+    let repo_name = resolve_repo_name(workspace, repo)?;
+    let creds = state.load_credentials();
+    let filter = match state_filter {
+        Some("closed") => "closed",
+        Some("all") => "all",
+        _ => "open",
+    };
+    let (token, _) = resolve_token(&creds);
+    let client = build_client(token.as_deref())?;
+    let url = format!("https://api.github.com/repos/{repo_name}/issues?state={filter}&per_page=25");
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Failed to reach GitHub API: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let val: Value = parse_json_response(resp)?;
+    let arr = val
+        .as_array()
+        .ok_or("Expected JSON array from GitHub issues")?;
+
+    let issues = arr
+        .iter()
+        // GitHub issues endpoint includes pull requests unless filtered out
+        .filter(|item| item.get("pull_request").is_none())
+        .map(|item| {
+            let labels = item["labels"]
+                .as_array()
+                .map(|l_arr| {
+                    l_arr
+                        .iter()
+                        .map(|l| GitHubLabel {
+                            name: l["name"].as_str().unwrap_or("").to_string(),
+                            color: l["color"].as_str().unwrap_or("888888").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            GitHubIssue {
+                number: item["number"].as_u64().unwrap_or(0),
+                title: item["title"].as_str().unwrap_or("").to_string(),
+                body: item["body"].as_str().map(|s| s.to_string()),
+                user_login: item["user"]["login"].as_str().unwrap_or("").to_string(),
+                user_avatar: item["user"]["avatar_url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                state: item["state"].as_str().unwrap_or("").to_string(),
+                labels,
+                comments: item["comments"].as_u64().unwrap_or(0),
+                html_url: item["html_url"].as_str().unwrap_or("").to_string(),
+                created_at: item["created_at"].as_str().unwrap_or("").to_string(),
+                updated_at: item["updated_at"].as_str().unwrap_or("").to_string(),
+            }
+        })
+        .collect();
+
+    Ok(issues)
+}
+
+pub fn create_issue_sync(
+    state: &GitHubState,
+    workspace: &str,
+    repo: Option<&str>,
+    title: &str,
+    body: &str,
+) -> Result<GitHubIssue, String> {
+    let repo_name = resolve_repo_name(workspace, repo)?;
+    let creds = state.load_credentials();
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err("Issue title cannot be empty.".into());
+    }
+    let (token, _) = resolve_token(&creds);
+    if token.is_none() {
+        return Err("Authentication required to create GitHub issues.".into());
+    }
+    let client = build_client(token.as_deref())?;
+    let url = format!("https://api.github.com/repos/{repo_name}/issues");
+    let payload = json!({
+        "title": title,
+        "body": body,
+    });
+    let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes)
+        .send()
+        .map_err(|e| format!("Failed to create GitHub issue: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let item: Value = parse_json_response(resp)?;
+    let labels = item["labels"]
+        .as_array()
+        .map(|l_arr| {
+            l_arr
+                .iter()
+                .map(|l| GitHubLabel {
+                    name: l["name"].as_str().unwrap_or("").to_string(),
+                    color: l["color"].as_str().unwrap_or("888888").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(GitHubIssue {
+        number: item["number"].as_u64().unwrap_or(0),
+        title: item["title"].as_str().unwrap_or("").to_string(),
+        body: item["body"].as_str().map(|s| s.to_string()),
+        user_login: item["user"]["login"].as_str().unwrap_or("").to_string(),
+        user_avatar: item["user"]["avatar_url"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        state: item["state"].as_str().unwrap_or("open").to_string(),
+        labels,
+        comments: item["comments"].as_u64().unwrap_or(0),
+        html_url: item["html_url"].as_str().unwrap_or("").to_string(),
+        created_at: item["created_at"].as_str().unwrap_or("").to_string(),
+        updated_at: item["updated_at"].as_str().unwrap_or("").to_string(),
+    })
+}
+
 #[tauri::command]
 pub async fn github_user_profile(
     state: State<'_, GitHubState>,
@@ -607,10 +865,9 @@ pub async fn github_repo_details(
     workspace: String,
     repo: Option<String>,
 ) -> Result<GitHubRepoDetails, String> {
-    let repo_name = resolve_repo_name(&workspace, repo.as_deref())?;
     let creds = state.load_credentials();
-
     tauri::async_runtime::spawn_blocking(move || {
+        let repo_name = resolve_repo_name(&workspace, repo.as_deref())?;
         let (token, _) = resolve_token(&creds);
         let client = build_client(token.as_deref())?;
         let url = format!("https://api.github.com/repos/{repo_name}");
@@ -618,7 +875,6 @@ pub async fn github_repo_details(
             .get(&url)
             .send()
             .map_err(|e| format!("Failed to reach GitHub API: {e}"))?;
-
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(format!(
@@ -628,9 +884,7 @@ pub async fn github_repo_details(
         if !status.is_success() {
             return Err(format!("GitHub API returned HTTP {status}"));
         }
-
         let val: Value = parse_json_response(resp)?;
-
         let topics = val["topics"]
             .as_array()
             .map(|arr| {
@@ -640,7 +894,6 @@ pub async fn github_repo_details(
                     .collect()
             })
             .unwrap_or_default();
-
         Ok(GitHubRepoDetails {
             owner: val["owner"]["login"].as_str().unwrap_or("").to_string(),
             name: val["name"].as_str().unwrap_or("").to_string(),
