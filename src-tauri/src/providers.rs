@@ -844,7 +844,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(Provider::Claude.login_cli_command(), Some("claude auth login"));
+        assert_eq!(
+            Provider::Claude.login_cli_command(),
+            Some("claude auth login")
+        );
         assert_eq!(Provider::Codex.login_cli_command(), Some("codex login"));
         assert_eq!(Provider::SubQ.login_cli_command(), None);
     }

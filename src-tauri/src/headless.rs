@@ -399,11 +399,7 @@ pub fn claude_auth_logout() -> Result<ClaudeAuthStatus, String> {
     crate::provider_auth::claude_auth_logout_sync()
 }
 
-pub fn claude_login_start(
-    app: &AppHandle,
-    id: &str,
-    mode: Option<&str>,
-) -> Result<(), String> {
+pub fn claude_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
     crate::provider_auth::claude_login_start(
         app.clone(),
         app.state(),
