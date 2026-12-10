@@ -10,9 +10,9 @@ use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
     AgentEvent, Answer, AuthSnapshot, BotProfile, BotsView, Catalog, ClaudeAuthStatus, Decision,
-    GitHubAuthStatus, GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest,
-    MemoryView, NewInfo, PluginInstalled, PluginPreview, Provider, ProviderAuthOverview,
-    ProviderInfo, Request, RunOptions, Snapshot, SubqKeyStatus, Summary,
+    GitHubUserProfile, KanbanBoard, KanbanCard, KanbanRequest, MemoryRequest, MemoryView, NewInfo,
+    PluginInstalled, PluginPreview, Provider, ProviderAuthOverview, ProviderInfo, Request,
+    RunOptions, Snapshot, SubqKeyStatus, Summary,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
