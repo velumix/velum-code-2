@@ -155,6 +155,110 @@ pub(crate) fn extract_first_code_block(md: &str) -> Option<(String, String)> {
 
 /// Extracts `(file_path, is_edit_tool)` from a tool card title like
 /// `"edit_file  app/src/main.rs"` or `"read_file  README.md"`.
+/// Adds what a tool acted on to its title ("read_file  README.md") when the
+/// runner sent no `detail`: from the input's usual argument names, else from
+/// a backticked name on the output's first line ("Read text file `x`.").
+pub(crate) fn titled_with_target(title: &str, input: &str, output: &str) -> Option<String> {
+    if title.contains("  ") {
+        return None;
+    }
+    const KEYS: [&str; 10] = [
+        "path",
+        "file_path",
+        "filePath",
+        "file",
+        "target_file",
+        "command",
+        "cmd",
+        "pattern",
+        "query",
+        "url",
+    ];
+    let from_input = serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|value| {
+            KEYS.iter()
+                .find_map(|key| value.get(key)?.as_str().map(str::to_owned))
+        });
+    let from_output = || {
+        let line = output.lines().next()?;
+        let (_, rest) = line.split_once('`')?;
+        let (name, _) = rest.split_once('`')?;
+        Some(name.to_owned())
+    };
+    let target = from_input.or_else(from_output)?;
+    let target = target.lines().next()?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target: String = if target.chars().count() > 120 {
+        target.chars().take(119).chain(['…']).collect()
+    } else {
+        target.to_owned()
+    };
+    Some(format!("{title}  {target}"))
+}
+
+/// Agents link files by absolute path, and a Windows path usually has a space
+/// ("…\VelumCode 2.0\…"), which ends a Markdown link target: the link then
+/// shows as raw `[name](C:\…)` text. Wraps such targets in `<…>`, the form
+/// CommonMark allows for them. `None` when nothing needs it.
+pub(crate) fn bracket_spaced_link_targets(md: &str) -> Option<String> {
+    if !md.contains("](") {
+        return None;
+    }
+    let mut out = String::with_capacity(md.len() + 16);
+    let mut changed = false;
+    let mut in_fence = false;
+    for line in md.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if in_fence || !line.contains("](") {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("](") {
+            let (head, tail) = rest.split_at(at + 2);
+            out.push_str(head);
+            let Some(close) = tail.find(')') else {
+                rest = tail;
+                break;
+            };
+            let target = &tail[..close];
+            if target.contains(' ') && !target.starts_with('<') && !target.contains('"') {
+                out.push('<');
+                out.push_str(target);
+                out.push('>');
+                changed = true;
+            } else {
+                out.push_str(target);
+            }
+            rest = &tail[close..];
+        }
+        out.push_str(rest);
+    }
+    changed.then_some(out)
+}
+
+/// The local file a clicked Markdown link points at, if it is one rather
+/// than a web address: `C:\…`, `/…`, `./…`, `src/x.rs`, `file:///…`, with
+/// any `#L12` anchor dropped.
+pub(crate) fn local_link_path(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = match url.strip_prefix("file://") {
+        Some(rest) => rest.trim_start_matches('/'),
+        None if url.contains("://") || url.starts_with("mailto:") => return None,
+        None => url,
+    };
+    let path = path.split('#').next()?.replace("%20", " ");
+    let drive =
+        path.len() > 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic();
+    let pathlike = drive || path.contains('/') || path.contains('\\') || path.contains('.');
+    (!path.is_empty() && pathlike).then_some(path)
+}
+
 pub(crate) fn extract_tool_target(title: &str) -> Option<(String, bool)> {
     let (name, detail) = title.split_once("  ")?;
     let lower = name.trim().to_ascii_lowercase();
@@ -271,7 +375,70 @@ impl Render for Transcript {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_first_code_block, extract_tool_target};
+    use super::{
+        bracket_spaced_link_targets, extract_first_code_block, extract_tool_target,
+        local_link_path, titled_with_target,
+    };
+
+    #[test]
+    fn spaced_link_targets_get_angle_brackets() {
+        let md = "[a.rs](C:\\Velum Code 2.0\\a.rs) and [b](https://x.dev/b)";
+        assert_eq!(
+            bracket_spaced_link_targets(md).as_deref(),
+            Some("[a.rs](<C:\\Velum Code 2.0\\a.rs>) and [b](https://x.dev/b)")
+        );
+        assert_eq!(bracket_spaced_link_targets("[b](https://x.dev/b)"), None);
+        // Already bracketed, titled, or inside a code fence: left alone.
+        assert_eq!(bracket_spaced_link_targets("[a](<x y>)"), None);
+        assert_eq!(bracket_spaced_link_targets("[a](x \"title\")"), None);
+        assert_eq!(bracket_spaced_link_targets("```\n[a](x y)\n```\n"), None);
+    }
+
+    #[test]
+    fn local_links_are_told_from_web_links() {
+        assert_eq!(
+            local_link_path("C:\\a b\\c.rs").as_deref(),
+            Some("C:\\a b\\c.rs")
+        );
+        assert_eq!(
+            local_link_path("app/src/ui.rs#L12").as_deref(),
+            Some("app/src/ui.rs")
+        );
+        assert_eq!(
+            local_link_path("file:///C:/a%20b/c.rs").as_deref(),
+            Some("C:/a b/c.rs")
+        );
+        assert_eq!(local_link_path("https://x.dev/a.rs"), None);
+        assert_eq!(local_link_path("mailto:a@b.c"), None);
+        assert_eq!(local_link_path("#section"), None);
+    }
+
+    #[test]
+    fn tool_titles_gain_their_target() {
+        // From the input's argument names.
+        assert_eq!(
+            titled_with_target("read_file", r#"{"path": "src/main.rs"}"#, "").as_deref(),
+            Some("read_file  src/main.rs")
+        );
+        assert_eq!(
+            titled_with_target("bash", "{\"command\": \"cargo test\\nmore\"}", "").as_deref(),
+            Some("bash  cargo test")
+        );
+        // From a backticked name on the output's first line.
+        assert_eq!(
+            titled_with_target("read_file", "", "Read text file `README.md`.\n1|x").as_deref(),
+            Some("read_file  README.md")
+        );
+        // A title that already names its target stays as it is.
+        assert_eq!(titled_with_target("read_file  a.rs", "", "`b.rs`"), None);
+        assert_eq!(titled_with_target("think", "", "nothing here"), None);
+        // And it still opens as a file.
+        let title = titled_with_target("read_file", "", "Read `README.md`.").unwrap();
+        assert_eq!(
+            extract_tool_target(&title),
+            Some(("README.md".into(), false))
+        );
+    }
 
     #[test]
     fn parses_file_targets_from_tool_titles() {

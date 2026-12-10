@@ -9,6 +9,7 @@ use crate::checkpoints;
 use crate::sample::{self, Entry, ToolState};
 use crate::status_monitor;
 use crate::terminal::{TerminalDock, TerminalEvent};
+use crate::transcript;
 use crate::tray;
 use crate::workspace::{relative_time, restored_entries, save_catalog_entry, ToastKind};
 use crate::{title_from, Backend, Notification, ViewKind, Workspace};
@@ -903,6 +904,9 @@ impl Workspace {
                                 title = format!("{title}  {d}").into();
                             }
                         }
+                        if let Some(named) = transcript::titled_with_target(&title, &input, "") {
+                            title = named.into();
+                        }
                         self.replace(
                             ix,
                             row,
@@ -987,6 +991,8 @@ impl Workspace {
                         ..
                     }) = self.threads[ix].entries.get(row).cloned()
                     {
+                        let title = transcript::titled_with_target(&title, &input, &detail)
+                            .map_or(title, SharedString::from);
                         let state = if failed {
                             ToolState::Failed
                         } else {

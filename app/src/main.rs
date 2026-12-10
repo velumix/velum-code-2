@@ -1593,9 +1593,11 @@ pub(crate) fn render_entry(
         Entry::User(text) => {
             let copy_text = text.to_string();
             let copy_tx = transcript.clone();
+            let group = SharedString::from(format!("entry-{ix}"));
             v_flex()
+                .group(group.clone())
                 .pt_5()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     div()
                         .px_3()
@@ -1615,6 +1617,8 @@ pub(crate) fn render_entry(
                             .py_0p5()
                             .radius_control()
                             .cursor_pointer()
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
                             .text_meta()
                             .text_color(c::text_subtle())
                             .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
@@ -1741,7 +1745,16 @@ pub(crate) fn render_entry(
                 detail.to_string()
             };
             let tool_running = *state == ToolState::Running;
+            let group = SharedString::from(format!("entry-{ix}"));
+            let (tool_name, tool_target) = match title.split_once("  ") {
+                Some((name, target)) => (
+                    SharedString::from(name.to_owned()),
+                    Some(SharedString::from(target.trim().to_owned())),
+                ),
+                None => (title.clone(), None),
+            };
             div()
+                .group(group.clone())
                 .pt_2()
                 .child(
                     v_flex()
@@ -1783,11 +1796,25 @@ pub(crate) fn render_entry(
                                 })
                                 .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
                                 .child(
-                                    div()
+                                    h_flex()
                                         .flex_1()
-                                        .truncate()
-                                        .text_color(c::text_muted())
-                                        .child(title.clone()),
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(c::text_muted())
+                                                .child(tool_name),
+                                        )
+                                        .when_some(tool_target, |row, target| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(c::text())
+                                                    .child(target),
+                                            )
+                                        }),
                                 )
                                 .when_some(target, |row, (file_path, is_edit)| {
                                     let open_tx = transcript.clone();
@@ -1842,6 +1869,8 @@ pub(crate) fn render_entry(
                                             .px_1p5()
                                             .py_0p5()
                                             .radius_control()
+                                            .opacity(0.)
+                                            .group_hover(group, |s| s.opacity(1.))
                                             .bg(c::element())
                                             .text_color(c::text_subtle())
                                             .cursor_pointer()
@@ -1938,18 +1967,36 @@ pub(crate) fn render_entry(
             let copy_md = md.to_string();
             let copy_md_tx = transcript.clone();
             let code_block = transcript::extract_first_code_block(md);
+            let group = SharedString::from(format!("entry-{ix}"));
             v_flex()
+                .group(group.clone())
                 .pt_3()
-                .gap_1()
+                .gap_0p5()
                 .text_body()
-                .child(
-                    TextView::markdown(("assistant", ix), md.clone())
+                .child({
+                    let shown = transcript::bracket_spaced_link_targets(md)
+                        .map_or_else(|| md.clone(), SharedString::from);
+                    let link_tx = transcript.clone();
+                    TextView::markdown(("assistant", ix), shown)
                         .style(md_style.clone())
-                        .selectable(true),
-                )
+                        .selectable(true)
+                        // File links open in the editor; web links in the browser.
+                        .on_link_click(move |url, _, _, cx| {
+                            match transcript::local_link_path(url) {
+                                Some(path) => {
+                                    if let Some(t) = link_tx.upgrade() {
+                                        t.update(cx, |t, cx| t.emit_open_file(path, cx));
+                                    }
+                                }
+                                None => cx.open_url(url),
+                            }
+                        })
+                })
                 .child(
                     h_flex()
                         .gap_1p5()
+                        .opacity(0.)
+                        .group_hover(group, |s| s.opacity(1.))
                         .child(
                             div()
                                 .id(("asst-copy", ix))
