@@ -470,10 +470,8 @@ impl Workspace {
                     Ok(results) => {
                         let count = results.len();
                         this.skill_github_results = results;
-                        this.extensions_notice = Some((
-                            format!("Found {count} GitHub skill repository(s)."),
-                            false,
-                        ));
+                        this.extensions_notice =
+                            Some((format!("Found {count} GitHub skill repository(s)."), false));
                     }
                     Err(err) => {
                         this.extensions_notice = Some((err, true));
@@ -565,10 +563,8 @@ impl Workspace {
                     Ok(()) => {
                         this.skill_preview = None;
                         this.load_velum_skills(cx);
-                        this.extensions_notice = Some((
-                            format!("Installed skill {}.", preview.manifest.name),
-                            false,
-                        ));
+                        this.extensions_notice =
+                            Some((format!("Installed skill {}.", preview.manifest.name), false));
                     }
                     Err(err) => this.extensions_notice = Some((err, true)),
                 }
@@ -579,12 +575,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn toggle_velum_skill(
-        &mut self,
-        id: String,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_velum_skill(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         let Some(app) = self.app_handle() else {
             return;
         };
@@ -620,8 +611,10 @@ impl Workspace {
         let description = self.skill_local_desc.read(cx).value().trim().to_owned();
         let body = self.skill_local_body.read(cx).value().trim().to_owned();
         if name.is_empty() || body.is_empty() {
-            self.extensions_notice =
-                Some(("Enter both a skill name and Markdown instructions.".into(), true));
+            self.extensions_notice = Some((
+                "Enter both a skill name and Markdown instructions.".into(),
+                true,
+            ));
             cx.notify();
             return;
         }
