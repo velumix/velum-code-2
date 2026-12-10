@@ -1062,12 +1062,13 @@ impl Workspace {
         let trimmed = raw.trim_start();
         if trimmed.starts_with('/') && !trimmed.contains(' ') {
             let needle = trimmed.to_ascii_lowercase();
-            let cmds: [(&str, &str); 7] = [
+            let cmds: [(&str, &str); 8] = [
                 ("/new", "Start a new agent thread"),
                 ("/diff", "Open Source Control & Git Diff"),
                 ("/terminal", "Toggle docked terminal"),
                 ("/search", "Open workspace search"),
-                ("/colab", "Open Google Colab / Jupyter Kernel Picker"),
+                ("/colab", "Open Built-in Google Colab Hub"),
+                ("/kernel", "Select Notebook Kernel (Google Colab / Jupyter)"),
                 ("/stop", "Stop the active agent turn"),
                 ("/checkpoint", "Restore the latest agent checkpoint"),
             ];

@@ -439,6 +439,24 @@ pub fn restart_kernel_http(
     }
 }
 
+pub fn delete_kernel_http(
+    base_url: &str,
+    token: &str,
+    headers: &[(String, String)],
+    kernel_id: &str,
+) -> Result<(), String> {
+    let client = http_client()?;
+    let url = format!("{}/api/kernels/{kernel_id}", base_url.trim_end_matches('/'));
+    let resp = apply_auth(client.delete(&url), token, headers)
+        .send()
+        .map_err(|e| format!("Delete kernel failed: {e}"))?;
+    if resp.status().is_success() || resp.status().as_u16() == 404 {
+        Ok(())
+    } else {
+        Err(format!("Delete kernel returned HTTP {}", resp.status()))
+    }
+}
+
 /// Executes `code` against a local `http://` Jupyter kernel over RFC 6455 WebSocket
 /// (`/api/kernels/{id}/channels`) and invokes `on_event` for each streamed output.
 pub fn execute_direct_ws(
@@ -480,6 +498,69 @@ fn parse_http_host_port(base_url: &str) -> Result<(String, String), String> {
     Ok((addr, base_path))
 }
 
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+fn sanitize_header_part(value: &str) -> Result<&str, String> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("Invalid control character in WebSocket header or URL.".into());
+    }
+    Ok(value)
+}
+
+fn url_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn pseudo_random_bytes<const N: usize>() -> [u8; N] {
+    use sha2::{Digest, Sha256};
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; N];
+    out.copy_from_slice(&digest[..N]);
+    out
+}
+
 fn execute_direct_ws_inner(
     base_url: &str,
     token: &str,
@@ -489,31 +570,40 @@ fn execute_direct_ws_inner(
     on_event: &mut impl FnMut(CellExecutionEvent),
 ) -> Result<bool, String> {
     let (addr, base_path) = parse_http_host_port(base_url)?;
+    sanitize_header_part(&addr)?;
+    sanitize_header_part(&base_path)?;
+    sanitize_header_part(kernel_id)?;
+    sanitize_header_part(token)?;
     let mut stream =
         TcpStream::connect(&addr).map_err(|e| format!("Failed to connect to {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let session_id = next_msg_id("velum-sess");
+    let encoded_kernel = url_encode_query_component(kernel_id);
     let ws_path = if token.is_empty() {
-        format!("{base_path}/api/kernels/{kernel_id}/channels?session_id={session_id}")
+        format!("{base_path}/api/kernels/{encoded_kernel}/channels?session_id={session_id}")
     } else {
+        let encoded_tok = url_encode_query_component(token);
         format!(
-            "{base_path}/api/kernels/{kernel_id}/channels?session_id={session_id}&token={token}"
+            "{base_path}/api/kernels/{encoded_kernel}/channels?session_id={session_id}&token={encoded_tok}"
         )
     };
+    let ws_key = base64_encode(&pseudo_random_bytes::<16>());
     let mut req = format!(
         "GET {ws_path} HTTP/1.1\r\n\
          Host: {addr}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
          Sec-WebSocket-Version: 13\r\n"
     );
     if !token.is_empty() {
         req.push_str(&format!("Authorization: token {token}\r\n"));
     }
     for (k, v) in headers {
+        sanitize_header_part(k)?;
+        sanitize_header_part(v)?;
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
@@ -539,6 +629,7 @@ fn execute_direct_ws_inner(
             status_line.trim()
         ));
     }
+    let mut saw_accept = false;
     loop {
         let mut hdr = String::new();
         let n = reader
@@ -547,6 +638,14 @@ fn execute_direct_ws_inner(
         if n == 0 || hdr == "\r\n" || hdr == "\n" {
             break;
         }
+        if let Some((k, v)) = hdr.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Sec-WebSocket-Accept") && !v.trim().is_empty() {
+                saw_accept = true;
+            }
+        }
+    }
+    if !saw_accept {
+        return Err("Jupyter WebSocket upgrade missing Sec-WebSocket-Accept header.".into());
     }
 
     let msg_id = next_msg_id("exec");
@@ -561,48 +660,78 @@ fn execute_direct_ws_inner(
 
     let mut saw_error = false;
     let mut saw_busy = false;
-    while let Some((opcode, data)) = read_ws_server_frame(&mut reader)? {
+    let mut frag_opcode: Option<u8> = None;
+    let mut frag_buf: Vec<u8> = Vec::new();
+    while let Some((fin, opcode, data)) = read_ws_server_frame(&mut reader)? {
         match opcode {
             0x8 => break,
             0x9 => {
                 let pong = encode_ws_client_frame(0xA, &data);
                 let _ = stream.write_all(&pong);
                 let _ = stream.flush();
+                continue;
             }
-            0x1 => {
-                let Ok(val) = serde_json::from_slice::<Value>(&data) else {
+            0xA => continue,
+            0x0 => {
+                if frag_opcode.is_none() {
                     continue;
-                };
-                if let Some(ev) = parse_iopub_message(&val, &msg_id) {
-                    match ev {
-                        IopubEvent::Status(state) => {
-                            if state == "busy" {
-                                saw_busy = true;
-                            } else if state == "idle" && saw_busy {
-                                break;
-                            }
+                }
+                if frag_buf.len().saturating_add(data.len()) > MAX_WS_FRAME_BYTES {
+                    return Err(
+                        "Jupyter WebSocket fragmented message exceeded 64 MiB limit.".into(),
+                    );
+                }
+                frag_buf.extend_from_slice(&data);
+                if !fin {
+                    continue;
+                }
+            }
+            0x1 | 0x2 => {
+                if !fin {
+                    frag_opcode = Some(opcode);
+                    frag_buf.clear();
+                    frag_buf.extend_from_slice(&data);
+                    continue;
+                }
+                frag_opcode = Some(opcode);
+                frag_buf = data;
+            }
+            _ => continue,
+        }
+        let msg_op = frag_opcode.take().unwrap_or(0);
+        let msg_data = std::mem::take(&mut frag_buf);
+        if msg_op == 0x1 {
+            let Ok(val) = serde_json::from_slice::<Value>(&msg_data) else {
+                continue;
+            };
+            if let Some(ev) = parse_iopub_message(&val, &msg_id) {
+                match ev {
+                    IopubEvent::Status(state) => {
+                        if state == "busy" {
+                            saw_busy = true;
+                        } else if state == "idle" && saw_busy {
+                            break;
                         }
-                        IopubEvent::ExecutionCount(count) => {
-                            on_event(CellExecutionEvent::ExecutionCount(count));
+                    }
+                    IopubEvent::ExecutionCount(count) => {
+                        on_event(CellExecutionEvent::ExecutionCount(count));
+                    }
+                    IopubEvent::Output(output) => {
+                        if matches!(output, NotebookOutput::Error { .. }) {
+                            saw_error = true;
                         }
-                        IopubEvent::Output(output) => {
-                            if matches!(output, NotebookOutput::Error { .. }) {
-                                saw_error = true;
-                            }
-                            on_event(CellExecutionEvent::Output(output));
-                        }
+                        on_event(CellExecutionEvent::Output(output));
                     }
                 }
             }
-            _ => {}
         }
     }
     Ok(!saw_error)
 }
 
-/// Encodes a masked RFC 6455 client frame (`FIN = 1`).
+/// Encodes a masked RFC 6455 client frame (`FIN = 1`) using a fresh masking key.
 pub(crate) fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mask = pseudo_random_bytes::<4>();
     let len = payload.len();
     let mut out = Vec::with_capacity(len + 14);
     out.push(0x80 | (opcode & 0x0f));
@@ -622,36 +751,43 @@ pub(crate) fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes one RFC 6455 frame from a server stream.
+/// Decodes one RFC 6455 frame from a server stream, returning `(fin, opcode, payload)`.
 pub(crate) fn read_ws_server_frame<R: Read>(
     reader: &mut R,
-) -> Result<Option<(u8, Vec<u8>)>, String> {
+) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
     let mut header = [0u8; 2];
     match reader.read_exact(&mut header) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(format!("WebSocket read error: {e}")),
     }
+    let fin = (header[0] & 0x80) != 0;
     let opcode = header[0] & 0x0f;
     let masked = (header[1] & 0x80) != 0;
     let len_code = header[1] & 0x7f;
-    let payload_len: usize = match len_code {
-        0..=125 => len_code as usize,
+    let payload_len_u64: u64 = match len_code {
+        0..=125 => len_code as u64,
         126 => {
             let mut ext = [0u8; 2];
             reader
                 .read_exact(&mut ext)
                 .map_err(|e| format!("WebSocket length read error: {e}"))?;
-            u16::from_be_bytes(ext) as usize
+            u16::from_be_bytes(ext) as u64
         }
         _ => {
             let mut ext = [0u8; 8];
             reader
                 .read_exact(&mut ext)
                 .map_err(|e| format!("WebSocket length read error: {e}"))?;
-            u64::from_be_bytes(ext) as usize
+            u64::from_be_bytes(ext)
         }
     };
+    if payload_len_u64 > MAX_WS_FRAME_BYTES as u64 {
+        return Err(format!(
+            "WebSocket frame length {payload_len_u64} exceeds 64 MiB safety limit."
+        ));
+    }
+    let payload_len = payload_len_u64 as usize;
     let mask_key = if masked {
         let mut m = [0u8; 4];
         reader
@@ -670,7 +806,7 @@ pub(crate) fn read_ws_server_frame<R: Read>(
             *b ^= m[i % 4];
         }
     }
-    Ok(Some((opcode, payload)))
+    Ok(Some((fin, opcode, payload)))
 }
 
 #[cfg(test)]
@@ -742,8 +878,22 @@ mod tests {
         let msg = "hello jupyter websocket payload".repeat(20);
         let wire = encode_ws_client_frame(0x1, msg.as_bytes());
         let mut cur = Cursor::new(wire);
-        let (op, decoded) = read_ws_server_frame(&mut cur).unwrap().unwrap();
+        let (fin, op, decoded) = read_ws_server_frame(&mut cur).unwrap().unwrap();
+        assert!(fin);
         assert_eq!(op, 0x1);
         assert_eq!(String::from_utf8(decoded).unwrap(), msg);
+
+        // Oversized 64-bit frame length is rejected before allocating.
+        let mut huge = vec![0x81u8, 127u8];
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut huge_cur = Cursor::new(huge);
+        assert!(read_ws_server_frame(&mut huge_cur).is_err());
+
+        // Header injection guard rejects CR/LF.
+        assert!(super::sanitize_header_part("tok\r\nX-Evil: 1").is_err());
+        assert_eq!(
+            super::url_encode_query_component("a+b/c=d&e"),
+            "a%2Bb%2Fc%3Dd%26e"
+        );
     }
 }

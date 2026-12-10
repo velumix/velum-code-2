@@ -161,6 +161,12 @@ impl Workspace {
         match extensions::toggle_extension(&id, enabled) {
             Ok(all) => {
                 self.installed_extensions = all;
+                self.ext_host.restart();
+                self.ext_status_items.clear();
+                self.ext_progress = None;
+                self.ext_commands.clear();
+                self.kernel_listing = crate::ext_host::JupyterListing::default();
+                self.activate_runtime_extensions(cx);
                 self.apply_theme_to_cx(cx);
                 self.explorer.update(cx, |_, cx| cx.notify());
                 self.editor.update(cx, |_, cx| cx.notify());
@@ -176,6 +182,13 @@ impl Workspace {
         match extensions::uninstall_extension(&id) {
             Ok(all) => {
                 self.installed_extensions = all;
+                self.ext_readme_cache.remove(&id);
+                self.ext_host.restart();
+                self.ext_status_items.clear();
+                self.ext_progress = None;
+                self.ext_commands.clear();
+                self.kernel_listing = crate::ext_host::JupyterListing::default();
+                self.activate_runtime_extensions(cx);
                 let mut prefs_changed = false;
                 if self
                     .custom_theme_id

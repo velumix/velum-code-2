@@ -281,6 +281,11 @@ impl Workspace {
         ));
         self.lsp.set_workspace(PathBuf::from(&ws));
         self.ext_host.set_workspace(PathBuf::from(&ws));
+        self.ext_status_items.clear();
+        self.ext_progress = None;
+        self.ext_commands.clear();
+        self.kernel_listing = crate::ext_host::JupyterListing::default();
+        self.activate_runtime_extensions(cx);
         if let Some(dock) = &self.terminal {
             dock.update(cx, |d, _| d.set_workspace(ws.clone()));
         }

@@ -644,7 +644,15 @@ function createQuickPickImpl() {
           onDidHide.fire();
           return;
         }
-        if (typeof res.index === 'number' && qp.items[res.index] !== undefined) {
+        if (qp.canSelectMany && Array.isArray(res.indices)) {
+          const picked = res.indices
+            .map((i) => qp.items[i])
+            .filter((x) => x !== undefined);
+          qp.selectedItems = picked;
+          qp.activeItems = picked;
+          onDidChangeSelection.fire(qp.selectedItems);
+          onDidAccept.fire();
+        } else if (typeof res.index === 'number' && qp.items[res.index] !== undefined) {
           const picked = qp.items[res.index];
           qp.selectedItems = [picked];
           qp.activeItems = [picked];

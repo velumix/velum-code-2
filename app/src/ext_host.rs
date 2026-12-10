@@ -76,6 +76,7 @@ pub enum ExtHostEvent {
         id: u64,
         title: String,
         placeholder: String,
+        can_pick_many: bool,
         items: Vec<QuickPickItemData>,
     },
     InputBoxRequest {
@@ -84,6 +85,7 @@ pub enum ExtHostEvent {
         prompt: String,
         placeholder: String,
         value: String,
+        password: bool,
     },
     MessageRequest {
         id: u64,
@@ -149,8 +151,19 @@ impl HostProcess {
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| format!("Failed to create ext-host state dir: {e}"))?;
         let script_path = state_dir.join("host.cjs");
-        std::fs::write(&script_path, HOST_SCRIPT.as_bytes())
-            .map_err(|e| format!("Failed to write ext-host script: {e}"))?;
+        let needs_write = std::fs::read(&script_path)
+            .map(|existing| existing != HOST_SCRIPT.as_bytes())
+            .unwrap_or(true);
+        if needs_write {
+            let tmp_path = state_dir.join(format!("host.cjs.{}.tmp", std::process::id()));
+            std::fs::write(&tmp_path, HOST_SCRIPT.as_bytes())
+                .map_err(|e| format!("Failed to stage ext-host script: {e}"))?;
+            if let Err(rename_err) = std::fs::rename(&tmp_path, &script_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                std::fs::write(&script_path, HOST_SCRIPT.as_bytes())
+                    .map_err(|e| format!("Failed to write ext-host script ({rename_err}): {e}"))?;
+            }
+        }
 
         let mut cmd = Command::new(&node);
         cmd.arg(&script_path)
@@ -160,7 +173,7 @@ impl HostProcess {
             .arg(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -179,6 +192,31 @@ impl HostProcess {
             .stdout
             .take()
             .ok_or_else(|| "Extension host stdout unavailable".to_owned())?;
+        if let Some(stderr) = child.stderr.take() {
+            let err_tx = events_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("velum-ext-host-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    let _ = err_tx.unbounded_send(ExtHostEvent::Log {
+                                        level: "error".into(),
+                                        channel: "ext-host".into(),
+                                        message: trimmed.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -345,6 +383,7 @@ impl HostProcess {
 
 pub struct ExtHostManager {
     workspace: Mutex<PathBuf>,
+    spawn_lock: Mutex<()>,
     process: Mutex<Option<Arc<HostProcess>>>,
     events_tx: mpsc::UnboundedSender<ExtHostEvent>,
 }
@@ -354,10 +393,18 @@ impl ExtHostManager {
         let (events_tx, events_rx) = mpsc::unbounded();
         let mgr = Arc::new(Self {
             workspace: Mutex::new(workspace),
+            spawn_lock: Mutex::new(()),
             process: Mutex::new(None),
             events_tx,
         });
         (mgr, events_rx)
+    }
+
+    pub fn restart(&self) {
+        let old = self.process.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(proc) = old {
+            std::thread::spawn(move || drop(proc));
+        }
     }
 
     pub fn set_workspace(&self, workspace: PathBuf) {
@@ -373,13 +420,27 @@ impl ExtHostManager {
             }
         };
         if changed {
-            if let Ok(mut proc_slot) = self.process.lock() {
-                *proc_slot = None;
-            }
+            self.restart();
         }
     }
 
     fn ensure_process(&self) -> Result<Arc<HostProcess>, String> {
+        {
+            let guard = self
+                .process
+                .lock()
+                .map_err(|_| "ExtHost lock poisoned".to_owned())?;
+            if let Some(proc) = guard.as_ref() {
+                if proc.is_alive() {
+                    return Ok(proc.clone());
+                }
+            }
+        }
+        // Serialize concurrent spawns so parallel activate_extension calls share one Node process.
+        let _spawn_guard = self
+            .spawn_lock
+            .lock()
+            .map_err(|_| "ExtHost spawn lock poisoned".to_owned())?;
         {
             let guard = self
                 .process
@@ -671,6 +732,10 @@ pub(crate) fn parse_host_event(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let can_pick_many = p
+                .get("canPickMany")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let items: Vec<QuickPickItemData> = p
                 .get("items")
                 .cloned()
@@ -680,6 +745,7 @@ pub(crate) fn parse_host_event(
                 id,
                 title,
                 placeholder,
+                can_pick_many,
                 items,
             })
         }
@@ -707,6 +773,7 @@ pub(crate) fn parse_host_event(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
+                password: p.get("password").and_then(Value::as_bool).unwrap_or(false),
             })
         }
         "ui/message" => {

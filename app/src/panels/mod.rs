@@ -58,6 +58,7 @@ impl Workspace {
             self.view = kind;
             self.panel_error = None;
             match kind {
+                ViewKind::Colab => self.refresh_colab_hub(cx),
                 ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
                 ViewKind::Kanban => self.load_board(cx),
                 ViewKind::Bots => self.load_bots(cx),
