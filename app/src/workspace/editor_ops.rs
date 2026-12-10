@@ -304,8 +304,8 @@ impl Workspace {
     }
 
     pub(crate) fn scan_toolchains(&mut self, cx: &mut Context<Self>) {
-        let workspace = PathBuf::from(self.workspace_path());
-        let expected_ws = workspace.clone();
+        let expected_ws = self.workspace_path();
+        let workspace = PathBuf::from(&expected_ws);
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let has_place = workspace.join("place.json").is_file();
@@ -317,7 +317,7 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if PathBuf::from(this.workspace_path()) == expected_ws {
+                if this.workspace_path() == expected_ws {
                     this.has_gojo_place_file = has_place;
                     this.toolchains = list;
                     cx.notify();
