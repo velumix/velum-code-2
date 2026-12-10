@@ -1067,7 +1067,8 @@ impl Workspace {
                 ("/diff", "Open Source Control & Git Diff"),
                 ("/terminal", "Toggle docked terminal"),
                 ("/search", "Open workspace search"),
-                ("/colab", "Open Google Colab / Jupyter Kernel Picker"),
+                ("/colab", "Open Built-in Google Colab Hub"),
+                ("/kernel", "Select Notebook Kernel (Google Colab / Jupyter)"),
                 ("/stop", "Stop the active agent turn"),
                 ("/checkpoint", "Restore the latest agent checkpoint"),
             ];

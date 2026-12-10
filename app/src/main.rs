@@ -126,6 +126,7 @@ fn tail_lines(text: &str, n: usize) -> String {
 enum ViewKind {
     Editor,
     Notebook,
+    Colab,
     Diff,
     Chat,
     Kanban,
@@ -206,6 +207,10 @@ struct Workspace {
     ext_input_box: Option<workspace::ExtInputBoxState>,
     ext_input_field: Entity<TextareaState>,
     ext_message: Option<workspace::ExtMessageState>,
+    /// Direct Jupyter/Colab URL input inside the built-in Google Colab Hub.
+    colab_url_input: Entity<TextareaState>,
+    /// Cached Node.js availability for the built-in Google Colab runtime engine.
+    colab_node_available: bool,
     /// Secondary side-by-side split code editor (`Ctrl+\`).
     editor_split: Entity<EditorPane>,
     editor_split_open: bool,
@@ -727,6 +732,22 @@ impl Workspace {
                 }
             },
         );
+        let colab_url_input = input(
+            "Direct Jupyter / Colab Runtime URL (e.g. http://127.0.0.1:8888/?token=…) — Enter",
+            1,
+            window,
+            cx,
+        );
+        let colab_url_events = cx.subscribe_in(
+            &colab_url_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.connect_colab_direct_url(cx);
+                }
+            },
+        );
+        let colab_node_available = ext_host::resolve_node_binary().is_some();
         let notebook = cx.new(|cx| notebook::NotebookPanel::new(13., window, cx));
         let notebook_events = cx.subscribe_in(
             &notebook,
@@ -1073,6 +1094,8 @@ impl Workspace {
             ext_input_box: None,
             ext_input_field,
             ext_message: None,
+            colab_url_input,
+            colab_node_available,
             editor_split,
             editor_split_open: false,
             focused_editor: EditorGroup::Primary,
@@ -1224,6 +1247,7 @@ impl Workspace {
                 editor_events,
                 notebook_events,
                 ext_input_events,
+                colab_url_events,
                 editor_split_events,
                 preview_events,
                 diff_events,
@@ -1285,6 +1309,10 @@ impl Render for Workspace {
             ViewKind::Notebook => div()
                 .size_full()
                 .child(self.notebook.clone())
+                .into_any_element(),
+            ViewKind::Colab => v_flex()
+                .size_full()
+                .child(self.colab_panel(cx))
                 .into_any_element(),
             ViewKind::Diff => div()
                 .size_full()

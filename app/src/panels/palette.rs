@@ -63,6 +63,8 @@ enum PaletteItem {
     History(String),
     Provider(Provider),
     SelectKernel,
+    NewColabNotebook,
+    OpenColabWeb,
     ExtCommand(String),
 }
 
@@ -419,6 +421,21 @@ impl Workspace {
             );
         }
         push(
+            "Google Colab: Open Colab Hub".into(),
+            "Colab",
+            PaletteItem::Show(ViewKind::Colab),
+        );
+        push(
+            "Google Colab: New Colab Notebook (.ipynb)".into(),
+            "Colab",
+            PaletteItem::NewColabNotebook,
+        );
+        push(
+            "Google Colab: Open Colab Web in Split Preview".into(),
+            "Colab",
+            PaletteItem::OpenColabWeb,
+        );
+        push(
             "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
             "Notebook",
             PaletteItem::SelectKernel,
@@ -552,6 +569,8 @@ impl Workspace {
             PaletteItem::History(tab) => self.resume(tab, cx),
             PaletteItem::Provider(provider) => self.choose_provider(provider, cx),
             PaletteItem::SelectKernel => self.open_kernel_picker(window, cx),
+            PaletteItem::NewColabNotebook => self.create_new_colab_notebook(window, cx),
+            PaletteItem::OpenColabWeb => self.open_colab_in_split_preview(window, cx),
             PaletteItem::ExtCommand(cmd) => self.ext_host.execute_command(cmd),
         }
     }

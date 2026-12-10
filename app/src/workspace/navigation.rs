@@ -490,8 +490,54 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if key == "space" && self.ext_quick_pick.as_ref().is_some_and(|qp| qp.can_pick_many) {
+            if let Some(qp) = self.ext_quick_pick.as_mut() {
+                let selectable: Vec<usize> = qp
+                    .items
+                    .iter()
+                    .filter(|item| !item.separator)
+                    .map(|item| item.index)
+                    .collect();
+                if !selectable.is_empty() {
+                    let chosen = selectable[self.modal_selected_index.min(selectable.len() - 1)];
+                    if let Some(pos) = qp.selected_indices.iter().position(|&v| v == chosen) {
+                        qp.selected_indices.remove(pos);
+                    } else {
+                        qp.selected_indices.push(chosen);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if key == "enter" && self.ext_quick_pick.is_some() {
             if let Some(qp) = self.ext_quick_pick.clone() {
+                if qp.can_pick_many {
+                    let mut indices = qp.selected_indices;
+                    if indices.is_empty() {
+                        let selectable: Vec<usize> = qp
+                            .items
+                            .iter()
+                            .filter(|item| !item.separator)
+                            .map(|item| item.index)
+                            .collect();
+                        if !selectable.is_empty() {
+                            indices
+                                .push(selectable[self.modal_selected_index.min(selectable.len() - 1)]);
+                        }
+                    }
+                    self.ext_quick_pick = None;
+                    self.modal_selected_index = 0;
+                    self.ext_host.reply_ui(
+                        qp.id,
+                        serde_json::json!({ "cancelled": false, "indices": indices }),
+                    );
+                    self.restore_primary_focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let selectable: Vec<usize> = qp
                     .items
                     .iter()
