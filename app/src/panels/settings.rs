@@ -56,9 +56,15 @@ impl Workspace {
         );
         let show_approvals = settings_section_visible(
             active_cat,
-            SettingsCategory::ProvidersAuth,
+            SettingsCategory::ToolsMcp,
             &query,
-            "tool approvals yolo auto approve ask safety permission",
+            "tool approvals yolo auto approve ask safety permission mcp",
+        );
+        let show_tools_mcp = settings_section_visible(
+            active_cat,
+            SettingsCategory::ToolsMcp,
+            &query,
+            "mcp agent tools bridge browser screenshot native control swarm permissions diagnostics workspace access probe",
         );
         let show_remote = settings_section_visible(
             active_cat,
@@ -155,6 +161,7 @@ impl Workspace {
         let any_section = show_providers
             || show_integrations
             || show_approvals
+            || show_tools_mcp
             || show_remote
             || show_theme
             || show_icons
@@ -255,6 +262,8 @@ impl Workspace {
                                     }
                                     if cat == SettingsCategory::ProvidersAuth {
                                         this.refresh_provider_auth(cx);
+                                    } else if cat == SettingsCategory::ToolsMcp {
+                                        this.refresh_agent_tools(cx);
                                     } else if cat == SettingsCategory::RemoteAccess {
                                         this.refresh_remote_status(cx);
                                     }
@@ -1107,9 +1116,7 @@ impl Workspace {
                             .label("Ask before tools");
                         let button = if self.yolo { button } else { button.primary() };
                         button.on_click(cx.listener(|this, _, _, cx| {
-                            this.yolo = false;
-                            this.save_shell_preferences();
-                            cx.notify();
+                            this.set_approval_mode(false, cx);
                         }))
                     })
                     .child({
@@ -1118,12 +1125,16 @@ impl Workspace {
                             .label("Auto-approve tools");
                         let button = if self.yolo { button.primary() } else { button };
                         button.on_click(cx.listener(|this, _, _, cx| {
-                            this.yolo = true;
-                            this.save_shell_preferences();
-                            cx.notify();
+                            this.set_approval_mode(true, cx);
                         }))
                     }),
             );
+        }
+
+        if show_tools_mcp {
+            body = body
+                .child(section("AGENT TOOLS, MCP BRIDGE & DIAGNOSTICS"))
+                .child(self.tools_mcp_section(cx));
         }
 
         if show_remote {

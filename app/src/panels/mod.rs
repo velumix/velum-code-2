@@ -68,6 +68,7 @@ impl Workspace {
                 ViewKind::Extensions => self.refresh_extensions_view(cx),
                 ViewKind::Settings => {
                     self.refresh_provider_auth(cx);
+                    self.refresh_agent_tools(cx);
                     self.refresh_remote_status(cx);
                 }
                 ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook => {}

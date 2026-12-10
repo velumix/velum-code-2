@@ -5,6 +5,7 @@
 //! arrive through [`on_agent_event`] exactly as the WebView receives them.
 use tauri::{AppHandle, Listener, Manager};
 
+pub use crate::app_context::Access as WorkspaceAccess;
 pub use crate::automation::{
     Assignment as AutomationAssignment, Request as AutomationRequest, View as AutomationView,
 };
@@ -36,6 +37,7 @@ pub use crate::skills::{
     Installed as SkillInstalled, LocalDraft as SkillLocalDraft, Preview as SkillPreview,
 };
 pub use crate::subq::KeyStatus as SubqKeyStatus;
+pub use crate::tool_bridge::Permissions as ToolBridgePermissions;
 pub use crate::usb::Device as UsbDevice;
 
 /// Serves the per-turn MCP tool adapter when this process was launched as
@@ -774,4 +776,59 @@ pub fn remote_cancel_pairing(app: &AppHandle) {
 
 pub fn remote_revoke(app: &AppHandle, id: &str) -> Result<(), String> {
     crate::remote::remote_revoke(app.clone(), id.to_owned())
+}
+
+/// Live Velum MCP / Agent Tools bridge status and provider registrations.
+pub fn agent_tools_status(app: &AppHandle) -> serde_json::Value {
+    crate::tool_bridge::agent_tools_status(app.clone())
+}
+
+/// Saves granular MCP / Agent Tools capability permissions and returns updated status.
+pub fn agent_tools_configure(
+    app: &AppHandle,
+    permissions: ToolBridgePermissions,
+) -> Result<serde_json::Value, String> {
+    crate::tool_bridge::agent_tools_configure(app.clone(), permissions)
+}
+
+/// Disconnects Velum's MCP entry from a config-file provider (e.g. Muse, Antigravity).
+pub fn agent_tools_disconnect(
+    app: &AppHandle,
+    provider: Provider,
+) -> Result<serde_json::Value, String> {
+    crate::tool_bridge::agent_tools_disconnect(app.clone(), provider)
+}
+
+/// Probes host filesystem read (and optional write) access for the workspace.
+pub fn workspace_check(
+    app: &AppHandle,
+    workspace: &str,
+    write: bool,
+    session_id: Option<&str>,
+) -> WorkspaceAccess {
+    crate::app_context::workspace_check_sync(app, workspace, write, session_id)
+}
+
+/// Builds a sanitized diagnostics snapshot (never includes credentials or prompts).
+pub fn app_diagnostics(
+    app: &AppHandle,
+    workspace: &str,
+    session_id: Option<&str>,
+) -> serde_json::Value {
+    crate::app_context::diagnostics(app, workspace, session_id)
+}
+
+/// Syncs approval mode (`yolo`) on an idle backend conversation session.
+pub fn set_permissions(
+    app: &AppHandle,
+    session_id: &str,
+    yolo: bool,
+) -> Result<serde_json::Value, String> {
+    crate::runner::agent_set_permissions(app.clone(), app.state(), session_id.to_owned(), yolo)
+}
+
+/// Starts an explicit diagnostic turn checking live agent workspace access.
+pub fn check_access(app: &AppHandle, session_id: &str, yolo: bool) -> Result<(), String> {
+    crate::runner::agent_check_access(app.clone(), app.state(), session_id.to_owned(), yolo)
+        .map(|_| ())
 }

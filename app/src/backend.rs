@@ -15,7 +15,8 @@ pub use velum_code_lib::headless::{
     KanbanRequest, MemoryRequest, MemoryView, NewInfo, PluginCatalogView, PluginInstalled,
     PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview, ProviderInfo,
     RemoteInvitation, RemoteStatus, Request, RunOptions, SkillCatalogView, SkillGitHubRepo,
-    SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary, UsbDevice,
+    SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary,
+    ToolBridgePermissions, UsbDevice, WorkspaceAccess,
 };
 
 pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
@@ -344,6 +345,42 @@ pub fn remote_cancel_pairing(app: &AppHandle) {
 
 pub fn remote_revoke(app: &AppHandle, id: &str) -> Result<(), String> {
     headless::remote_revoke(app, id)
+}
+
+pub fn agent_tools_status(app: &AppHandle) -> Value {
+    headless::agent_tools_status(app)
+}
+
+pub fn agent_tools_configure(
+    app: &AppHandle,
+    permissions: ToolBridgePermissions,
+) -> Result<Value, String> {
+    headless::agent_tools_configure(app, permissions)
+}
+
+pub fn agent_tools_disconnect(app: &AppHandle, provider: Provider) -> Result<Value, String> {
+    headless::agent_tools_disconnect(app, provider)
+}
+
+pub fn workspace_check(
+    app: &AppHandle,
+    workspace: &str,
+    write: bool,
+    session_id: Option<&str>,
+) -> WorkspaceAccess {
+    headless::workspace_check(app, workspace, write, session_id)
+}
+
+pub fn app_diagnostics(app: &AppHandle, workspace: &str, session_id: Option<&str>) -> Value {
+    headless::app_diagnostics(app, workspace, session_id)
+}
+
+pub fn set_permissions(app: &AppHandle, session_id: &str, yolo: bool) -> Result<Value, String> {
+    headless::set_permissions(app, session_id, yolo)
+}
+
+pub fn check_access(app: &AppHandle, session_id: &str, yolo: bool) -> Result<(), String> {
+    headless::check_access(app, session_id, yolo)
 }
 
 pub fn new_auth_session_id() -> String {

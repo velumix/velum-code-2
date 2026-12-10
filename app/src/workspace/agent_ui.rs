@@ -1458,9 +1458,7 @@ impl Workspace {
                                         "Ask before tools"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.yolo = !this.yolo;
-                                        this.save_shell_preferences();
-                                        cx.notify();
+                                        this.set_approval_mode(!this.yolo, cx);
                                     })),
                             )
                             .child(
