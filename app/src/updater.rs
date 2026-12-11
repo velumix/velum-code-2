@@ -37,7 +37,7 @@ fn updates_dir() -> PathBuf {
 }
 
 /// Downloads the setup executable, verifies its mandatory 64-hex SHA-256 digest
-/// and Windows Authenticode publisher signature, and launches `/quiet /relaunch`.
+/// and cryptographic signature (Authenticode or Ed25519), and launches `/quiet /relaunch`.
 pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf> {
     let dir = updates_dir();
     let path = velum_code_lib::updates::download_and_verify_installer(
@@ -47,8 +47,7 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf> {
         |_, _| {},
     )
     .map_err(|e| anyhow!("{e}"))?;
-    velum_code_lib::updates::launch_verified_installer(&path, &info.sha256)
-        .map_err(|e| anyhow!("{e}"))?;
+    velum_code_lib::updates::launch_verified_installer(&path, info).map_err(|e| anyhow!("{e}"))?;
     Ok(path)
 }
 

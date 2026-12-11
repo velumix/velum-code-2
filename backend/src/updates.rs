@@ -2,10 +2,10 @@
 //! and the remote companion API.
 //!
 //! Checks `velumix/velum-code-2` (`latest.json` manifest first, falling back to
-//! the GitHub Releases REST API + `.sha256` asset), enforces a mandatory 64-hex
-//! SHA-256 digest, validates HTTPS GitHub hosts across every redirect hop,
-//! verifies the downloaded installer's SHA-256 and Windows Authenticode
-//! publisher signature before launching `/quiet /relaunch /waitpid <pid>`.
+//! the GitHub Releases REST API + `.sha256`/`.sig` assets), enforces a mandatory
+//! 64-hex SHA-256 digest, validates HTTPS GitHub hosts across every redirect hop,
+//! and verifies the downloaded installer via Windows Authenticode OR a pinned
+//! Ed25519 release signature before launching `/quiet /relaunch /waitpid <pid>`.
 use crate::{AppHandle, State};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,6 +23,10 @@ pub const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/velumix/velum-code-2/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/velumix/velum-code-2/releases";
 pub const EXPECTED_AUTHENTICODE_PUBLISHER: &str = "Velumix";
+/// Pinned 32-byte Ed25519 release signing public key (lowercase 64-hex).
+/// Can be overridden at build time via `VELUM_RELEASE_ED25519_PUBKEY`.
+pub const RELEASE_ED25519_PUBLIC_KEY_HEX: &str =
+    "502827313e96b0ce4fc34cc2e6481060b2d3491ae9ce7d78158c20b9bab1f37e";
 const INSTALLER_ASSET_NAME: &str = "VelumCodeGPUI-Setup.exe";
 const MIN_INSTALLER_BYTES: u64 = 64 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
@@ -36,6 +40,8 @@ pub struct ReleaseInfo {
     pub installer_url: String,
     /// Mandatory lowercase 64-hex SHA-256 digest of the installer binary.
     pub sha256: String,
+    /// Optional lowercase 128-hex Ed25519 signature over `ed25519_signing_message(version, sha256)`.
+    pub ed25519_sig: Option<String>,
     pub size_bytes: Option<u64>,
     pub published_at: Option<String>,
 }
@@ -91,6 +97,102 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 /// Returns true iff `raw` is a valid 64-character hexadecimal SHA-256 digest.
 pub fn is_valid_sha256(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns true iff `raw` is a valid 128-character hexadecimal Ed25519 signature (64 bytes).
+pub fn is_valid_ed25519_sig(raw: &str) -> bool {
+    raw.len() == 128 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn decode_hex(raw: &str) -> Option<Vec<u8>> {
+    if raw.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Canonical domain-separated message signed by the Ed25519 release key.
+/// Binds both the release version and the installer's SHA-256 digest.
+pub fn ed25519_signing_message(version: &str, sha256: &str) -> String {
+    let clean_version = version.trim().trim_start_matches(['v', 'V']);
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    format!("velum-code-2-installer-v1\nversion={clean_version}\nsha256={clean_sha}\n")
+}
+
+/// Returns the pinned 64-hex Ed25519 public key used to verify release signatures.
+pub fn expected_ed25519_public_key_hex() -> &'static str {
+    option_env!("VELUM_RELEASE_ED25519_PUBKEY")
+        .map(str::trim)
+        .filter(|s| is_valid_sha256(s))
+        .unwrap_or(RELEASE_ED25519_PUBLIC_KEY_HEX)
+}
+
+/// Extracts a 128-hex lowercase Ed25519 signature from a `.sig` asset.
+pub fn parse_ed25519_sig_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(token) = line.split_whitespace().next() else {
+            continue;
+        };
+        if is_valid_ed25519_sig(token) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Verifies a hex-encoded Ed25519 release signature over `(version, sha256)`
+/// using the supplied 64-hex Ed25519 public key.
+pub fn verify_ed25519_signature_with_pubkey(
+    version: &str,
+    sha256: &str,
+    sig_hex: &str,
+    pubkey_hex: &str,
+) -> Result<(), String> {
+    let clean_version = version.trim().trim_start_matches(['v', 'V']);
+    if clean_version.is_empty() {
+        return Err("Refusing Ed25519 verification for empty release version.".into());
+    }
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256(&clean_sha) {
+        return Err("Refusing Ed25519 verification without a valid 64-hex SHA-256 digest.".into());
+    }
+    let clean_sig = sig_hex.trim();
+    if !is_valid_ed25519_sig(clean_sig) {
+        return Err("Release Ed25519 signature is not a valid 128-hex digest.".into());
+    }
+    let clean_pub = pubkey_hex.trim();
+    if !is_valid_sha256(clean_pub) {
+        return Err("Pinned Ed25519 public key is invalid.".into());
+    }
+    let pub_bytes = decode_hex(clean_pub).ok_or("Pinned Ed25519 public key hex decode failed.")?;
+    let sig_bytes = decode_hex(clean_sig).ok_or("Release Ed25519 signature hex decode failed.")?;
+    let message = ed25519_signing_message(clean_version, &clean_sha);
+    let public_key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes);
+    public_key
+        .verify(message.as_bytes(), &sig_bytes)
+        .map_err(|_| "Ed25519 release signature verification failed.".to_owned())
+}
+
+/// Verifies a hex-encoded Ed25519 release signature against the compiled-in
+/// VelumCode release signing public key.
+pub fn verify_ed25519_release_signature(
+    version: &str,
+    sha256: &str,
+    sig_hex: &str,
+) -> Result<(), String> {
+    verify_ed25519_signature_with_pubkey(
+        version,
+        sha256,
+        sig_hex,
+        expected_ed25519_public_key_hex(),
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -165,6 +267,12 @@ pub fn parse_latest_manifest(body: &str) -> Option<ReleaseInfo> {
         .and_then(serde_json::Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| is_valid_sha256(s))?;
+    let ed25519_sig = win
+        .get("ed25519_sig")
+        .or_else(|| win.get("signature"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_ed25519_sig(s));
     let size_bytes = win.get("size_bytes").and_then(serde_json::Value::as_u64);
     let notes = json
         .get("notes")
@@ -190,6 +298,7 @@ pub fn parse_latest_manifest(body: &str) -> Option<ReleaseInfo> {
         release_url,
         installer_url,
         sha256,
+        ed25519_sig,
         size_bytes,
         published_at,
     })
@@ -206,6 +315,7 @@ pub struct PendingApiRelease {
     pub installer_name: String,
     pub installer_url: String,
     pub sha_asset_url: String,
+    pub sig_asset_url: Option<String>,
     pub size_bytes: Option<u64>,
     pub published_at: Option<String>,
 }
@@ -271,6 +381,23 @@ pub fn parse_github_release_api(body: &str) -> Option<PendingApiRelease> {
         .filter(|u| is_allowed_download_url(u))?
         .to_owned();
 
+    let sig_asset_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.eq_ignore_ascii_case(&format!("{INSTALLER_ASSET_NAME}.sig"))
+                        || lower.ends_with(".exe.sig")
+                })
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|u| is_allowed_download_url(u))
+        .map(str::to_owned);
+
     let notes = json
         .get("body")
         .and_then(serde_json::Value::as_str)
@@ -296,6 +423,7 @@ pub fn parse_github_release_api(body: &str) -> Option<PendingApiRelease> {
         installer_name,
         installer_url,
         sha_asset_url,
+        sig_asset_url,
         size_bytes,
         published_at,
     })
@@ -419,6 +547,19 @@ fn fetch_latest_release(
         "Release SHA-256 checksum asset did not contain a valid 64-hex digest.".to_owned()
     })?;
 
+    let ed25519_sig = if let Some(sig_url) = &pending.sig_asset_url {
+        client
+            .get(sig_url)
+            .header("Cache-Control", "no-cache")
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.text().ok())
+            .and_then(|t| parse_ed25519_sig_text(&t))
+    } else {
+        None
+    };
+
     Ok(Some(ReleaseInfo {
         version: pending.version,
         tag: pending.tag,
@@ -426,6 +567,7 @@ fn fetch_latest_release(
         release_url: pending.release_url,
         installer_url: pending.installer_url,
         sha256,
+        ed25519_sig,
         size_bytes: pending.size_bytes,
         published_at: pending.published_at,
     }))
@@ -866,6 +1008,52 @@ pub fn verify_authenticode_publisher(path: &Path) -> Result<String, String> {
     verify_authenticode_with_pin(path, &pin).map(|id| id.display_name)
 }
 
+/// Verifies cryptographic release trust for a downloaded installer whose SHA-256
+/// digest has already been verified against `expected_sha256`:
+/// - If the currently running binary is itself validly Authenticode-signed,
+///   enforces Authenticode pinning (never downgrades to an Authenticode-unsigned build).
+/// - Otherwise accepts either a valid pinned Windows Authenticode signature OR a
+///   valid Ed25519 release signature over `(version, expected_sha256)` under the
+///   compiled-in public key.
+/// - Fails closed if neither cryptographic signature is valid.
+pub fn verify_installer_signature(
+    installer_path: &Path,
+    version: &str,
+    expected_sha256: &str,
+    ed25519_sig: Option<&str>,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    let running_is_authenticode_signed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| inspect_authenticode_identity(&exe).ok())
+        .is_some();
+    #[cfg(not(windows))]
+    let running_is_authenticode_signed = false;
+
+    if running_is_authenticode_signed {
+        let publisher = verify_authenticode_publisher(installer_path)?;
+        return Ok(format!("Authenticode ({publisher})"));
+    }
+
+    match verify_authenticode_publisher(installer_path) {
+        Ok(publisher) => Ok(format!("Authenticode ({publisher})")),
+        Err(auth_err) => {
+            if let Some(sig) = ed25519_sig {
+                verify_ed25519_release_signature(version, expected_sha256, sig).map_err(
+                    |ed_err| {
+                        format!(
+                            "Update installer cryptographic verification failed: {ed_err} ({auth_err})"
+                        )
+                    },
+                )?;
+                Ok("Ed25519".to_owned())
+            } else {
+                Err(auth_err)
+            }
+        }
+    }
+}
+
 fn sanitize_version_slug(version: &str) -> String {
     let clean: String = version
         .chars()
@@ -976,7 +1164,12 @@ pub fn download_and_verify_installer(
         ));
     }
 
-    if let Err(err) = verify_authenticode_publisher(&part_path) {
+    if let Err(err) = verify_installer_signature(
+        &part_path,
+        &info.version,
+        &info.sha256,
+        info.ed25519_sig.as_deref(),
+    ) {
         let _ = fs::remove_file(&part_path);
         return Err(err);
     }
@@ -992,14 +1185,16 @@ pub fn download_and_verify_installer(
     Ok(final_path)
 }
 
-/// Re-verifies SHA-256 and Windows Authenticode publisher immediately before
-/// launching the installer in quiet relaunch mode.
-pub fn launch_verified_installer(
-    installer_path: &Path,
-    expected_sha256: &str,
-) -> Result<(), String> {
-    verify_file_sha256(installer_path, expected_sha256)?;
-    verify_authenticode_publisher(installer_path)?;
+/// Re-verifies SHA-256 and cryptographic signature (Authenticode or Ed25519)
+/// immediately before launching the installer in quiet relaunch mode.
+pub fn launch_verified_installer(installer_path: &Path, info: &ReleaseInfo) -> Result<(), String> {
+    verify_file_sha256(installer_path, &info.sha256)?;
+    verify_installer_signature(
+        installer_path,
+        &info.version,
+        &info.sha256,
+        info.ed25519_sig.as_deref(),
+    )?;
 
     let pid = std::process::id().to_string();
     let mut cmd = std::process::Command::new(installer_path);
@@ -1388,18 +1583,15 @@ async fn install(app: &AppHandle) -> Result<(), String> {
         .pending
         .try_lock()
         .map_err(|_| "An update operation is already in progress.")?;
-    let (version, sha256, installer_path) = {
+    let (info, installer_path) = {
         let pending = pending_guard.as_ref().ok_or("Download an update first.")?;
         let installer_path = pending
             .installer_path
             .clone()
             .ok_or("The update has not finished downloading.")?;
-        (
-            pending.info.version.clone(),
-            pending.info.sha256.clone(),
-            installer_path,
-        )
+        (pending.info.clone(), installer_path)
     };
+    let version = info.version.clone();
     let agents = app.state::<crate::runner::AgentState>();
     agents.begin_update()?;
 
@@ -1429,9 +1621,9 @@ async fn install(app: &AppHandle) -> Result<(), String> {
         s.phase = Phase::Installing;
         s.error = None;
     });
-    // Run SHA-256 + Authenticode verification and spawn once on a blocking thread.
+    // Run SHA-256 + cryptographic signature verification and spawn once on a blocking thread.
     let launch_result = crate::async_runtime::spawn_blocking(move || {
-        launch_verified_installer(&installer_path, &sha256)
+        launch_verified_installer(&installer_path, &info)
     })
     .await
     .map_err(|e| e.to_string())
@@ -1628,5 +1820,73 @@ mod tests {
         assert!(check_authenticode_identity(&legit, &subj_pin).is_ok());
         assert!(check_authenticode_identity(&cn_spoof_no_org, &subj_pin).is_err());
         assert!(check_authenticode_identity(&cn_spoof_other_org, &subj_pin).is_err());
+    }
+
+    #[test]
+    fn ed25519_release_signature_verifies_and_rejects_tampering() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        // Deterministic RFC 8032 test seed (32 bytes) for unit testing only.
+        // Expected pub/sig verified independently with Node.js crypto.sign('ed25519')
+        // to guarantee CI <-> Rust wire compatibility.
+        let seed = [0x42u8; 32];
+        let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed keypair");
+        let pub_hex = format_sha256_digest(keypair.public_key().as_ref());
+        assert_eq!(
+            pub_hex,
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        );
+
+        let msg = ed25519_signing_message("2.27.0", VALID_SHA);
+        let sig = keypair.sign(msg.as_bytes());
+        let mut sig_hex = String::with_capacity(128);
+        for b in sig.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sig_hex, "{b:02x}");
+        }
+        assert_eq!(
+            sig_hex,
+            "e5336e9f2fedf92084f31b0425196b39e81b3a1a644619ba1fddfa092d1cf2d8eac68e4ffd16f29fdf2f3a6f1e705ac9b367edb8b32c38fe3987a58b5811bd0e"
+        );
+        assert!(is_valid_ed25519_sig(&sig_hex));
+        assert_eq!(
+            parse_ed25519_sig_text(&format!("{sig_hex}  VelumCodeGPUI-Setup.exe\n")),
+            Some(sig_hex.clone())
+        );
+
+        // Manifest parses optional ed25519_sig field cleanly.
+        let signed_manifest = format!(
+            r#"{{"version":"2.27.0","windows_x64":{{"installer_url":"https://github.com/velumix/velum-code-2/releases/download/v2.27.0/VelumCodeGPUI-Setup.exe","sha256":"{VALID_SHA}","ed25519_sig":"{sig_hex}"}}}}"#
+        );
+        let parsed = parse_latest_manifest(&signed_manifest).expect("signed manifest parses");
+        assert_eq!(parsed.ed25519_sig.as_deref(), Some(sig_hex.as_str()));
+
+        // Valid signature passes.
+        assert!(
+            verify_ed25519_signature_with_pubkey("2.27.0", VALID_SHA, &sig_hex, &pub_hex).is_ok()
+        );
+        // Leading 'v' normalizes identically.
+        assert!(
+            verify_ed25519_signature_with_pubkey("v2.27.0", VALID_SHA, &sig_hex, &pub_hex).is_ok()
+        );
+        // Version tampering fails (blocks replay/downgrade attacks).
+        assert!(
+            verify_ed25519_signature_with_pubkey("2.28.0", VALID_SHA, &sig_hex, &pub_hex).is_err()
+        );
+        // SHA-256 tampering fails.
+        let other_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(
+            verify_ed25519_signature_with_pubkey("2.27.0", other_sha, &sig_hex, &pub_hex).is_err()
+        );
+        // Wrong public key fails.
+        assert!(verify_ed25519_signature_with_pubkey(
+            "2.27.0",
+            VALID_SHA,
+            &sig_hex,
+            RELEASE_ED25519_PUBLIC_KEY_HEX
+        )
+        .is_err());
+        // Pinned production public key constant is valid 64-hex.
+        assert!(is_valid_sha256(expected_ed25519_public_key_hex()));
     }
 }

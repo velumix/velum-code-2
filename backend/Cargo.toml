@@ -22,6 +22,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["net", "sync", "time", "process", "io-util", "macros", "rt-multi-thread"] }
 async-stream = "0.3"
 sha2 = "0.10"
+ring = "0.17"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 vt100 = "0.16"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

@@ -390,10 +390,13 @@ impl ColabMcpBridge {
             Duration::from_secs(60),
         )?;
         // Verify the target server is actually gone before claiming success.
-        let remaining = self.list_servers().unwrap_or_default();
-        let still_present = remaining.iter().any(|s| {
-            s.collection_id == target.collection_id && s.server_id == target.server_id
-        });
+        let remaining = self
+            .current_servers()
+            .map(|(_, servers)| servers)
+            .unwrap_or_default();
+        let still_present = remaining
+            .iter()
+            .any(|s| s.collection_id == target.collection_id && s.server_id == target.server_id);
         if still_present {
             return Err(format!(
                 "Colab server '{}' was not removed (the removal prompt may have been cancelled).",

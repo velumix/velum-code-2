@@ -177,16 +177,20 @@ jobs:
         shell: pwsh
         run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo metadata --format-version 1 | Out-Null }
 
-      - name: Prepare Authenticode signing certificate
+      - name: Prepare release signing (Authenticode & Ed25519)
         id: signing
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          VELUM_RELEASE_SIGNING_KEY: ${{ secrets.VELUM_RELEASE_SIGNING_KEY }}
           ALLOW_UNSIGNED_VAR: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
           ALLOW_UNSIGNED_INPUT: ${{ inputs.allow_unsigned }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $authSigned = $false
+          $edSigned = $false
+
           if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64)) {
             if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
               throw "WINDOWS_SIGNING_CERT_BASE64 is set but WINDOWS_SIGNING_CERT_PASSWORD secret is missing."
@@ -204,25 +208,39 @@ jobs:
               }
               "WINDOWS_SIGNING_CERT_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
               "VELUM_AUTHENTICODE_SUBJECT=$subject" | Out-File -FilePath $env:GITHUB_ENV -Append
-              "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              $authSigned = $true
               Write-Host "Loaded Authenticode signing certificate: $subject (NotAfter: $($cert.NotAfter.ToUniversalTime().ToString('u')))"
             } finally {
               $cert.Dispose()
             }
-          } elseif ($env:ALLOW_UNSIGNED_INPUT -eq 'true' -or $env:ALLOW_UNSIGNED_VAR -eq 'true') {
-            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            Write-Warning "Publishing an UNSIGNED installer (explicitly allowed). Auto-update will refuse unsigned builds until WINDOWS_SIGNING_CERT_BASE64 and WINDOWS_SIGNING_CERT_PASSWORD secrets are configured."
-          } else {
-            $msg = @(
-              "Authenticode code-signing secrets are not configured, and auto-update fails closed on unsigned installers.",
-              "Configure repository secrets:",
-              "  - WINDOWS_SIGNING_CERT_BASE64 (base64-encoded .pfx code-signing certificate)",
-              "  - WINDOWS_SIGNING_CERT_PASSWORD (password for the .pfx)",
-              "  - WINDOWS_SIGNING_TIMESTAMP_URL (optional, defaults to http://timestamp.digicert.com)",
-              "Or, to explicitly publish an unsigned manual-download release, set repository variable ALLOW_UNSIGNED_RELEASE=true or run workflow_dispatch with allow_unsigned=true."
-            ) -join "`n"
-            throw $msg
           }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:VELUM_RELEASE_SIGNING_KEY)) {
+            $pubHex = (& node app/installer/sign-ed25519.cjs verify-key).Trim()
+            if ($LASTEXITCODE -ne 0 -or $pubHex.Length -ne 64) {
+              throw "Failed validating VELUM_RELEASE_SIGNING_KEY"
+            }
+            $edSigned = $true
+            Write-Host "Verified Ed25519 release signing key (pubkey=$pubHex)"
+          }
+
+          if (-not $authSigned -and -not $edSigned) {
+            if ($env:ALLOW_UNSIGNED_INPUT -eq 'true' -or $env:ALLOW_UNSIGNED_VAR -eq 'true') {
+              Write-Warning "Publishing an UNSIGNED installer (explicitly allowed). Auto-update will refuse unsigned builds until VELUM_RELEASE_SIGNING_KEY or WINDOWS_SIGNING_CERT_BASE64 is configured."
+            } else {
+              $msg = @(
+                "No release signing secrets are configured, and auto-update fails closed on unsigned installers.",
+                "Configure either:",
+                "  - VELUM_RELEASE_SIGNING_KEY (base64 PKCS#8 DER Ed25519 private key matching RELEASE_ED25519_PUBLIC_KEY_HEX)",
+                "  - WINDOWS_SIGNING_CERT_BASE64 + WINDOWS_SIGNING_CERT_PASSWORD (Windows Authenticode .pfx)",
+                "Or, to explicitly publish an unsigned manual-download release, set repository variable ALLOW_UNSIGNED_RELEASE=true or run workflow_dispatch with allow_unsigned=true."
+              ) -join "`n"
+              throw $msg
+            }
+          }
+
+          "signed=$($authSigned.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ed25519_signed=$($edSigned.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       # Run tests in --release mode so release.yml reuses the exact same release
       # dependency artifacts as `cargo build --release` instead of compiling a
@@ -255,30 +273,48 @@ jobs:
             Remove-Item -Path $pfxPath -Force
           }
 
-      - name: Generate latest.json auto-updater manifest
+      - name: Generate latest.json auto-updater manifest & Ed25519 signature
         shell: pwsh
         env:
           REL_VERSION: ${{ steps.version.outputs.version }}
           REL_TAG: ${{ steps.version.outputs.tag }}
           REPO: ${{ github.repository }}
           IS_SIGNED: ${{ steps.signing.outputs.signed }}
+          ED25519_SIGNED: ${{ steps.signing.outputs.ed25519_signed }}
+          VELUM_RELEASE_SIGNING_KEY: ${{ secrets.VELUM_RELEASE_SIGNING_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Get-Item "app/dist/VelumCodeGPUI-Setup.exe"
           $sha = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $notes = (Get-Content "app/dist/release-notes.md" -Raw).Trim()
+
+          $edSig = $null
+          if ($env:ED25519_SIGNED -eq 'true') {
+            $edSig = (& node app/installer/sign-ed25519.cjs sign $env:REL_VERSION $sha "app/dist/VelumCodeGPUI-Setup.exe.sig").Trim()
+            if ($LASTEXITCODE -ne 0 -or $edSig.Length -ne 128) {
+              throw "Failed generating Ed25519 release signature"
+            }
+            Write-Host "Ed25519 signed & verified: VelumCodeGPUI-Setup.exe (sig=$($edSig.Substring(0, 16))...)"
+          }
+
+          $winAsset = [ordered]@{
+            installer_url       = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
+            sha256              = $sha
+            size_bytes          = [int64]$installer.Length
+            authenticode_signed = ($env:IS_SIGNED -eq 'true')
+            ed25519_signed      = ($env:ED25519_SIGNED -eq 'true')
+          }
+          if ($edSig) {
+            $winAsset["ed25519_sig"] = $edSig
+          }
+
           $manifest = [ordered]@{
             version      = $env:REL_VERSION
             tag          = $env:REL_TAG
             published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             notes        = $notes
             release_url  = "https://github.com/$($env:REPO)/releases/tag/$($env:REL_TAG)"
-            windows_x64  = [ordered]@{
-              installer_url       = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
-              sha256              = $sha
-              size_bytes          = [int64]$installer.Length
-              authenticode_signed = ($env:IS_SIGNED -eq 'true')
-            }
+            windows_x64  = $winAsset
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "app/dist/latest.json" -Encoding UTF8
           Get-Content "app/dist/latest.json"
@@ -313,6 +349,9 @@ jobs:
             "app/dist/VelumCodeGPUI-Setup.exe.sha256",
             "app/dist/latest.json"
           )
+          if (Test-Path "app/dist/VelumCodeGPUI-Setup.exe.sig") {
+            $assets += "app/dist/VelumCodeGPUI-Setup.exe.sig"
+          }
 
           $exists = $false
           gh release view $env:REL_TAG *> $null
