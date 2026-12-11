@@ -2118,7 +2118,7 @@ fn infer_commit_scope(paths: &[&str]) -> Option<String> {
         .filter_map(|p| {
             let trimmed = p
                 .trim_start_matches("app/src/")
-                .trim_start_matches("src-tauri/src/")
+                .trim_start_matches("backend/src/")
                 .trim_start_matches("src/");
             let first = trimmed.split('/').next()?;
             let stem = first.split('.').next().unwrap_or(first);

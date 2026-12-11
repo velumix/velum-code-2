@@ -1,0 +1,908 @@
+//! The backend API for native shells (the GPUI desktop UI).
+//!
+//! Exposes the agent backend as plain Rust calls over an [`AppHandle`].
+//! Agent events arrive through [`on_agent_event`] as JSON payloads.
+pub use crate::AppHandle;
+
+pub use crate::app_context::Access as WorkspaceAccess;
+pub use crate::automation::{
+    Assignment as AutomationAssignment, Request as AutomationRequest, View as AutomationView,
+};
+pub use crate::bots::{Profile as BotProfile, View as BotsView};
+pub use crate::events::{AgentEvent, LimitWindow};
+pub use crate::github::{
+    GitHubAuthStatus, GitHubIssue, GitHubLabel, GitHubPullRequest, GitHubRepoDetails,
+    GitHubUserProfile,
+};
+pub use crate::history::Summary;
+pub use crate::interactions::{Answer, Choice, Decision, Question, Request, Snapshot};
+pub use crate::kanban::{Board as KanbanBoard, Card as KanbanCard, Request as KanbanRequest};
+pub use crate::memory::{Note as MemoryNote, Request as MemoryRequest, View as MemoryView};
+pub use crate::message_queue::{
+    Message as QueueMessage, Request as QueueRequest, Snapshot as QueueSnapshot,
+};
+pub use crate::plugin_catalog::View as PluginCatalogView;
+pub use crate::plugins::{
+    Command as PluginCommand, Installed as PluginInstalled, Manifest as PluginManifest,
+    Preview as PluginPreview,
+};
+pub use crate::provider_auth::{
+    ClaudeAuthStatus, CodexAuthStatus, ProviderAccountStatus, Snapshot as AuthSnapshot,
+};
+pub use crate::provider_models::{Catalog, Model, RunOptions};
+pub use crate::providers::Provider;
+pub use crate::remote::{Invitation as RemoteInvitation, Status as RemoteStatus};
+pub use crate::runner::NewInfo;
+pub use crate::skill_catalog::View as SkillCatalogView;
+pub use crate::skill_github::GitHubRepoResult as SkillGitHubRepo;
+pub use crate::skills::{
+    Installed as SkillInstalled, LocalDraft as SkillLocalDraft, Preview as SkillPreview,
+};
+pub use crate::subq::KeyStatus as SubqKeyStatus;
+pub use crate::team::{Message as TeamMessage, Request as TeamRequest, View as TeamView};
+pub use crate::tool_bridge::{
+    register_colab_handler, ColabHandler, Permissions as ToolBridgePermissions,
+};
+pub use crate::usb::Device as UsbDevice;
+
+/// Serves the per-turn MCP tool adapter when this process was launched as
+/// one (`--velum-tool-stdio`) and returns true. Native shells must call this
+/// first in `main`: the backend launches its own executable as the adapter,
+/// so without it every turn would open another shell window.
+pub fn tool_adapter_main() -> bool {
+    if !std::env::args().any(|arg| arg == "--velum-tool-stdio") {
+        return false;
+    }
+    if let Err(error) = crate::tool_bridge::stdio() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    true
+}
+
+/// Builds the backend and hands its handle to `on_ready`, then parks the
+/// calling thread for the life of the process (the backend's own threads
+/// do the work; process exit is the teardown). Call it from a background
+/// thread: the native shell keeps the main thread for its own event loop.
+pub fn run(on_ready: impl FnOnce(AppHandle) + Send + 'static) {
+    let app = crate::build_backend().expect("error while building backend");
+    on_ready(app);
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Calls `f` with the JSON payload of every `agent-event`:
+/// `{"id": session, "seq": n, "event": {"kind": ..., ...}}`.
+pub fn on_agent_event(app: &AppHandle, f: impl Fn(&str) + Send + Sync + 'static) {
+    app.listen_any("agent-event", move |event| f(event.payload()));
+}
+
+/// Calls `f` with the JSON payload of every `agent-interactions`:
+/// `{"id": session, "snapshot": {"generation", "revision", "active", "requests": [...]}}`.
+pub fn on_agent_interactions(app: &AppHandle, f: impl Fn(&str) + Send + Sync + 'static) {
+    app.listen_any("agent-interactions", move |event| f(event.payload()));
+}
+
+/// Calls `f` whenever remote companion status changes (`remote-status` event).
+pub fn on_remote_status(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    app.listen_any("remote-status", move |_| f());
+}
+
+/// Calls `f` whenever automation jobs or runs change (`automation-changed` event).
+pub fn on_automation_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    app.listen_any("automation-changed", move |_| f());
+}
+
+/// Calls `f` whenever a Team Room message is posted or cleared (`team-changed` event).
+pub fn on_team_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    app.listen_any("team-changed", move |_| f());
+}
+
+/// Registers a session; see `agent_new` for the WebView equivalent.
+/// `tab` is the durable conversation id history is keyed by; it defaults to
+/// `id` for conversations that only exist in this shell.
+pub fn new_session(
+    app: &AppHandle,
+    id: &str,
+    tab: Option<&str>,
+    workspace: Option<String>,
+    provider: Provider,
+    options: RunOptions,
+    bot: Option<&str>,
+) -> Result<NewInfo, String> {
+    crate::runner::agent_new(
+        app.clone(),
+        id.to_owned(),
+        workspace,
+        tab.map(str::to_owned),
+        Some(provider),
+        Some(options),
+        Some(false),
+        bot.map(str::to_owned),
+        None,
+        None,
+    )
+}
+
+/// Registers a session that continues a saved conversation under `tab`.
+pub fn resume_session(
+    app: &AppHandle,
+    id: &str,
+    tab: &str,
+    workspace: String,
+    provider: Provider,
+    options: RunOptions,
+) -> Result<NewInfo, String> {
+    crate::runner::agent_new(
+        app.clone(),
+        id.to_owned(),
+        Some(workspace),
+        Some(tab.to_owned()),
+        Some(provider),
+        Some(options),
+        Some(true),
+        None,
+        None,
+        None,
+    )
+}
+
+/// Changes the model or reasoning level of an idle conversation.
+pub fn configure(app: &AppHandle, tab: &str, options: RunOptions) -> Result<(), String> {
+    crate::runner::agent_configure(app.clone(), app.state(), tab.to_owned(), options)
+}
+
+/// The installed provider's model catalog. Blocking: call from a worker.
+pub fn models(provider: Provider) -> Catalog {
+    crate::provider_models::catalog(provider, false)
+}
+
+/// Pre-warms a provider CLI and populates the model catalog cache. Blocking: call from a worker.
+pub fn warmup(provider: Provider) -> Catalog {
+    let _ = crate::provider_models::warmup(provider);
+    crate::provider_models::catalog(provider, false)
+}
+
+/// One provider's identity and CLI presence, for a provider picker.
+pub struct ProviderInfo {
+    pub id: Provider,
+    /// Whether the provider's CLI resolves on this machine.
+    pub installed: bool,
+}
+
+/// Every provider with its CLI presence, in picker order.
+pub fn providers() -> Vec<ProviderInfo> {
+    Provider::ALL
+        .into_iter()
+        .map(|id| ProviderInfo {
+            id,
+            installed: id.resolve().is_some(),
+        })
+        .collect()
+}
+
+/// Saved conversations, most recent first.
+pub fn history(app: &AppHandle, limit: usize) -> Vec<Summary> {
+    app.state::<crate::history::HistoryState>().summaries(limit)
+}
+
+/// Permanently removes a saved conversation from history.
+pub fn history_forget(app: &AppHandle, tab_id: &str) -> Result<(), String> {
+    app.state::<crate::history::HistoryState>().forget(tab_id)
+}
+
+/// Pending approvals/questions for a conversation.
+pub fn interactions(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
+    crate::runner::interactions_snapshot(app, id)
+}
+
+/// Answers one approval or question.
+pub fn respond(app: &AppHandle, id: &str, decision: Decision) -> Result<Snapshot, String> {
+    crate::runner::respond_interaction(app, id, decision, "desktop")
+}
+
+/// Starts (or queues) a turn. `yolo` skips per-tool approval prompts.
+pub fn send(app: &AppHandle, id: &str, prompt: &str, yolo: bool) -> Result<(), String> {
+    crate::runner::agent_send(
+        app.clone(),
+        app.state(),
+        id.to_owned(),
+        prompt.to_owned(),
+        yolo,
+        None,
+    )
+    .map(|_| ())
+}
+
+pub fn stop(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::runner::agent_stop(app.clone(), app.state(), id.to_owned())
+}
+
+/// Ends the app, running the same shutdown as the WebView build.
+pub fn exit(app: &AppHandle) {
+    app.exit(0);
+}
+
+/// Runs one kanban board request for a workspace, mirroring `kanban_request`.
+/// Blocking file IO: call from a worker thread.
+pub fn kanban(
+    app: &AppHandle,
+    workspace: &str,
+    request: KanbanRequest,
+) -> Result<KanbanBoard, String> {
+    if let KanbanRequest::Save { card, .. } = &request {
+        if let Some(a) = &card.assignment {
+            app.state::<crate::bots::Store>().get(&a.bot_id)?;
+        }
+    }
+    let board = app
+        .state::<crate::kanban::Store>()
+        .request(workspace, request)?;
+    crate::automation::sync(app, workspace, &board)
+        .map_err(|e| format!("Board saved, but its schedule could not be updated: {e}"))?;
+    Ok(board)
+}
+
+/// Creates a backlog card with a fresh id, using the board's live revision.
+pub fn kanban_create(app: &AppHandle, workspace: &str, title: &str) -> Result<KanbanBoard, String> {
+    let board = kanban(app, workspace, KanbanRequest::Load {})?;
+    let card = KanbanCard {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: title.to_owned(),
+        column: "backlog".into(),
+        priority: "normal".into(),
+        ..Default::default()
+    };
+    kanban(
+        app,
+        workspace,
+        KanbanRequest::Save {
+            revision: board.revision,
+            card: Box::new(card),
+        },
+    )
+}
+
+/// Creates a scheduled Kanban card with an automation assignment and syncs the scheduler.
+pub fn kanban_create_scheduled(
+    app: &AppHandle,
+    workspace: &str,
+    title: &str,
+    description: &str,
+    assignment: AutomationAssignment,
+) -> Result<KanbanBoard, String> {
+    let board = kanban(app, workspace, KanbanRequest::Load {})?;
+    let card = KanbanCard {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: title.to_owned(),
+        description: description.to_owned(),
+        column: "backlog".into(),
+        priority: "normal".into(),
+        assignment: Some(assignment),
+        ..Default::default()
+    };
+    kanban(
+        app,
+        workspace,
+        KanbanRequest::Save {
+            revision: board.revision,
+            card: Box::new(card),
+        },
+    )
+}
+
+/// Executes an automation scheduler request (list, configure, pause, run, stop, set_automatic).
+pub fn automation_view(
+    app: &AppHandle,
+    request: AutomationRequest,
+) -> Result<AutomationView, String> {
+    let val = crate::automation::request(app, request)?;
+    serde_json::from_value::<AutomationView>(val).map_err(|e| e.to_string())
+}
+
+/// Validates a cron expression + IANA timezone and returns the next 3 upcoming Unix timestamps.
+pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result<Vec<u64>, String> {
+    let val = crate::automation::request(
+        app,
+        AutomationRequest::Preview {
+            cron: cron.to_owned(),
+            timezone: timezone.to_owned(),
+        },
+    )?;
+    let times = val["times"]
+        .as_array()
+        .ok_or("Unexpected cron preview response.")?
+        .iter()
+        .filter_map(serde_json::Value::as_u64)
+        .collect();
+    Ok(times)
+}
+
+/// Executes a Team Room request (list, post, clear) and broadcasts
+/// `team-changed` after mutations. Blocking file IO: call from a worker.
+pub fn team_view(app: &AppHandle, request: TeamRequest) -> Result<TeamView, String> {
+    let mutated = !matches!(request, TeamRequest::List { .. });
+    let view = app.state::<crate::team::Store>().request(request)?;
+    if mutated {
+        crate::team::changed(app);
+    }
+    Ok(view)
+}
+
+/// Generates a valid UUID v4 identifier for a new bot profile.
+pub fn new_bot_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Every bot profile with the vault root and load warnings.
+pub fn bots(app: &AppHandle) -> Result<BotsView, String> {
+    app.state::<crate::bots::Store>()
+        .request(crate::bots::Request::List {})
+}
+
+/// Creates or updates a bot profile and broadcasts `bots-changed`.
+pub fn bots_save(app: &AppHandle, profile: BotProfile) -> Result<BotsView, String> {
+    let view = app
+        .state::<crate::bots::Store>()
+        .request(crate::bots::Request::Save {
+            profile: Box::new(profile),
+        })?;
+    crate::bots::changed(app);
+    Ok(view)
+}
+
+/// Removes a bot registration (keeping its Markdown/memory files on disk).
+pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView, String> {
+    let view = app
+        .state::<crate::bots::Store>()
+        .request(crate::bots::Request::Delete {
+            id: id.to_owned(),
+            revision: revision.to_owned(),
+        })?;
+    crate::bots::changed(app);
+    Ok(view)
+}
+
+/// Runs a memory request against one bot's private vault for `workspace`.
+pub fn bots_memory(
+    app: &AppHandle,
+    id: &str,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
+    let resolved = crate::runner::resolve_workspace(Some(workspace.to_owned()))?;
+    let writing = !matches!(&request, crate::memory::Request::List { .. });
+    let view = app
+        .state::<crate::bots::Store>()
+        .memory(id)?
+        .request(&resolved.display().to_string(), request)?;
+    if writing {
+        crate::memory::changed(app);
+    }
+    Ok(view)
+}
+
+/// Renders the exact `<velum-bot>` identity block that will be injected for a profile.
+pub fn bots_context(app: &AppHandle, profile: &BotProfile) -> Result<String, String> {
+    app.state::<crate::bots::Store>().context(profile)
+}
+
+/// Returns `(soul.md, agent.md)` paths on disk so the IDE can open them in tabs.
+pub fn bots_files(
+    app: &AppHandle,
+    id: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    app.state::<crate::bots::Store>().profile_files(id)
+}
+
+/// Validates a bot's 5-field cron schedule + IANA timezone and returns the next due Unix timestamp.
+pub fn bots_next_due(cron: &str, timezone: &str) -> Result<u64, String> {
+    crate::automation::next_due(cron, timezone, crate::automation::now())
+}
+
+/// Opens a bot's profile files (or its memory vault) in the file manager.
+pub fn bots_open(app: &AppHandle, id: &str, memory: bool) -> Result<(), String> {
+    crate::bots::bots_open(app.clone(), id.to_owned(), Some(memory))
+}
+
+/// Runs one memory-vault request for a workspace, mirroring `memory_request`.
+/// Blocking file IO: call from a worker thread.
+pub fn memory(
+    app: &AppHandle,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
+    crate::memory::memory_request(app.clone(), workspace.to_owned(), request)
+}
+
+/// Opens the shared memory vault in the file manager.
+pub fn memory_open(app: &AppHandle) -> Result<(), String> {
+    crate::memory::memory_open(app.clone())
+}
+
+/// Opens a path with the system handler (folder in Explorer, URL in browser).
+pub fn open_path(_app: &AppHandle, path: &str) -> Result<(), String> {
+    crate::opener::open_path(path)
+}
+
+/// Program, arguments and label for an interactive user shell (`auto`,
+/// `pwsh`, `powershell` or `cmd`), with editor-style PowerShell syntax colors
+/// when `syntax_colors` is set. The user's profile still loads.
+pub fn user_shell(shell: &str, syntax_colors: bool) -> (String, Vec<String>, String) {
+    let (program, args, label) = crate::pty::resolve_shell(shell);
+    let args = crate::pty::shell_args(args, &program, syntax_colors);
+    (program, args, label)
+}
+
+/// The existing path a terminal reference names, resolved against `base`.
+pub fn resolve_terminal_path(
+    base: Option<&std::path::Path>,
+    raw: &str,
+) -> Option<std::path::PathBuf> {
+    crate::terminal_links::resolve_path(base, raw)
+}
+
+/// Opens a file at `line:column` in Zed, VS Code or Cursor (else the system
+/// handler). Returns the name of what opened it.
+pub fn open_terminal_path(
+    app: &AppHandle,
+    path: &std::path::Path,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<String, String> {
+    crate::terminal_links::open_location(app, path, line, column)
+}
+
+/// The saved UI preferences profile (`appearance.json`), if any.
+pub fn preferences(app: &AppHandle) -> Result<Option<serde_json::Value>, String> {
+    app.state::<crate::preferences::PreferenceStore>().load()
+}
+
+/// Stores native-shell settings under `settings.gpui` in the shared UI
+/// preferences profile, preserving every other key the WebView app saved.
+pub fn save_shell_preferences(app: &AppHandle, gpui: serde_json::Value) -> Result<(), String> {
+    let store = app.state::<crate::preferences::PreferenceStore>();
+    let mut profile = store
+        .load()?
+        .unwrap_or_else(|| serde_json::json!({"version": 1, "settings": {}}));
+    let Some(settings) = profile
+        .get_mut("settings")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Err("Saved settings profile is malformed.".into());
+    };
+    settings.insert("gpui".into(), gpui);
+    store.save(&profile)
+}
+
+/// Lists installed Velum command plugins (`velum-plugin.json`).
+pub fn plugins_list(app: &AppHandle) -> Vec<PluginInstalled> {
+    crate::plugins::plugins_list(app.state())
+}
+
+/// Fetches and validates a GitHub Velum plugin (`owner/repo`) for review before install.
+pub fn plugins_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<PluginPreview, String> {
+    app.state::<crate::plugins::PluginState>()
+        .preview_sync(repository, commit)
+}
+
+/// Installs a previously reviewed GitHub Velum plugin by its digest.
+pub fn plugins_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    app.state::<crate::plugins::PluginState>()
+        .install(repository, reviewed_digest)
+}
+
+/// Enables or disables an installed Velum plugin.
+pub fn plugins_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    crate::plugins::plugins_enable(app.state(), id.to_owned(), enabled)
+}
+
+/// Aggregated authentication status across providers and GitHub for Settings.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderAuthOverview {
+    pub claude: Option<ClaudeAuthStatus>,
+    pub antigravity_signed_in: bool,
+    pub codex: CodexAuthStatus,
+    pub muse: ProviderAccountStatus,
+    pub opencode: ProviderAccountStatus,
+    pub mimo: ProviderAccountStatus,
+    pub subq: SubqKeyStatus,
+    pub github: GitHubAuthStatus,
+}
+
+/// Scans provider & GitHub authentication state. Blocking: call from a worker thread.
+pub fn provider_auth_overview(app: &AppHandle) -> ProviderAuthOverview {
+    let claude = crate::provider_auth::claude_auth_status_sync().ok();
+    let antigravity_signed_in = crate::provider_auth::antigravity_is_authenticated_sync();
+    let codex = crate::provider_auth::codex_auth_status_sync();
+    let muse = crate::provider_auth::muse_auth_status_sync();
+    let opencode = crate::provider_auth::opencode_auth_status_sync();
+    let mimo = crate::provider_auth::mimo_auth_status_sync();
+    let subq = crate::subq::key_status();
+    let github = crate::github::auth_status_sync(&app.state::<crate::github::GitHubState>());
+    ProviderAuthOverview {
+        claude,
+        antigravity_signed_in,
+        codex,
+        muse,
+        opencode,
+        mimo,
+        subq,
+        github,
+    }
+}
+
+pub fn new_auth_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn claude_auth_status() -> Result<ClaudeAuthStatus, String> {
+    crate::provider_auth::claude_auth_status_sync()
+}
+
+pub fn claude_auth_logout() -> Result<ClaudeAuthStatus, String> {
+    crate::provider_auth::claude_auth_logout_sync()
+}
+
+pub fn claude_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    crate::provider_auth::claude_login_start(
+        app.clone(),
+        app.state(),
+        id.to_owned(),
+        mode.map(str::to_owned),
+    )
+}
+
+pub fn claude_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    crate::provider_auth::claude_login_status(app.state(), id.to_owned())
+}
+
+pub fn claude_login_cancel(app: &AppHandle, id: &str) {
+    crate::provider_auth::claude_login_cancel(app.state(), id.to_owned());
+}
+
+pub fn antigravity_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::antigravity_login_start(app.clone(), app.state(), id.to_owned())
+}
+
+pub fn antigravity_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    crate::provider_auth::antigravity_login_status(app.state(), id.to_owned())
+}
+
+pub fn antigravity_login_submit(app: &AppHandle, id: &str, code: &str) -> Result<(), String> {
+    crate::provider_auth::antigravity_login_submit(app.state(), id.to_owned(), code.to_owned())
+}
+
+pub fn antigravity_login_cancel(app: &AppHandle, id: &str) {
+    crate::provider_auth::antigravity_login_cancel(app.state(), id.to_owned());
+}
+
+pub fn codex_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    crate::provider_auth::codex_login_start(app, app.state(), id.to_owned(), mode)
+}
+
+pub fn codex_auth_logout() -> Result<CodexAuthStatus, String> {
+    crate::provider_auth::codex_auth_logout_sync()
+}
+
+pub fn muse_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::muse_login_start(app, app.state(), id.to_owned())
+}
+
+pub fn muse_auth_logout() -> Result<ProviderAccountStatus, String> {
+    crate::provider_auth::muse_auth_logout_sync()
+}
+
+pub fn mimo_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::mimo_login_start(app, app.state(), id.to_owned())
+}
+
+pub fn mimo_auth_logout() -> Result<ProviderAccountStatus, String> {
+    crate::provider_auth::mimo_auth_logout_sync()
+}
+
+pub fn github_oauth_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::provider_auth::github_oauth_start(app, app.state(), id.to_owned())
+}
+
+pub fn github_cli_logout() -> Result<(), String> {
+    crate::github::cli_logout_sync()
+}
+
+pub fn oauth_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    crate::provider_auth::oauth_login_status(app.state(), id.to_owned())
+}
+
+pub fn oauth_login_cancel(app: &AppHandle, id: &str) {
+    crate::provider_auth::oauth_login_cancel(app.state(), id.to_owned());
+}
+
+pub fn subq_key_status() -> SubqKeyStatus {
+    crate::subq::key_status()
+}
+
+pub fn subq_key_save(app: &AppHandle, key: &str) -> Result<SubqKeyStatus, String> {
+    crate::subq::save_key_sync(&app.state::<crate::subq::SubqStore>(), key)
+}
+
+pub fn subq_key_clear(app: &AppHandle) -> Result<SubqKeyStatus, String> {
+    crate::subq::clear_key_sync(&app.state::<crate::subq::SubqStore>())
+}
+
+pub fn github_auth_status(app: &AppHandle) -> GitHubAuthStatus {
+    crate::github::auth_status_sync(&app.state::<crate::github::GitHubState>())
+}
+
+pub fn github_save_pat(app: &AppHandle, token: &str) -> Result<GitHubUserProfile, String> {
+    crate::github::save_pat_sync(&app.state::<crate::github::GitHubState>(), token)
+}
+
+pub fn github_clear_pat(app: &AppHandle) -> Result<(), String> {
+    crate::github::clear_pat_sync(&app.state::<crate::github::GitHubState>())
+}
+
+pub fn github_user_profile(app: &AppHandle) -> Result<GitHubUserProfile, String> {
+    crate::github::user_profile_sync(&app.state::<crate::github::GitHubState>())
+}
+
+pub fn github_repo_details(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+) -> Result<GitHubRepoDetails, String> {
+    crate::github::repo_details_sync(&app.state::<crate::github::GitHubState>(), workspace, repo)
+}
+
+pub fn github_repo_pulls(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubPullRequest>, String> {
+    crate::github::repo_pulls_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        state_filter,
+    )
+}
+
+pub fn github_repo_issues(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubIssue>, String> {
+    crate::github::repo_issues_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        state_filter,
+    )
+}
+
+pub fn github_create_issue(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    title: &str,
+    body: &str,
+) -> Result<GitHubIssue, String> {
+    crate::github::create_issue_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        title,
+        body,
+    )
+}
+
+/// Uninstalls a Velum plugin by id.
+pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::plugins::plugins_remove(app.state(), id.to_owned())
+}
+
+/// Curated Velum plugin directory. Blocking: call from a worker thread.
+pub fn plugins_catalog(app: &AppHandle, refresh: bool) -> PluginCatalogView {
+    app.state::<crate::plugin_catalog::Store>()
+        .get_sync(refresh)
+}
+
+/// Lists installed Velum skills (`velum-skill.json`).
+pub fn skills_list(app: &AppHandle) -> Vec<SkillInstalled> {
+    crate::skills::skills_list(app.state())
+}
+
+/// Curated Velum skill directory. Blocking: call from a worker thread.
+pub fn skills_catalog(app: &AppHandle, refresh: bool) -> SkillCatalogView {
+    app.state::<crate::skill_catalog::Store>().get_sync(refresh)
+}
+
+/// Searches GitHub repositories for Velum skills. Blocking: call from a worker thread.
+pub fn skills_search_github(query: &str) -> Result<Vec<SkillGitHubRepo>, String> {
+    crate::skill_github::search(query)
+}
+
+/// Fetches and validates a GitHub Velum skill (`owner/repo`) for review before install.
+pub fn skills_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<SkillPreview, String> {
+    app.state::<crate::skills::SkillState>()
+        .preview_sync(repository, commit)
+}
+
+/// Installs a previously reviewed GitHub Velum skill by its digest.
+pub fn skills_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    app.state::<crate::skills::SkillState>()
+        .install(repository, reviewed_digest)
+}
+
+/// Enables or disables an installed Velum skill.
+pub fn skills_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    crate::skills::skills_enable(app.state(), id.to_owned(), enabled)
+}
+
+/// Removes an installed Velum skill.
+pub fn skills_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::skills::skills_remove(app.state(), id.to_owned())
+}
+
+/// Saves or updates a local Velum skill on disk.
+pub fn skills_save_local(
+    app: &AppHandle,
+    draft: SkillLocalDraft,
+) -> Result<SkillInstalled, String> {
+    crate::skills::skills_save_local(app.state(), draft)
+}
+
+/// Replaces the active skill selection on a conversation tab (applied on next turn).
+pub fn configure_skills(
+    app: &AppHandle,
+    tab_id: &str,
+    skill_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    crate::runner::agent_configure_skills(app.clone(), app.state(), tab_id.to_owned(), skill_ids)
+}
+
+/// Snapshot of LAN, Tailscale, Tunnel, USB, paired devices & pending approvals.
+pub fn remote_status(app: &AppHandle) -> RemoteStatus {
+    crate::remote::remote_status(app.state())
+}
+
+pub fn remote_lan_check(app: &AppHandle) -> RemoteStatus {
+    crate::remote::remote_lan_check(app.clone())
+}
+
+pub fn remote_lan_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    crate::async_runtime::block_on(crate::remote::remote_lan_enable(app.clone(), enabled))
+}
+
+pub fn remote_lan_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    crate::remote::remote_lan_pair(app.clone())
+}
+
+pub fn remote_check_tailscale(app: &AppHandle) -> RemoteStatus {
+    crate::async_runtime::block_on(crate::remote::remote_check_tailscale(app.clone()))
+}
+
+pub fn remote_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    crate::async_runtime::block_on(crate::remote::remote_enable(app.clone(), enabled))
+}
+
+pub fn remote_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    crate::remote::remote_pair(app.clone())
+}
+
+pub fn remote_tunnel_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    crate::async_runtime::block_on(crate::remote::remote_tunnel_enable(app.clone(), enabled))
+}
+
+pub fn remote_tunnel_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    crate::remote::remote_tunnel_pair(app.clone())
+}
+
+pub fn remote_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    crate::async_runtime::block_on(crate::remote::remote_usb_devices())
+}
+
+pub fn remote_usb_connect(app: &AppHandle, serial: &str) -> Result<RemoteStatus, String> {
+    crate::async_runtime::block_on(crate::remote::remote_usb_connect(
+        app.clone(),
+        serial.to_owned(),
+    ))
+}
+
+pub fn remote_usb_disconnect(app: &AppHandle) -> RemoteStatus {
+    crate::async_runtime::block_on(crate::remote::remote_usb_disconnect(app.clone()))
+}
+
+pub fn remote_approve(app: &AppHandle, code: &str, control: bool) -> Result<(), String> {
+    crate::remote::remote_approve(app.clone(), code.to_owned(), control)
+}
+
+pub fn remote_cancel_pairing(app: &AppHandle) {
+    crate::remote::remote_cancel_pairing(app.clone());
+}
+
+pub fn remote_revoke(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::remote::remote_revoke(app.clone(), id.to_owned())
+}
+
+/// Live Velum MCP / Agent Tools bridge status and provider registrations.
+pub fn agent_tools_status(app: &AppHandle) -> serde_json::Value {
+    crate::tool_bridge::agent_tools_status(app.clone())
+}
+
+/// Saves granular MCP / Agent Tools capability permissions and returns updated status.
+pub fn agent_tools_configure(
+    app: &AppHandle,
+    permissions: ToolBridgePermissions,
+) -> Result<serde_json::Value, String> {
+    crate::tool_bridge::agent_tools_configure(app.clone(), permissions)
+}
+
+/// Disconnects Velum's MCP entry from a config-file provider (e.g. Muse, Antigravity).
+pub fn agent_tools_disconnect(
+    app: &AppHandle,
+    provider: Provider,
+) -> Result<serde_json::Value, String> {
+    crate::tool_bridge::agent_tools_disconnect(app.clone(), provider)
+}
+
+/// Probes host filesystem read (and optional write) access for the workspace.
+pub fn workspace_check(
+    app: &AppHandle,
+    workspace: &str,
+    write: bool,
+    session_id: Option<&str>,
+) -> WorkspaceAccess {
+    crate::app_context::workspace_check_sync(app, workspace, write, session_id)
+}
+
+/// Builds a sanitized diagnostics snapshot (never includes credentials or prompts).
+pub fn app_diagnostics(
+    app: &AppHandle,
+    workspace: &str,
+    session_id: Option<&str>,
+) -> serde_json::Value {
+    crate::app_context::diagnostics(app, workspace, session_id)
+}
+
+/// Syncs approval mode (`yolo`) on an idle backend conversation session.
+pub fn set_permissions(
+    app: &AppHandle,
+    session_id: &str,
+    yolo: bool,
+) -> Result<serde_json::Value, String> {
+    crate::runner::agent_set_permissions(app.clone(), app.state(), session_id.to_owned(), yolo)
+}
+
+/// Starts an explicit diagnostic turn checking live agent workspace access.
+pub fn check_access(app: &AppHandle, session_id: &str, yolo: bool) -> Result<(), String> {
+    crate::runner::agent_check_access(app.clone(), app.state(), session_id.to_owned(), yolo)
+        .map(|_| ())
+}
+
+/// Manages a conversation's pending message queue (load, pause, resume, remove, edit, clear).
+pub fn queue_request(
+    app: &AppHandle,
+    session_id: &str,
+    request: QueueRequest,
+) -> Result<QueueSnapshot, String> {
+    crate::runner::agent_queue(app.clone(), session_id.to_owned(), request)
+}

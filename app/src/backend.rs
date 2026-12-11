@@ -24,7 +24,7 @@ pub use velum_code_lib::headless::{
     open_terminal_path, register_colab_handler, resolve_terminal_path, user_shell, ColabHandler,
 };
 
-pub type AppHandle = tauri::AppHandle;
+pub type AppHandle = velum_code_lib::AppHandle;
 
 /// One message from the backend thread.
 pub enum Event {
@@ -43,6 +43,8 @@ pub enum Event {
 /// Starts the backend thread. Resolves to its handle once setup finishes;
 /// backend messages stream into the returned receiver.
 pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>) {
+    // The backend's updater compares releases against the shell version.
+    std::env::set_var("VELUM_APP_VERSION", env!("CARGO_PKG_VERSION"));
     let (ready_tx, ready_rx) = oneshot::channel();
     let (event_tx, event_rx) = mpsc::unbounded();
     std::thread::Builder::new()

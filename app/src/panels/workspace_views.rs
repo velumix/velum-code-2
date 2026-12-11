@@ -1,4 +1,4 @@
-//! Kanban board, Bots directory, and Memory vault panels.
+//! Kanban board and Memory vault panels, plus board/bots/memory loaders.
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},

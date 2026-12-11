@@ -5,13 +5,13 @@ on:
     branches: ["main"]
     paths:
       - "app/**"
-      - "src-tauri/**"
+      - "backend/**"
       - ".github/workflows/ci.yml"
   pull_request:
     branches: ["main"]
     paths:
       - "app/**"
-      - "src-tauri/**"
+      - "backend/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
@@ -44,42 +44,34 @@ jobs:
         with:
           workspaces: |
             app -> target
-            src-tauri -> target
-
-      - name: Prepare frontendDist placeholder
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "dist/index.html")) {
-            New-Item -ItemType Directory -Force "dist" | Out-Null
-            Set-Content -Path "dist/index.html" -Value "<!doctype html><title>VelumCode 2.0</title>" -Encoding UTF8
-          }
+            backend -> target
 
       - name: Check formatting (app)
         shell: pwsh
         working-directory: app
         run: cargo fmt --check
 
-      - name: Check formatting (src-tauri)
+      - name: Check formatting (backend)
         shell: pwsh
         working-directory: app
-        run: cargo fmt --manifest-path ../src-tauri/Cargo.toml --check
+        run: cargo fmt --manifest-path ../backend/Cargo.toml --check
 
       - name: Lint with Clippy (-D warnings, app)
         shell: pwsh
         working-directory: app
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Lint with Clippy (-D warnings, src-tauri)
+      - name: Lint with Clippy (-D warnings, backend)
         shell: pwsh
         working-directory: app
-        run: cargo clippy --manifest-path ../src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path ../backend/Cargo.toml --all-targets -- -D warnings
 
       - name: Run GPUI unit tests (app)
         shell: pwsh
         working-directory: app
         run: cargo test
 
-      - name: Run backend harness tests (src-tauri)
+      - name: Run backend harness tests (backend)
         shell: pwsh
         working-directory: app
-        run: cargo test --manifest-path ../src-tauri/Cargo.toml
+        run: cargo test --manifest-path ../backend/Cargo.toml

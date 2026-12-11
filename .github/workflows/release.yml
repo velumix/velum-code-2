@@ -5,7 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "app/**"
-      - "src-tauri/**"
+      - "backend/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
@@ -152,7 +152,7 @@ jobs:
         with:
           workspaces: |
             app -> target
-            src-tauri -> target
+            backend -> target
 
       - name: Sync Cargo.lock version if bumped
         if: steps.version.outputs.bumped == 'true'
@@ -160,23 +160,15 @@ jobs:
         working-directory: app
         run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo check --tests }
 
-      - name: Prepare frontendDist placeholder for headless velum-code backend build
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "dist/index.html")) {
-            New-Item -ItemType Directory -Force "dist" | Out-Null
-            Set-Content -Path "dist/index.html" -Value "<!doctype html><title>VelumCode 2.0</title>" -Encoding UTF8
-          }
-
       - name: Run GPUI unit tests
         shell: pwsh
         working-directory: app
         run: cargo test
 
-      - name: Run backend harness tests (src-tauri)
+      - name: Run backend harness tests (backend)
         shell: pwsh
         working-directory: app
-        run: cargo test --manifest-path ../src-tauri/Cargo.toml
+        run: cargo test --manifest-path ../backend/Cargo.toml
 
       - name: Build release binary & Windows installer
         shell: pwsh

@@ -2006,8 +2006,8 @@ mod tests {
     fn ranks_filename_matches_above_path_subsequence() {
         let files = vec![
             IndexedFile {
-                rel: "src-tauri/src/main.rs".into(),
-                path: PathBuf::from("src-tauri/src/main.rs"),
+                rel: "backend/src/lib.rs".into(),
+                path: PathBuf::from("backend/src/lib.rs"),
             },
             IndexedFile {
                 rel: "app/src/editor.rs".into(),

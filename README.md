@@ -19,7 +19,7 @@
 
 ---
 
-VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the headless Velum multi-provider agent backend (`velum_code_lib`). Instead of wrapping an Electron or WebView2 chrome around every panel, VelumCode renders its code editor, explorer, terminal, diff viewer, and agent transcript directly on GPUI with a demand-driven Windows vsync patch — keeping idle memory near **~80 MB** and idle CPU at **0.0–0.1%**.
+VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the Velum multi-provider agent backend (`velum_code_lib`) — **one Rust process, no Electron, no WebView shell, no Tauri** (removed in v2.24.0; the only WebView2 surface left is the opt-in web preview pane). VelumCode renders its code editor, explorer, terminal, diff viewer, and agent transcript directly on GPUI with a demand-driven Windows vsync patch — keeping idle memory near **~80 MB** and idle CPU at **0.0–0.1%**.
 
 ## Highlights
 
@@ -33,12 +33,13 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 | **Git Source Control (`Ctrl+Shift+G`)** | Syntax-highlighted Split/Unified Diff viewer, `git status` Staged/Unstaged lists, Stage/Stage All/Unstage/Discard/Commit, Fetch/Pull/Push, clickable **Commit History** browser, and a title-bar **Branch Switcher** popover. |
 | **Multi-Tab Terminal (`Ctrl+\``)** | Persistent ConPTY + `alacritty_terminal` tabs (`Ctrl+Shift+\``) supporting **PowerShell (`+PS`)**, **Git Bash (`+Bash`)**, and **CMD (`+CMD`)**, with `Ctrl+click` jumping straight from compiler errors to `path:line:col` in the editor. |
 | **Docked Velum Agent (`Ctrl+Shift+A`)** | Code and AI side-by-side: `Ctrl+L` attaches highlighted lines (`file:L12-L34`), `Ctrl+K` opens a floating **Inline AI Edit** prompt with a post-turn **View Diff** banner, **automatic Pre-Turn File Checkpoints** with one-click **Restore Checkpoint** rollback, clickable `Open`/`Diff` chips on tool cards, plus full **Kanban**, **Bots**, **Memory Vault**, and **Settings** views. |
+| **Bots, Automations & Team Room** | **Bots Studio** profiles (own identity, provider/model, skills, private memory vault, optional cron schedule on any of 9 providers), **Automations** running scheduled Kanban jobs with teammate **handoffs & delegation** (4-step chain cap), and the **Team Room** — a live War Room + bot group chat where runs, board moves, and handoffs stream in automatically, bots post progress and ask each other questions, and you **@mention any bot** to put it to work. |
 | **4 Built-In Themes** | Instant live switching across **One Dark**, **One Light**, **Tokyo Night**, and **Catppuccin Mocha** (full 41-token Tree-sitter syntax maps), persisted in `settings.gpui`. |
 | **Auto-Updates & CI Releases** | Built-in GitHub Releases auto-updater (`app/src/updater.rs`) checks `latest.json` on startup, verifies SHA-256 digests, and silently upgrades + relaunches via `VelumCodeGPUI-Setup.exe /quiet /relaunch`. Every push to `main` automatically bumps semver and publishes a new Windows x64 release via `.github/workflows/release.yml`. |
 
 ## Measured Footprint (240 Hz Windows Display)
 
-| Metric | WebView2 App | VelumCode 2.0 (GPUI + Headless Backend) |
+| Metric | Previous WebView2 release | VelumCode 2.0 (GPUI + backend, 1 process) |
 | --- | --- | --- |
 | Private memory | ~430 MB | **~80 MB** |
 | Processes | 7+ | **1** |
@@ -56,14 +57,14 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 
 ```powershell
 cd app
-cargo test                           # 45 unit tests
+cargo test                           # 113 app tests (+366 in ../backend)
 cargo build --release                # -> app\target\release\velum-code-2.exe
 .\installer\build-installer.ps1      # -> app\dist\VelumCodeGPUI-Setup.exe
 ```
 
 ### Run Side-by-Side (Isolated Config)
 
-The Windows installer drops a `side-by-side.txt` marker next to `velum-code-2.exe` so it runs cleanly alongside the WebView app under `%LOCALAPPDATA%\Velum Code GPUI\config`. For local `cargo run` development:
+The Windows installer drops a `side-by-side.txt` marker next to `velum-code-2.exe` so it runs with its own identity and data under `%LOCALAPPDATA%\Velum Code GPUI\config`, cleanly alongside any legacy WebView install. For local `cargo run` development:
 
 ```powershell
 $env:VELUM_ISOLATED_TEST = "1"
@@ -96,7 +97,7 @@ See the full reference in [docs/shortcuts.md](docs/shortcuts.md).
 | Path | Description |
 | --- | --- |
 | [`app/`](app/) | Native GPUI IDE shell (`velum-code-2`), 36-language editor, LSP, toolchains, preview, terminal, tray, and single-file Windows installer |
-| [`src-tauri/`](src-tauri/) | Headless Velum agent backend crate (`velum_code_lib`): runner, 9 CLI providers, tools, Kanban, memory vault, and bots |
+| [`backend/`](backend/) | Velum agent backend crate (`velum_code_lib`, Tauri-free since v2.24.0): runner, 9 CLI providers, tools, Kanban, bots, automations, Team Room, memory vault, and remote companion API |
 | [`docs/`](docs/) | Static GitHub Pages documentation site (`index.html`, `styles.css`, `app.js`) and Markdown guides |
 | [`.github/workflows/pages.yml`](.github/workflows/pages.yml) | Automated GitHub Actions workflow deploying `docs/` to GitHub Pages |
 | [`legal/`](legal/), `*.md` | Apache-2.0 license, third-party notices, and legal metadata |

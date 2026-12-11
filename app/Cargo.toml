@@ -21,9 +21,8 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 futures = "0.3"
-tauri = "2"
 # The agent backend (runner, providers, tools, memory, bots), run headless.
-velum-code = { path = "../src-tauri" }
+velum-code = { path = "../backend" }
 # Embedded terminal: the same VT parser and grid Zed builds on, fed by a
 # ConPTY session from portable-pty (as the backend's own terminals use).
 alacritty_terminal = "0.26.0"
@@ -37,7 +36,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 sha2 = "0.10"
 
 # The tray icon lives beside the window; its Win32 message loop needs the
-# same tray-icon/muda versions the Tauri app already links.
+# pinned tray-icon/muda versions for the Win32 tray loop.
 [target.'cfg(windows)'.dependencies]
 tray-icon = "=0.24.2"
 muda = "=0.19.3"
