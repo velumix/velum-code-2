@@ -168,6 +168,22 @@ impl AgentState {
         busy
     }
 
+    /// True while any session for this bot is mid-turn (any workspace), so
+    /// Team Room wake-ups never stack a second turn onto a working bot.
+    pub fn bot_busy(&self, bot_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|s| {
+                s.bot_id.as_deref() == Some(bot_id)
+                    && *s
+                        .running
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut sessions) = self.sessions.lock() {
             for (_, session) in sessions.drain() {

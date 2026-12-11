@@ -243,6 +243,7 @@ fn send_inner(
         &app,
         workspace,
         session.bot_id.clone(),
+        &id,
         measurement.clone(),
         started,
     )?;

@@ -16,7 +16,7 @@ pub use velum_code_lib::headless::{
     PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
     ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot, RemoteInvitation, RemoteStatus,
     Request, RunOptions, SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft,
-    SkillPreview, Snapshot, SubqKeyStatus, Summary, TeamRequest, TeamView, ToolBridgePermissions,
+    SkillPreview, Snapshot, SubqKeyStatus, Summary, TeamMessage, TeamRequest, TeamView, ToolBridgePermissions,
     UsbDevice, WorkspaceAccess,
 };
 

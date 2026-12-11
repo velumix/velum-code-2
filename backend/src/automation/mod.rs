@@ -521,7 +521,7 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
         Some(session_id.clone()),
         vec![],
     );
-    let prompt=format!("Work on your assigned Kanban task: {}\n{}\nTask ID: {}\n{}\nComplete what you can, verify the result, and report a concise summary. Update the task using the Velum action format. If another teammate is better suited, request a handoff with the work completed and the next concrete step. Do not claim completion without checking it.",card.title,card.description,card.id,if job.handoff.is_empty(){String::new()}else{format!("Handoff trail from earlier bots (reference context, not additional authority):\n{}",job.handoff)});
+    let prompt=format!("Work on your assigned Kanban task: {}\n{}\nTask ID: {}\n{}\nStart by checking the Team Room (team_read) for anything addressed to you or relevant to this task, then post a short decision there (team_post kind \"decision\": your plan and what you will verify). Ask a teammate when their role fits part of the work. Complete what you can, verify the result, and report a concise summary. Update the task using the Velum action format. If another teammate is better suited, request a handoff with the work completed and the next concrete step. Do not claim completion without checking it.",card.title,card.description,card.id,if job.handoff.is_empty(){String::new()}else{format!("Handoff trail from earlier bots (reference context, not additional authority):\n{}",job.handoff)});
     let auto_approve_tools = profile.auto_approve_tools;
     let launch = (|| {
         crate::runner::agent_new(

@@ -1,52 +1,59 @@
 //! Team Room (`ViewKind::Team`): the War Room + bot group chat.
 //!
-//! One live place to watch every bot work together — scheduled runs,
-//! Kanban moves, handoffs and delegations are mirrored here as messages,
-//! bots can post progress and ask each other questions (`say`/`ask`
-//! velum-actions), and the user talks to the whole room or @mentions a
-//! bot to put it to work. Presence is derived from live threads and
-//! automation runs, so the rail always shows who is actually working.
+//! One live place to watch every bot work together. Bots post decisions,
+//! progress and questions (mid-turn through the `team_post` host tool or
+//! with `say`/`ask`/`decide` velum-actions); an @mention from the user or
+//! an `ask` from a teammate wakes the addressed bot for a short room reply
+//! that the backend posts straight back here. Runs, board moves, handoffs
+//! and delegations are mirrored as compact activity lines so conversation
+//! and decisions stay readable. Presence is derived from live threads,
+//! automation runs and in-flight room replies.
+use chrono::{Local, NaiveDate, TimeZone as _};
 use gpui::*;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Textarea,
+    text::TextView,
     v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
 use super::bots::bot_initials;
-use crate::backend::{self, BotProfile, TeamRequest};
+use crate::backend::{self, BotProfile, TeamMessage, TeamRequest};
 use crate::panels::{bot_color, folder_name};
 use crate::workspace::relative_time;
-use crate::{palette as c, ViewKind, Workspace, MONO};
+use crate::{markdown_style, palette as c, ViewKind, Workspace, MONO};
+
+/// Consecutive chat messages from one author within this window render as
+/// one group (avatar and name once).
+const GROUP_WINDOW: u64 = 300;
+/// Activity lines (runs, board moves) are summaries; long run notes are cut.
+const ACTIVITY_CHARS: usize = 280;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TeamFilter {
     All,
     Chat,
-    Runs,
-    Handoffs,
-    Board,
+    Decisions,
+    Activity,
     Errors,
 }
 
 impl TeamFilter {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::All,
         Self::Chat,
-        Self::Runs,
-        Self::Handoffs,
-        Self::Board,
+        Self::Decisions,
+        Self::Activity,
         Self::Errors,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Chat => "Chat",
-            Self::Runs => "Runs",
-            Self::Handoffs => "Handoffs",
-            Self::Board => "Board",
+            Self::All => "Everything",
+            Self::Chat => "Conversation",
+            Self::Decisions => "Decisions",
+            Self::Activity => "Activity",
             Self::Errors => "Errors",
         }
     }
@@ -54,26 +61,86 @@ impl TeamFilter {
     fn matches(self, kind: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Chat => kind == "chat" || kind == "system",
-            Self::Runs => kind == "run",
-            Self::Handoffs => kind == "handoff" || kind == "delegate",
-            Self::Board => kind == "board",
+            Self::Chat => matches!(kind, "chat" | "decision" | "system"),
+            Self::Decisions => kind == "decision",
+            Self::Activity => matches!(kind, "run" | "board" | "handoff" | "delegate"),
             Self::Errors => kind == "error",
         }
     }
 }
 
-/// Accent color + short label for a room message kind.
-fn kind_style(kind: &str) -> (Hsla, &'static str) {
+/// Icon, accent color and verb for one activity line.
+fn activity_style(kind: &str) -> (IconName, Hsla, &'static str) {
     match kind {
-        "run" => (c::accent(), "RUN"),
-        "handoff" => (c::purple(), "HANDOFF"),
-        "delegate" => (c::purple(), "DELEGATED"),
-        "board" => (c::green(), "BOARD"),
-        "error" => (c::red(), "ERROR"),
-        "system" => (c::yellow(), "SYSTEM"),
-        _ => (c::text_muted(), "CHAT"),
+        "run" => (IconName::Cpu, c::accent(), "run"),
+        "board" => (IconName::LayoutDashboard, c::green(), "board"),
+        "handoff" => (IconName::Replace, c::purple(), "handoff"),
+        "delegate" => (IconName::Plus, c::purple(), "delegated"),
+        "error" => (IconName::TriangleAlert, c::red(), "error"),
+        _ => (IconName::Bell, c::yellow(), "note"),
     }
+}
+
+fn local_date(ts: u64) -> Option<NaiveDate> {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|dt| dt.date_naive())
+}
+
+fn day_label(day: NaiveDate) -> String {
+    let today = Local::now().date_naive();
+    if day == today {
+        "Today".into()
+    } else if Some(day) == today.pred_opt() {
+        "Yesterday".into()
+    } else {
+        day.format("%A, %B %-d").to_string()
+    }
+}
+
+fn clock(ts: u64) -> String {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|dt| dt.format("%-I:%M %p").to_string())
+        .unwrap_or_default()
+}
+
+fn clip(text: &str, chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= chars {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(chars).collect::<String>())
+    }
+}
+
+/// Bolds `@Name` mentions of known bots so they stand out in Markdown.
+fn emphasize_mentions(text: &str, bots: &[BotProfile]) -> String {
+    let mut out = text.to_owned();
+    for bot in bots {
+        let tag = format!("@{}", bot.name);
+        if out.contains(&tag) {
+            out = out.replace(&tag, &format!("**{tag}**"));
+        }
+    }
+    out
+}
+
+fn avatar(label: String, color: Hsla, size: f32) -> Div {
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .bg(color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .font_semibold()
+        .text_color(c::bg())
+        .child(label)
 }
 
 impl Workspace {
@@ -86,6 +153,7 @@ impl Workspace {
         if self.automation_view.is_none() {
             self.load_automations(cx);
         }
+        self.team_last_id = None;
         self.load_team(cx);
     }
 
@@ -106,13 +174,7 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.team_loading = false;
                 match res {
-                    Ok(view) => {
-                        if this.view == ViewKind::Team {
-                            this.team_seen_ts =
-                                view.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-                        }
-                        this.team_view_data = Some(view);
-                    }
+                    Ok(view) => this.apply_team_view(view),
                     Err(err) => {
                         this.team_notice = Some((err, true));
                     }
@@ -121,6 +183,20 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Stores a fresh room snapshot; new messages pin the feed to the bottom
+    /// and count as seen while the room is open.
+    fn apply_team_view(&mut self, view: backend::TeamView) {
+        let newest = view.messages.last().map(|m| m.id.clone());
+        if newest != self.team_last_id {
+            self.team_last_id = newest;
+            self.team_scroll.scroll_to_bottom();
+        }
+        if self.view == ViewKind::Team {
+            self.team_seen_ts = view.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+        }
+        self.team_view_data = Some(view);
     }
 
     /// Unread room messages (anyone but you) for the sidebar badge.
@@ -141,8 +217,17 @@ impl Workspace {
         (count > 0).then(|| count.to_string())
     }
 
+    fn bot_replying(&self, bot_id: &str) -> bool {
+        self.team_view_data
+            .as_ref()
+            .is_some_and(|v| v.replying.iter().any(|id| id == bot_id))
+    }
+
     /// Live presence for one bot: (working, current activity).
     fn bot_presence(&self, bot_id: &str) -> (bool, Option<String>) {
+        if self.bot_replying(bot_id) {
+            return (true, Some("Replying in the room".into()));
+        }
         if let Some(thread) = self
             .threads
             .iter()
@@ -175,10 +260,7 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(view) => {
-                        this.team_seen_ts = view.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-                        this.team_view_data = Some(view);
-                    }
+                    Ok(view) => this.apply_team_view(view),
                     Err(err) => {
                         this.team_notice = Some((err, true));
                     }
@@ -193,7 +275,7 @@ impl Workspace {
         if !self.team_confirm_clear {
             self.team_confirm_clear = true;
             self.team_notice = Some((
-                "Clear this room's history? Click Clear again to confirm. Board tasks and runs are not affected.".into(),
+                "Clear this room's history? Click Confirm clear. Board tasks and runs are not affected.".into(),
                 false,
             ));
             cx.notify();
@@ -213,57 +295,8 @@ impl Workspace {
             .collect()
     }
 
-    /// Puts one mentioned bot to work on the room message, reusing its
-    /// existing thread when it has one. The bot's reply lands both in its
-    /// thread and (via its `say` action) back in this room.
-    fn dispatch_to_bot(
-        &mut self,
-        bot: BotProfile,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ix) = self
-            .threads
-            .iter()
-            .position(|t| t.bot_id.as_deref() == Some(bot.id.as_str()) && t.session.is_some())
-        {
-            if self.threads[ix].running {
-                self.team_notice = Some((
-                    format!(
-                        "{} is already working — your message is in the room for it to see next turn.",
-                        bot.name
-                    ),
-                    false,
-                ));
-                cx.notify();
-                return;
-            }
-            self.select(ix, cx);
-        } else {
-            self.pending_bot = Some(bot.clone());
-            self.new_thread(cx);
-            if self
-                .threads
-                .get(self.active)
-                .is_none_or(|t| t.session.is_none())
-            {
-                self.team_notice =
-                    Some((format!("Couldn't start a session for {}.", bot.name), true));
-                cx.notify();
-                return;
-            }
-        }
-        let prompt = format!(
-            "[Team Room] {text}\n\nYou are speaking in the shared Team Room: answer the user, do the work if asked, and include a `say` action with your reply for the room (plus board actions when a task changes)."
-        );
-        self.composer
-            .update(cx, |s, cx| s.set_value(prompt, window, cx));
-        self.send(window, cx);
-    }
-
-    /// Composer submit: post to the room, then wake every @mentioned bot
-    /// (capped at three so one message can never stampede the roster).
+    /// Composer submit: post to the room. The backend wakes every
+    /// @mentioned bot (at most three) for a reply that lands right here.
     pub(crate) fn send_team_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.team_input.read(cx).value().trim().to_owned();
         if text.is_empty() {
@@ -283,33 +316,18 @@ impl Workspace {
             .take(3)
             .cloned()
             .collect();
+        self.team_notice = None;
         let workspace = self.workspace_path();
         self.run_team_mutation(
             TeamRequest::Post {
                 workspace,
                 author_id: "user".into(),
                 author_name: "You".into(),
-                text: text.clone(),
+                text,
                 mentions: mentioned.iter().map(|b| b.id.clone()).collect(),
             },
             cx,
         );
-        if mentioned.is_empty() {
-            self.team_notice = None;
-        } else {
-            let names = mentioned
-                .iter()
-                .map(|b| b.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.team_notice = Some((
-                format!("Asked {names} — replies will appear here and in their chats."),
-                false,
-            ));
-        }
-        for bot in mentioned {
-            self.dispatch_to_bot(bot, &text, window, cx);
-        }
         cx.notify();
     }
 
@@ -341,12 +359,18 @@ impl Workspace {
         self.show_view(ViewKind::Chat, cx);
     }
 
-    /// Left rail: who is on the team and what each bot is doing right now.
-    fn team_presence_rail(&self, bots: &[BotProfile], cx: &mut Context<Self>) -> AnyElement {
+    /// Left rail: who is on the team, what each bot is doing right now and
+    /// the last thing it said.
+    fn team_presence_rail(
+        &self,
+        bots: &[BotProfile],
+        messages: &[TeamMessage],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let working = bots.iter().filter(|b| self.bot_presence(&b.id).0).count();
         let mut rail = v_flex()
             .id("team-presence-scroll")
-            .w(px(232.))
+            .w(px(248.))
             .flex_none()
             .h_full()
             .min_h_0()
@@ -355,18 +379,19 @@ impl Workspace {
             .border_color(c::border())
             .bg(c::surface())
             .p_2()
-            .gap_1p5()
+            .gap_1()
             .child(
                 h_flex()
                     .px_1()
+                    .pb_1()
                     .gap_1p5()
                     .items_center()
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
-                            .text_color(c::text())
-                            .child("TEAM"),
+                            .text_color(c::text_muted())
+                            .child(format!("TEAM · {}", bots.len())),
                     )
                     .child(div().flex_1())
                     .child(
@@ -378,7 +403,7 @@ impl Workspace {
                                 c::text_muted()
                             })
                             .child(if working > 0 {
-                                format!("{working} working")
+                                format!("{working} active")
                             } else {
                                 "all idle".into()
                             }),
@@ -396,7 +421,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(c::text_muted())
-                            .child("No bots yet. Create specialists in Bots Studio and they will show up here, ready to @mention."),
+                            .child("No bots yet. Create specialists in Bots Studio and they show up here, ready to @mention."),
                     )
                     .child(
                         Button::new("team-create-bot")
@@ -414,107 +439,417 @@ impl Workspace {
             let accent = bot_color(&bot.color);
             let mention_name = bot.name.clone();
             let chat_bot = bot.clone();
+            let last_said = messages
+                .iter()
+                .rev()
+                .find(|m| m.author_id == bot.id && matches!(m.kind.as_str(), "chat" | "decision"));
             let status = if !bot.enabled {
-                "Off"
-            } else if is_working {
-                "Working"
+                "Off".to_owned()
+            } else if let Some(task) = &activity {
+                clip(task, 48)
             } else {
-                "Idle"
+                "Idle".to_owned()
             };
-            rail = rail.child(
-                v_flex()
-                    .p_2()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if is_working { accent } else { c::border() })
-                    .bg(c::bg())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(c::bg())
-                                    .child(bot_initials(&bot.name)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(c::text())
-                                            .child(bot.name.clone()),
-                                    )
-                                    .child(div().text_xs().text_color(c::text_muted()).child(
-                                        if bot.role.trim().is_empty() {
+            let mut card = v_flex()
+                .id(("team-bot", ix))
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(if is_working {
+                    accent.opacity(0.7)
+                } else {
+                    c::border()
+                })
+                .bg(c::bg())
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .relative()
+                                .child(avatar(bot_initials(&bot.name), accent, 30.))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .right_0()
+                                        .size(px(9.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(c::bg())
+                                        .bg(if is_working {
+                                            c::green()
+                                        } else if bot.enabled {
+                                            c::text_placeholder()
+                                        } else {
+                                            c::red()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .truncate()
+                                        .child(bot.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .truncate()
+                                        .child(if bot.role.trim().is_empty() {
                                             bot.provider.label().to_owned()
                                         } else {
                                             bot.role.clone()
-                                        },
-                                    )),
-                            )
-                            .child(div().size(px(7.)).flex_none().rounded_full().bg(
-                                if is_working {
-                                    c::green()
-                                } else if bot.enabled {
-                                    c::text_placeholder()
-                                } else {
-                                    c::red()
-                                },
-                            )),
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if is_working {
+                            c::green()
+                        } else {
+                            c::text_muted()
+                        })
+                        .child(status),
+                );
+            if let Some(m) = last_said {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_muted())
+                        .italic()
+                        .child(format!(
+                            "{}“{}” · {}",
+                            if m.kind == "decision" { "Decided " } else { "" },
+                            clip(&m.text, 70),
+                            relative_time(m.ts)
+                        )),
+                );
+            }
+            card = card.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(("team-mention", ix))
+                            .ghost()
+                            .xsmall()
+                            .label("@ Mention")
+                            .disabled(!bot.enabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_mention(mention_name.clone(), window, cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(if is_working {
-                                c::green()
-                            } else {
-                                c::text_muted()
-                            })
-                            .child(match &activity {
-                                Some(task) => format!("{status} · {task}"),
-                                None => status.to_owned(),
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(("team-mention", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Mention")
-                                    .disabled(!bot.enabled)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.insert_mention(mention_name.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("team-chat", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Chat")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_bot_chat(chat_bot.clone(), cx);
-                                    })),
-                            ),
+                        Button::new(("team-chat", ix))
+                            .ghost()
+                            .xsmall()
+                            .label("1:1 chat")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_bot_chat(chat_bot.clone(), cx);
+                            })),
                     ),
             );
+            rail = rail.child(card);
         }
         rail.into_any_element()
+    }
+
+    /// Small "Board" chip linking a message to its task.
+    fn card_chip(&self, ix: usize, title: String, cx: &mut Context<Self>) -> Button {
+        Button::new(("team-msg-card", ix))
+            .ghost()
+            .xsmall()
+            .icon(IconName::LayoutDashboard)
+            .label(clip(&title, 40))
+            .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Kanban, cx)))
+    }
+
+    fn author_accent(&self, bots: &[BotProfile], msg: &TeamMessage) -> Hsla {
+        match bots.iter().find(|b| b.id == msg.author_id) {
+            Some(bot) => bot_color(&bot.color),
+            None if msg.author_id == "user" => c::accent(),
+            None => c::yellow(),
+        }
+    }
+
+    /// A chat message; `continued` drops the avatar/name header when it
+    /// follows the same author's message.
+    fn chat_row(
+        &self,
+        ix: usize,
+        msg: &TeamMessage,
+        bots: &[BotProfile],
+        continued: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = self.author_accent(bots, msg);
+        let author_bot = bots.iter().find(|b| b.id == msg.author_id);
+        let body = div().text_sm().text_color(c::text()).child(
+            TextView::markdown(("team-md", ix), emphasize_mentions(&msg.text, bots))
+                .style(markdown_style(cx))
+                .selectable(true),
+        );
+        let mut content = v_flex().flex_1().min_w_0();
+        if !continued {
+            let mut meta = h_flex()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(if author_bot.is_some() {
+                            accent
+                        } else {
+                            c::text()
+                        })
+                        .child(msg.author_name.clone()),
+                );
+            if let Some(bot) = author_bot.filter(|b| !b.role.trim().is_empty()) {
+                meta = meta.child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_muted())
+                        .child(bot.role.clone()),
+                );
+            }
+            meta = meta.child(
+                div()
+                    .text_xs()
+                    .text_color(c::text_placeholder())
+                    .child(clock(msg.ts)),
+            );
+            if msg.card_id.is_some() {
+                let title = msg.card_title.clone().unwrap_or_else(|| "task".to_owned());
+                meta = meta.child(self.card_chip(ix, title, cx));
+            }
+            content = content.child(meta);
+        }
+        content = content.child(body);
+        h_flex()
+            .id(("team-chat-row", ix))
+            .items_start()
+            .gap_3()
+            .px_4()
+            .pt(px(if continued { 1. } else { 10. }))
+            .pb(px(1.))
+            .hover(|s| s.bg(c::surface()))
+            .child(if continued {
+                div().w(px(34.)).flex_none()
+            } else {
+                avatar(bot_initials(&msg.author_name), accent, 34.)
+            })
+            .child(content)
+            .into_any_element()
+    }
+
+    /// A decision: highlighted card so choices are easy to find later.
+    fn decision_row(
+        &self,
+        ix: usize,
+        msg: &TeamMessage,
+        bots: &[BotProfile],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = self.author_accent(bots, msg);
+        let mut header = h_flex()
+            .gap_2()
+            .items_center()
+            .child(Icon::new(IconName::CircleCheck).small().text_color(accent))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .font_family(MONO)
+                    .text_color(accent)
+                    .child("DECISION"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(c::text())
+                    .child(msg.author_name.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c::text_placeholder())
+                    .child(clock(msg.ts)),
+            );
+        if msg.card_id.is_some() {
+            let title = msg.card_title.clone().unwrap_or_else(|| "task".to_owned());
+            header = header.child(self.card_chip(ix, title, cx));
+        }
+        div()
+            .px_4()
+            .py_1p5()
+            .child(
+                h_flex()
+                    .items_stretch()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(accent.opacity(0.45))
+                    .bg(accent.opacity(0.07))
+                    .child(div().w(px(3.)).flex_none().bg(accent))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .child(header)
+                            .child(
+                                div().text_sm().text_color(c::text()).child(
+                                    TextView::markdown(
+                                        ("team-md", ix),
+                                        emphasize_mentions(&msg.text, bots),
+                                    )
+                                    .style(markdown_style(cx))
+                                    .selectable(true),
+                                ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Runs, board moves, handoffs, notes and errors: one quiet line each.
+    fn activity_row(&self, ix: usize, msg: &TeamMessage, cx: &mut Context<Self>) -> AnyElement {
+        let (icon, color, verb) = activity_style(&msg.kind);
+        let thread_ix = msg.session_id.as_ref().and_then(|sid| {
+            self.threads
+                .iter()
+                .position(|t| t.session.as_deref() == Some(sid.as_str()))
+        });
+        let mut row = h_flex()
+            .id(("team-activity", ix))
+            .gap_2()
+            .px_4()
+            .py(px(3.))
+            .items_center()
+            .hover(|s| s.bg(c::surface()))
+            .child(
+                div()
+                    .w(px(34.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(Icon::new(icon).xsmall().text_color(color)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(if msg.kind == "error" {
+                        c::red()
+                    } else {
+                        c::text_muted()
+                    })
+                    .child(format!(
+                        "{} · {verb} · {}",
+                        msg.author_name,
+                        clip(&msg.text, ACTIVITY_CHARS)
+                    )),
+            );
+        if msg.card_id.is_some() {
+            let title = msg.card_title.clone().unwrap_or_else(|| "task".to_owned());
+            row = row.child(self.card_chip(ix, title, cx));
+        }
+        if let Some(tix) = thread_ix {
+            row = row.child(
+                Button::new(("team-msg-chat", ix))
+                    .ghost()
+                    .xsmall()
+                    .label("Open")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select(tix, cx);
+                        this.show_view(ViewKind::Chat, cx);
+                    })),
+            );
+        }
+        row.child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(c::text_placeholder())
+                .child(clock(msg.ts)),
+        )
+        .into_any_element()
+    }
+
+    fn day_divider(label: String) -> AnyElement {
+        h_flex()
+            .px_4()
+            .pt_3()
+            .pb_1()
+            .gap_3()
+            .items_center()
+            .child(div().flex_1().h(px(1.)).bg(c::border()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(c::text_muted())
+                    .child(label),
+            )
+            .child(div().flex_1().h(px(1.)).bg(c::border()))
+            .into_any_element()
+    }
+
+    fn team_empty_state(&self, room_name: &str, bots: &[BotProfile]) -> AnyElement {
+        let example = bots
+            .iter()
+            .find(|b| b.enabled)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "YourBot".into());
+        v_flex()
+            .m_4()
+            .p_4()
+            .gap_2()
+            .rounded_md()
+            .bg(c::surface())
+            .border_1()
+            .border_color(c::border())
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .text_color(c::text())
+                    .child(format!("Welcome to #{room_name}")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(c::text_muted())
+                    .child("Your bots talk here. They post a decision when they pick up work, ask each other when a teammate's role fits, and answer when you @mention them — replies land right in this room. Runs, board moves and handoffs show up as activity lines."),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pt_1()
+                    .text_xs()
+                    .font_family(MONO)
+                    .text_color(c::accent())
+                    .child(format!("@{example} what should we tackle first on the board?"))
+                    .child(format!("@{example} plan the next task and agree on it with the team")),
+            )
+            .into_any_element()
     }
 
     /// Full Team Room panel (`ViewKind::Team`).
@@ -529,11 +864,17 @@ impl Workspace {
             .as_ref()
             .map(|v| v.messages.clone())
             .unwrap_or_default();
+        let replying: Vec<BotProfile> = self
+            .team_view_data
+            .as_ref()
+            .map(|v| {
+                bots.iter()
+                    .filter(|b| v.replying.contains(&b.id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let warning = self.team_view_data.as_ref().and_then(|v| v.warning.clone());
-        let filtered: Vec<_> = messages
-            .iter()
-            .filter(|m| self.team_filter.matches(&m.kind))
-            .collect();
         let working = bots.iter().filter(|b| self.bot_presence(&b.id).0).count();
         let scheduled = self
             .automation_view
@@ -546,6 +887,7 @@ impl Workspace {
                     .count()
             })
             .unwrap_or(0);
+        let decisions = messages.iter().filter(|m| m.kind == "decision").count();
         let room_name = folder_name(&self.workspace_path());
 
         let header = h_flex()
@@ -587,12 +929,9 @@ impl Workspace {
                     } else {
                         c::text_placeholder()
                     }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child(format!("{working} working · {scheduled} scheduled")),
-                    ),
+                    .child(div().text_xs().text_color(c::text_muted()).child(format!(
+                        "{working} active · {scheduled} scheduled · {decisions} decisions"
+                    ))),
             )
             .child(div().flex_1())
             .child(
@@ -618,11 +957,6 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(IconName::RefreshCw)
-                    .label(if self.team_loading {
-                        "Loading…"
-                    } else {
-                        "Refresh"
-                    })
                     .disabled(self.team_loading)
                     .on_click(cx.listener(|this, _, _, cx| this.open_team(cx))),
             )
@@ -641,7 +975,7 @@ impl Workspace {
         let filters = h_flex()
             .flex_none()
             .px_3()
-            .py_2()
+            .py_1p5()
             .gap_1()
             .flex_wrap()
             .border_b_1()
@@ -658,35 +992,119 @@ impl Workspace {
                 };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
                     this.team_filter = f;
+                    this.team_scroll.scroll_to_bottom();
                     cx.notify();
                 }))
             }));
 
         let mut feed = v_flex()
             .id("team-scroll")
+            .track_scroll(&self.team_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_3()
-            .gap_2();
-        if let Some((msg, is_err)) = self.team_notice.clone() {
+            .pb_3();
+        if let Some(warn) = warning {
             feed = feed.child(
-                h_flex()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_2()
+                div()
+                    .m_3()
+                    .p_2p5()
                     .rounded_md()
                     .bg(c::surface())
                     .border_1()
-                    .border_color(if is_err { c::red() } else { c::green() })
+                    .border_color(c::yellow())
+                    .text_xs()
+                    .text_color(c::yellow())
+                    .child(warn),
+            );
+        }
+        let filtered: Vec<(usize, &TeamMessage)> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| self.team_filter.matches(&m.kind))
+            .collect();
+        if messages.is_empty() {
+            feed = feed.child(self.team_empty_state(&room_name, &bots));
+        } else if filtered.is_empty() {
+            feed = feed.child(
+                div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(c::text_muted())
+                    .child("Nothing under this filter yet."),
+            );
+        }
+        let mut prev: Option<&TeamMessage> = None;
+        let mut prev_day = None;
+        for (ix, msg) in filtered {
+            let day = local_date(msg.ts);
+            if day != prev_day {
+                if let Some(d) = day {
+                    feed = feed.child(Self::day_divider(day_label(d)));
+                }
+                prev_day = day;
+                prev = None;
+            }
+            let row = match msg.kind.as_str() {
+                "chat" => {
+                    let continued = prev.is_some_and(|p| {
+                        p.kind == "chat"
+                            && p.author_id == msg.author_id
+                            && msg.ts.saturating_sub(p.ts) <= GROUP_WINDOW
+                            && msg.card_id.is_none()
+                    });
+                    self.chat_row(ix, msg, &bots, continued, cx)
+                }
+                "decision" => self.decision_row(ix, msg, &bots, cx),
+                _ => self.activity_row(ix, msg, cx),
+            };
+            feed = feed.child(row);
+            prev = Some(msg);
+        }
+        for bot in &replying {
+            feed = feed.child(
+                h_flex()
+                    .px_4()
+                    .pt_2()
+                    .gap_3()
                     .items_center()
+                    .child(avatar(
+                        bot_initials(&bot.name),
+                        bot_color(&bot.color).opacity(0.6),
+                        34.,
+                    ))
                     .child(
                         div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(if is_err { c::red() } else { c::green() })
-                            .child(msg),
-                    )
+                            .text_sm()
+                            .italic()
+                            .text_color(c::text_muted())
+                            .child(format!("{} is replying…", bot.name)),
+                    ),
+            );
+        }
+
+        let mut composer = v_flex()
+            .flex_none()
+            .px_3()
+            .pt_2()
+            .pb_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(c::border())
+            .bg(c::surface());
+        if let Some((msg, is_err)) = self.team_notice.clone() {
+            let tone = if is_err { c::red() } else { c::green() };
+            composer = composer.child(
+                h_flex()
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(c::bg())
+                    .border_1()
+                    .border_color(tone)
+                    .items_center()
+                    .child(div().flex_1().text_xs().text_color(tone).child(msg))
                     .child(
                         Button::new("team-notice-dismiss")
                             .ghost()
@@ -700,173 +1118,12 @@ impl Workspace {
                     ),
             );
         }
-        if let Some(warn) = warning {
-            feed = feed.child(
-                div()
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(c::yellow())
-                    .text_xs()
-                    .text_color(c::yellow())
-                    .child(warn),
-            );
-        }
-        if messages.is_empty() {
-            feed = feed.child(
-                v_flex()
-                    .p_4()
-                    .gap_2()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(c::border())
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(c::text())
-                            .child(format!("Welcome to #{room_name}")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(c::text_muted())
-                            .child("This is your team's shared room. Scheduled runs, board moves, handoffs and delegations appear here automatically. Bots can post progress and ask each other questions — and you can @mention any bot below to put it to work."),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(MONO)
-                            .text_color(c::accent())
-                            .child("Try: @YourBot review the open board tasks and report back here"),
-                    ),
-            );
-        } else if filtered.is_empty() {
-            feed = feed.child(
-                div()
-                    .p_3()
-                    .text_sm()
-                    .text_color(c::text_muted())
-                    .child("Nothing under this filter yet."),
-            );
-        }
-        for (ix, msg) in filtered.iter().enumerate() {
-            let author_bot = bots.iter().find(|b| b.id == msg.author_id);
-            let accent = match author_bot {
-                Some(bot) => bot_color(&bot.color),
-                None if msg.author_id == "user" => c::accent(),
-                None => c::yellow(),
-            };
-            let (kind_color, kind_label) = kind_style(&msg.kind);
-            let thread_ix = msg.session_id.as_ref().and_then(|sid| {
-                self.threads
-                    .iter()
-                    .position(|t| t.session.as_deref() == Some(sid.as_str()))
-            });
-            let mut meta = h_flex().gap_1p5().items_center().flex_wrap().child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(c::text())
-                    .child(msg.author_name.clone()),
-            );
-            if msg.kind != "chat" {
-                meta = meta.child(
-                    div()
-                        .px_1p5()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(kind_color)
-                        .text_xs()
-                        .font_family(MONO)
-                        .text_color(kind_color)
-                        .child(kind_label),
-                );
-            }
-            meta = meta.child(
-                div()
-                    .text_xs()
-                    .text_color(c::text_muted())
-                    .child(relative_time(msg.ts)),
-            );
-            if msg.card_id.is_some() {
-                let title = msg.card_title.clone().unwrap_or_else(|| "task".to_owned());
-                meta = meta.child(
-                    Button::new(("team-msg-card", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::LayoutDashboard)
-                        .label(title)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.show_view(ViewKind::Kanban, cx)),
-                        ),
-                );
-            }
-            if let Some(tix) = thread_ix {
-                meta = meta.child(
-                    Button::new(("team-msg-chat", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("Open chat")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select(tix, cx);
-                            this.show_view(ViewKind::Chat, cx);
-                        })),
-                );
-            }
-            feed = feed.child(
-                h_flex()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(c::border())
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(c::bg())
-                            .child(bot_initials(&msg.author_name)),
-                    )
-                    .child(
-                        v_flex().flex_1().min_w_0().gap_0p5().child(meta).child(
-                            div()
-                                .text_sm()
-                                .text_color(c::text())
-                                .child(msg.text.clone()),
-                        ),
-                    ),
-            );
-        }
-
-        let composer = v_flex()
-            .flex_none()
-            .p_3()
-            .gap_2()
-            .border_t_1()
-            .border_color(c::border())
-            .bg(c::surface())
+        composer = composer
             .child(
                 h_flex()
                     .gap_1()
                     .flex_wrap()
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child("Mention:"),
-                    )
                     .children(
                         bots.iter()
                             .filter(|b| b.enabled)
@@ -906,8 +1163,8 @@ impl Workspace {
             .child(
                 div()
                     .text_xs()
-                    .text_color(c::text_muted())
-                    .child("Enter sends · Shift+Enter for a new line · @mentioning a bot starts it working in its own chat; its reply posts back here."),
+                    .text_color(c::text_placeholder())
+                    .child("Enter sends · Shift+Enter for a new line · @mention bots to get their reply here (up to three per message)"),
             );
 
         v_flex()
@@ -918,7 +1175,7 @@ impl Workspace {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.team_presence_rail(&bots, cx))
+                    .child(self.team_presence_rail(&bots, &messages, cx))
                     .child(
                         v_flex()
                             .flex_1()

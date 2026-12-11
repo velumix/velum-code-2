@@ -323,9 +323,29 @@ pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result
 /// `team-changed` after mutations. Blocking file IO: call from a worker.
 pub fn team_view(app: &AppHandle, request: TeamRequest) -> Result<TeamView, String> {
     let mutated = !matches!(request, TeamRequest::List { .. });
+    // A user post that @mentions bots wakes each of them for a room reply.
+    let wake = match &request {
+        TeamRequest::Post {
+            workspace,
+            author_id,
+            text,
+            mentions,
+            ..
+        } if author_id == "user" && !mentions.is_empty() => {
+            Some((workspace.clone(), mentions.clone(), text.clone()))
+        }
+        _ => None,
+    };
     let view = app.state::<crate::team::Store>().request(request)?;
     if mutated {
         crate::team::changed(app);
+    }
+    if let Some((workspace, mentions, text)) = wake {
+        crate::team::wake_mentions(app, &workspace, &mentions, &text);
+        // Re-list so the caller sees "replying" state and any system notes.
+        return app
+            .state::<crate::team::Store>()
+            .request(TeamRequest::List { workspace });
     }
     Ok(view)
 }

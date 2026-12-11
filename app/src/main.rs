@@ -419,6 +419,10 @@ struct Workspace {
     team_input: Entity<TextareaState>,
     /// Newest room timestamp the user has seen; drives the unread badge.
     team_seen_ts: u64,
+    /// Team Room feed scroll; pinned to the newest message on arrival.
+    team_scroll: ScrollHandle,
+    /// Newest message id rendered so far; a change scrolls the feed down.
+    team_last_id: Option<String>,
     team_confirm_clear: bool,
     /// Agent Tools / MCP Bridge permissions, workspace access probe, and diagnostics.
     tools_permissions: backend::ToolBridgePermissions,
@@ -1488,6 +1492,8 @@ impl Workspace {
             team_filter: workspace::TeamFilter::All,
             team_input,
             team_seen_ts: 0,
+            team_scroll: ScrollHandle::new(),
+            team_last_id: None,
             team_confirm_clear: false,
             tools_permissions: backend::ToolBridgePermissions::default(),
             tools_status: None,

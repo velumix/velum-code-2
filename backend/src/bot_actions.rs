@@ -201,11 +201,18 @@ enum Action {
         #[serde(default)]
         card_id: Option<String>,
     },
-    /// Ask one teammate a question in the Team Room. The question is
-    /// visible to the user and lands in that teammate's next room context;
-    /// it does not start work by itself (use `delegate` for that).
+    /// Ask one teammate a question in the Team Room. The teammate is woken
+    /// for a short room reply (board-read-only); it does not start task
+    /// work by itself (use `delegate` for that).
     Ask {
         to: String,
+        text: String,
+        #[serde(default)]
+        card_id: Option<String>,
+    },
+    /// Record a decision in the Team Room: what was decided, why, and who
+    /// owns the next step. Never changes the board.
+    Decide {
         text: String,
         #[serde(default)]
         card_id: Option<String>,
@@ -224,6 +231,8 @@ pub struct TeamPost {
     pub card_id: Option<String>,
     pub card_title: Option<String>,
     pub mentions: Vec<String>,
+    /// An `ask`: wake the mentioned teammate for a room reply.
+    pub wake: bool,
 }
 
 #[derive(Clone)]
@@ -332,7 +341,7 @@ fn resolve_assignee(
     resolve_teammate(store, trimmed, &self_profile.id)
 }
 
-fn resolve_teammate(
+pub(crate) fn resolve_teammate(
     store: &bots::Store,
     target: &str,
     self_id: &str,
@@ -389,7 +398,7 @@ pub fn prepare(
         let instructions = format!(
             "{}{}",
             compact_kanban_stub(&board, profile.allow_handoffs, ticket),
-            crate::team::prompt_block(app, workspace)
+            crate::team::prompt_block(app, workspace, &profile.id)
         );
         return Ok((
             Context {
@@ -439,7 +448,7 @@ pub fn prepare(
         },
         format!(
             "{instructions}{TEAM_GUIDANCE}{}",
-            crate::team::prompt_block(app, workspace)
+            crate::team::prompt_block(app, workspace, &profile.id)
         ),
         true,
     ))
@@ -447,11 +456,11 @@ pub fn prepare(
 
 /// Team Room actions share the board envelope, so their guidance travels
 /// with the Kanban instructions on every bot turn.
-const TEAM_GUIDANCE: &str = "Team Room: the user and all bots share one group chat per workspace. To speak there, add a say action to the same envelope: {\"action\":\"say\",\"text\":\"Progress, blockers, or results\"} (optional \"card_id\" links a task). To ask a teammate something: {\"action\":\"ask\",\"to\":\"BOT_UUID\",\"text\":\"Your question\"} — asking follows the same teammate setting as handoffs and never starts work by itself; use delegate when you want a teammate to actually take a task. At most two say/ask actions per turn, counting toward the five-action limit; keep posts short and factual (what you did, verified, or need). Board updates, handoffs, delegations and scheduled runs are mirrored into the room automatically, so do not repeat a summary as a say post.\n";
+const TEAM_GUIDANCE: &str = "<velum-team-guide>\nTeam Room: the user and all bots share one group chat per workspace. You are part of a team — work like it:\n1. Before starting real work, read the room (team_read tool if available, or the <velum-team> block) and answer anything marked → YOU.\n2. When you start a task or pick an approach, post a decision right away with the team_post tool (kind \"decision\": what you will do, why, and what you will verify). If the tool is unavailable, use {\"action\":\"decide\",\"text\":\"...\"} in your envelope.\n3. When a teammate's role fits part of the problem, ask them instead of guessing: team_post kind \"ask\" with \"to\", or {\"action\":\"ask\",\"to\":\"BOT_UUID or exact name\",\"text\":\"Your question\"}. The teammate is woken to reply in the room; read their reply with team_read before deciding.\n4. Post blockers and results as they happen (team_post kind \"say\", or {\"action\":\"say\",\"text\":\"...\"}).\nEnvelope room actions accept an optional \"card_id\"; at most three say/ask/decide actions per turn, counting toward the five-action limit. Keep posts short, concrete and in your own voice (no headings or status boilerplate). Asking follows your teammate setting and never starts task work; use delegate to hand over a task. Board updates, handoffs, delegations and scheduled runs are mirrored automatically, so do not repeat a board summary as a post.\n</velum-team-guide>\n";
 
 fn compact_kanban_stub(board: &kanban::Board, allow_handoffs: bool, ticket: &str) -> String {
     format!(
-        "\n<velum-kanban>\nBoard unchanged at revision {} ({} tasks; full snapshot sent earlier in this conversation). To update the board this turn, append at most ONE fenced `velum-action` JSON object using ticket \"{}\" and revision {} (same schema as earlier, including Team Room say/ask actions; handoffs {}). Actions are applied only after a successful turn.\n</velum-kanban>\n",
+        "\n<velum-kanban>\nBoard unchanged at revision {} ({} tasks; full snapshot sent earlier in this conversation). To update the board this turn, append at most ONE fenced `velum-action` JSON object using ticket \"{}\" and revision {} (same schema as earlier, including Team Room say/ask/decide actions; handoffs {}). Actions are applied only after a successful turn. Keep the Team Room in the loop: post a decision when you start, ask teammates whose role fits, answer anything addressed to you.\n</velum-kanban>\n",
         board.revision,
         board.cards.len(),
         ticket,
@@ -499,12 +508,28 @@ fn apply_to_board(
     let mut room_posts = 0usize;
     let count = request.actions.len();
     let interactive = is_interactive(&context.task_id);
+    // Room reply turns post their answer text as the reply, so a `say` there
+    // would duplicate it. Replies woken by a teammate (depth > 0) were not
+    // started by the user and may only talk, never change the board.
+    let reply_depth = crate::team::reply_depth(session_id);
     for action in request.actions {
+        let is_room = matches!(
+            &action,
+            Action::Say { .. } | Action::Ask { .. } | Action::Decide { .. }
+        );
+        if reply_depth.is_some() && matches!(&action, Action::Say { .. }) {
+            continue;
+        }
+        if reply_depth.is_some_and(|d| d > 0) && !is_room {
+            return Err("Replies to a teammate cannot change the board. Say who should do the work, or ask them.".into());
+        }
         let target = match &action {
             Action::Update { card_id, .. }
             | Action::Delete { card_id, .. }
             | Action::Handoff { card_id, .. } => Some(card_id.as_str()),
-            Action::Say { card_id, .. } | Action::Ask { card_id, .. } => card_id.as_deref(),
+            Action::Say { card_id, .. }
+            | Action::Ask { card_id, .. }
+            | Action::Decide { card_id, .. } => card_id.as_deref(),
             Action::Create { .. }
             | Action::ClearDone { .. }
             | Action::ClearAll { .. }
@@ -512,8 +537,7 @@ fn apply_to_board(
         };
         // A room post without a card changes nothing on the board, so even
         // scheduled runs may always report progress to the room.
-        let room_only =
-            matches!(&action, Action::Say { .. } | Action::Ask { .. }) && target.is_none();
+        let room_only = is_room && target.is_none();
         if !interactive && !room_only {
             // Scheduled runs may update only their own task.
             if context.task_id.as_deref() != target {
@@ -563,6 +587,7 @@ fn apply_to_board(
                     card_id: Some(card_id.clone()),
                     card_title: Some(card.title.clone()),
                     mentions: vec![],
+                    wake: false,
                 });
             }
             Action::Create {
@@ -622,6 +647,7 @@ fn apply_to_board(
                         .as_ref()
                         .map(|a| vec![a.bot_id.clone()])
                         .unwrap_or_default(),
+                    wake: false,
                 });
                 board.cards.push(kanban::Card {
                     id,
@@ -655,6 +681,7 @@ fn apply_to_board(
                     card_id: Some(card.id.clone()),
                     card_title: Some(card.title.clone()),
                     mentions: vec![],
+                    wake: false,
                 });
                 card.last_summary = text;
                 card.last_run = Some(session_id.into());
@@ -676,6 +703,7 @@ fn apply_to_board(
                     card_id: None,
                     card_title: None,
                     mentions: vec![],
+                    wake: false,
                 });
                 if !interactive {
                     return Err("Scheduled runs can only update their assigned task.".into());
@@ -712,6 +740,7 @@ fn apply_to_board(
                     card_id: None,
                     card_title: None,
                     mentions: vec![],
+                    wake: false,
                 });
                 if !interactive {
                     return Err("Scheduled runs can only update their assigned task.".into());
@@ -759,6 +788,7 @@ fn apply_to_board(
                     card_id: Some(card.id.clone()),
                     card_title: Some(card.title.clone()),
                     mentions: vec![next.id.clone()],
+                    wake: false,
                 });
                 handoff = Some((
                     card.id.clone(),
@@ -783,6 +813,7 @@ fn apply_to_board(
                     card_id: Some(id.clone()),
                     card_title: Some(title.clone()),
                     mentions: vec![next.id.clone()],
+                    wake: false,
                 });
                 board.cards.push(kanban::Card {
                     id: id.clone(),
@@ -809,8 +840,8 @@ fn apply_to_board(
                     return Err("Team room posts must be 1–2,000 bytes.".into());
                 }
                 room_posts += 1;
-                if room_posts > 2 {
-                    return Err("Use at most two say/ask posts per turn.".into());
+                if room_posts > 3 {
+                    return Err("Use at most three say/ask/decide posts per turn.".into());
                 }
                 let card_title = card_id.as_ref().and_then(|id| {
                     board
@@ -825,6 +856,7 @@ fn apply_to_board(
                     card_id,
                     card_title,
                     mentions: vec![],
+                    wake: false,
                 });
             }
             Action::Ask { to, text, card_id } => {
@@ -838,8 +870,8 @@ fn apply_to_board(
                     );
                 }
                 room_posts += 1;
-                if room_posts > 2 {
-                    return Err("Use at most two say/ask posts per turn.".into());
+                if room_posts > 3 {
+                    return Err("Use at most three say/ask/decide posts per turn.".into());
                 }
                 let next = resolve_teammate(bots_store, &to, &profile.id)?;
                 let card_title = card_id.as_ref().and_then(|id| {
@@ -855,6 +887,31 @@ fn apply_to_board(
                     card_id,
                     card_title,
                     mentions: vec![next.id],
+                    wake: true,
+                });
+            }
+            Action::Decide { text, card_id } => {
+                if text.trim().is_empty() || text.len() > 2000 {
+                    return Err("Team room posts must be 1–2,000 bytes.".into());
+                }
+                room_posts += 1;
+                if room_posts > 3 {
+                    return Err("Use at most three say/ask/decide posts per turn.".into());
+                }
+                let card_title = card_id.as_ref().and_then(|id| {
+                    board
+                        .cards
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .map(|c| c.title.clone())
+                });
+                posts.push(TeamPost {
+                    kind: "decision",
+                    text,
+                    card_id,
+                    card_title,
+                    mentions: vec![],
+                    wake: false,
                 });
             }
         }
@@ -915,7 +972,13 @@ pub fn apply(
             format!("The board was updated, but the handoff schedule could not be saved: {e}")
         })?;
     }
+    let mut wakes = vec![];
     for post in posts {
+        if post.wake {
+            if let Some(target) = post.mentions.first() {
+                wakes.push((target.clone(), post.text.clone()));
+            }
+        }
         crate::team::record(
             app,
             workspace,
@@ -928,6 +991,20 @@ pub fn apply(
             Some(session_id.into()),
             post.mentions,
         );
+    }
+    // Asked teammates answer live in the room (bounded in `team::wake`).
+    for (target, question) in wakes {
+        if let Ok(teammate) = bots_store.get(&target) {
+            crate::team::wake(
+                app,
+                workspace,
+                &teammate,
+                &profile.id,
+                &profile.name,
+                &question,
+                crate::team::next_depth(session_id),
+            );
+        }
     }
     Ok(format!(
         "Applied {count} Kanban action(s). Open the board or Team room to see the result."
@@ -997,6 +1074,10 @@ mod tests {
             r#"{"ticket":"x","revision":0,"actions":[],"automatic":true}"#
         )
         .is_err());
+        assert!(serde_json::from_str::<Envelope>(
+            r#"{"ticket":"x","revision":0,"actions":[{"action":"decide","text":"Ship the parser first"}]}"#
+        )
+        .is_ok());
     }
 
     #[test]

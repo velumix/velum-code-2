@@ -868,6 +868,7 @@ pub(super) fn spawn_reader(
                     },
                 );
             }
+            crate::team::finish_reply(&app, &id, &status, &answer);
             if status == "completed" {
                 start_next(&app, &id);
             }

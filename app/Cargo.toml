@@ -25,6 +25,8 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 futures = "0.3"
+# Local-time day separators in the Team Room (already in the lock via backend).
+chrono = "0.4"
 # The agent backend (runner, providers, tools, memory, bots), run headless.
 velum-code = { path = "../backend" }
 # Embedded terminal: the same VT parser and grid Zed builds on, fed by a

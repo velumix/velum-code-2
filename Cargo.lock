@@ -8377,6 +8377,7 @@ version = "2.25.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "chrono",
  "embed-resource",
  "flate2",
  "futures",
