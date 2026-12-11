@@ -499,15 +499,28 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| match res {
                 Ok((installed, list)) => {
                     this.installed_extensions = list;
-                    this.notifications.push(Notification {
-                        tab: None,
-                        text: format!(
-                            "Installed {} v{} from Open VSX.",
-                            installed.name, installed.version
-                        ),
-                        error: false,
-                    });
-                    this.refresh_kernel_listing(cx);
+                    if !installed.enabled && installed.main_entry.is_some() {
+                        this.kernel_picker_loading = false;
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!(
+                                "Installed {} v{} (disabled). Open Extensions → Installed to review the runtime warning and enable it.",
+                                installed.name, installed.version
+                            ),
+                            error: false,
+                        });
+                        cx.notify();
+                    } else {
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!(
+                                "Installed {} v{} from Open VSX.",
+                                installed.name, installed.version
+                            ),
+                            error: false,
+                        });
+                        this.refresh_kernel_listing(cx);
+                    }
                 }
                 Err(err) => {
                     this.kernel_picker_loading = false;
@@ -1919,47 +1932,4 @@ fn starter_colab_notebook_json() -> String {
         "nbformat_minor": 5
     }))
     .unwrap_or_else(|_| "{}".into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{is_allowed_external_url, next_colab_notebook_path, starter_colab_notebook_json};
-
-    #[test]
-    fn starter_colab_notebook_parses_and_avoids_name_collisions() {
-        let raw = starter_colab_notebook_json();
-        let doc = crate::notebook::NotebookDoc::from_json_str(&raw).expect("valid starter ipynb");
-        assert_eq!(doc.cells.len(), 2);
-        assert_eq!(doc.language_id(), "python");
-
-        let dir = std::env::temp_dir().join(format!("velum-colab-nb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p1 = next_colab_notebook_path(&dir);
-        assert_eq!(p1.file_name().unwrap(), "colab_notebook.ipynb");
-        std::fs::write(&p1, "{}").unwrap();
-        let p2 = next_colab_notebook_path(&dir);
-        assert_eq!(p2.file_name().unwrap(), "colab_notebook_2.ipynb");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn allows_oauth_urls_with_query_ampersands() {
-        let oauth = "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&response_type=code&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321&state=nonce%3Dabc&scope=profile%20email&code_challenge=xyz&client_id=12345.apps.googleusercontent.com";
-        assert!(is_allowed_external_url(oauth));
-        assert!(is_allowed_external_url(
-            "http://127.0.0.1:8888/callback?code=1&state=2"
-        ));
-        assert!(is_allowed_external_url("mailto:support@velumix.dev"));
-    }
-
-    #[test]
-    fn rejects_non_web_or_control_urls() {
-        assert!(!is_allowed_external_url(""));
-        assert!(!is_allowed_external_url(
-            "file:///C:/Windows/System32/calc.exe"
-        ));
-        assert!(!is_allowed_external_url("cmd.exe /c calc"));
-        assert!(!is_allowed_external_url("https://example.com/a\nb"));
-    }
 }

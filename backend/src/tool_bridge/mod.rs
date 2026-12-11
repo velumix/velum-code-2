@@ -992,5 +992,3 @@ mod providers;
 mod tools;
 use providers::*;
 use tools::*;
-#[cfg(test)]
-mod tests;

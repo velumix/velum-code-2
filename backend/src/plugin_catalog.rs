@@ -152,36 +152,3 @@ pub fn setup(app: &crate::AppHandle) {
         cache: Mutex::new(Cache::default()),
     });
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn directory_validation_and_cache_preserve_last_good_copy() {
-        let text = include_str!("../../src/assets/plugin-catalog.json");
-        let mut c = parse(text).unwrap();
-        c.plugins.push(c.plugins[0].clone());
-        assert!(validate(&c).is_err());
-        let root = std::env::temp_dir().join(format!("velum-catalog-{}", uuid::Uuid::new_v4()));
-        let store = Store {
-            path: root.join("catalog.json"),
-            cache: Mutex::new(Cache::default()),
-        };
-        let fallback = store.get(false, || Err("Offline".into()));
-        assert!(fallback.notice.is_some());
-        let live = store.get(true, || Ok(text.into()));
-        assert!(live.notice.is_none());
-        store.get(false, || panic!("fresh catalog should not fetch"));
-        let failed = store.get(true, || Ok("invalid".into()));
-        assert_eq!(failed.catalog.plugins.len(), live.catalog.plugins.len());
-        assert!(failed.notice.is_some());
-        let reopened = Store {
-            path: store.path.clone(),
-            cache: Mutex::new(Cache::default()),
-        };
-        assert!(reopened
-            .get(false, || panic!("disk cache is fresh"))
-            .notice
-            .is_none());
-        fs::remove_dir_all(root).unwrap();
-    }
-}

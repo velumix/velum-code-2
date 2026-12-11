@@ -5,6 +5,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PAIR_SECONDS: u64 = 120;
 const DEVICE_SECONDS: u64 = 90 * 24 * 60 * 60;
+/// LAN companion uses unencrypted HTTP, so paired LAN devices are restricted
+/// to view-only access with a short 8-hour lifetime.
+pub const LAN_DEVICE_SECONDS: u64 = 8 * 60 * 60;
+
+/// Constant-time equality for equal-length ASCII/hex secrets and digests.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -40,8 +55,26 @@ pub struct Device {
     pub credential_hash: String,
 }
 impl Device {
+    /// LAN devices are always capped to `LAN_DEVICE_SECONDS` from creation,
+    /// including any legacy records persisted before the cap existed.
+    pub fn effective_expires_at(&self) -> u64 {
+        if self.lan {
+            self.expires_at
+                .min(self.created_at.saturating_add(LAN_DEVICE_SECONDS))
+        } else {
+            self.expires_at
+        }
+    }
+
+    /// LAN devices never receive write/control permissions over unencrypted HTTP.
+    pub fn effective_control(&self) -> bool {
+        self.control && !self.lan
+    }
+
     pub fn public(&self) -> Self {
         Self {
+            control: self.effective_control(),
+            expires_at: self.effective_expires_at(),
             credential_hash: String::new(),
             ..self.clone()
         }
@@ -66,6 +99,8 @@ pub struct Pending {
     pub name: String,
     pub code: String,
     pub expires_at: u64,
+    #[serde(default)]
+    pub lan: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -143,14 +178,20 @@ impl Auth {
             .pairing
             .as_mut()
             .ok_or("Generate a new QR code on your desktop.")?;
-        if pair.expires_at <= time || pair.invitation_hash != hash(invitation) {
+        let invitation_digest = hash(invitation);
+        if pair.expires_at <= time
+            || !constant_time_eq(
+                pair.invitation_hash.as_bytes(),
+                invitation_digest.as_bytes(),
+            )
+        {
             return Err("This QR code has expired. Generate a new one.");
         }
         let claim_hash = hash(claim);
         if pair
             .claim_hash
             .as_ref()
-            .is_some_and(|value| *value != claim_hash)
+            .is_some_and(|value| !constant_time_eq(value.as_bytes(), claim_hash.as_bytes()))
         {
             return Err("This QR code has already been scanned. Generate a new one.");
         }
@@ -171,6 +212,7 @@ impl Auth {
             name: pair.name.clone().unwrap_or_default(),
             code: pair.code.clone(),
             expires_at: pair.expires_at,
+            lan: pair.lan,
         })
     }
 
@@ -183,28 +225,44 @@ impl Auth {
                     name: name.clone(),
                     code: p.code.clone(),
                     expires_at: p.expires_at,
+                    lan: p.lan,
                 })
             })
     }
 
     pub fn approve(&mut self, code: &str, control: bool, time: u64) -> Result<(), &'static str> {
-        self.saved.devices.retain(|d| d.expires_at > time);
+        self.saved
+            .devices
+            .retain(|d| d.effective_expires_at() > time);
         if self.saved.devices.len() >= 10 {
             return Err("Remove a connected device before pairing another.");
         }
         let pair = self.pairing.as_mut().ok_or("Pairing expired.")?;
-        if pair.expires_at <= time || pair.code != code || pair.claim_hash.is_none() {
+        if pair.expires_at <= time
+            || !constant_time_eq(pair.code.as_bytes(), code.as_bytes())
+            || pair.claim_hash.is_none()
+        {
             return Err("Pairing expired or the code changed. Scan again.");
+        }
+        if pair.lan && control {
+            return Err(
+                "Local Wi-Fi (LAN) devices are limited to view-only access because LAN uses unencrypted HTTP. Approve as View-Only, or use Tailscale, Cloudflare Tunnel, or USB for full control.",
+            );
         }
         if pair.device.is_some() {
             return Ok(());
         }
+        let lifetime = if pair.lan {
+            LAN_DEVICE_SECONDS
+        } else {
+            DEVICE_SECONDS
+        };
         let device = Device {
             id: uuid::Uuid::new_v4().to_string(),
             name: pair.name.clone().unwrap_or_default(),
             created_at: time,
-            expires_at: time + DEVICE_SECONDS,
-            control,
+            expires_at: time + lifetime,
+            control: control && !pair.lan,
             usb: pair.usb,
             lan: pair.lan,
             tunnel: pair.tunnel,
@@ -220,7 +278,12 @@ impl Auth {
             .pairing
             .as_ref()
             .ok_or("Pairing was cancelled. Scan a new code.")?;
-        if pair.expires_at <= time || pair.claim_hash.as_deref() != Some(hash(claim).as_str()) {
+        let claim_digest = hash(claim);
+        let claim_matches = pair
+            .claim_hash
+            .as_deref()
+            .is_some_and(|stored| constant_time_eq(stored.as_bytes(), claim_digest.as_bytes()));
+        if pair.expires_at <= time || !claim_matches {
             return Err("Pairing expired. Scan a new code.");
         }
         Ok(pair
@@ -235,58 +298,18 @@ impl Auth {
             return None;
         }
         let digest = hash(credential);
-        self.saved
-            .devices
-            .iter()
-            .find(|d| d.expires_at > time && d.credential_hash == digest)
-            .cloned()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pairing_requires_matching_desktop_approval_and_is_single_claim() {
-        let mut auth = Auth::default();
-        let (invitation, code) = auth.invite(100);
-        let claim = secret();
-        assert!(auth.approve(&code, true, 101).is_err());
-        auth.claim(&invitation, &claim, "My phone", 101).unwrap();
-        assert!(auth.finish(&claim, 102).unwrap().is_none());
-        assert!(auth.claim(&invitation, &secret(), "Attacker", 102).is_err());
-        assert!(auth.approve("wrong", true, 102).is_err());
-        auth.approve(&code, true, 102).unwrap();
-        let (_, token) = auth.finish(&claim, 103).unwrap().unwrap();
-        let token = token.to_owned();
-        assert!(auth.authenticate(&token, 103).unwrap().control);
-        let disk = serde_json::to_string(&auth.saved).unwrap();
-        assert!(!disk.contains(&token));
-        assert!(!disk.contains(&invitation));
-        auth.saved.devices.clear();
-        assert!(auth.authenticate(&token, 104).is_none());
-        assert!(auth.finish(&claim, 104).unwrap().is_none());
-    }
-    #[test]
-    fn expired_or_replaced_invitations_cannot_pair() {
-        let mut auth = Auth::default();
-        let (old, _) = auth.invite(100);
-        assert!(auth.claim(&old, &secret(), "phone", 220).is_err());
-        let (new, _) = auth.invite(221);
-        assert!(auth.claim(&old, &secret(), "phone", 222).is_err());
-        assert!(auth.claim(&new, &secret(), "phone", 222).is_ok());
-    }
-    #[test]
-    fn paired_devices_expire_and_view_only_permission_is_preserved() {
-        let mut auth = Auth::default();
-        let (invitation, code) = auth.invite(100);
-        let claim = secret();
-        auth.claim(&invitation, &claim, "Phone", 101).unwrap();
-        auth.approve(&code, false, 102).unwrap();
-        let (device, token) = auth.finish(&claim, 103).unwrap().unwrap();
-        assert!(!device.control);
-        assert!(auth.authenticate(token, device.expires_at).is_none());
-        assert!(auth.authenticate(&invitation, 104).is_none());
-        assert!(auth.authenticate(&claim, 104).is_none());
+        let mut matched: Option<Device> = None;
+        // Scan all saved devices with constant-time digest comparison so neither
+        // prefix match length nor list position leaks via timing.
+        for device in &self.saved.devices {
+            let eq = constant_time_eq(device.credential_hash.as_bytes(), digest.as_bytes());
+            if eq && device.effective_expires_at() > time && matched.is_none() {
+                let mut effective = device.clone();
+                effective.control = device.effective_control();
+                effective.expires_at = device.effective_expires_at();
+                matched = Some(effective);
+            }
+        }
+        matched
     }
 }

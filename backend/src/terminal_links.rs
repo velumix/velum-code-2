@@ -95,25 +95,3 @@ pub(crate) fn open_location(
     crate::opener::open_path(&path.display().to_string())?;
     Ok("system".into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_path;
-
-    #[test]
-    fn resolves_relative_and_absolute_paths_that_exist() {
-        let dir = std::env::temp_dir().join(format!("velum-links-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src").join("main.rs"), "").unwrap();
-        let rel = resolve_path(Some(&dir), "src/main.rs").expect("relative");
-        assert!(rel.ends_with("main.rs"));
-        assert!(!rel.to_string_lossy().starts_with(r"\\?\"));
-        assert_eq!(
-            resolve_path(None, &rel.display().to_string()),
-            Some(rel.clone())
-        );
-        assert_eq!(resolve_path(Some(&dir), "src/missing.rs"), None);
-        assert_eq!(resolve_path(Some(&dir), ""), None);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-}

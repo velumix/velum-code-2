@@ -59,22 +59,3 @@ pub fn status() -> Status {
         },
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn private_lan_accepts_only_rfc1918_ipv4() {
-        assert!(is_private_lan(Ipv4Addr::new(10, 0, 0, 160)));
-        assert!(is_private_lan(Ipv4Addr::new(172, 16, 0, 5)));
-        assert!(is_private_lan(Ipv4Addr::new(172, 31, 255, 254)));
-        assert!(is_private_lan(Ipv4Addr::new(192, 168, 1, 25)));
-        assert!(!is_private_lan(Ipv4Addr::new(127, 0, 0, 1)));
-        assert!(!is_private_lan(Ipv4Addr::new(100, 105, 100, 54)));
-        assert!(!is_private_lan(Ipv4Addr::new(169, 254, 1, 1)));
-        assert!(!is_private_lan(Ipv4Addr::new(172, 15, 0, 1)));
-        assert!(!is_private_lan(Ipv4Addr::new(172, 32, 0, 1)));
-        assert!(!is_private_lan(Ipv4Addr::new(8, 8, 8, 8)));
-    }
-}

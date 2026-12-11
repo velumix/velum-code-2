@@ -425,35 +425,3 @@ pub fn search(query: &str) -> Result<Vec<GitHubRepoResult>, String> {
 
     Ok(items)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "Requires public GitHub access; run explicitly for release verification"]
-    fn live_github_skill_download() {
-        let (origin, _, skill_md) = package("velumix/velum-skill-review-checklist", None).unwrap();
-        assert!(valid_origin(&origin));
-        assert!(skill_md.contains("Review checklist"));
-        println!("Downloaded SKILL.md at commit {}", origin.commit);
-    }
-
-    #[test]
-    #[ignore = "Requires public GitHub access; run explicitly for release verification"]
-    fn live_github_subfolder_skill_download() {
-        let (origin, _, skill_md) = package("Nutlope/hallmark", None).unwrap();
-        assert!(valid_origin(&origin));
-        assert!(!skill_md.is_empty());
-        println!("Downloaded subfolder SKILL.md at commit {}", origin.commit);
-    }
-
-    #[test]
-    #[ignore = "Requires public GitHub access; run explicitly for release verification"]
-    fn live_github_search() {
-        let results = search("velum-skill-review-checklist").unwrap();
-        assert!(!results.is_empty());
-        assert!(results
-            .iter()
-            .any(|r| r.repository == "velumix/velum-skill-review-checklist"));
-    }
-}

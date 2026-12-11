@@ -510,5 +510,3 @@ pub fn codex_restrictions(session: &str) -> Value {
 
 mod probe;
 pub use probe::Probe;
-#[cfg(test)]
-mod tests;

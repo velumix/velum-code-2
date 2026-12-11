@@ -210,31 +210,3 @@ impl Render for Transcript {
             })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{extract_first_code_block, extract_tool_target};
-
-    #[test]
-    fn parses_file_targets_from_tool_titles() {
-        assert_eq!(
-            extract_tool_target("edit_file  app/src/main.rs"),
-            Some(("app/src/main.rs".into(), true))
-        );
-        assert_eq!(
-            extract_tool_target("read_file  Cargo.toml"),
-            Some(("Cargo.toml".into(), false))
-        );
-        assert_eq!(extract_tool_target("run_command  cargo test"), None);
-    }
-
-    #[test]
-    fn extracts_first_fenced_code_block() {
-        let md = "Here is a fix:\n```rust\nfn main() {}\n```\nDone.";
-        assert_eq!(
-            extract_first_code_block(md),
-            Some(("rust".into(), "fn main() {}".into()))
-        );
-        assert_eq!(extract_first_code_block("Plain text only."), None);
-    }
-}

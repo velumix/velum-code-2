@@ -1213,7 +1213,7 @@ pub(super) async fn events(
         .into_response())
 }
 
-pub(super) async fn asset(State(state): State<WebState>, uri: axum::http::Uri) -> Response {
+pub(super) async fn asset(uri: axum::http::Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let name = if path.is_empty() { "remote.html" } else { path };
     let allowed = matches!(
@@ -1232,9 +1232,6 @@ pub(super) async fn asset(State(state): State<WebState>, uri: axum::http::Uri) -
     if !allowed {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if state.app.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let Some((bytes, mime_type)) = super::bundled_asset(name) else {
         return StatusCode::NOT_FOUND.into_response();
     };

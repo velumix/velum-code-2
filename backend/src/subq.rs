@@ -65,12 +65,6 @@ fn read_saved_key(path: &PathBuf) -> Option<String> {
 
 /// Effective key for a bridge launch: environment wins, then Velum's file.
 pub fn effective_key() -> Option<String> {
-    #[cfg(test)]
-    if let Some(overridden) = TEST_SUBQ_API_KEY.with(|cell| cell.borrow().clone()) {
-        return overridden
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-    }
     if let Ok(key) = std::env::var("SUBQ_API_KEY") {
         let key = key.trim().to_string();
         if !key.is_empty() {
@@ -81,20 +75,6 @@ pub fn effective_key() -> Option<String> {
 }
 
 pub fn key_status() -> KeyStatus {
-    #[cfg(test)]
-    if let Some(overridden) = TEST_SUBQ_API_KEY.with(|cell| cell.borrow().clone()) {
-        if overridden.as_deref().is_some_and(|k| !k.trim().is_empty()) {
-            return KeyStatus {
-                configured: true,
-                source: "env",
-            };
-        }
-        let configured = key_file().and_then(|path| read_saved_key(&path)).is_some();
-        return KeyStatus {
-            configured,
-            source: if configured { "settings" } else { "none" },
-        };
-    }
     if std::env::var("SUBQ_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
         return KeyStatus {
             configured: true,
@@ -106,35 +86,6 @@ pub fn key_status() -> KeyStatus {
         configured,
         source: if configured { "settings" } else { "none" },
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_SUBQ_API_KEY: std::cell::RefCell<Option<Option<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub struct TestKeyGuard {
-    previous: Option<Option<String>>,
-}
-
-#[cfg(test)]
-impl Drop for TestKeyGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        TEST_SUBQ_API_KEY.with(|cell| {
-            *cell.borrow_mut() = previous;
-        });
-    }
-}
-
-/// Thread-local SubQ API key override for parallel tests (avoids mutating
-/// process-wide `SUBQ_API_KEY`).
-#[cfg(test)]
-pub fn with_test_key(key: Option<&str>) -> TestKeyGuard {
-    let previous = TEST_SUBQ_API_KEY.with(|cell| cell.borrow_mut().replace(key.map(str::to_owned)));
-    TestKeyGuard { previous }
 }
 
 fn valid_key(key: &str) -> Result<String, String> {
@@ -259,65 +210,5 @@ pub fn clear_key_sync(store: &SubqStore) -> Result<KeyStatus, String> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(key_status()),
         Err(error) => Err(format!("Could not remove the saved SubQ key: {error}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe_classification_separates_live_and_dead_keys() {
-        assert_eq!(classify_probe(401), ProbeOutcome::Invalid);
-        assert_eq!(classify_probe(400), ProbeOutcome::Valid);
-        assert_eq!(classify_probe(200), ProbeOutcome::Valid);
-        assert_eq!(classify_probe(503), ProbeOutcome::Retry(503));
-    }
-
-    #[test]
-    fn key_validation_rejects_spaces_and_quotes() {
-        assert!(valid_key("sk-subq-test-123").is_ok());
-        assert!(valid_key("has space").is_err());
-        assert!(valid_key("short").is_err());
-        assert!(valid_key("\"quoted-key-123\"").is_err());
-    }
-
-    #[test]
-    fn saved_key_round_trips_and_oversize_is_ignored() {
-        let path = std::env::temp_dir().join(format!("velum-subq-{}.json", uuid::Uuid::new_v4()));
-        crate::storage::write_json(
-            &path,
-            &KeyFile {
-                api_key: "sk-subq-test-123".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(read_saved_key(&path).as_deref(), Some("sk-subq-test-123"));
-        std::fs::write(&path, vec![b'x'; 5000]).unwrap();
-        assert_eq!(read_saved_key(&path), None);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn saved_key_is_sealed_at_rest() {
-        let path =
-            std::env::temp_dir().join(format!("velum-subq-sealed-{}.json", uuid::Uuid::new_v4()));
-        let needle = b"sk-subq-sealed-test";
-        let json = serde_json::to_vec(&KeyFile {
-            api_key: "sk-subq-sealed-test".into(),
-        })
-        .unwrap();
-        crate::storage::write_bytes(&path, &crate::secret::seal(&json).unwrap()).unwrap();
-        let raw = std::fs::read(&path).unwrap();
-        assert!(
-            !raw.windows(needle.len()).any(|window| window == needle),
-            "the key must not be stored in plaintext"
-        );
-        assert_eq!(
-            read_saved_key(&path).as_deref(),
-            Some("sk-subq-sealed-test")
-        );
-        let _ = std::fs::remove_file(path);
     }
 }

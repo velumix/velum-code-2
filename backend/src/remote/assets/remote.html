@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>VelumCode Remote</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111318;
+      --surface: #181b22;
+      --border: #2a2f3a;
+      --text: #e6eaf2;
+      --muted: #8b94a7;
+      --accent: #6ea8fe;
+      --green: #73c991;
+      --yellow: #e5c07b;
+      --red: #e06c75;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      z-index: 10;
+    }
+    header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: #232834;
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--green); }
+    .badge.warn { color: var(--yellow); }
+    main { max-width: 720px; margin: 0 auto; padding: 16px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .col { display: flex; flex-direction: column; gap: 8px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .error { color: var(--red); font-size: 13px; }
+    .code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 28px;
+      letter-spacing: 0.18em;
+      text-align: center;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--accent);
+    }
+    input, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    button {
+      padding: 9px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #232834;
+      color: var(--text);
+      font: inherit;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button.primary { background: #264f8a; border-color: var(--accent); }
+    button.danger { background: #4a1e24; border-color: var(--red); color: #ffd4d8; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .session-item {
+      width: 100%;
+      text-align: left;
+      padding: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 8px;
+    }
+    .session-title { font-weight: 600; font-size: 14px; }
+    .turn {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 13px;
+    }
+    .turn-role {
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 4px;
+      font-weight: 600;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <h1>VelumCode Remote</h1>
+      <span id="mode-badge" class="badge hidden"></span>
+    </div>
+    <div class="row">
+      <button id="btn-back" class="hidden" type="button">Sessions</button>
+      <button id="btn-logout" class="hidden" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="status-banner" class="card hidden"></div>
+
+    <section id="view-pair" class="card col hidden">
+      <strong>Pair this device</strong>
+      <div class="muted">Confirm the device name below, then approve the 6-digit code in VelumCode on your desktop.</div>
+      <input id="device-name" type="text" maxlength="64" placeholder="Device name (e.g. My Phone)">
+      <button id="btn-pair" class="primary" type="button">Request pairing</button>
+      <div id="pair-pending" class="col hidden">
+        <div class="muted">Match this code on your desktop and approve:</div>
+        <div id="pair-code" class="code"></div>
+      </div>
+      <div id="pair-error" class="error hidden"></div>
+    </section>
+
+    <section id="view-unpaired" class="card col hidden">
+      <strong>Not paired</strong>
+      <div class="muted">Open Settings &rarr; Remote Access in VelumCode on your desktop and open or scan a new pairing link to connect this device.</div>
+    </section>
+
+    <section id="view-sessions" class="hidden">
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+        <div id="host-info" class="muted"></div>
+        <button id="btn-refresh" type="button">Refresh</button>
+      </div>
+      <div id="sessions-list"></div>
+    </section>
+
+    <section id="view-detail" class="hidden">
+      <div class="card col">
+        <div class="row" style="justify-content: space-between;">
+          <strong id="detail-title">Session</strong>
+          <span id="detail-meta" class="muted"></span>
+        </div>
+        <div id="detail-turns"></div>
+        <div id="composer-box" class="col hidden">
+          <textarea id="prompt-input" rows="3" placeholder="Send a message to this session..."></textarea>
+          <div class="row">
+            <button id="btn-send" class="primary" type="button">Send</button>
+            <button id="btn-stop" class="danger" type="button">Stop</button>
+          </div>
+        </div>
+        <div id="readonly-note" class="muted hidden">View-only device: sending prompts and control actions are disabled.</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/assets/remote.js"></script>
+</body>
+</html>

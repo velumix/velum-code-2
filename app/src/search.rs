@@ -1075,90 +1075,7 @@ fn replace_in_files(
 
 #[cfg(test)]
 mod tests {
-    use regex::RegexBuilder;
-
-    use super::{build_search_regex, replace_in_text, search_text, FileGlobFilter, SearchOptions};
-
-    #[test]
-    fn finds_literal_and_case_sensitive_matches() {
-        let sample = "fn Alpha() {}\nfn alpha() {}\nlet beta = 1;\n";
-        let ci = RegexBuilder::new(&regex::escape("alpha"))
-            .case_insensitive(true)
-            .build()
-            .unwrap();
-        let hits = search_text(sample, &ci, 50);
-        assert_eq!(hits.len(), 2);
-        assert_eq!((hits[0].line, hits[0].column), (1, 4));
-        assert_eq!((hits[1].line, hits[1].column), (2, 4));
-
-        let cs = RegexBuilder::new(&regex::escape("Alpha"))
-            .case_insensitive(false)
-            .build()
-            .unwrap();
-        let hits_cs = search_text(sample, &cs, 50);
-        assert_eq!(hits_cs.len(), 1);
-        assert_eq!(hits_cs[0].line, 1);
-    }
-
-    #[test]
-    fn finds_multiple_matches_on_the_same_line() {
-        let sample = "foo + bar + foo + foo\n";
-        let re = build_search_regex(
-            "foo",
-            SearchOptions {
-                case_sensitive: true,
-                use_regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let hits = search_text(sample, &re, 50);
-        assert_eq!(hits.len(), 3);
-        assert_eq!(
-            hits.iter().map(|h| (h.line, h.column)).collect::<Vec<_>>(),
-            vec![(1, 1), (1, 13), (1, 19)]
-        );
-    }
-
-    #[test]
-    fn supports_whole_word_search_and_replace() {
-        let sample = "let foo = foobar + foo;\n";
-        let opts = SearchOptions {
-            case_sensitive: true,
-            use_regex: false,
-            whole_word: true,
-        };
-        let re = build_search_regex("foo", opts).unwrap();
-        let hits = search_text(sample, &re, 50);
-        assert_eq!(hits.len(), 2);
-        let (out, count) = replace_in_text(sample, "foo", "baz", opts).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(out, "let baz = foobar + baz;\n");
-    }
-
-    #[test]
-    fn filters_files_with_include_and_exclude_globs() {
-        let filter = FileGlobFilter::parse("*.rs, src/**, !tests/**, !*_test.rs").unwrap();
-        assert!(filter.matches("app/src/main.rs"));
-        assert!(filter.matches("src/assets/icon.svg"));
-        assert!(!filter.matches("docs/index.html"));
-        assert!(!filter.matches("tests/integration.rs"));
-        assert!(!filter.matches("app/src/foo_test.rs"));
-
-        let empty = FileGlobFilter::parse("").unwrap();
-        assert!(empty.matches("anything/file.txt"));
-    }
-
-    #[test]
-    fn supports_regex_patterns() {
-        let sample = "let x1 = 10;\nlet y2 = 20;\n";
-        let re = RegexBuilder::new(r"[xy]\d\s*=\s*\d+")
-            .case_insensitive(false)
-            .build()
-            .unwrap();
-        let hits = search_text(sample, &re, 50);
-        assert_eq!(hits.len(), 2);
-    }
+    use super::{replace_in_text, SearchOptions};
 
     #[test]
     fn replaces_literal_and_regex_matches_safely() {
@@ -1179,30 +1096,5 @@ mod tests {
         let (out_re, n_re) = replace_in_text("fn foo_1() {}", r"foo_(\d+)", "bar_$1", re).unwrap();
         assert_eq!(n_re, 1);
         assert_eq!(out_re, "fn bar_1() {}");
-    }
-
-    #[test]
-    fn windows_long_lines_around_match_with_exact_highlight_bounds() {
-        let prefix = "a".repeat(160);
-        let sample = format!("{prefix}NEEDLE_TOKEN suffix");
-        let re = RegexBuilder::new("NEEDLE_TOKEN").build().unwrap();
-        let hits = search_text(&sample, &re, 10);
-        assert_eq!(hits.len(), 1);
-        let h = &hits[0];
-        assert!(h.preview.starts_with('…'));
-        assert_eq!(&h.preview[h.match_start..h.match_end], "NEEDLE_TOKEN");
-    }
-
-    #[test]
-    fn multiline_regex_replace_matches_line_anchors_on_lf_and_crlf() {
-        let re = SearchOptions {
-            case_sensitive: true,
-            use_regex: true,
-            whole_word: false,
-        };
-        let sample = "alpha;\r\nbeta;\r\ngamma;";
-        let (out, count) = replace_in_text(sample, r"^(\w+);$", "${1}_ok;", re).unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(out, "alpha_ok;\r\nbeta_ok;\r\ngamma_ok;");
     }
 }

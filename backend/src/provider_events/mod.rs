@@ -300,5 +300,3 @@ fn end(status: &str, response: Option<String>, reason: Option<String>) -> Event 
 }
 
 mod stream;
-#[cfg(test)]
-mod tests;

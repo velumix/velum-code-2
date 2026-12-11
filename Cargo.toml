@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["backend", "app"]
+default-members = ["app"]
+
+[profile.release]
+debug = false
+
+# VELUM PATCH: demand-driven vsync on Windows (see app/vendor/gpui-pre-windows,
+# grep "VELUM PATCH"). Idle windows no longer wake at the display refresh rate.
+[patch.crates-io]
+gpui-pre-windows = { path = "app/vendor/gpui-pre-windows" }

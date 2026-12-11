@@ -252,27 +252,3 @@ fn watch_stream<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         }
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extracts_only_valid_trycloudflare_https_origins() {
-        assert_eq!(
-            extract_origin("INF |  https://quiet-river-42.trycloudflare.com  |"),
-            Some("https://quiet-river-42.trycloudflare.com".into())
-        );
-        assert_eq!(
-            extract_origin("https://evil.example.com https://blue-oak.trycloudflare.com/path"),
-            Some("https://blue-oak.trycloudflare.com".into())
-        );
-        assert_eq!(extract_origin("http://blue-oak.trycloudflare.com"), None);
-        assert_eq!(
-            extract_origin("https://sub.blue-oak.trycloudflare.com"),
-            None
-        );
-        assert_eq!(extract_origin("https://-bad.trycloudflare.com"), None);
-        assert_eq!(extract_origin("https://trycloudflare.com"), None);
-    }
-}

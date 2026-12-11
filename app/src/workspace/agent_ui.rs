@@ -788,8 +788,9 @@ impl Workspace {
             card = card.child(h_flex().flex_wrap().gap_2().children(
                 request.choices.iter().enumerate().map(|(ci, choice)| {
                     let id = choice.id.clone();
-                    let primary =
-                        choice.rule.is_none() && matches!(choice.scope.as_str(), "once" | "turn");
+                    let primary = choice.rule.is_none()
+                        && matches!(choice.scope.as_str(), "once" | "turn")
+                        && (choice.decision.starts_with("approved") || choice.decision == "allow");
                     request_button(("choice", ix * 100 + ci), choice.label.clone(), primary)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.respond_choice(ix, id.clone(), cx)
@@ -1683,7 +1684,8 @@ impl Workspace {
                                     }
                                 }),
                             ))
-                            .child(
+                            .child({
+                                let yolo = self.active_yolo();
                                 h_flex()
                                     .id("approval-mode")
                                     .gap_1()
@@ -1692,22 +1694,18 @@ impl Workspace {
                                     .rounded_md()
                                     .text_xs()
                                     .cursor_pointer()
-                                    .text_color(if self.yolo {
-                                        c::yellow()
-                                    } else {
-                                        c::text_muted()
-                                    })
+                                    .text_color(if yolo { c::yellow() } else { c::text_muted() })
                                     .hover(|s| s.bg(c::element_hover()))
                                     .child(Icon::new(IconName::Settings2).xsmall())
-                                    .child(if self.yolo {
+                                    .child(if yolo {
                                         "Auto-approve tools"
                                     } else {
                                         "Ask before tools"
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_approval_mode(!this.yolo, cx);
-                                    })),
-                            )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_approval_mode(!yolo, cx);
+                                    }))
+                            })
                             .child(
                                 h_flex()
                                     .id("skills-picker")

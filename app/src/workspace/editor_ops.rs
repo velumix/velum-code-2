@@ -668,7 +668,7 @@ impl Workspace {
         let workspace_dir = PathBuf::from(self.workspace_path());
         let cp_label = format!("Inline Edit: {}", target.display_ref);
         let app = app.clone();
-        let yolo = self.yolo;
+        let yolo = self.active_yolo();
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
         let already_running = self.threads[active_ix].running;

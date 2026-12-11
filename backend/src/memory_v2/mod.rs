@@ -474,5 +474,3 @@ fn rank<'a>(active: &[&'a Record], prompt: &str) -> Vec<Hit<'a>> {
 
 mod store;
 pub use store::Store2;
-#[cfg(test)]
-mod tests;

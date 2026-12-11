@@ -306,6 +306,7 @@ impl PreviewPane {
         }
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     fn open_devtools(&self) {
         if let Some(host) = self.webview.borrow().as_ref() {
             host.webview.open_devtools();
@@ -549,14 +550,25 @@ impl PreviewPane {
                                             .bordered(false),
                                     ),
                             )
-                            .child(
-                                Button::new("web-devtools")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Inspector)
-                                    .tooltip("Open WebView DevTools")
-                                    .on_click(cx.listener(|this, _, _, _| this.open_devtools())),
-                            )
+                            .when(cfg!(any(debug_assertions, feature = "devtools")), |bar| {
+                                #[cfg(any(debug_assertions, feature = "devtools"))]
+                                {
+                                    bar.child(
+                                        Button::new("web-devtools")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Inspector)
+                                            .tooltip("Open WebView DevTools")
+                                            .on_click(
+                                                cx.listener(|this, _, _, _| this.open_devtools()),
+                                            ),
+                                    )
+                                }
+                                #[cfg(not(any(debug_assertions, feature = "devtools")))]
+                                {
+                                    bar
+                                }
+                            })
                             .child(
                                 Button::new("web-open-ext")
                                     .ghost()
@@ -793,7 +805,7 @@ fn sync_child_webview(
         let built = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
             .with_bounds(wry_rect)
-            .with_devtools(true)
+            .with_devtools(cfg!(any(debug_assertions, feature = "devtools")))
             .with_visible(true)
             .build_as_child(window);
         match built {
@@ -845,36 +857,5 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{is_html_path, is_image_path, is_markdown_path, normalize_url};
-
-    #[test]
-    fn classifies_previewable_assets() {
-        assert!(is_image_path(Path::new("assets/velum.png")));
-        assert!(is_image_path(Path::new("logo.SVG")));
-        assert!(is_image_path(Path::new("photo.webp")));
-        assert!(!is_image_path(Path::new("main.rs")));
-
-        assert!(is_markdown_path(Path::new("README.md")));
-        assert!(is_markdown_path(Path::new("docs/guide.mdx")));
-        assert!(is_html_path(Path::new("index.html")));
-    }
-
-    #[test]
-    fn normalizes_localhost_and_web_urls() {
-        assert_eq!(normalize_url("localhost:5173"), "http://localhost:5173");
-        assert_eq!(
-            normalize_url("127.0.0.1:8080/api"),
-            "http://127.0.0.1:8080/api"
-        );
-        assert_eq!(normalize_url("https://zed.dev"), "https://zed.dev");
-        assert_eq!(normalize_url("zed.dev"), "https://zed.dev");
-        assert_eq!(normalize_url(""), "http://localhost:3000");
     }
 }

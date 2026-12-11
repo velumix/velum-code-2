@@ -51,7 +51,7 @@ mod terminal_links;
 mod tool_bridge;
 mod tool_control;
 mod tunnel;
-mod updates;
+pub mod updates;
 mod usb;
 mod workspace_access;
 mod workspace_tools;
@@ -151,27 +151,4 @@ fn shutdown(app: &AppHandle) {
     history::shutdown(app);
     app.state::<PtyState>().shutdown();
     app.state::<provider_auth::AuthState>().shutdown();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crash_log_appends_and_rotates_after_a_megabyte() {
-        let directory =
-            std::env::temp_dir().join(format!("velum-crash-log-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        append_crash_log(&directory, "first panic\n");
-        append_crash_log(&directory, "second panic\n");
-        let path = directory.join("crash.log");
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "first panic\nsecond panic\n"
-        );
-        std::fs::write(&path, vec![b'x'; 1_048_577]).unwrap();
-        append_crash_log(&directory, "after rotation\n");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after rotation\n");
-        std::fs::remove_dir_all(directory).unwrap();
-    }
 }

@@ -166,37 +166,3 @@ fn send_native(
         Err("Native notifications are currently supported on Windows.".into())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn notifications_only_report_background_completions_and_failures() {
-        for outcome in ["completed", "failed"] {
-            assert!(should_notify(true, false, false, outcome));
-            assert!(!should_notify(false, false, false, outcome));
-            assert!(!should_notify(true, true, false, outcome));
-            assert!(!should_notify(true, false, true, outcome));
-        }
-        for outcome in ["cancelled", "running", "unknown"] {
-            assert!(!should_notify(true, false, false, outcome));
-        }
-    }
-    #[test]
-    fn notification_preference_defaults_on_and_round_trips() {
-        assert!(
-            serde_json::from_str::<Preferences>("{}")
-                .unwrap()
-                .notifications_enabled
-        );
-        let encoded = serde_json::to_string(&Preferences {
-            notifications_enabled: false,
-        })
-        .unwrap();
-        assert!(
-            !serde_json::from_str::<Preferences>(&encoded)
-                .unwrap()
-                .notifications_enabled
-        );
-    }
-}

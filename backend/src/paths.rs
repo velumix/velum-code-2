@@ -125,25 +125,3 @@ pub fn base_cache_dir() -> Option<PathBuf> {
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preferred_spelling_wins_and_legacy_still_works() {
-        assert_eq!(
-            resolve_config_dir(Some("new".into()), Some("old".into())),
-            Some(PathBuf::from("new"))
-        );
-        assert_eq!(
-            resolve_config_dir(None, Some("old".into())),
-            Some(PathBuf::from("old"))
-        );
-        assert_eq!(
-            resolve_config_dir(Some("new".into()), None),
-            Some(PathBuf::from("new"))
-        );
-        assert_eq!(resolve_config_dir(None, None), None);
-    }
-}

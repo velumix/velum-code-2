@@ -30,23 +30,33 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-/// One bundled phone-interface file, replacing the old compile-time
-/// asset resolver. Assets ship beside the executable (`dist/` first,
-/// then `remote-assets/`); when a build ships none — as GPUI builds
-/// currently don't — lookups return `None` and listeners refuse to
-/// start, exactly as they did when the embedded asset was missing.
+const EMBEDDED_REMOTE_HTML: &[u8] = include_bytes!("assets/remote.html");
+const EMBEDDED_REMOTE_JS: &[u8] = include_bytes!("assets/remote.js");
+
+/// One bundled phone-interface file. Checks optional on-disk overrides beside
+/// the executable (`dist/` first, then `remote-assets/`) and falls back to the
+/// compile-time embedded companion UI (`remote.html` + `assets/remote.js`), so
+/// installed GPUI builds always have a working Remote Companion UI.
 pub(super) fn bundled_asset(name: &str) -> Option<(Vec<u8>, &'static str)> {
     if name.is_empty() || name.contains("..") || name.contains('\\') || name.starts_with('/') {
         return None;
     }
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for folder in ["dist", "remote-assets"] {
-        let candidate = exe_dir.join(folder).join(name);
-        if let Ok(bytes) = std::fs::read(&candidate) {
-            return Some((bytes, mime_for(name)));
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        for folder in ["dist", "remote-assets"] {
+            let candidate = exe_dir.join(folder).join(name);
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                return Some((bytes, mime_for(name)));
+            }
         }
     }
-    None
+    match name {
+        "remote.html" => Some((EMBEDDED_REMOTE_HTML.to_vec(), mime_for(name))),
+        "assets/remote.js" => Some((EMBEDDED_REMOTE_JS.to_vec(), mime_for(name))),
+        _ => None,
+    }
 }
 
 fn mime_for(name: &str) -> &'static str {
@@ -232,7 +242,7 @@ fn status(core: &Core) -> Status {
             .saved
             .devices
             .iter()
-            .filter(|d| d.expires_at > remote_auth::now())
+            .filter(|d| d.effective_expires_at() > remote_auth::now())
             .map(Device::public)
             .collect(),
         pending: inner.auth.pending(remote_auth::now()),
@@ -685,11 +695,13 @@ fn authenticate(state: &WebState, headers: &HeaderMap, control: bool) -> Result<
         )
         .filter(|device| Transport::of_device(device) == state.transport)
         .ok_or_else(unauthorized)?;
-    if control && !device.control {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "This phone has view-only access.".into(),
-        ));
+    if control && (!device.effective_control() || state.transport == Transport::Lan) {
+        let message = if state.transport == Transport::Lan {
+            "Local Wi-Fi (LAN) devices have view-only access over HTTP. Use Tailscale, Cloudflare Tunnel, or USB for full control."
+        } else {
+            "This phone has view-only access."
+        };
+        return Err(ApiError(StatusCode::FORBIDDEN, message.into()));
     }
     Ok(device)
 }
@@ -793,7 +805,12 @@ async fn finish(
     response.headers_mut().insert(
         "set-cookie",
         HeaderValue::from_str(
-            &state.cookie(token, device.expires_at.saturating_sub(remote_auth::now())),
+            &state.cookie(
+                token,
+                device
+                    .effective_expires_at()
+                    .saturating_sub(remote_auth::now()),
+            ),
         )
         .map_err(|_| bad("Invalid login."))?,
     );

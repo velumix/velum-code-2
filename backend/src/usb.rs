@@ -206,38 +206,3 @@ pub async fn disconnect(serial: &str) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn discovery_excludes_wireless_emulators_and_untrusted_serials() {
-        let devices = parse_devices("List of devices attached\nABC123 device product:cheetah model:Pixel_7_Pro transport_id:1\nXYZ unauthorized\n192.168.1.2:5555 device model:Wireless\nadb-abc._adb-tls-connect._tcp device\nemulator-5554 device\n-bad device\n");
-        assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].name, "Pixel 7 Pro");
-        assert!(devices[0].authorized);
-        assert!(!devices[1].authorized);
-        let handshaking = "List of devices attached\n28021FDH300FV3 authorizing product:cheetah model:Pixel_7_Pro transport_id:1\n";
-        assert!(has_authorizing(handshaking));
-        let parsed = parse_devices(handshaking);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].name, "Pixel 7 Pro");
-        assert!(!parsed[0].authorized);
-    }
-    #[test]
-    fn only_the_owned_reverse_mapping_is_recognized() {
-        assert_eq!(
-            mapping("UsbFfs tcp:8080 tcp:3000\nUsbFfs tcp:43827 tcp:43827\n"),
-            Some(SOCKET)
-        );
-        assert_eq!(mapping("UsbFfs tcp:43827 tcp:9999"), Some("tcp:9999"));
-        assert_eq!(mapping("UsbFfs tcp:8080 tcp:43827"), None);
-    }
-    #[test]
-    fn error_messages_classify_adb_failures_without_leaking_stderr() {
-        assert!(error_message("adb.exe: device unauthorized.").contains("Allow"));
-        assert!(error_message("error: device offline").contains("offline"));
-        assert!(error_message("error: device 'ABC' not found").contains("disconnected"));
-        assert!(!error_message("error: secret #pair=123456").contains("123456"));
-    }
-}

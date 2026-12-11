@@ -125,9 +125,10 @@ impl Workspace {
                             parts.push(format!("{} snippet pack(s)", installed.snippet_count));
                         }
 
+                        let mut runtime_disabled_note = "";
                         if installed.main_entry.is_some() {
-                            parts.push("Node.js Extension Host runtime ready".to_owned());
-                            this.activate_runtime_extensions(cx);
+                            parts.push("Node.js runtime (installed disabled)".to_owned());
+                            runtime_disabled_note = " Open the Installed tab to review the code-execution warning and explicitly enable it.";
                         }
                         let detail = if parts.is_empty() {
                             "Installed (no color/icon theme or JS entrypoint found)".to_owned()
@@ -143,7 +144,7 @@ impl Workspace {
                         };
                         this.extensions_notice = Some((
                             format!(
-                                "{} v{} — {detail}.{theme_hint}",
+                                "{} v{} — {detail}.{theme_hint}{runtime_disabled_note}",
                                 installed.name, installed.version
                             ),
                             false,
@@ -158,6 +159,35 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Gates enabling runtime (`main_entry`) extensions behind an explicit
+    /// code-execution confirmation banner before activating in the Node.js host.
+    pub(crate) fn request_toggle_extension_enabled(
+        &mut self,
+        id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_runtime = self
+            .installed_extensions
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.main_entry.is_some());
+        if enabled && is_runtime {
+            self.pending_runtime_ext_enable = Some(id);
+            cx.notify();
+            return;
+        }
+        if self.pending_runtime_ext_enable.as_deref() == Some(id.as_str()) {
+            self.pending_runtime_ext_enable = None;
+        }
+        self.toggle_extension_enabled(id, enabled, cx);
+    }
+
+    pub(crate) fn confirm_enable_runtime_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pending_runtime_ext_enable = None;
+        self.toggle_extension_enabled(id, true, cx);
     }
 
     pub(crate) fn toggle_extension_enabled(
@@ -191,6 +221,9 @@ impl Workspace {
             Ok(all) => {
                 self.installed_extensions = all;
                 self.ext_readme_cache.remove(&id);
+                if self.pending_runtime_ext_enable.as_deref() == Some(id.as_str()) {
+                    self.pending_runtime_ext_enable = None;
+                }
                 self.ext_host.restart();
                 self.ext_status_items.clear();
                 self.ext_progress = None;

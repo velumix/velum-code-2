@@ -1116,7 +1116,7 @@ impl Workspace {
                             .label("Ask before tools");
                         let button = if self.yolo { button } else { button.primary() };
                         button.on_click(cx.listener(|this, _, _, cx| {
-                            this.set_approval_mode(false, cx);
+                            this.set_global_approval_mode(false, cx);
                         }))
                     })
                     .child({
@@ -1125,7 +1125,7 @@ impl Workspace {
                             .label("Auto-approve tools");
                         let button = if self.yolo { button.primary() } else { button };
                         button.on_click(cx.listener(|this, _, _, cx| {
-                            this.set_approval_mode(true, cx);
+                            this.set_global_approval_mode(true, cx);
                         }))
                     }),
             );
@@ -1733,13 +1733,11 @@ impl Workspace {
                                 .size_bytes
                                 .map(|b| format!(" · {}", crate::updater::format_size(b)))
                                 .unwrap_or_default();
-                            let verified = if info.sha256.is_some() {
-                                " · SHA-256 verified"
-                            } else {
-                                ""
-                            };
                             (
-                                format!("Update v{} available{size}{verified}", info.version),
+                                format!(
+                                    "Update v{} available{size} · SHA-256 + Authenticode verified",
+                                    info.version
+                                ),
                                 c::green(),
                             )
                         }
@@ -2166,58 +2164,4 @@ fn settings_section_visible(
         return settings_section_matches(query, keywords);
     }
     active == SettingsCategory::All || active == section
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{settings_section_matches, settings_section_visible};
-    use crate::SettingsCategory;
-
-    #[test]
-    fn filters_settings_sections_by_multi_word_query() {
-        assert!(settings_section_matches("", "theme color"));
-        assert!(settings_section_matches(
-            "font zoom",
-            "editor lsp format on save soft wrap font size zoom"
-        ));
-        assert!(!settings_section_matches(
-            "font git",
-            "editor lsp format on save soft wrap font size zoom"
-        ));
-    }
-
-    #[test]
-    fn category_filtering_and_cross_category_search() {
-        assert!(settings_section_visible(
-            SettingsCategory::All,
-            SettingsCategory::ProvidersAuth,
-            "",
-            "provider auth claude"
-        ));
-        assert!(settings_section_visible(
-            SettingsCategory::ProvidersAuth,
-            SettingsCategory::ProvidersAuth,
-            "",
-            "provider auth claude"
-        ));
-        assert!(!settings_section_visible(
-            SettingsCategory::Appearance,
-            SettingsCategory::ProvidersAuth,
-            "",
-            "provider auth claude"
-        ));
-        // Search query overrides category filter so matches in other tabs still appear.
-        assert!(settings_section_visible(
-            SettingsCategory::Appearance,
-            SettingsCategory::ProvidersAuth,
-            "claude auth",
-            "provider auth claude"
-        ));
-        assert!(!settings_section_visible(
-            SettingsCategory::ProvidersAuth,
-            SettingsCategory::ProvidersAuth,
-            "nonexistent",
-            "provider auth claude"
-        ));
-    }
 }

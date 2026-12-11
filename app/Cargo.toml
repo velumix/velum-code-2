@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 license = "Apache-2.0"
 
+[features]
+default = []
+devtools = ["wry/devtools"]
+
 # GPUI shell prototype for Velum's desktop UI (Zed-style).
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.15" }
@@ -30,7 +34,7 @@ portable-pty = "0.8"
 regex = "1"
 anyhow = "1"
 lsp-types = "0.97"
-wry = { version = "0.55", features = ["devtools"] }
+wry = "0.55"
 notify = "9"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
@@ -49,11 +53,3 @@ windows = { version = "0.61", features = [
 
 [build-dependencies]
 embed-resource = "=3.0.11"
-
-[profile.release]
-debug = false
-
-# VELUM PATCH: demand-driven vsync on Windows (see vendor/gpui-pre-windows,
-# grep "VELUM PATCH"). Idle windows no longer wake at the display refresh rate.
-[patch.crates-io]
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

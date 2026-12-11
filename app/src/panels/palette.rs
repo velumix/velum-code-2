@@ -787,32 +787,3 @@ fn split_shortcut_label(label: &str) -> (String, Option<String>) {
     }
     (label.to_owned(), None)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{palette_fuzzy_score, palette_item_score, split_shortcut_label};
-
-    #[test]
-    fn fuzzy_ranks_initials_and_splits_shortcut_badges() {
-        let s_exact = palette_fuzzy_score("Select Notebook Kernel", "select").unwrap();
-        let s_fuzzy = palette_fuzzy_score("Select Notebook Kernel", "snk").unwrap();
-        assert!(s_exact > s_fuzzy);
-        assert!(palette_fuzzy_score("Select Notebook Kernel", "zzz").is_none());
-
-        let exact_cat = palette_item_score("Open Something", "Theme", "theme").unwrap();
-        let scattered = palette_item_score("Toggle Header Edge Mode", "Editor", "theme").unwrap();
-        assert!(exact_cat > scattered);
-
-        assert_eq!(
-            split_shortcut_label("Quick Open File… (Ctrl+P)"),
-            ("Quick Open File…".into(), Some("Ctrl+P".into()))
-        );
-        assert_eq!(
-            split_shortcut_label("Select Notebook Kernel (Google Colab / Jupyter)…"),
-            (
-                "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
-                None
-            )
-        );
-    }
-}

@@ -10,10 +10,21 @@ use crate::backend::{self, Provider, ToolBridgePermissions};
 use crate::{palette as c, ViewKind, Workspace, MONO};
 
 impl Workspace {
-    /// Updates the approval mode (`yolo`) and synchronizes the active backend session when idle.
+    /// Updates the approval mode (`yolo`) for the active thread (or global default
+    /// when not in a bot conversation) and synchronizes the active backend session when idle.
     pub(crate) fn set_approval_mode(&mut self, yolo: bool, cx: &mut Context<Self>) {
-        self.yolo = yolo;
-        self.save_shell_preferences();
+        let per_thread = self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| t.yolo.is_some());
+        if per_thread {
+            if let Some(thread) = self.threads.get_mut(self.active) {
+                thread.yolo = Some(yolo);
+            }
+        } else {
+            self.yolo = yolo;
+            self.save_shell_preferences();
+        }
         if let (Some(app), Some(session_id)) = (
             self.app_handle(),
             self.threads
@@ -25,6 +36,33 @@ impl Workspace {
                     format!("Saved preference; active turn keeps prior mode ({err})."),
                     false,
                 ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Updates the global default tool approval mode from Settings and syncs
+    /// the active thread when it does not carry a per-bot override.
+    pub(crate) fn set_global_approval_mode(&mut self, yolo: bool, cx: &mut Context<Self>) {
+        self.yolo = yolo;
+        self.save_shell_preferences();
+        let uses_global = self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| t.yolo.is_none());
+        if uses_global {
+            if let (Some(app), Some(session_id)) = (
+                self.app_handle(),
+                self.threads
+                    .get(self.active)
+                    .and_then(|t| t.session.clone()),
+            ) {
+                if let Err(err) = backend::set_permissions(&app, &session_id, yolo) {
+                    self.tools_notice = Some((
+                        format!("Saved preference; active turn keeps prior mode ({err})."),
+                        false,
+                    ));
+                }
             }
         }
         cx.notify();
@@ -168,7 +206,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        match backend::check_access(&app, &session_id, self.yolo) {
+        match backend::check_access(&app, &session_id, self.active_yolo()) {
             Ok(()) => {
                 self.tools_notice = Some((
                     "Started live agent workspace access diagnostic turn in the Agent panel."

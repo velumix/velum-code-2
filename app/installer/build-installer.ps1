@@ -9,7 +9,12 @@
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$payload = Join-Path $root 'target\release\velum-code-2.exe'
+$workspaceRoot = Split-Path $root -Parent
+$payload = Join-Path $workspaceRoot 'target\release\velum-code-2.exe'
+if (-not (Test-Path $payload)) {
+    $fallback = Join-Path $root 'target\release\velum-code-2.exe'
+    if (Test-Path $fallback) { $payload = $fallback }
+}
 if (-not (Test-Path $payload)) { throw "Release build not found: $payload (run cargo build --release first)" }
 
 # Read package version from app\Cargo.toml so installer version never drifts.

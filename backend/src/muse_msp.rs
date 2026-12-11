@@ -41,6 +41,11 @@ pub struct Client {
     pub run_id: Option<String>,
     view: crate::muse_view::View,
     approvals: HashMap<String, Value>,
+    /// Approvals currently held by Muse's native automated reviewer
+    /// (`approval/reviewing`, `approval/updated` with `reviewStarted` /
+    /// `reviewCompleted`). Not presented as user prompts unless escalated via
+    /// `approval/request` / `approval/requested`.
+    reviewing: HashMap<String, Value>,
     before_turn: Vec<String>,
     before_turn_bytes: usize,
     interaction_epoch: u64,
@@ -105,6 +110,7 @@ impl Client {
             run_id: None,
             view: Default::default(),
             approvals: HashMap::new(),
+            reviewing: HashMap::new(),
             before_turn: vec![],
             before_turn_bytes: 0,
             interaction_epoch: 0,
@@ -252,11 +258,69 @@ impl Client {
             if method.starts_with("approval/") || method.starts_with("userInput/") {
                 self.interaction_epoch += 1;
             }
-            if matches!(
-                method,
-                "approval/request" | "approval/requested" | "approval/updated"
-            ) {
+            if matches!(method, "approval/request" | "approval/requested") {
+                let id = string(params, "approvalId");
+                self.reviewing.remove(&id);
                 self.present_approval(params)?;
+            } else if method == "approval/reviewing" {
+                if self.run_id.is_none()
+                    || params["turnId"].as_str() != self.run_id.as_deref()
+                    || self.completed
+                {
+                    return Ok(vec![]);
+                }
+                let id = string(params, "approvalId");
+                if !id.is_empty() {
+                    self.reviewing.insert(id, params.clone());
+                }
+                let tool = string(params, "toolName");
+                let text = if tool.is_empty() {
+                    "Muse reviewer checking tool permission…".into()
+                } else {
+                    format!("Muse reviewer checking {tool}…")
+                };
+                return Ok(vec![AgentEvent::Activity { text }]);
+            } else if method == "approval/updated" {
+                let id = string(params, "approvalId");
+                let change_kind = params["change"]["kind"].as_str().unwrap_or_default();
+                let non_prompt_change = matches!(
+                    change_kind,
+                    "reviewStarted"
+                        | "reviewCompleted"
+                        | "policyPersistence"
+                        | "alreadyTerminal"
+                        | "resolving"
+                );
+                if non_prompt_change {
+                    if let (Some(entry), Some(obj)) =
+                        (self.reviewing.get_mut(&id), params.as_object())
+                    {
+                        for (key, val) in obj {
+                            entry[key] = val.clone();
+                        }
+                    }
+                    if change_kind == "policyPersistence" && params["change"]["status"] == "failed"
+                    {
+                        let reason = string(&params["change"], "reason");
+                        if !reason.is_empty() {
+                            return Ok(vec![AgentEvent::Notice {
+                                text: format!("Muse could not save that approval rule: {reason}"),
+                            }]);
+                        }
+                    }
+                    return Ok(vec![]);
+                } else if self.approvals.contains_key(&id) {
+                    self.present_approval(params)?;
+                } else if let (Some(entry), Some(obj)) =
+                    (self.reviewing.get_mut(&id), params.as_object())
+                {
+                    for (key, val) in obj {
+                        entry[key] = val.clone();
+                    }
+                    return Ok(vec![]);
+                } else {
+                    self.present_approval(params)?;
+                }
             } else if matches!(method, "userInput/request" | "userInput/requested") {
                 self.present_question(params)?;
             } else if method == "approval/resolved" {
@@ -273,6 +337,7 @@ impl Client {
                     "cancelled"
                 };
                 self.denied |= status != "approved";
+                let resolved_by = params["resolvedBy"].as_str().filter(|s| !s.is_empty());
                 let source = self
                     .broker
                     .snapshot()
@@ -280,13 +345,18 @@ impl Client {
                     .into_iter()
                     .find(|r| r.id == format!("approval:{id}"))
                     .and_then(|r| r.source)
+                    .or_else(|| resolved_by.map(str::to_owned))
                     .unwrap_or_else(|| "provider".into());
                 self.broker.settle(
                     &format!("approval:{id}"),
                     status,
                     Some(format!("Muse: {decision}")),
                 );
-                let previous = self.approvals.remove(&id).unwrap_or_default();
+                let previous = self
+                    .approvals
+                    .remove(&id)
+                    .or_else(|| self.reviewing.remove(&id))
+                    .unwrap_or_default();
                 return Ok(vec![AgentEvent::Approval {
                     status: status.into(),
                     tool: previous["toolName"].as_str().map(str::to_owned),
@@ -565,11 +635,22 @@ impl Client {
             return Err("Muse sent a request with no available decision.".into());
         }
         let tool = string(&merged, "toolName");
-        let details = format!(
-            "{}\n\n{}",
-            serde_json::to_string_pretty(&merged["subject"]).unwrap_or_default(),
-            string(&merged, "rawArgs")
-        );
+        let reviewer_note = merged["reviewerReason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let details = match reviewer_note {
+            Some(reason) => format!(
+                "Reviewer note: {reason}\n\n{}\n\n{}",
+                serde_json::to_string_pretty(&merged["subject"]).unwrap_or_default(),
+                string(&merged, "rawArgs")
+            ),
+            None => format!(
+                "{}\n\n{}",
+                serde_json::to_string_pretty(&merged["subject"]).unwrap_or_default(),
+                string(&merged, "rawArgs")
+            ),
+        };
         let title = if merged["subagentOrigin"].is_object() {
             format!("Subagent permission: {tool}")
         } else {
@@ -697,6 +778,7 @@ mod tests {
                 run_id: Some(TURN.into()),
                 view: Default::default(),
                 approvals: HashMap::new(),
+                reviewing: HashMap::new(),
                 before_turn: vec![],
                 before_turn_bytes: 0,
                 interaction_epoch: 0,
@@ -746,139 +828,141 @@ mod tests {
         assert!(client.broker.waiting());
     }
     #[test]
-    fn early_approval_waits_for_authoritative_turn_ack() {
+    fn llm_judge_review_and_auto_approve_does_not_fail_or_prompt_user() {
         let (mut client, output) = peer();
-        client.run_id = None;
-        client.pending.insert(77, (Pending::Turn, Instant::now()));
-        client
-            .observe_line(
-                &json!({"id":"receipt","method":"approval/request","params":approval()})
-                    .to_string(),
-            )
-            .unwrap();
-        assert!(client.broker.snapshot().requests.is_empty());
-        assert!(output.try_recv().is_err());
-        client
-            .observe_line(
-                &json!({"id":77,"result":{"turnId":TURN,"disposition":"started"}}).to_string(),
-            )
-            .unwrap();
-        assert!(client.broker.waiting());
-        assert_eq!(wire(&output)["id"], "receipt");
-    }
-    #[test]
-    fn approval_ack_is_not_authoritative_resolution() {
-        let (mut client, output) = peer();
-        observe(&mut client, "approval/requested", approval()).unwrap();
-        respond(&client, "approval:approval-a", Some("allow_once"));
-        client.poll().unwrap();
-        let request = wire(&output);
-        assert_eq!(request["method"], "approval/decide");
-        assert_eq!(
-            request["params"]["requirementId"],
-            json!({"approvalId":"approval-a","sourceIndex":0})
-        );
-        assert!(request["params"].get("turnId").is_none());
-        assert_eq!(
-            uuid::Uuid::parse_str(request["params"]["commandId"].as_str().unwrap())
-                .unwrap()
-                .get_version_num(),
-            7
-        );
-        client
-            .observe_line(
-                &json!({"id":request["id"],"result":{"status":"accepted","terminal":true}})
-                    .to_string(),
-            )
-            .unwrap();
-        assert_eq!(client.broker.snapshot().requests[0].status, "submitting");
-        observe(&mut client,"approval/resolved",json!({"sessionId":SESSION,"turnId":TURN,"approvalId":"approval-a","decision":"approved"})).unwrap();
+        let events = observe(&mut client, "approval/reviewing", approval()).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::Activity { text }] if text.contains("powershell")
+        ));
         assert!(!client.broker.waiting());
-        assert!(!client.denied);
-    }
-    #[test]
-    fn stage_change_cancels_queued_grant_and_preserves_action_details() {
-        let (mut client, output) = peer();
-        observe(&mut client, "approval/requested", approval()).unwrap();
-        respond(&client, "approval:approval-a", Some("allow_once"));
-        observe(&mut client,"approval/updated",json!({"sessionId":SESSION,"approvalId":"approval-a","currentRequirementId":{"approvalId":"approval-a","sourceIndex":1},"availableChoices":approval()["availableChoices"]})).unwrap();
-        client.poll().unwrap();
-        assert!(output.try_recv().is_err());
-        let snapshot = client.broker.snapshot();
-        assert_eq!(snapshot.requests[0].status, "pending");
-        assert!(snapshot.requests[0].details.contains("echo QA"));
-        respond(&client, "approval:approval-a", Some("abort"));
-        client.poll().unwrap();
-        assert_eq!(wire(&output)["params"]["requirementId"]["sourceIndex"], 1);
-    }
-    #[test]
-    fn stop_prevents_queued_permission_from_reaching_transport() {
-        let (mut client, output) = peer();
-        observe(&mut client, "approval/requested", approval()).unwrap();
-        respond(&client, "approval:approval-a", Some("allow_once"));
-        client.broker.close("Stopped");
-        client.poll().unwrap();
-        assert!(output.try_recv().is_err());
-    }
-    #[test]
-    fn foreign_turn_and_receipt_session_are_rejected() {
-        let (mut client, output) = peer();
-        let mut params = approval();
-        params["turnId"] = json!("other");
-        assert!(observe(&mut client, "approval/requested", params).is_err());
-        let mut params = approval();
-        params["sessionId"] = json!("other");
-        assert!(client
-            .observe_line(&json!({"id":5,"method":"approval/request","params":params}).to_string())
-            .is_err());
         assert!(client.broker.snapshot().requests.is_empty());
-        assert!(output.try_recv().is_err());
-    }
-    #[test]
-    fn rejection_refresh_cannot_roll_back_a_newer_stage() {
-        let (mut client, output) = peer();
-        observe(&mut client, "approval/requested", approval()).unwrap();
-        respond(&client, "approval:approval-a", Some("allow_once"));
-        client.poll().unwrap();
-        let sent = wire(&output);
-        client
-            .observe_line(&json!({"id":sent["id"],"error":{"message":"stage changed"}}).to_string())
-            .unwrap();
-        let refresh = wire(&output);
-        assert_eq!(refresh["method"], "approval/listPending");
-        observe(&mut client,"approval/updated",json!({"sessionId":SESSION,"approvalId":"approval-a","currentRequirementId":{"approvalId":"approval-a","sourceIndex":1}})).unwrap();
-        client
-            .observe_line(
-                &json!({"id":refresh["id"],"result":{"approvals":[approval()],"userInputs":[]}})
-                    .to_string(),
-            )
-            .unwrap();
-        assert_eq!(wire(&output)["method"], "approval/listPending");
-        respond(&client, "approval:approval-a", Some("abort"));
-        client.poll().unwrap();
-        assert_eq!(wire(&output)["params"]["requirementId"]["sourceIndex"], 1);
-    }
-    #[test]
-    fn abort_is_blocked_and_completed_turn_expires_unanswered_requests() {
-        let (mut client, _output) = peer();
-        observe(&mut client, "approval/requested", approval()).unwrap();
-        observe(
+
+        // Real Muse 1.4.25 `approval/updated` frames omit `rawArgs`, `toolName`, and `turnId`.
+        let review_started = json!({
+            "sessionId": SESSION,
+            "approvalId": "approval-a",
+            "currentRequirementId": {"approvalId": "approval-a", "sourceIndex": 0},
+            "subject": {"kind": "shell", "command": "echo QA"},
+            "availableChoices": approval()["availableChoices"],
+            "change": {"kind": "reviewStarted"}
+        });
+        assert!(observe(&mut client, "approval/updated", review_started)
+            .unwrap()
+            .is_empty());
+
+        let review_completed = json!({
+            "sessionId": SESSION,
+            "approvalId": "approval-a",
+            "currentRequirementId": {"approvalId": "approval-a", "sourceIndex": 0},
+            "subject": {"kind": "shell", "command": "echo QA"},
+            "availableChoices": approval()["availableChoices"],
+            "change": {"kind": "reviewCompleted"}
+        });
+        assert!(observe(&mut client, "approval/updated", review_completed)
+            .unwrap()
+            .is_empty());
+        assert!(!client.broker.waiting());
+
+        let resolved = observe(
             &mut client,
             "approval/resolved",
-            json!({"sessionId":SESSION,"turnId":TURN,"approvalId":"approval-a","decision":"abort"}),
+            json!({
+                "sessionId": SESSION,
+                "turnId": TURN,
+                "approvalId": "approval-a",
+                "decision": "approved",
+                "policyResult": "allow",
+                "resolvedBy": "llmJudge"
+            }),
         )
         .unwrap();
-        assert!(client.denied);
-        assert_eq!(client.broker.snapshot().requests[0].status, "cancelled");
-        let (mut client, _output) = peer();
-        observe(&mut client, "approval/requested", approval()).unwrap();
+        assert!(!client.denied);
+        assert!(output.try_recv().is_err());
+        assert!(matches!(
+            resolved.as_slice(),
+            [AgentEvent::Approval { status, tool, summary }]
+                if status == "approved"
+                    && tool.as_deref() == Some("powershell")
+                    && summary.contains("llmJudge")
+        ));
+    }
+
+    #[test]
+    fn llm_judge_escalation_presents_prompt_with_reviewer_note_and_decides() {
+        let (mut client, output) = peer();
+        observe(&mut client, "approval/reviewing", approval()).unwrap();
         observe(
             &mut client,
-            "turn/completed",
-            json!({"sessionId":SESSION,"turnId":TURN,"terminal":"completed"}),
+            "approval/updated",
+            json!({
+                "sessionId": SESSION,
+                "approvalId": "approval-a",
+                "currentRequirementId": {"approvalId": "approval-a", "sourceIndex": 0},
+                "subject": {"kind": "shell", "command": "echo QA"},
+                "availableChoices": approval()["availableChoices"],
+                "change": {"kind": "reviewStarted"}
+            }),
         )
         .unwrap();
-        assert!(client.denied);
-        assert_eq!(client.broker.snapshot().requests[0].status, "expired");
+        observe(
+            &mut client,
+            "approval/updated",
+            json!({
+                "sessionId": SESSION,
+                "approvalId": "approval-a",
+                "currentRequirementId": {"approvalId": "approval-a", "sourceIndex": 0},
+                "subject": {"kind": "shell", "command": "echo QA"},
+                "availableChoices": approval()["availableChoices"],
+                "change": {"kind": "reviewCompleted"}
+            }),
+        )
+        .unwrap();
+
+        let mut escalated = approval();
+        escalated["judgeEscalated"] = json!(true);
+        escalated["reviewerReason"] = json!("Command requests network access outside sandbox.");
+        client
+            .observe_line(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "approval/request", "params": escalated})
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            wire(&output),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+        );
+        let snapshot = client.broker.snapshot();
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(snapshot.requests[0].status, "pending");
+        assert!(snapshot.requests[0]
+            .details
+            .contains("Reviewer note: Command requests network access outside sandbox."));
+
+        respond(&client, "approval:approval-a", Some("allow_once"));
+        client.poll().unwrap();
+        let decide = wire(&output);
+        assert_eq!(decide["method"], "approval/decide");
+        assert_eq!(decide["params"]["choiceId"], "allow_once");
+
+        // A policyPersistence update after submitting must not re-open the prompt.
+        let persistence = observe(
+            &mut client,
+            "approval/updated",
+            json!({
+                "sessionId": SESSION,
+                "approvalId": "approval-a",
+                "currentRequirementId": {"approvalId": "approval-a", "sourceIndex": 0},
+                "subject": {"kind": "shell", "command": "echo QA"},
+                "availableChoices": approval()["availableChoices"],
+                "change": {"kind": "policyPersistence", "status": "failed", "reason": "read-only policy file"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(client.broker.snapshot().requests[0].status, "submitting");
+        assert!(matches!(
+            persistence.as_slice(),
+            [AgentEvent::Notice { text }] if text.contains("read-only policy file")
+        ));
     }
 }

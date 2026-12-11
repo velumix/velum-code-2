@@ -68,6 +68,16 @@ impl Workspace {
             .unwrap_or(self.provider)
     }
 
+    /// Effective tool auto-approval mode (`yolo`) for the active conversation.
+    /// Bot conversations carry their own per-thread setting initialized from
+    /// the bot profile's `auto_approve_tools`.
+    pub(crate) fn active_yolo(&self) -> bool {
+        self.threads
+            .get(self.active)
+            .and_then(|t| t.yolo)
+            .unwrap_or(self.yolo)
+    }
+
     /// Pre-warms installed core providers (Muse, Antigravity, Claude, Codex,
     /// Bonsai, SubQ) in parallel background threads at startup so switching to
     /// Muse or opening its model/reasoning picker has zero cold-start lag.
@@ -173,6 +183,7 @@ impl Workspace {
             thread.bot = profile.name.clone().into();
             thread.bot_id = Some(profile.id.clone());
             thread.skill_ids = profile.skill_ids.clone();
+            thread.yolo = Some(profile.auto_approve_tools);
         }
         match backend::new_session(app, &id, workspace, provider, options, bot_id) {
             Ok(info) => {
@@ -349,6 +360,13 @@ impl Workspace {
                 if let Some(bot) = &info.bot {
                     thread.bot = bot.name.clone().into();
                     thread.bot_id = Some(bot.id.clone());
+                    let bot_yolo = info.live.as_ref().map(|live| live.yolo).or_else(|| {
+                        self.bots_view
+                            .as_ref()
+                            .and_then(|v| v.profiles.iter().find(|p| p.id == bot.id))
+                            .map(|p| p.auto_approve_tools)
+                    });
+                    thread.yolo = bot_yolo;
                 }
                 thread.title = summary.title.clone().into();
                 thread.when = relative_time(summary.modified).into();
@@ -494,7 +512,7 @@ impl Workspace {
         let workspace_dir = PathBuf::from(self.workspace_path());
         let cp_label = title_from(&text);
         let app = app.clone();
-        let yolo = self.yolo;
+        let yolo = self.active_yolo();
         let session_id = session.clone();
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
@@ -1177,16 +1195,27 @@ impl Workspace {
         let Some((session, snapshot)) = backend::decode_interactions(payload) else {
             return;
         };
-        let Some(ix) = self
+        if let Some(ix) = self
             .threads
             .iter()
             .position(|t| t.session.as_deref() == Some(session.as_str()))
-        else {
+        {
+            self.threads[ix].approvals = snapshot;
+            let approvals = self.threads[ix].approvals.clone();
+            self.threads[ix].monitor.on_interactions(&approvals);
+            cx.notify();
             return;
-        };
-        self.threads[ix].approvals = snapshot;
-        let approvals = self.threads[ix].approvals.clone();
-        self.threads[ix].monitor.on_interactions(&approvals);
+        }
+        let has_live = snapshot.active
+            && snapshot
+                .requests
+                .iter()
+                .any(|r| matches!(r.status.as_str(), "pending" | "submitting"));
+        if has_live {
+            self.automation_approvals.insert(session, snapshot);
+        } else {
+            self.automation_approvals.remove(&session);
+        }
         cx.notify();
     }
 

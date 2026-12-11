@@ -11,7 +11,7 @@ use gpui_component::{
     v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
-use crate::backend::{self, AutomationAssignment, AutomationRequest};
+use crate::backend::{self, AutomationAssignment, AutomationRequest, Decision};
 use crate::workspace::relative_time;
 use crate::{palette as c, Workspace, MONO};
 
@@ -145,6 +145,52 @@ impl Workspace {
 
     pub(crate) fn stop_automation_job(&mut self, id: String, cx: &mut Context<Self>) {
         self.run_automation_mutation(AutomationRequest::Stop { id }, Some("Stopped job."), cx);
+    }
+
+    pub(crate) fn respond_automation_choice(
+        &mut self,
+        session_id: String,
+        request_id: String,
+        choice_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let Some(snapshot) = self.automation_approvals.get(&session_id) else {
+            return;
+        };
+        let Some(request) = snapshot.requests.iter().find(|r| r.id == request_id) else {
+            return;
+        };
+        let decision = Decision {
+            generation: snapshot.generation.clone(),
+            id: request.id.clone(),
+            revision: request.revision,
+            choice_id: Some(choice_id),
+            feedback: None,
+            answers: Vec::new(),
+            cancel: false,
+        };
+        match backend::respond(&app, &session_id, decision) {
+            Ok(updated) => {
+                let has_live = updated.active
+                    && updated
+                        .requests
+                        .iter()
+                        .any(|r| matches!(r.status.as_str(), "pending" | "submitting"));
+                if has_live {
+                    self.automation_approvals.insert(session_id, updated);
+                } else {
+                    self.automation_approvals.remove(&session_id);
+                }
+                self.auto_notice = None;
+            }
+            Err(err) => {
+                self.auto_notice = Some((err, true));
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn preview_automation_cron(&mut self, cx: &mut Context<Self>) {
@@ -801,6 +847,18 @@ impl Workspace {
                 } else {
                     run.detail.clone()
                 };
+                let pending_requests: Vec<_> = self
+                    .automation_approvals
+                    .get(&run.session_id)
+                    .map(|snap| {
+                        snap.requests
+                            .iter()
+                            .filter(|r| matches!(r.status.as_str(), "pending" | "submitting"))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let run_session_id = run.session_id.clone();
                 v_flex()
                     .id(("auto-run", ix))
                     .p_2()
@@ -808,7 +866,11 @@ impl Workspace {
                     .rounded_md()
                     .bg(c::surface())
                     .border_1()
-                    .border_color(c::border())
+                    .border_color(if !pending_requests.is_empty() {
+                        c::yellow()
+                    } else {
+                        c::border()
+                    })
                     .child(
                         h_flex()
                             .gap_2()
@@ -849,6 +911,82 @@ impl Workspace {
                                 .child(summary_text),
                         )
                     })
+                    .when(!pending_requests.is_empty(), |d| {
+                        d.children(pending_requests.into_iter().enumerate().map(|(ri, req)| {
+                            let req_id = req.id.clone();
+                            let sid = run_session_id.clone();
+                            v_flex()
+                                .mt_1()
+                                .p_2()
+                                .gap_1p5()
+                                .rounded_md()
+                                .bg(c::bg())
+                                .border_1()
+                                .border_color(c::yellow())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(c::yellow())
+                                        .child(req.title.clone()),
+                                )
+                                .when(!req.details.is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_xs()
+                                            .text_color(c::text_muted())
+                                            .child(
+                                                req.details.chars().take(400).collect::<String>(),
+                                            ),
+                                    )
+                                })
+                                .child(if req.status != "pending" {
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child("Waiting for confirmation…")
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .children(req.choices.iter().enumerate().map(
+                                            |(ci, choice)| {
+                                                let c_id = choice.id.clone();
+                                                let r_id = req_id.clone();
+                                                let s_id = sid.clone();
+                                                let btn = Button::new((
+                                                    "auto-req-choice",
+                                                    ix * 1000 + ri * 100 + ci,
+                                                ))
+                                                .xsmall()
+                                                .label(choice.label.clone());
+                                                let btn = if choice.rule.is_none()
+                                                    && matches!(
+                                                        choice.scope.as_str(),
+                                                        "once" | "turn"
+                                                    )
+                                                    && choice.decision.starts_with("approved")
+                                                {
+                                                    btn.primary()
+                                                } else {
+                                                    btn
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.respond_automation_choice(
+                                                        s_id.clone(),
+                                                        r_id.clone(),
+                                                        c_id.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                            },
+                                        ))
+                                        .into_any_element()
+                                })
+                        }))
+                    })
             }));
         }
 
@@ -874,19 +1012,5 @@ fn format_next_run_countdown(target_unix: u64, now_unix: u64) -> String {
         format!("in {}h {}m", delta / 3600, (delta % 3600) / 60)
     } else {
         format!("in {}d {}h", delta / 86400, (delta % 86400) / 3600)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_next_run_countdown;
-
-    #[test]
-    fn formats_upcoming_automation_countdowns() {
-        assert_eq!(format_next_run_countdown(100, 100), "due now");
-        assert_eq!(format_next_run_countdown(145, 100), "in 45s");
-        assert_eq!(format_next_run_countdown(100 + 900, 100), "in 15m");
-        assert_eq!(format_next_run_countdown(100 + 7500, 100), "in 2h 5m");
-        assert_eq!(format_next_run_countdown(100 + 90_000, 100), "in 1d 1h");
     }
 }

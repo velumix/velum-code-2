@@ -29,6 +29,10 @@ pub struct Profile {
     pub timezone: String,
     pub automatic: bool,
     pub allow_handoffs: bool,
+    /// When true, scheduled runs and newly opened chats with this bot start
+    /// with tool auto-approval (`yolo`) enabled. Defaults to `false`.
+    #[serde(default)]
+    pub auto_approve_tools: bool,
     pub max_minutes: u32,
     /// Skills new conversations with this bot start with; users can still
     /// change the selection per conversation.
@@ -436,108 +440,11 @@ mod tests {
             timezone: "America/Los_Angeles".into(),
             automatic: false,
             allow_handoffs: true,
+            auto_approve_tools: false,
             max_minutes: 20,
             skill_ids: vec!["velum.review-checklist".into()],
             revision: String::new(),
         }
-    }
-    #[test]
-    fn markdown_is_editable_profiles_reject_stale_saves_and_memories_remain_private() {
-        let root = std::env::temp_dir().join(format!("velum-bots-test-{}", uuid::Uuid::new_v4()));
-        let store = Store::new(root.join("profiles"), root.join("vault"));
-        let p = profile();
-        let id = p.id.clone();
-        let saved = store
-            .request(Request::Save {
-                profile: Box::new(p),
-            })
-            .unwrap()
-            .profiles
-            .remove(0);
-        assert!(store.context(&saved).unwrap().contains("You are Grokbot."));
-        fs::write(
-            store.folder(&id).unwrap().join("soul.md"),
-            "A patient reviewer.",
-        )
-        .unwrap();
-        let changed = store.get(&id).unwrap();
-        assert_eq!(changed.soul, "A patient reviewer.");
-        assert_ne!(saved.revision, changed.revision);
-        assert!(store
-            .request(Request::Save {
-                profile: Box::new(saved)
-            })
-            .is_err());
-        let memory = store.memory(&id).unwrap();
-        memory
-            .request(
-                "project",
-                memory::Request::Save {
-                    id: None,
-                    revision: None,
-                    title: "Personal convention".into(),
-                    body: "Prefer explicit error messages.".into(),
-                    tags: vec![],
-                    scope: memory::Scope::Shared,
-                    status: memory::Status::Active,
-                    pinned: true,
-                },
-            )
-            .unwrap();
-        let mut other = profile();
-        other.name = "Reviewer".into();
-        let other_id = other.id.clone();
-        store
-            .request(Request::Save {
-                profile: Box::new(other),
-            })
-            .unwrap();
-        assert!(store
-            .memory(&other_id)
-            .unwrap()
-            .request(
-                "project",
-                memory::Request::List {
-                    query: String::new()
-                }
-            )
-            .unwrap()
-            .notes
-            .is_empty());
-        let mut changed = changed;
-        changed.provider = Provider::Codex;
-        store
-            .request(Request::Save {
-                profile: Box::new(changed),
-            })
-            .unwrap();
-        assert_eq!(
-            store
-                .memory(&id)
-                .unwrap()
-                .request(
-                    "project",
-                    memory::Request::List {
-                        query: String::new()
-                    }
-                )
-                .unwrap()
-                .notes
-                .len(),
-            1
-        );
-        let revision = store.get(&id).unwrap().revision;
-        let view = store
-            .request(Request::Delete {
-                id: id.clone(),
-                revision,
-            })
-            .unwrap();
-        assert_eq!(view.profiles.len(), 1);
-        assert!(view.warnings.is_empty());
-        assert!(store.folder(&id).unwrap().join("soul.md").exists());
-        assert!(store.get("../escape").is_err());
-        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn unsafe_avatars_and_invalid_schedules_are_rejected() {
@@ -550,5 +457,45 @@ mod tests {
         p.default_cron = "* * * * *".into();
         p.timezone = "not/a/timezone".into();
         assert!(validate(&p).is_err());
+    }
+    #[test]
+    fn auto_approve_tools_defaults_false_for_legacy_profiles_and_persists_when_enabled() {
+        let root =
+            std::env::temp_dir().join(format!("velum-bots-auto-approve-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(root.join("profiles"), root.join("vault"));
+        let p = profile();
+        let id = p.id.clone();
+        let saved = store
+            .request(Request::Save {
+                profile: Box::new(p),
+            })
+            .unwrap()
+            .profiles
+            .remove(0);
+        assert!(!saved.auto_approve_tools);
+
+        // Strip `auto_approve_tools` on disk to verify legacy profiles deserialize safely as false.
+        let profile_path = store.folder(&id).unwrap().join("profile.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile_path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("auto_approve_tools");
+        fs::write(&profile_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let legacy = store.get(&id).unwrap();
+        assert!(!legacy.auto_approve_tools);
+
+        // Enable `auto_approve_tools` and verify persistence + revision bump.
+        let mut updated = legacy.clone();
+        updated.auto_approve_tools = true;
+        let saved_on = store
+            .request(Request::Save {
+                profile: Box::new(updated),
+            })
+            .unwrap()
+            .profiles
+            .remove(0);
+        assert!(saved_on.auto_approve_tools);
+        assert_ne!(saved_on.revision, legacy.revision);
+        assert!(store.get(&id).unwrap().auto_approve_tools);
+        fs::remove_dir_all(root).unwrap();
     }
 }

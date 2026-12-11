@@ -356,12 +356,6 @@ impl Probe {
             }
         }
     }
-    #[cfg(test)]
-    pub fn observe_error(&mut self, text: &str) {
-        for evidence in error_evidence(&self.id, text) {
-            self.record_failure(&evidence);
-        }
-    }
     pub fn record_failure(&mut self, evidence: &OperationFailure) {
         self.report.record(
             evidence.operation,

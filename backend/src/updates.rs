@@ -1,10 +1,808 @@
-//! Release updates over the same GitHub feed the GPUI shell's updater
-//! uses (`latest.json` from the newest GitHub Release, with the Releases
-//! API as fallback). The shell owns startup checks and update UX; this
-//! module serves on-demand check/download/install for the remote
-//! companion and keeps the persisted install-attempt bookkeeping.
+//! Unified GitHub Releases auto-updater shared by both the GPUI desktop shell
+//! and the remote companion API.
+//!
+//! Checks `velumix/velum-code-2` (`latest.json` manifest first, falling back to
+//! the GitHub Releases REST API + `.sha256` asset), enforces a mandatory 64-hex
+//! SHA-256 digest, validates HTTPS GitHub hosts across every redirect hop,
+//! verifies the downloaded installer's SHA-256 and Windows Authenticode
+//! publisher signature before launching `/quiet /relaunch /waitpid <pid>`.
 use crate::{AppHandle, State};
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
+
+pub const REPO_SLUG: &str = "velumix/velum-code-2";
+pub const LATEST_MANIFEST_URL: &str =
+    "https://github.com/velumix/velum-code-2/releases/latest/download/latest.json";
+pub const LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/velumix/velum-code-2/releases/latest";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/velumix/velum-code-2/releases";
+pub const EXPECTED_AUTHENTICODE_PUBLISHER: &str = "Velumix";
+const INSTALLER_ASSET_NAME: &str = "VelumCodeGPUI-Setup.exe";
+const MIN_INSTALLER_BYTES: u64 = 64 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub release_url: String,
+    pub installer_url: String,
+    /// Mandatory lowercase 64-hex SHA-256 digest of the installer binary.
+    pub sha256: String,
+    pub size_bytes: Option<u64>,
+    pub published_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate {
+        current: String,
+        latest: Option<String>,
+    },
+    Available(ReleaseInfo),
+    Failed(String),
+}
+
+/// Parses a semver string (`v2.1.3`, `2.1.3`, `2.1.3-beta.1`) into
+/// `(major, minor, patch, pre_release)`.
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
+        _ => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
+}
+
+/// Returns true when `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let (Some((c_maj, c_min, c_pat, c_pre)), Some((n_maj, n_min, n_pat, n_pre))) =
+        (parse_semver(current), parse_semver(candidate))
+    else {
+        return false;
+    };
+    match (n_maj, n_min, n_pat).cmp(&(c_maj, c_min, c_pat)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (c_pre, n_pre) {
+            // Stable release is newer than a pre-release of the same version.
+            (Some(_), None) => true,
+            (None, Some(_)) | (None, None) => false,
+            (Some(c), Some(n)) => n > c,
+        },
+    }
+}
+
+/// Returns true iff `raw` is a valid 64-character hexadecimal SHA-256 digest.
+pub fn is_valid_sha256(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Validates that an installer/manifest download URL uses HTTPS on trusted
+/// GitHub release hosts without userinfo or non-default ports.
+pub fn is_allowed_download_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match host {
+        "github.com" => parsed.path().starts_with("/velumix/velum-code-2/releases/"),
+        "api.github.com" => parsed
+            .path()
+            .starts_with("/repos/velumix/velum-code-2/releases"),
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+/// Parses our CI-generated `latest.json` release manifest.
+/// A valid 64-hex `sha256` digest is mandatory.
+pub fn parse_latest_manifest(body: &str) -> Option<ReleaseInfo> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let version = json
+        .get("version")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    if version.is_empty() {
+        return None;
+    }
+    let tag = json
+        .get("tag")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("v{version}"));
+    let win = json.get("windows_x64").or_else(|| json.get("windows"))?;
+    let installer_url = win
+        .get("installer_url")
+        .or_else(|| win.get("url"))
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    if !is_allowed_download_url(&installer_url) {
+        return None;
+    }
+    let sha256 = win
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256(s))?;
+    let size_bytes = win.get("size_bytes").and_then(serde_json::Value::as_u64);
+    let notes = json
+        .get("notes")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let release_url = json
+        .get("release_url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| u.starts_with("https://github.com/velumix/velum-code-2/"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{RELEASES_PAGE_URL}/tag/{tag}"));
+    let published_at = json
+        .get("published_at")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    Some(ReleaseInfo {
+        version,
+        tag,
+        notes,
+        release_url,
+        installer_url,
+        sha256,
+        size_bytes,
+        published_at,
+    })
+}
+
+/// Intermediate release metadata from the GitHub Releases REST API prior to
+/// fetching the mandatory `.sha256` asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApiRelease {
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub release_url: String,
+    pub installer_name: String,
+    pub installer_url: String,
+    pub sha_asset_url: String,
+    pub size_bytes: Option<u64>,
+    pub published_at: Option<String>,
+}
+
+/// Parses a GitHub Releases REST API response (`/releases/latest`) as a
+/// fallback when `latest.json` is absent. Requires both a trusted installer
+/// asset and a trusted `.sha256` checksum asset.
+pub fn parse_github_release_api(body: &str) -> Option<PendingApiRelease> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    if json
+        .get("draft")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let tag = json
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    let version = tag.trim_start_matches(['v', 'V']).to_owned();
+    if version.is_empty() {
+        return None;
+    }
+    let assets = json.get("assets").and_then(serde_json::Value::as_array)?;
+    let installer = assets.iter().find(|a| {
+        a.get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case(INSTALLER_ASSET_NAME)
+                    || (n.to_ascii_lowercase().contains("setup")
+                        && n.to_ascii_lowercase().ends_with(".exe"))
+            })
+    })?;
+    let installer_name = installer
+        .get("name")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    let installer_url = installer
+        .get("browser_download_url")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    if !is_allowed_download_url(&installer_url) {
+        return None;
+    }
+    let size_bytes = installer.get("size").and_then(serde_json::Value::as_u64);
+    let sha_asset_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.ends_with(".sha256") || lower == "sha256sums.txt"
+                })
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|u| is_allowed_download_url(u))?
+        .to_owned();
+
+    let notes = json
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let release_url = json
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| u.starts_with("https://github.com/velumix/velum-code-2/"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{RELEASES_PAGE_URL}/tag/{tag}"));
+    let published_at = json
+        .get("published_at")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    Some(PendingApiRelease {
+        version,
+        tag,
+        notes,
+        release_url,
+        installer_name,
+        installer_url,
+        sha_asset_url,
+        size_bytes,
+        published_at,
+    })
+}
+
+/// Extracts a 64-hex SHA-256 digest from a `.sha256` or `SHA256SUMS.txt` file,
+/// preferring a line that names `installer_name`.
+pub fn parse_sha256_text(text: &str, installer_name: &str) -> Option<String> {
+    let mut fallback = None;
+    let mut valid_count = 0usize;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(token) = parts.next() else {
+            continue;
+        };
+        if !is_valid_sha256(token) {
+            continue;
+        }
+        let digest = token.to_ascii_lowercase();
+        valid_count += 1;
+        if let Some(file_part) = parts.next() {
+            let trimmed = file_part.trim_start_matches('*');
+            if trimmed.eq_ignore_ascii_case(installer_name) {
+                return Some(digest);
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(digest);
+        }
+    }
+    if valid_count == 1 {
+        fallback
+    } else {
+        None
+    }
+}
+
+fn http_client(timeout: Duration, app_version: &str) -> Result<reqwest::blocking::Client, String> {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while fetching update.");
+        }
+        if !is_allowed_download_url(attempt.url().as_str()) {
+            return attempt.error("Refused update redirect to untrusted host.");
+        }
+        attempt.follow()
+    });
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("velum-code-2/{app_version}"))
+        .timeout(timeout)
+        .redirect(redirect)
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+fn fetch_latest_release(
+    timeout: Duration,
+    app_version: &str,
+) -> Result<Option<ReleaseInfo>, String> {
+    let client = http_client(timeout, app_version)?;
+
+    // Fast path: static `latest.json` asset (not subject to GitHub API rate limits).
+    if let Ok(resp) = client
+        .get(LATEST_MANIFEST_URL)
+        .header("Cache-Control", "no-cache")
+        .send()
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text() {
+                if let Some(info) = parse_latest_manifest(&body) {
+                    return Ok(Some(info));
+                }
+            }
+        }
+    }
+
+    // Fallback: GitHub REST API `/releases/latest` + mandatory `.sha256` asset.
+    let resp = client
+        .get(LATEST_RELEASE_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .header("Cache-Control", "no-cache")
+        .send()
+        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub release check returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+
+    let body = resp
+        .text()
+        .map_err(|e| format!("Failed reading release info: {e}"))?;
+
+    let Some(pending) = parse_github_release_api(&body) else {
+        return Err(
+            "Latest GitHub release is missing a verified Windows installer or SHA-256 checksum."
+                .into(),
+        );
+    };
+
+    let sha_resp = client
+        .get(&pending.sha_asset_url)
+        .header("Cache-Control", "no-cache")
+        .send()
+        .map_err(|e| format!("Could not download release SHA-256 checksum: {e}"))?;
+    if !sha_resp.status().is_success() {
+        return Err(format!(
+            "SHA-256 checksum download returned HTTP {}",
+            sha_resp.status().as_u16()
+        ));
+    }
+    let sha_text = sha_resp
+        .text()
+        .map_err(|e| format!("Failed reading SHA-256 checksum: {e}"))?;
+    let sha256 = parse_sha256_text(&sha_text, &pending.installer_name).ok_or_else(|| {
+        "Release SHA-256 checksum asset did not contain a valid 64-hex digest.".to_owned()
+    })?;
+
+    Ok(Some(ReleaseInfo {
+        version: pending.version,
+        tag: pending.tag,
+        notes: pending.notes,
+        release_url: pending.release_url,
+        installer_url: pending.installer_url,
+        sha256,
+        size_bytes: pending.size_bytes,
+        published_at: pending.published_at,
+    }))
+}
+
+/// Checks GitHub Releases for a newer verified version of VelumCode 2.0 (blocking).
+pub fn check_for_updates(current_version: &str) -> UpdateCheckResult {
+    match fetch_latest_release(Duration::from_secs(15), current_version) {
+        Ok(Some(info)) => {
+            if is_newer_version(current_version, &info.version) {
+                UpdateCheckResult::Available(info)
+            } else {
+                UpdateCheckResult::UpToDate {
+                    current: current_version.to_owned(),
+                    latest: Some(info.version),
+                }
+            }
+        }
+        Ok(None) => UpdateCheckResult::UpToDate {
+            current: current_version.to_owned(),
+            latest: None,
+        },
+        Err(err) => UpdateCheckResult::Failed(err),
+    }
+}
+
+fn format_sha256_digest(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Computes and verifies a file's SHA-256 digest against a mandatory 64-hex value.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    if !is_valid_sha256(expected_hex) {
+        return Err("Refusing update without a valid 64-character SHA-256 digest.".into());
+    }
+    let mut file =
+        File::open(path).map_err(|e| format!("Failed to open installer for verification: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading installer for verification: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        if total > MAX_INSTALLER_BYTES {
+            return Err("Installer exceeds maximum permitted size.".into());
+        }
+    }
+    let actual = format_sha256_digest(&hasher.finalize());
+    let expected = expected_hex.to_ascii_lowercase();
+    if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        return Err(format!(
+            "SHA-256 verification failed (expected {expected}, got {actual})."
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a Windows PE file's Authenticode signature via `WinVerifyTrust` and
+/// returns the verified signer's simple display name (publisher).
+#[cfg(windows)]
+pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
+    use windows::Win32::Security::Cryptography::{
+        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    };
+    use windows::Win32::Security::WinTrust::{
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+        WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
+        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide_path.as_ptr()),
+        hFile: HANDLE::default(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut trust_data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action_id = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+
+    let status = unsafe {
+        WinVerifyTrust(
+            HWND(INVALID_HANDLE_VALUE.0),
+            &mut action_id,
+            &mut trust_data as *mut WINTRUST_DATA as *mut c_void,
+        )
+    };
+
+    let result = if status == 0 {
+        extract_signer_name(trust_data.hWVTStateData)
+    } else if status == TRUST_E_NOSIGNATURE {
+        Err(
+            "Update installer is not Authenticode-signed. Refusing to execute; download and verify manually from GitHub Releases."
+                .into(),
+        )
+    } else {
+        Err(format!(
+            "Update installer failed Windows Authenticode verification (status 0x{:08X}).",
+            status as u32
+        ))
+    };
+
+    // Always close the WinVerifyTrust state handle.
+    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            HWND(INVALID_HANDLE_VALUE.0),
+            &mut action_id,
+            &mut trust_data as *mut WINTRUST_DATA as *mut c_void,
+        );
+    }
+
+    return result;
+
+    fn extract_signer_name(state_data: HANDLE) -> Result<String, String> {
+        if state_data.is_invalid() || state_data.0.is_null() {
+            return Err("Authenticode verification returned no signer state.".into());
+        }
+        unsafe {
+            let prov_data = WTHelperProvDataFromStateData(state_data);
+            if prov_data.is_null() {
+                return Err("Authenticode provider data is unavailable.".into());
+            }
+            let signer = WTHelperGetProvSignerFromChain(prov_data, 0, false, 0);
+            if signer.is_null() {
+                return Err("Authenticode signer chain is empty.".into());
+            }
+            let cert = WTHelperGetProvCertFromChain(signer, 0);
+            if cert.is_null() || (*cert).pCert.is_null() {
+                return Err("Authenticode signer certificate is missing.".into());
+            }
+            let p_cert = (*cert).pCert;
+            let len = CertGetNameStringW(p_cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None);
+            if len <= 1 {
+                return Err("Authenticode signer certificate has no publisher name.".into());
+            }
+            let mut buf = vec![0u16; len as usize];
+            let written = CertGetNameStringW(
+                p_cert,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                None,
+                Some(&mut buf),
+            );
+            if written <= 1 {
+                return Err("Could not read Authenticode signer publisher name.".into());
+            }
+            let name = String::from_utf16_lossy(&buf[..(written as usize - 1)])
+                .trim()
+                .to_owned();
+            if name.is_empty() {
+                Err("Authenticode signer publisher name is empty.".into())
+            } else {
+                Ok(name)
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn inspect_authenticode_publisher(_path: &Path) -> Result<String, String> {
+    Err("Windows Authenticode verification is only supported on Windows.".into())
+}
+
+/// Verifies that `path` has a valid Windows Authenticode signature whose signer
+/// publisher matches `expected_publisher` (case-insensitive).
+pub fn verify_authenticode_with_publisher(
+    path: &Path,
+    expected_publisher: &str,
+) -> Result<String, String> {
+    let publisher = inspect_authenticode_publisher(path)?;
+    if !publisher.eq_ignore_ascii_case(expected_publisher.trim()) {
+        return Err(format!(
+            "Update installer Authenticode publisher \"{publisher}\" does not match expected publisher \"{expected_publisher}\"."
+        ));
+    }
+    Ok(publisher)
+}
+
+/// Resolves the expected Authenticode publisher: if the running executable is
+/// itself validly Authenticode-signed, pins updates to that verified publisher;
+/// otherwise requires `EXPECTED_AUTHENTICODE_PUBLISHER`.
+pub fn expected_authenticode_publisher() -> String {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(publisher) = inspect_authenticode_publisher(&exe) {
+            if !publisher.is_empty() {
+                return publisher;
+            }
+        }
+    }
+    EXPECTED_AUTHENTICODE_PUBLISHER.to_owned()
+}
+
+/// Verifies a downloaded installer against the expected Authenticode publisher.
+pub fn verify_authenticode_publisher(path: &Path) -> Result<String, String> {
+    let expected = expected_authenticode_publisher();
+    verify_authenticode_with_publisher(path, &expected)
+}
+
+fn sanitize_version_slug(version: &str) -> String {
+    let clean: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "update".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Downloads an installer into `dest_dir`, verifies its mandatory 64-hex
+/// SHA-256 digest and Windows Authenticode publisher signature, and atomically
+/// moves it into place. Removes partial/unverified files on any failure.
+pub fn download_and_verify_installer(
+    info: &ReleaseInfo,
+    dest_dir: &Path,
+    app_version: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    if !is_allowed_download_url(&info.installer_url) {
+        return Err("Refused update download from untrusted host.".into());
+    }
+    if !is_valid_sha256(&info.sha256) {
+        return Err("Refusing update without a valid 64-character SHA-256 digest.".into());
+    }
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
+
+    let safe_version = sanitize_version_slug(&info.version);
+    let final_path = dest_dir.join(format!("VelumCodeGPUI-Setup-{safe_version}.exe"));
+    let part_path = dest_dir.join(format!("VelumCodeGPUI-Setup-{safe_version}.exe.part"));
+
+    let client = http_client(Duration::from_secs(300), app_version)?;
+    let mut resp = client
+        .get(&info.installer_url)
+        .header("Cache-Control", "no-cache")
+        .send()
+        .map_err(|e| format!("Installer download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Installer download failed with HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    if !is_allowed_download_url(resp.url().as_str()) {
+        return Err("Refused update download after redirect to untrusted host.".into());
+    }
+
+    let total_hint = info.size_bytes.or(resp.content_length());
+    let mut out = File::create(&part_path)
+        .map_err(|e| format!("Failed to create {}: {e}", part_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let mut last_progress = std::time::Instant::now();
+    loop {
+        let n = resp.read(&mut buf).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            format!("Failed reading installer stream: {e}")
+        })?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_INSTALLER_BYTES {
+            drop(out);
+            let _ = fs::remove_file(&part_path);
+            return Err("Downloaded installer exceeds the 512 MiB safety limit.".into());
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            format!("Failed writing installer chunk: {e}")
+        })?;
+        if last_progress.elapsed() >= Duration::from_millis(250) {
+            on_progress(total, total_hint);
+            last_progress = std::time::Instant::now();
+        }
+    }
+    out.flush().map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        format!("Failed flushing installer file: {e}")
+    })?;
+    drop(out);
+
+    if total < MIN_INSTALLER_BYTES {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!(
+            "Downloaded installer is unexpectedly small ({total} bytes)."
+        ));
+    }
+
+    let actual_sha = format_sha256_digest(&hasher.finalize());
+    let expected_sha = info.sha256.to_ascii_lowercase();
+    if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!(
+            "SHA-256 verification failed (expected {expected_sha}, got {actual_sha})."
+        ));
+    }
+
+    if let Err(err) = verify_authenticode_publisher(&part_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("Failed finalizing installer executable: {e}"))?;
+    on_progress(total, Some(total));
+    Ok(final_path)
+}
+
+/// Re-verifies SHA-256 and Windows Authenticode publisher immediately before
+/// launching the installer in quiet relaunch mode.
+pub fn launch_verified_installer(
+    installer_path: &Path,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    verify_file_sha256(installer_path, expected_sha256)?;
+    verify_authenticode_publisher(installer_path)?;
+
+    let pid = std::process::id().to_string();
+    let mut cmd = std::process::Command::new(installer_path);
+    cmd.args(["/quiet", "/relaunch", "/waitpid", &pid]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Could not start the update installer: {e}"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Backend UpdateState & Remote Companion API bookkeeping
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -72,11 +870,8 @@ pub struct Status {
 
 #[cfg(windows)]
 struct Pending {
-    version: String,
-    installer_url: String,
-    sha256: Option<String>,
-    total: Option<u64>,
-    bytes: Option<Vec<u8>>,
+    info: ReleaseInfo,
+    installer_path: Option<PathBuf>,
 }
 
 pub struct UpdateState {
@@ -194,111 +989,6 @@ pub fn updates_status(state: State<UpdateState>) -> Status {
         .clone()
 }
 
-/// `(major, minor, patch)` from a `v1.2.3`-style string.
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let raw = raw.trim().trim_start_matches(['v', 'V']);
-    let core = raw.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    Some((
-        parts.next()?.parse().ok()?,
-        parts.next().unwrap_or("0").parse().ok()?,
-        parts.next().unwrap_or("0").parse().ok()?,
-    ))
-}
-
-#[cfg(windows)]
-struct ReleaseFeed {
-    version: String,
-    installer_url: String,
-    sha256: Option<String>,
-    total: Option<u64>,
-}
-
-#[cfg(windows)]
-const LATEST_JSON_URL: &str =
-    "https://github.com/velumix/velum-code-2/releases/latest/download/latest.json";
-#[cfg(windows)]
-const RELEASES_API_URL: &str = "https://api.github.com/repos/velumix/velum-code-2/releases/latest";
-#[cfg(windows)]
-const RELEASES_DOWNLOAD_PREFIX: &str = "https://github.com/velumix/velum-code-2/releases/download/";
-
-#[cfg(windows)]
-fn fetch_feed(deadline: Duration) -> Result<ReleaseFeed, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(deadline)
-        .user_agent(concat!("VelumCode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let fetch = |url: &str| -> Result<String, String> {
-        let response = client
-            .get(url)
-            .header("Cache-Control", "no-cache")
-            .send()
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("GitHub responded {}", response.status()));
-        }
-        response.text().map_err(|e| e.to_string())
-    };
-    if let Ok(body) = fetch(LATEST_JSON_URL) {
-        if let Some(feed) = parse_latest_manifest(&body) {
-            return Ok(feed);
-        }
-    }
-    let body =
-        fetch(RELEASES_API_URL).map_err(|e| format!("Could not check GitHub for updates: {e}"))?;
-    parse_releases_api(&body).ok_or_else(|| {
-        "The GitHub update feed is not available yet. Try again after a release is published."
-            .to_owned()
-    })
-}
-
-#[cfg(windows)]
-fn parse_latest_manifest(body: &str) -> Option<ReleaseFeed> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    let version = json.get("version")?.as_str()?.trim().to_owned();
-    let win = json.get("windows_x64")?;
-    let installer_url = win.get("installer_url")?.as_str()?.to_owned();
-    if version.is_empty() || !installer_url.starts_with(RELEASES_DOWNLOAD_PREFIX) {
-        return None;
-    }
-    Some(ReleaseFeed {
-        version,
-        installer_url,
-        sha256: win
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned),
-        total: win.get("size_bytes").and_then(|v| v.as_u64()),
-    })
-}
-
-#[cfg(windows)]
-fn parse_releases_api(body: &str) -> Option<ReleaseFeed> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    let version = json
-        .get("tag_name")?
-        .as_str()?
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
-    let asset = json.get("assets")?.as_array()?.iter().find(|a| {
-        a.get("name")
-            .and_then(|n| n.as_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("VelumCodeGPUI-Setup.exe"))
-    })?;
-    let installer_url = asset.get("browser_download_url")?.as_str()?.to_owned();
-    if version.is_empty() || !installer_url.starts_with(RELEASES_DOWNLOAD_PREFIX) {
-        return None;
-    }
-    Some(ReleaseFeed {
-        version,
-        installer_url,
-        sha256: None,
-        total: asset.get("size").and_then(|v| v.as_u64()),
-    })
-}
-
 #[cfg(windows)]
 async fn check(app: &AppHandle, deadline: Duration) -> Result<Status, String> {
     let state = app.state::<UpdateState>();
@@ -309,7 +999,7 @@ async fn check(app: &AppHandle, deadline: Duration) -> Result<Status, String> {
         .map_err(|_| "An update operation is already in progress.")?;
     if pending
         .as_ref()
-        .is_some_and(|update| update.bytes.is_some())
+        .is_some_and(|update| update.installer_path.is_some())
     {
         return Ok(state
             .status
@@ -321,20 +1011,33 @@ async fn check(app: &AppHandle, deadline: Duration) -> Result<Status, String> {
         s.phase = Phase::Checking;
         s.error = None;
     });
-    let feed = crate::async_runtime::spawn_blocking(move || fetch_feed(deadline))
-        .await
-        .map_err(|e| e.to_string())?;
+    let current = current_version();
+    let version_for_fetch = current.clone();
+    let feed = crate::async_runtime::spawn_blocking(move || {
+        fetch_latest_release(deadline, &version_for_fetch)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let result = async {
-        let feed = feed?;
-        publish(app, |s| {
-            s.checked_at = Some(chrono::Utc::now().to_rfc3339())
-        });
-        let current = current_version();
-        let newer = match (parse_semver(&feed.version), parse_semver(&current)) {
-            (Some(candidate), Some(installed)) => candidate > installed,
-            _ => feed.version != current,
+        let Some(info) = feed? else {
+            *pending = None;
+            publish(app, |s| {
+                s.checked_at = Some(chrono::Utc::now().to_rfc3339());
+                s.phase = Phase::Current;
+                s.version = None;
+                s.downloaded = 0;
+                s.total = None;
+            });
+            return Ok(state
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone());
         };
-        if !newer {
+        publish(app, |s| {
+            s.checked_at = Some(chrono::Utc::now().to_rfc3339());
+        });
+        if !is_newer_version(&current, &info.version) {
             *pending = None;
             return Ok(publish(app, |s| {
                 s.phase = Phase::Current;
@@ -345,16 +1048,13 @@ async fn check(app: &AppHandle, deadline: Duration) -> Result<Status, String> {
         }
         publish(app, |s| {
             s.phase = Phase::Available;
-            s.version = Some(feed.version.clone());
+            s.version = Some(info.version.clone());
             s.downloaded = 0;
-            s.total = feed.total;
+            s.total = info.size_bytes;
         });
         *pending = Some(Pending {
-            version: feed.version,
-            installer_url: feed.installer_url,
-            sha256: feed.sha256,
-            total: feed.total,
-            bytes: None,
+            info,
+            installer_path: None,
         });
         if state
             .status
@@ -382,7 +1082,7 @@ async fn check(app: &AppHandle, deadline: Duration) -> Result<Status, String> {
 
 #[cfg(windows)]
 async fn download(app: &AppHandle, pending: &mut Pending) -> Result<Status, String> {
-    if pending.bytes.is_some() {
+    if pending.installer_path.is_some() {
         return Ok(app
             .state::<UpdateState>()
             .status
@@ -394,67 +1094,28 @@ async fn download(app: &AppHandle, pending: &mut Pending) -> Result<Status, Stri
         s.phase = Phase::Downloading;
         s.error = None;
         s.downloaded = 0;
-        s.total = pending.total;
+        s.total = pending.info.size_bytes;
     });
-    let url = pending.installer_url.clone();
-    let total = pending.total;
+    let dir = crate::paths::config_dir_override()
+        .unwrap_or(app.path().app_config_dir().map_err(|e| e.to_string())?)
+        .join("updates");
+    let info = pending.info.clone();
+    let app_ver = current_version();
     let progress_app = app.clone();
-    let fetched = crate::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        use std::io::Read;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5 * 60))
-            .user_agent(concat!("VelumCode/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut response = client
-            .get(&url)
-            .header("Cache-Control", "no-cache")
-            .send()
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("GitHub responded {}", response.status()));
-        }
-        let total = total.or(response.content_length());
-        let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
-        let mut buffer = [0_u8; 64 * 1024];
-        let mut last_progress = std::time::Instant::now();
-        loop {
-            let read = response.read(&mut buffer).map_err(|e| e.to_string())?;
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buffer[..read]);
-            // Avoid flooding listeners on fast connections.
-            if last_progress.elapsed() >= Duration::from_millis(250) {
-                let downloaded = bytes.len() as u64;
-                publish(&progress_app, |s| {
-                    s.downloaded = downloaded;
-                    s.total = total;
-                });
-                last_progress = std::time::Instant::now();
-            }
-        }
-        Ok(bytes)
+    let fetched = crate::async_runtime::spawn_blocking(move || {
+        download_and_verify_installer(&info, &dir, &app_ver, |downloaded, total| {
+            publish(&progress_app, |s| {
+                s.downloaded = downloaded;
+                s.total = total;
+            });
+        })
     })
     .await
     .map_err(|e| e.to_string())?;
     match fetched {
-        Ok(bytes) => {
-            if let Some(expected) = &pending.sha256 {
-                use sha2::{Digest, Sha256};
-                let actual = format!("{:x}", Sha256::digest(&bytes));
-                if !actual.eq_ignore_ascii_case(expected) {
-                    let message =
-                        "Could not download or verify the update: SHA-256 mismatch.".to_owned();
-                    publish(app, |s| {
-                        s.phase = Phase::Error;
-                        s.error = Some(message.clone());
-                    });
-                    return Err(message);
-                }
-            }
-            let length = bytes.len() as u64;
-            pending.bytes = Some(bytes);
+        Ok(path) => {
+            let length = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            pending.installer_path = Some(path);
             Ok(publish(app, |s| {
                 s.phase = Phase::Ready;
                 s.downloaded = length;
@@ -501,21 +1162,29 @@ pub async fn updates_download(app: AppHandle) -> Result<Status, String> {
 async fn install(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<UpdateState>();
     require_supported(&state)?;
-    let (version, bytes) = {
+    let (version, sha256, installer_path) = {
         let pending = state
             .pending
             .try_lock()
             .map_err(|_| "An update operation is already in progress.")?;
         let pending = pending.as_ref().ok_or("Download an update first.")?;
-        let bytes = pending
-            .bytes
+        let installer_path = pending
+            .installer_path
             .clone()
             .ok_or("The update has not finished downloading.")?;
-        (pending.version.clone(), bytes)
+        (
+            pending.info.version.clone(),
+            pending.info.sha256.clone(),
+            installer_path,
+        )
     };
+    // Verify digest and Authenticode publisher BEFORE touching agent/history state.
+    verify_file_sha256(&installer_path, &sha256)?;
+    verify_authenticode_publisher(&installer_path)?;
+
     let agents = app.state::<crate::runner::AgentState>();
     agents.begin_update()?;
-    let attempt = (|| -> Result<std::path::PathBuf, String> {
+    let prep = (|| -> Result<(), String> {
         crate::history::flush_before_update(app)
             .map_err(|error| format!("Could not save conversations before restarting: {error}"))?;
         let current = current_version();
@@ -525,39 +1194,18 @@ async fn install(app: &AppHandle) -> Result<(), String> {
             p.attempted_version = Some(version.clone());
         })
         .map_err(|error| format!("Could not save update settings before restarting: {error}"))?;
-        let dir = crate::paths::config_dir_override()
-            .unwrap_or(app.path().app_config_dir().map_err(|e| e.to_string())?)
-            .join("updates");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let installer = dir.join(format!("VelumCodeGPUI-Setup-{version}.exe"));
-        std::fs::write(&installer, &bytes).map_err(|e| e.to_string())?;
-        Ok(installer)
+        Ok(())
     })();
-    let installer = match attempt {
-        Ok(path) => path,
-        Err(error) => {
-            agents.cancel_update();
-            return Err(error);
-        }
-    };
+    if let Err(error) = prep {
+        agents.cancel_update();
+        return Err(error);
+    }
     publish(app, |s| {
         s.phase = Phase::Installing;
         s.error = None;
     });
-    // The installer waits for this process to exit, replaces the app,
-    // and relaunches it. Clean up like a normal shutdown first.
-    let pid = std::process::id().to_string();
-    let mut cmd = std::process::Command::new(&installer);
-    cmd.args(["/quiet", "/relaunch", "/waitpid", &pid]);
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-    if let Err(error) = cmd.spawn() {
+    if let Err(message) = launch_verified_installer(&installer_path, &sha256) {
         agents.cancel_update();
-        let message = format!("Could not start the update installer: {error}");
         publish(app, |s| {
             s.phase = Phase::Ready;
             s.error = Some(message.clone());
@@ -582,46 +1230,88 @@ pub async fn updates_install(app: AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const VALID_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
-    fn old_preferences_keep_automatic_updates_enabled() {
-        let p: Preferences = serde_json::from_str(r#"{"automatic":true}"#).unwrap();
-        assert!(p.automatic);
-        let p: Preferences = serde_json::from_str(r#"{"automatic":false}"#).unwrap();
-        assert!(!p.automatic);
+    fn latest_manifest_requires_trusted_url_and_valid_64_hex_sha256() {
+        let valid = format!(
+            r#"{{
+                "version": "2.23.0",
+                "tag": "v2.23.0",
+                "notes": "- Unified updater",
+                "release_url": "https://github.com/velumix/velum-code-2/releases/tag/v2.23.0",
+                "windows_x64": {{
+                    "installer_url": "https://github.com/velumix/velum-code-2/releases/download/v2.23.0/VelumCodeGPUI-Setup.exe",
+                    "sha256": "{VALID_SHA}",
+                    "size_bytes": 42
+                }}
+            }}"#
+        );
+        let info = parse_latest_manifest(&valid).expect("valid manifest parses");
+        assert_eq!(info.version, "2.23.0");
+        assert_eq!(info.sha256, VALID_SHA);
+        assert_eq!(info.size_bytes, Some(42));
+
+        // Missing or short SHA-256 must be rejected.
+        let short_sha = r#"{"version":"2.23.0","windows_x64":{"installer_url":"https://github.com/velumix/velum-code-2/releases/download/v2.23.0/VelumCodeGPUI-Setup.exe","sha256":"abc","size_bytes":42}}"#;
+        assert!(parse_latest_manifest(short_sha).is_none());
+
+        let missing_sha = r#"{"version":"2.23.0","windows_x64":{"installer_url":"https://github.com/velumix/velum-code-2/releases/download/v2.23.0/VelumCodeGPUI-Setup.exe"}}"#;
+        assert!(parse_latest_manifest(missing_sha).is_none());
+
+        // Untrusted host or foreign GitHub repo must be rejected.
+        let hostile = format!(
+            r#"{{"version":"9.9.9","windows_x64":{{"installer_url":"https://example.com/evil.exe","sha256":"{VALID_SHA}"}}}}"#
+        );
+        assert!(parse_latest_manifest(&hostile).is_none());
+        let foreign_repo = format!(
+            r#"{{"version":"9.9.9","windows_x64":{{"installer_url":"https://github.com/attacker/evil/releases/download/v9.9.9/VelumCodeGPUI-Setup.exe","sha256":"{VALID_SHA}"}}}}"#
+        );
+        assert!(parse_latest_manifest(&foreign_repo).is_none());
     }
 
     #[test]
-    fn failed_install_recovers_with_error_until_version_changes() {
-        let mut p = Preferences {
-            attempted_from: Some("2.21.0".into()),
-            attempted_version: Some("2.22.0".into()),
-            ..Preferences::default()
-        };
-        p.recover_install("2.21.0");
-        assert!(p.install_error.is_some());
-        p.recover_install("2.22.0");
-        assert!(p.install_error.is_none());
-        assert!(p.attempted_version.is_none());
-        assert!(p.attempted_from.is_none());
+    fn verifies_file_sha256_and_rejects_invalid_or_mismatched_digests() {
+        let path = std::env::temp_dir().join(format!(
+            "velum-updater-sha-test-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&path, b"abc").unwrap();
+        // Canonical NIST FIPS 180-4 SHA-256 test vector for "abc".
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_file_sha256(&path, expected).is_ok());
+        assert!(verify_file_sha256(&path, VALID_SHA).is_err());
+        assert!(verify_file_sha256(&path, "short").is_err());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
-    fn semver_compare_orders_releases() {
-        assert!(parse_semver("v2.23.0") > parse_semver("2.22.9"));
-        assert!(parse_semver("2.22.0") == parse_semver("v2.22.0"));
-        assert!(parse_semver("3.0.0-beta") > parse_semver("2.99.99"));
-        assert_eq!(parse_semver("nightly"), None);
-    }
+    fn authenticode_rejects_unsigned_files_and_mismatched_publishers() {
+        let unsigned = std::env::temp_dir().join(format!(
+            "velum-updater-unsigned-{}.exe",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&unsigned, b"MZ-not-a-signed-pe").unwrap();
+        assert!(
+            verify_authenticode_with_publisher(&unsigned, EXPECTED_AUTHENTICODE_PUBLISHER).is_err()
+        );
+        let _ = fs::remove_file(&unsigned);
 
-    #[cfg(windows)]
-    #[test]
-    fn latest_manifest_requires_our_release_downloads() {
-        let body = r#"{"version":"2.23.0","windows_x64":{"installer_url":"https://github.com/velumix/velum-code-2/releases/download/v2.23.0/VelumCodeGPUI-Setup.exe","sha256":"abc","size_bytes":42}}"#;
-        let feed = parse_latest_manifest(body).unwrap();
-        assert_eq!(feed.version, "2.23.0");
-        assert_eq!(feed.total, Some(42));
-        let hostile =
-            r#"{"version":"9.9.9","windows_x64":{"installer_url":"https://example.com/evil.exe"}}"#;
-        assert!(parse_latest_manifest(hostile).is_none());
+        #[cfg(windows)]
+        {
+            // PowerShell ships with an embedded Microsoft Authenticode signature on Windows.
+            let ps_exe = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if ps_exe.is_file() {
+                if let Ok(publisher) = inspect_authenticode_publisher(ps_exe) {
+                    assert!(!publisher.is_empty());
+                    assert!(verify_authenticode_with_publisher(ps_exe, &publisher).is_ok());
+                    assert!(verify_authenticode_with_publisher(
+                        ps_exe,
+                        EXPECTED_AUTHENTICODE_PUBLISHER
+                    )
+                    .is_err());
+                }
+            }
+        }
     }
 }

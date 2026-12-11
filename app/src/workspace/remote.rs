@@ -329,6 +329,7 @@ impl Workspace {
         if let Some(pending) = status.as_ref().and_then(|s| s.pending.clone()) {
             let code_view = pending.code.clone();
             let code_ctrl = pending.code.clone();
+            let is_lan = pending.lan;
             root = root.child(
                 v_flex()
                     .p_2p5()
@@ -365,6 +366,14 @@ impl Workspace {
                                     .child(pending.code),
                             ),
                     )
+                    .when(is_lan, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(c::text_muted())
+                                .child("Local Wi-Fi (LAN) uses unencrypted HTTP and is restricted to View-Only with an 8-hour session. Use Tailscale, Cloudflare Tunnel, or USB for Full Control."),
+                        )
+                    })
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -372,20 +381,23 @@ impl Workspace {
                             .child(
                                 Button::new("remote-approve-view")
                                     .small()
+                                    .when(is_lan, |b| b.primary())
                                     .label("Approve View-Only")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.approve_remote_device(code_view.clone(), false, cx);
                                     })),
                             )
-                            .child(
-                                Button::new("remote-approve-control")
-                                    .primary()
-                                    .small()
-                                    .label("Approve Full Control")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.approve_remote_device(code_ctrl.clone(), true, cx);
-                                    })),
-                            )
+                            .when(!is_lan, |row| {
+                                row.child(
+                                    Button::new("remote-approve-control")
+                                        .primary()
+                                        .small()
+                                        .label("Approve Full Control")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve_remote_device(code_ctrl.clone(), true, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("remote-approve-reject")
                                     .ghost()
@@ -528,7 +540,7 @@ impl Workspace {
                                     .text_sm()
                                     .font_medium()
                                     .text_color(c::text())
-                                    .child("Local Wi-Fi (LAN)"),
+                                    .child("Local Wi-Fi (LAN · View-Only, 8h)"),
                             )
                             .child(
                                 div()

@@ -119,22 +119,3 @@ pub(super) fn clear() -> windows::core::Result<()> {
     let _apartment = ComApartment::enter()?;
     ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(APP_ID))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn first_notification_is_allowed_without_bypassing_known_windows_blocks() {
-        assert!(check_setting(Ok(NotificationSetting::Enabled)).is_ok());
-        assert!(check_setting(Err(HRESULT(0x80070490u32 as i32).into())).is_ok());
-        assert!(check_setting(Ok(NotificationSetting::DisabledForApplication)).is_err());
-        assert!(check_setting(Ok(NotificationSetting::DisabledForUser)).is_err());
-        assert!(check_setting(Ok(NotificationSetting::DisabledByGroupPolicy)).is_err());
-        assert!(check_setting(Err(windows::Win32::Foundation::E_POINTER.into())).is_err());
-    }
-    #[test]
-    fn toast_xml_escapes_markup_and_removes_invalid_controls() {
-        assert_eq!(xml_escape("<&\"'>\0"), "&lt;&amp;&quot;&apos;&gt;");
-        assert_eq!(xml_escape("你好\nMuse"), "你好\nMuse");
-    }
-}

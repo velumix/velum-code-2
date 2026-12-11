@@ -22,11 +22,6 @@ impl Store2 {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_forced(&self, value: bool) {
-        self.force.store(value, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_force_off(&self, value: bool) {
         self.force_off.store(value, Ordering::Relaxed);
     }

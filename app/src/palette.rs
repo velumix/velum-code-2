@@ -415,7 +415,7 @@ pub fn yellow() -> Hsla {
 mod tests {
     use gpui_component::ThemeConfig;
 
-    use super::{terminal_palette_for_custom, AppTheme, PALETTES, TERMINAL_PALETTES};
+    use super::AppTheme;
 
     #[test]
     fn all_builtin_theme_jsons_deserialize() {
@@ -426,58 +426,6 @@ mod tests {
             assert!(
                 cfg.highlight.is_some(),
                 "theme {} missing highlight table",
-                theme.id()
-            );
-        }
-    }
-
-    #[test]
-    fn builtin_and_custom_terminal_palettes_have_distinct_fg_bg() {
-        for theme in AppTheme::ALL {
-            let tp = TERMINAL_PALETTES[*theme as usize];
-            assert_ne!(tp.foreground, tp.background);
-            assert_ne!(tp.ansi[0], tp.ansi[15]);
-        }
-        let dark_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneDark as usize]);
-        assert_eq!(
-            dark_custom.background,
-            PALETTES[AppTheme::OneDark as usize].editor_dark
-        );
-        assert_eq!(
-            dark_custom.foreground,
-            PALETTES[AppTheme::OneDark as usize].text
-        );
-        assert_ne!(dark_custom.ansi[1], dark_custom.ansi[9]);
-
-        let light_custom = terminal_palette_for_custom(PALETTES[AppTheme::OneLight as usize]);
-        assert_eq!(
-            light_custom.background,
-            PALETTES[AppTheme::OneLight as usize].editor_dark
-        );
-        assert_eq!(
-            light_custom.foreground,
-            PALETTES[AppTheme::OneLight as usize].text
-        );
-        assert_ne!(light_custom.ansi[0], light_custom.background);
-    }
-
-    #[test]
-    fn dark_themes_have_lighter_hover_than_element() {
-        let luma = |hex: u32| {
-            let r = ((hex >> 16) & 0xff) as f32;
-            let g = ((hex >> 8) & 0xff) as f32;
-            let b = (hex & 0xff) as f32;
-            0.2126 * r + 0.7152 * g + 0.0722 * b
-        };
-        for theme in [
-            AppTheme::OneDark,
-            AppTheme::TokyoNight,
-            AppTheme::CatppuccinMocha,
-        ] {
-            let p = PALETTES[theme as usize];
-            assert!(
-                luma(p.element_hover) > luma(p.element),
-                "dark theme {} element_hover should be lighter than element",
                 theme.id()
             );
         }

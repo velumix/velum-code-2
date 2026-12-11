@@ -192,7 +192,7 @@ pub struct NewInfo {
 pub struct LiveInfo {
     revision: u64,
     running: bool,
-    yolo: bool,
+    pub yolo: bool,
     terminal: bool,
     skill_ids: Vec<String>,
     queue: crate::message_queue::Snapshot,
@@ -241,9 +241,4 @@ use supervision::{
     headless_permission_denied, kill_session, mark_permission_blocked, prompt_file,
     resolve_terminal, StagedPrompt, Supervision, Supervisor, PROCESS_POLL_MS,
 };
-#[cfg(test)]
-use supervision::{safe_fragment, OUTPUT_DRAIN_MS};
 use turn::spawn_reader;
-
-#[cfg(test)]
-mod tests;

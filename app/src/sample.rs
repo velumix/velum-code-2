@@ -59,6 +59,9 @@ pub struct Thread {
     pub workspace: String,
     /// The bot identity this conversation runs as, if any.
     pub bot_id: Option<String>,
+    /// Per-thread tool auto-approval override (used by bot threads so a bot's
+    /// `auto_approve_tools` setting applies without mutating global `yolo`).
+    pub yolo: Option<bool>,
     /// Latest reported context window occupancy for this conversation.
     pub context_used: Option<u64>,
     pub context_window: Option<u64>,
@@ -108,6 +111,7 @@ pub fn live_thread(
         provider,
         workspace: String::new(),
         bot_id: None,
+        yolo: None,
         context_used: None,
         context_window: None,
         context_estimated: false,

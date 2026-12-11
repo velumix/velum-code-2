@@ -586,11 +586,20 @@ impl Workspace {
                             let id_details = ext.id.clone();
                             let dir_details = ext.install_dir.clone();
                             let id_toggle = ext.id.clone();
+                            let id_confirm = ext.id.clone();
                             let id_remove = ext.id.clone();
                             let next_enabled = !ext.enabled;
                             let is_expanded =
                                 self.expanded_extension_id.as_deref() == Some(ext.id.as_str());
-                            let runtime_badge = if !ext.enabled {
+                            let awaiting_runtime_confirm =
+                                self.pending_runtime_ext_enable.as_deref() == Some(ext.id.as_str())
+                                    && !ext.enabled
+                                    && ext.main_entry.is_some();
+                            let confirm_name = ext.name.clone();
+                            let confirm_entry = ext.main_entry.clone().unwrap_or_default();
+                            let runtime_badge = if !ext.enabled && ext.main_entry.is_some() {
+                                ("JS Host (Disabled)", c::yellow())
+                            } else if !ext.enabled {
                                 ("Disabled", c::text_placeholder())
                             } else if ext.main_entry.is_some() {
                                 ("JS Host Runtime", c::green())
@@ -729,7 +738,7 @@ impl Workspace {
                                                 .xsmall()
                                                 .label(if ext.enabled { "Disable" } else { "Enable" })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_extension_enabled(
+                                                    this.request_toggle_extension_enabled(
                                                         id_toggle.clone(),
                                                         next_enabled,
                                                         cx,
@@ -746,6 +755,64 @@ impl Workspace {
                                                 })),
                                         ),
                                 )
+                                .when(awaiting_runtime_confirm, |card| {
+                                    card.child(
+                                        v_flex()
+                                            .mt_1()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .rounded_md()
+                                            .bg(c::bg())
+                                            .border_1()
+                                            .border_color(c::yellow())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(c::yellow())
+                                                    .child("Security Warning — Unsandboxed Code Execution"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c::text_muted())
+                                                    .child(format!(
+                                                        "Enabling \"{confirm_name}\" runs its JavaScript entrypoint ({confirm_entry}) in the Node.js Extension Host with your user account's full filesystem and network access. Only enable runtime extensions from publishers you trust."
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new(("ext-confirm-runtime", ix))
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Trust & Enable Runtime")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_enable_runtime_extension(
+                                                                        id_confirm.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("ext-cancel-runtime", ix))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.pending_runtime_ext_enable =
+                                                                        None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .when(is_expanded, |card| {
                                     let mut summary = Vec::new();
                                     if !ext.themes.is_empty() {

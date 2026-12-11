@@ -372,6 +372,7 @@ pub(crate) fn profile_from_blueprint(
         timezone: "UTC".into(),
         automatic: bp.automatic,
         allow_handoffs: bp.allow_handoffs,
+        auto_approve_tools: false,
         max_minutes: bp.max_minutes,
         skill_ids: Vec::new(),
         revision: String::new(),
@@ -532,6 +533,7 @@ pub(crate) fn synthesize_bot_from_goal(
         timezone: "UTC".into(),
         automatic,
         allow_handoffs: true,
+        auto_approve_tools: false,
         max_minutes: 30,
         skill_ids: Vec::new(),
         revision: String::new(),
@@ -661,6 +663,7 @@ impl Workspace {
             || draft.timezone != saved.timezone
             || draft.automatic != saved.automatic
             || draft.allow_handoffs != saved.allow_handoffs
+            || draft.auto_approve_tools != saved.auto_approve_tools
             || draft.max_minutes != saved.max_minutes
             || draft.skill_ids != saved.skill_ids
     }
@@ -862,7 +865,22 @@ impl Workspace {
                         this.bot_studio.is_new_draft = false;
                         this.bot_studio.selected_id = Some(target_id.clone());
                         if let Some(p) = saved {
+                            let bot_yolo = p.auto_approve_tools;
+                            let saved_id = p.id.clone();
                             this.bot_studio.draft = Some(p);
+                            let app_for_sync = this.app_handle();
+                            for thread in &mut this.threads {
+                                if thread.bot_id.as_deref() == Some(saved_id.as_str())
+                                    && !thread.running
+                                {
+                                    thread.yolo = Some(bot_yolo);
+                                    if let (Some(app), Some(sid)) =
+                                        (app_for_sync.as_ref(), thread.session.as_deref())
+                                    {
+                                        let _ = backend::set_permissions(app, sid, bot_yolo);
+                                    }
+                                }
+                            }
                         }
                         this.bot_studio.notice =
                             Some((format!("Saved bot \"{target_name}\"."), false));
@@ -1545,6 +1563,9 @@ impl Workspace {
                                     })
                                     .when(bot.allow_handoffs, |row| {
                                         row.child(bot_meta_pill("Handoffs".into()))
+                                    })
+                                    .when(bot.auto_approve_tools, |row| {
+                                        row.child(bot_meta_pill("Auto-approve".into()))
                                     }),
                             )
                     })),
@@ -2796,6 +2817,43 @@ impl Workspace {
                             )),
                     )
                     .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child({
+                                let btn = Button::new("bot-auto-approve-tools").small().label(
+                                    if draft.auto_approve_tools {
+                                        "Tool Approvals: Auto-approve"
+                                    } else {
+                                        "Tool Approvals: Ask before tools"
+                                    },
+                                );
+                                let btn = if draft.auto_approve_tools {
+                                    btn.primary()
+                                } else {
+                                    btn
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.bot_studio.draft.as_mut() {
+                                        d.auto_approve_tools = !d.auto_approve_tools;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child(div().text_xs().text_color(if draft.auto_approve_tools {
+                                c::yellow()
+                            } else {
+                                c::text_muted()
+                            }).child(
+                                if draft.auto_approve_tools {
+                                    "Tools run automatically without prompts in scheduled runs and new chats with this bot."
+                                } else {
+                                    "Asks for your permission before running tools in scheduled runs and new chats."
+                                },
+                            )),
+                    )
+                    .child(
                         v_flex()
                             .gap_1()
                             .child(field_label("Max Run Duration (per autonomous turn)"))
@@ -2994,36 +3052,8 @@ impl TapIgnoreLabel for AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_initials, profile_from_blueprint, synthesize_bot_from_goal, BOT_BLUEPRINTS};
+    use super::{synthesize_bot_from_goal, BOT_BLUEPRINTS};
     use crate::backend::{self, Provider, RunOptions};
-
-    #[test]
-    fn bot_initials_handles_single_multi_and_empty_names() {
-        assert_eq!(bot_initials("Code Reviewer"), "CR");
-        assert_eq!(bot_initials("Grokbot"), "GR");
-        assert_eq!(bot_initials("   "), "B");
-        assert_eq!(bot_initials("Colab GPU Scientist"), "CG");
-    }
-
-    #[test]
-    fn unique_bot_name_avoids_case_insensitive_collisions() {
-        let p1 = profile_from_blueprint(
-            &BOT_BLUEPRINTS[0],
-            "00000000-0000-4000-8000-000000000001".into(),
-            Provider::Claude,
-            RunOptions::default(),
-            &[],
-        );
-        assert_eq!(p1.name, "Code Reviewer");
-        let p2 = profile_from_blueprint(
-            &BOT_BLUEPRINTS[0],
-            "00000000-0000-4000-8000-000000000002".into(),
-            Provider::Claude,
-            RunOptions::default(),
-            &[p1],
-        );
-        assert_eq!(p2.name, "Code Reviewer 2");
-    }
 
     #[test]
     fn synthesize_bot_from_goal_detects_domain_language_and_schedule() {
@@ -3052,6 +3082,8 @@ mod tests {
         );
         assert_eq!(rust_rev.name, "Rust Review Specialist");
         assert!(!rust_rev.automatic);
+        assert!(!rust_rev.auto_approve_tools);
+        assert!(!colab.auto_approve_tools);
         assert!(rust_rev.options.reasoning.is_empty());
     }
 

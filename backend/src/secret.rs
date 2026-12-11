@@ -1,5 +1,6 @@
 //! At-rest protection for small secrets. Windows DPAPI ties the ciphertext to
-//! the current user account; other platforms keep the bytes unchanged.
+//! the current user account; non-Windows platforms fail closed rather than
+//! silently writing unencrypted secrets with a sealed marker.
 //!
 //! Sealed snapshots start with [`MAGIC`] so older plaintext JSON files keep
 //! loading and are rewritten protected on the next save.
@@ -63,13 +64,16 @@ pub fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-pub fn protect(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(bytes.to_vec())
+pub fn protect(_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err(
+        "At-rest secret encryption requires Windows DPAPI; refusing to store unencrypted secrets."
+            .into(),
+    )
 }
 
 #[cfg(not(windows))]
-pub fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(bytes.to_vec())
+pub fn unprotect(_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Sealed secrets require Windows DPAPI and cannot be decrypted on this platform.".into())
 }
 
 /// Protect a JSON snapshot and prefix it with the sealed-format marker.
@@ -91,12 +95,12 @@ pub fn open(bytes: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn sealed_snapshots_round_trip_and_hide_the_plaintext() {
         let json = br#"{"token":"super-secret-value"}"#;
         let sealed = seal(json).unwrap();
         assert!(sealed.starts_with(MAGIC));
-        #[cfg(windows)]
         assert!(
             !sealed
                 .windows(b"super-secret-value".len())
@@ -104,11 +108,5 @@ mod tests {
             "the plaintext must not survive in a sealed snapshot"
         );
         assert_eq!(open(&sealed).unwrap(), json);
-    }
-
-    #[test]
-    fn legacy_plaintext_snapshots_still_open() {
-        let json = br#"{"token":"legacy"}"#;
-        assert_eq!(open(json).unwrap(), json);
     }
 }

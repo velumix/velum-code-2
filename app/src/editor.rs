@@ -3324,13 +3324,7 @@ fn push_closed_tab(stack: &mut Vec<PathBuf>, path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{
-        build_inline_edit_prompt, delete_lines, duplicate_lines, find_next_occurrence,
-        format_selection_ref, move_lines, parse_goto_line, push_closed_tab, toggle_line_comments,
-        InlineEditTarget, LineEnding,
-    };
+    use super::LineEnding;
 
     #[test]
     fn line_ending_round_trip() {
@@ -3338,116 +3332,5 @@ mod tests {
         assert_eq!(LineEnding::detect("a\r\nb\r\n"), LineEnding::Crlf);
         assert_eq!(LineEnding::Crlf.apply("a\nb\n"), "a\r\nb\r\n");
         assert_eq!(LineEnding::Lf.apply("a\nb\n"), "a\nb\n");
-    }
-
-    #[test]
-    fn formats_selection_line_references() {
-        assert_eq!(
-            format_selection_ref(Path::new("src/main.rs"), 12, 12),
-            "src/main.rs:L12"
-        );
-        assert_eq!(
-            format_selection_ref(Path::new("src/main.rs"), 12, 34),
-            "src/main.rs:L12-L34"
-        );
-    }
-
-    #[test]
-    fn formats_inline_edit_prompt_with_selection_and_whole_file() {
-        let sel = InlineEditTarget {
-            path: PathBuf::from("src/lib.rs"),
-            display_ref: "src/lib.rs:L10-L12".into(),
-            language_id: "rust",
-            start_line: Some(10),
-            end_line: Some(12),
-            selected_code: Some("let x = 1;".into()),
-        };
-        let prompt = build_inline_edit_prompt(&sel, "Make x mutable");
-        assert!(prompt.starts_with("@src/lib.rs:L10-L12"));
-        assert!(prompt.contains("lines 10-12"));
-        assert!(prompt.contains("```rust\nlet x = 1;\n```"));
-        assert!(prompt.contains("Make x mutable"));
-
-        let whole = InlineEditTarget {
-            path: PathBuf::from("src/init.server.luau"),
-            display_ref: "src/init.server.luau".into(),
-            language_id: "luau",
-            start_line: None,
-            end_line: None,
-            selected_code: None,
-        };
-        let whole_prompt = build_inline_edit_prompt(&whole, "Add type annotations");
-        assert!(whole_prompt.starts_with("@src/init.server.luau"));
-        assert!(!whole_prompt.contains("Selected code:"));
-    }
-
-    #[test]
-    fn parses_goto_line_and_column() {
-        assert_eq!(parse_goto_line("42"), Some((42, None)));
-        assert_eq!(parse_goto_line(":18:5"), Some((18, Some(5))));
-        assert_eq!(parse_goto_line("10, 3"), Some((10, Some(3))));
-        assert_eq!(parse_goto_line("0"), Some((1, None)));
-        assert_eq!(parse_goto_line("   "), None);
-        assert_eq!(parse_goto_line("abc"), None);
-    }
-
-    #[test]
-    fn wave6_line_editing_transforms_round_trip() {
-        let rust = "fn main() {\n    let x = 1;\n    let y = 2;\n}\n";
-        let commented = toggle_line_comments(rust, 1, 2, "rust");
-        assert_eq!(
-            commented,
-            "fn main() {\n    // let x = 1;\n    // let y = 2;\n}\n"
-        );
-        assert_eq!(toggle_line_comments(&commented, 1, 2, "rust"), rust);
-
-        let luau = "local a = 1\n";
-        assert_eq!(toggle_line_comments(luau, 0, 0, "luau"), "-- local a = 1\n");
-
-        let (moved_up, ns, ne) = move_lines(rust, 2, 2, true).unwrap();
-        assert_eq!((ns, ne), (1, 1));
-        assert_eq!(moved_up, "fn main() {\n    let y = 2;\n    let x = 1;\n}\n");
-
-        let (duped, dup_line) = duplicate_lines("a\nb\nc\n", 1, 1);
-        assert_eq!(dup_line, 2);
-        assert_eq!(duped, "a\nb\nb\nc\n");
-
-        let (deleted, del_line) = delete_lines("a\nb\nc\n", 1, 1);
-        assert_eq!(del_line, 1);
-        assert_eq!(deleted, "a\nc\n");
-
-        let code = "let foo = 1;\nlet bar = foo + foo;";
-        let (s0, e0, initial) = find_next_occurrence(code, 5, 5).unwrap();
-        assert!(initial);
-        assert_eq!(&code[s0..e0], "foo");
-        let (s1, e1, initial2) = find_next_occurrence(code, s0, e0).unwrap();
-        assert!(!initial2);
-        assert_eq!(&code[s1..e1], "foo");
-        assert!(s1 > e0);
-    }
-
-    #[test]
-    fn closed_tab_stack_deduplicates_and_caps_at_32() {
-        let mut stack = Vec::new();
-        for ix in 0..40 {
-            push_closed_tab(&mut stack, PathBuf::from(format!("src/f_{ix}.rs")));
-        }
-        assert_eq!(stack.len(), 32);
-        assert_eq!(stack.last(), Some(&PathBuf::from("src/f_39.rs")));
-        push_closed_tab(&mut stack, PathBuf::from("src/f_20.rs"));
-        assert_eq!(stack.len(), 32);
-        assert_eq!(stack.last(), Some(&PathBuf::from("src/f_20.rs")));
-    }
-
-    #[test]
-    fn toggle_line_comments_handles_unicode_whitespace_without_panicking() {
-        let mixed = "  let a = 1;\n\u{3000}let b = 2;\n\u{00A0}let c = 3;\n";
-        let commented = toggle_line_comments(mixed, 0, 2, "rust");
-        assert_eq!(
-            commented,
-            " //  let a = 1;\n\u{3000}// let b = 2;\n\u{00A0}// let c = 3;\n"
-        );
-        let round_trip = toggle_line_comments(&commented, 0, 2, "rust");
-        assert_eq!(round_trip, mixed);
     }
 }

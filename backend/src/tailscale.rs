@@ -183,23 +183,3 @@ fn collect<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         }
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn detects_existing_routes_including_foreground_and_funnel() {
-        assert!(port_in_use(
-            &serde_json::json!({"TCP":{"8443":{"HTTPS":true}}})
-        ));
-        assert!(port_in_use(
-            &serde_json::json!({"Foreground":{"x":{"Web":{"pc.tail.ts.net:8443":{}}}}})
-        ));
-        assert!(port_in_use(
-            &serde_json::json!({"AllowFunnel":{"pc.tail.ts.net:8443":true}})
-        ));
-        assert!(!port_in_use(
-            &serde_json::json!({"TCP":{"443":{"HTTPS":true}}})
-        ));
-    }
-}

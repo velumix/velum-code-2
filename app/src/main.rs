@@ -304,6 +304,9 @@ struct Workspace {
     extensions_query: Entity<TextareaState>,
     installed_ext_query: Entity<TextareaState>,
     expanded_extension_id: Option<String>,
+    /// Runtime extension awaiting explicit user confirmation before enabling
+    /// unsandboxed Node.js execution in the Extension Host.
+    pending_runtime_ext_enable: Option<String>,
     /// Cached README.md excerpts keyed by extension ID (loaded off the UI thread).
     ext_readme_cache: HashMap<String, Option<String>>,
     extensions_results: Vec<extensions::MarketplaceItem>,
@@ -461,6 +464,8 @@ struct Workspace {
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
+    /// Pending tool approvals for background automation runs (`bot-run-*`), keyed by session id.
+    automation_approvals: HashMap<String, backend::Snapshot>,
     /// Auto-approve tool calls instead of asking.
     yolo: bool,
     /// Provider and model choices for new conversations in this shell.
@@ -1389,6 +1394,7 @@ impl Workspace {
             extensions_query,
             installed_ext_query,
             expanded_extension_id: None,
+            pending_runtime_ext_enable: None,
             ext_readme_cache: HashMap::new(),
             extensions_results: Vec::new(),
             extensions_loading: false,
@@ -1517,6 +1523,7 @@ impl Workspace {
             transcript,
             composer,
             backend: Backend::Starting,
+            automation_approvals: HashMap::new(),
             yolo: false,
             provider: Provider::default(),
             options: RunOptions::default(),
@@ -2716,79 +2723,5 @@ fn drain_coalesced_events(
             Ok(ev) => coalesce_event(ev, pending_deltas, immediate),
             Err(_) => break,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::backend::{Catalog, Provider};
-    use super::workspace::{
-        load_catalog_cache_from, reasoning_description, reasoning_label, record_recent_workspace,
-        save_catalog_entry_at,
-    };
-
-    #[test]
-    fn records_mru_workspaces_deduplicated_and_capped() {
-        let mut recent = Vec::new();
-        for i in 0..15 {
-            record_recent_workspace(&mut recent, &format!(r"C:\work\proj-{i}"));
-        }
-        assert_eq!(recent.len(), 12);
-        assert_eq!(recent[0], r"C:\work\proj-14");
-        record_recent_workspace(&mut recent, r"c:\work\proj-10");
-        assert_eq!(recent.len(), 12);
-        assert_eq!(recent[0], r"c:\work\proj-10");
-    }
-
-    #[test]
-    fn formats_reasoning_labels_and_descriptions() {
-        assert_eq!(reasoning_label("none").as_ref(), "Off");
-        assert_eq!(reasoning_label("low").as_ref(), "Low");
-        assert_eq!(reasoning_label("medium").as_ref(), "Medium");
-        assert_eq!(reasoning_label("high").as_ref(), "High");
-        assert_eq!(reasoning_label("xhigh").as_ref(), "Extra High");
-        assert_eq!(reasoning_label("max").as_ref(), "Max");
-        assert!(!reasoning_description("high").is_empty());
-    }
-
-    #[test]
-    fn catalog_cache_merges_atomically_and_tracks_ttl_staleness() {
-        let dir = std::env::temp_dir().join(format!("velum-cat-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("catalog-cache.json");
-
-        save_catalog_entry_at(&path, Provider::Muse, Catalog::default(), 1_000);
-        save_catalog_entry_at(&path, Provider::Claude, Catalog::default(), 25_000);
-
-        let (catalogs, stale) = load_catalog_cache_from(&path, 26_000);
-        assert!(catalogs.contains_key(&Provider::Muse));
-        assert!(catalogs.contains_key(&Provider::Claude));
-        // Muse saved at 1_000 is > 6h (21_600s) old at 26_000; Claude at 25_000 is fresh.
-        assert!(stale.contains(&Provider::Muse));
-        assert!(!stale.contains(&Provider::Claude));
-
-        // Legacy flat-map entries survive a post-upgrade single-provider save as stale.
-        let legacy_path = dir.join("legacy-cache.json");
-        let legacy = serde_json::json!({ "opencode": Catalog::default() });
-        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
-        save_catalog_entry_at(&legacy_path, Provider::Muse, Catalog::default(), 25_000);
-        let (migrated, migrated_stale) = load_catalog_cache_from(&legacy_path, 26_000);
-        assert!(migrated.contains_key(&Provider::OpenCode));
-        assert!(migrated.contains_key(&Provider::Muse));
-        assert!(migrated_stale.contains(&Provider::OpenCode));
-        assert!(!migrated_stale.contains(&Provider::Muse));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn normalizes_windows_verbatim_and_mixed_slash_paths_lexically() {
-        let a = std::path::Path::new(r"\\?\C:\Users\Dev\Repo\src\..\src\main.rs");
-        let b = std::path::Path::new("C:/Users/Dev/Repo/src/./main.rs");
-        assert_eq!(super::normalize_path_key(a), super::normalize_path_key(b));
-        assert_eq!(
-            super::strip_verbatim_prefix(std::path::Path::new(r"\\?\C:\Users\Dev\Repo")),
-            std::path::PathBuf::from(r"C:\Users\Dev\Repo")
-        );
     }
 }

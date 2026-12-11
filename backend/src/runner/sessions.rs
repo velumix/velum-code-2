@@ -214,7 +214,11 @@ pub fn agent_new(
         String::new()
     };
     let restored_mode = saved.as_ref().and_then(|s| s.permission_mode);
+    let initial_mode = restored_mode.or_else(|| bot.as_ref().map(|b| b.auto_approve_tools));
     let mut access = AccessState::new(&workspace, provider, restored_mode);
+    if let Some(mode) = initial_mode {
+        access.requested = mode;
+    }
     // The provider mints new session IDs after the control handshake.
     access.fresh_session_pending = saved.is_none();
     let old = state
@@ -273,7 +277,7 @@ pub fn agent_new(
         session_id.clone(),
     );
     history.bind_bot(&id, bot_id);
-    if let Some(mode) = restored_mode {
+    if let Some(mode) = initial_mode {
         history.permission_mode(&id, mode);
         app.state::<crate::session_log::SessionLog>()
             .set_yolo(&id, mode);

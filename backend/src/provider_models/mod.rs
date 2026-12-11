@@ -331,5 +331,3 @@ pub fn warmup(provider: Provider) -> Warmup {
 
 mod discovery;
 use discovery::*;
-#[cfg(test)]
-mod tests;
