@@ -730,7 +730,10 @@ fn call(inner: &Inner, scope: &Scope, name: &str, args: &Value) -> Result<Value,
             args["limit"].as_u64().unwrap_or(15) as usize,
         )),
         "team_post" => {
-            let bot_id = scope.bot.as_deref().ok_or("Only bots can post to the Team Room.")?;
+            let bot_id = scope
+                .bot
+                .as_deref()
+                .ok_or("Only bots can post to the Team Room.")?;
             if scope.team_posts.fetch_add(1, Ordering::Relaxed) >= 6 {
                 return Err("Use at most six team_post calls per turn.".into());
             }

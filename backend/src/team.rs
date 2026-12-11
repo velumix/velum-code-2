@@ -477,7 +477,10 @@ pub fn post_from_tool(
     let store = app.state::<Store>();
     let (kind, text, target) = match kind {
         "say" if session_id.starts_with(REPLY_PREFIX) => {
-            return Err("In a room reply, your final answer is posted as your message; do not also say it.".into());
+            return Err(
+                "In a room reply, your final answer is posted as your message; do not also say it."
+                    .into(),
+            );
         }
         "say" => ("chat", text.to_owned(), None),
         "decision" => ("decision", text.to_owned(), None),
@@ -488,11 +491,7 @@ pub fn post_from_tool(
                 );
             }
             let next = crate::bot_actions::resolve_teammate(&bots, to, &profile.id)?;
-            (
-                "chat",
-                format!("@{} {text}", next.name),
-                Some(next),
-            )
+            ("chat", format!("@{} {text}", next.name), Some(next))
         }
         _ => return Err("kind must be say, decision or ask.".into()),
     };
@@ -587,7 +586,9 @@ pub fn wake(
     question: &str,
     depth: u32,
 ) {
-    if let Err(reason) = try_wake(app, workspace, target, asker_id, asker_name, question, depth) {
+    if let Err(reason) = try_wake(
+        app, workspace, target, asker_id, asker_name, question, depth,
+    ) {
         record(
             app,
             workspace,

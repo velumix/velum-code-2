@@ -524,18 +524,14 @@ impl Workspace {
                         .child(status),
                 );
             if let Some(m) = last_said {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(c::text_muted())
-                        .italic()
-                        .child(format!(
-                            "{}“{}” · {}",
-                            if m.kind == "decision" { "Decided " } else { "" },
-                            clip(&m.text, 70),
-                            relative_time(m.ts)
-                        )),
-                );
+                card = card.child(div().text_xs().text_color(c::text_muted()).italic().child(
+                    format!(
+                        "{}“{}” · {}",
+                        if m.kind == "decision" { "Decided " } else { "" },
+                        clip(&m.text, 70),
+                        relative_time(m.ts)
+                    ),
+                ));
             }
             card = card.child(
                 h_flex()
@@ -602,21 +598,17 @@ impl Workspace {
         );
         let mut content = v_flex().flex_1().min_w_0();
         if !continued {
-            let mut meta = h_flex()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(if author_bot.is_some() {
-                            accent
-                        } else {
-                            c::text()
-                        })
-                        .child(msg.author_name.clone()),
-                );
+            let mut meta = h_flex().gap_2().items_center().flex_wrap().child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(if author_bot.is_some() {
+                        accent
+                    } else {
+                        c::text()
+                    })
+                    .child(msg.author_name.clone()),
+            );
             if let Some(bot) = author_bot.filter(|b| !b.role.trim().is_empty()) {
                 meta = meta.child(
                     div()
