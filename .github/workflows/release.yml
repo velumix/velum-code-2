@@ -170,7 +170,7 @@ jobs:
       - name: Sync Cargo.lock version if bumped
         if: steps.version.outputs.bumped == 'true'
         shell: pwsh
-        run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo check --workspace }
+        run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo metadata --format-version 1 | Out-Null }
 
       # Run tests in --release mode so release.yml reuses the exact same release
       # dependency artifacts as `cargo build --release` instead of compiling a
