@@ -925,10 +925,14 @@ pub fn download_and_verify_installer(
     let mut total: u64 = 0;
     let mut last_progress = std::time::Instant::now();
     loop {
-        let n = resp.read(&mut buf).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            format!("Failed reading installer stream: {e}")
-        })?;
+        let n = match resp.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("Failed reading installer stream: {e}"));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -939,19 +943,21 @@ pub fn download_and_verify_installer(
             return Err("Downloaded installer exceeds the 512 MiB safety limit.".into());
         }
         hasher.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(|e| {
+        if let Err(e) = out.write_all(&buf[..n]) {
+            drop(out);
             let _ = fs::remove_file(&part_path);
-            format!("Failed writing installer chunk: {e}")
-        })?;
+            return Err(format!("Failed writing installer chunk: {e}"));
+        }
         if last_progress.elapsed() >= Duration::from_millis(250) {
             on_progress(total, total_hint);
             last_progress = std::time::Instant::now();
         }
     }
-    out.flush().map_err(|e| {
+    if let Err(e) = out.flush() {
+        drop(out);
         let _ = fs::remove_file(&part_path);
-        format!("Failed flushing installer file: {e}")
-    })?;
+        return Err(format!("Failed flushing installer file: {e}"));
+    }
     drop(out);
 
     if total < MIN_INSTALLER_BYTES {
@@ -978,8 +984,10 @@ pub fn download_and_verify_installer(
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
     }
-    fs::rename(&part_path, &final_path)
-        .map_err(|e| format!("Failed finalizing installer executable: {e}"))?;
+    if let Err(e) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("Failed finalizing installer executable: {e}"));
+    }
     on_progress(total, Some(total));
     Ok(final_path)
 }
@@ -1132,7 +1140,9 @@ fn current_version() -> String {
 }
 
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let directory = crate::paths::config_dir_override().unwrap_or(app.path().app_config_dir()?);
+    let directory = crate::paths::config_dir_override()
+        .map(Ok)
+        .unwrap_or_else(|| app.path().app_config_dir())?;
     let path = directory.join("updates.json");
     let mut preferences: Preferences = std::fs::read(&path)
         .ok()
@@ -1305,7 +1315,9 @@ async fn download(app: &AppHandle, pending: &mut Pending) -> Result<Status, Stri
         s.total = pending.info.size_bytes;
     });
     let dir = crate::paths::config_dir_override()
-        .unwrap_or(app.path().app_config_dir().map_err(|e| e.to_string())?)
+        .map(Ok)
+        .unwrap_or_else(|| app.path().app_config_dir())
+        .map_err(|e| e.to_string())?
         .join("updates");
     let info = pending.info.clone();
     let app_ver = current_version();
@@ -1370,12 +1382,14 @@ pub async fn updates_download(app: AppHandle) -> Result<Status, String> {
 async fn install(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<UpdateState>();
     require_supported(&state)?;
+    // Keep the pending lock held through verification and installer launch so
+    // concurrent checks/downloads/installs cannot race or overwrite the file.
+    let pending_guard = state
+        .pending
+        .try_lock()
+        .map_err(|_| "An update operation is already in progress.")?;
     let (version, sha256, installer_path) = {
-        let pending = state
-            .pending
-            .try_lock()
-            .map_err(|_| "An update operation is already in progress.")?;
-        let pending = pending.as_ref().ok_or("Download an update first.")?;
+        let pending = pending_guard.as_ref().ok_or("Download an update first.")?;
         let installer_path = pending
             .installer_path
             .clone()
@@ -1386,24 +1400,27 @@ async fn install(app: &AppHandle) -> Result<(), String> {
             installer_path,
         )
     };
-    // Verify digest and Authenticode publisher BEFORE touching agent/history state.
-    verify_file_sha256(&installer_path, &sha256)?;
-    verify_authenticode_publisher(&installer_path)?;
-
     let agents = app.state::<crate::runner::AgentState>();
     agents.begin_update()?;
-    let prep = (|| -> Result<(), String> {
-        crate::history::flush_before_update(app)
+
+    let app_for_prep = app.clone();
+    let version_for_prep = version.clone();
+    let prep = crate::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let state = app_for_prep.state::<UpdateState>();
+        crate::history::flush_before_update(&app_for_prep)
             .map_err(|error| format!("Could not save conversations before restarting: {error}"))?;
         let current = current_version();
         save_preferences(&state, |p| {
             p.install_error = None;
             p.attempted_from = Some(current);
-            p.attempted_version = Some(version.clone());
+            p.attempted_version = Some(version_for_prep.clone());
         })
         .map_err(|error| format!("Could not save update settings before restarting: {error}"))?;
         Ok(())
-    })();
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|res| res);
     if let Err(error) = prep {
         agents.cancel_update();
         return Err(error);
@@ -1412,16 +1429,35 @@ async fn install(app: &AppHandle) -> Result<(), String> {
         s.phase = Phase::Installing;
         s.error = None;
     });
-    if let Err(message) = launch_verified_installer(&installer_path, &sha256) {
+    // Run SHA-256 + Authenticode verification and spawn once on a blocking thread.
+    let launch_result = crate::async_runtime::spawn_blocking(move || {
+        launch_verified_installer(&installer_path, &sha256)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|res| res);
+    if let Err(message) = launch_result {
         agents.cancel_update();
+        let _ = save_preferences(&state, |p| {
+            p.attempted_from = None;
+            p.attempted_version = None;
+        });
         publish(app, |s| {
             s.phase = Phase::Ready;
             s.error = Some(message.clone());
         });
         return Err(message);
     }
-    crate::shutdown(app);
-    std::process::exit(0);
+    drop(pending_guard);
+    // Defer teardown + exit briefly so remote HTTP callers receive the 200 OK
+    // confirmation before the process exits.
+    let app_for_exit = app.clone();
+    crate::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        crate::shutdown(&app_for_exit);
+        std::process::exit(0);
+    });
+    Ok(())
 }
 
 pub async fn updates_install(app: AppHandle) -> Result<(), String> {

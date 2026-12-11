@@ -1142,9 +1142,14 @@ pub(super) async fn swarm_enable(State(state): State<WebState>, headers: HeaderM
     let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
     let current = crate::tool_bridge::agent_tools_status(app.clone());
     let mut perms: crate::tool_bridge::Permissions =
-        serde_json::from_value(current["permissions"].clone()).unwrap_or_default();
-    if !perms.enabled || !perms.swarm {
-        perms.enabled = true;
+        serde_json::from_value(current["permissions"].clone())
+            .map_err(|_| bad("Unable to read host tool permissions."))?;
+    if !perms.enabled {
+        return Err(bad(
+            "Host agent tools are disabled on desktop. Enable them in Desktop Settings → Tools first.",
+        ));
+    }
+    if !perms.swarm {
         perms.swarm = true;
         let updated = crate::tool_bridge::agent_tools_configure(app, perms).map_err(bad)?;
         return Ok(Json(updated));

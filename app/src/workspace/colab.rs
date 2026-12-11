@@ -104,7 +104,7 @@ impl Workspace {
     pub(crate) fn has_google_colab_installed(&self) -> bool {
         self.installed_extensions
             .iter()
-            .any(|e| e.enabled && e.id.eq_ignore_ascii_case("google.colab"))
+            .any(|e| e.can_activate_runtime() && extensions::is_google_colab_id(&e.id))
     }
 
     pub(crate) fn colab_badge(&self, cx: &App) -> Option<String> {
@@ -584,17 +584,21 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn cancel_ext_host_modals(&mut self, cx: &mut Context<Self>) {
-        self.kernel_picker_open = false;
+    pub(crate) fn cancel_ext_host_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Cancel only the top-most visible extension modal (matching
+        // `render_ext_host_overlays` priority) so queued/hidden extension
+        // prompts are not silently rejected.
         if let Some(qp) = self.ext_quick_pick.take() {
             self.ext_host.reply_ui(qp.id, json!({ "cancelled": true }));
-        }
-        if let Some(ib) = self.ext_input_box.take() {
+        } else if let Some(ib) = self.ext_input_box.take() {
+            self.ext_input_field
+                .update(cx, |s, cx| s.set_value("", window, cx));
             self.ext_host.reply_ui(ib.id, json!({ "cancelled": true }));
-        }
-        if let Some(msg) = self.ext_message.take() {
+        } else if let Some(msg) = self.ext_message.take() {
             self.ext_host
                 .reply_ui(msg.id, json!({ "actionIndex": null }));
+        } else {
+            self.kernel_picker_open = false;
         }
         cx.notify();
     }
@@ -983,7 +987,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.cancel_ext_host_modals(cx);
+                    this.cancel_ext_host_modals(window, cx);
                     this.restore_primary_focus(window, cx);
                 }),
             )
@@ -1030,7 +1034,7 @@ impl Workspace {
                                     .xsmall()
                                     .icon(IconName::Close)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_ext_host_modals(cx);
+                                        this.cancel_ext_host_modals(window, cx);
                                         this.restore_primary_focus(window, cx);
                                     })),
                             ),
@@ -1110,7 +1114,7 @@ impl Workspace {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel_ext_host_modals(cx)),
+                cx.listener(|this, _, window, cx| this.cancel_ext_host_modals(window, cx)),
             )
             .child(
                 v_flex()
@@ -1164,8 +1168,8 @@ impl Workspace {
                                     .ghost()
                                     .small()
                                     .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_ext_host_modals(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_ext_host_modals(window, cx);
                                     })),
                             )
                             .child(
@@ -1204,7 +1208,7 @@ impl Workspace {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel_ext_host_modals(cx)),
+                cx.listener(|this, _, window, cx| this.cancel_ext_host_modals(window, cx)),
             )
             .child(
                 v_flex()
@@ -1237,8 +1241,8 @@ impl Workspace {
                                     .ghost()
                                     .small()
                                     .label("Dismiss")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_ext_host_modals(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_ext_host_modals(window, cx);
                                     })),
                             )
                             .children(actions.into_iter().enumerate().map(|(ix, label)| {

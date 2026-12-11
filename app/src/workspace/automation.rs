@@ -678,17 +678,38 @@ impl Workspace {
                 let is_running = job.status == "running";
                 let is_paused = job.paused;
                 let is_auto = job.assignment.automatic;
+                let is_complete = job.status == "complete";
+                let is_waiting = job.status == "waiting";
+                let is_approval = job.status == "approval";
+                let is_blocked = job.status == "blocked";
                 let (st_label, st_color) = if is_running {
                     ("Running", c::accent())
+                } else if is_complete {
+                    ("Done / Review", c::text_muted())
+                } else if is_blocked || !job.last_error.is_empty() {
+                    ("Error", c::red())
                 } else if is_paused {
                     ("Paused", c::yellow())
-                } else if !job.last_error.is_empty() {
-                    ("Error", c::red())
+                } else if is_waiting {
+                    ("Waiting", c::yellow())
+                } else if is_approval {
+                    ("Manual", c::text_muted())
                 } else {
                     ("Scheduled", c::green())
                 };
-                let next_text = if is_paused {
+                let bot_label = bots
+                    .iter()
+                    .find(|b| b.id == job.assignment.bot_id)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| job.assignment.bot_id.clone());
+                let next_text = if is_complete {
+                    "Completed".into()
+                } else if is_paused {
                     "Paused".into()
+                } else if is_waiting {
+                    "Blocked by prerequisites".into()
+                } else if !is_auto {
+                    "Manual only".into()
                 } else if job.next_run > 0 {
                     format!(
                         "Next: {}",
@@ -803,7 +824,7 @@ impl Workspace {
                             .child(div().text_xs().text_color(c::text_placeholder()).child(
                                 format!(
                                     "Bot: {} · {} · {} run(s) today",
-                                    job.assignment.bot_id, next_text, job.day_runs
+                                    bot_label, next_text, job.day_runs
                                 ),
                             )),
                     )
@@ -830,7 +851,12 @@ impl Workspace {
                     .child("No automation runs recorded yet."),
             );
         } else {
-            body = body.children(runs.into_iter().take(25).enumerate().map(|(ix, run)| {
+            // Show active ("running") runs first, then newest runs first so
+            // live runs and pending approvals are never hidden behind older history.
+            let mut ordered_runs = runs;
+            ordered_runs.reverse();
+            ordered_runs.sort_by_key(|r| if r.status == "running" { 0u8 } else { 1u8 });
+            body = body.children(ordered_runs.into_iter().take(25).enumerate().map(|(ix, run)| {
                 let st_color = match run.status.as_str() {
                     "completed" | "done" | "ok" => c::green(),
                     "running" => c::accent(),

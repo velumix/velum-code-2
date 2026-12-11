@@ -88,13 +88,13 @@ impl ColabMcpBridge {
             if !ext.can_activate_runtime() {
                 continue;
             }
-            if ext.id.eq_ignore_ascii_case("google.colab") {
+            if extensions::is_google_colab_id(&ext.id) {
                 colab_installed = true;
             }
             runtime_exts.push(ext);
         }
-        // Activate Google.colab first if present, then any other runtime extensions.
-        runtime_exts.sort_by_key(|e| !e.id.eq_ignore_ascii_case("google.colab"));
+        // Activate Google Colab first if present, then any other runtime extensions.
+        runtime_exts.sort_by_key(|e| !extensions::is_google_colab_id(&e.id));
         for ext in runtime_exts {
             let _ = self.ext_host.activate_extension_sync(
                 &ext.id,
@@ -389,6 +389,17 @@ impl ColabMcpBridge {
             &auto_pick,
             Duration::from_secs(60),
         )?;
+        // Verify the target server is actually gone before claiming success.
+        let remaining = self.list_servers().unwrap_or_default();
+        let still_present = remaining.iter().any(|s| {
+            s.collection_id == target.collection_id && s.server_id == target.server_id
+        });
+        if still_present {
+            return Err(format!(
+                "Colab server '{}' was not removed (the removal prompt may have been cancelled).",
+                target.label
+            ));
+        }
         if let Ok(mut slot) = self.active_server.lock() {
             if slot
                 .as_ref()
@@ -436,19 +447,22 @@ impl ColabMcpBridge {
         };
 
         let server = self.resolve_server(args.get("server_id").and_then(Value::as_str))?;
-        let timeout_sec = args
-            .get("timeout_sec")
-            .and_then(Value::as_u64)
-            .unwrap_or(120);
         let background = args
             .get("background")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // For background jobs with no explicit timeout_sec, pass 0 so host.cjs
+        // uses its 1-hour background execution budget instead of 120s.
+        let timeout_ms = match args.get("timeout_sec").and_then(Value::as_u64) {
+            Some(sec) => sec.saturating_mul(1000),
+            None if background => 0,
+            None => 120_000,
+        };
         let mut res = self.ext_host.execute_jupyter_sync(
             &server.collection_id,
             &server.server_id,
             &code,
-            timeout_sec.saturating_mul(1000),
+            timeout_ms,
             MAX_EXEC_OUTPUT_CHARS,
             background,
         )?;
@@ -582,11 +596,29 @@ impl ColabMcpBridge {
             .and_then(Value::as_str)
             .ok_or("Colab server returned non-string file content.")?;
         let bytes = if fmt == "base64" {
+            if content_str.len() > (MAX_UPLOAD_BYTES as usize) * 4 / 3 + 16 {
+                return Err(format!(
+                    "Remote file '{remote_path}' exceeds the {} MiB download limit.",
+                    MAX_UPLOAD_BYTES / (1024 * 1024)
+                ));
+            }
             notebook::decode_base64(content_str)
                 .ok_or("Colab server returned invalid base64 file content.")?
         } else {
+            if content_str.len() > MAX_UPLOAD_BYTES as usize {
+                return Err(format!(
+                    "Remote file '{remote_path}' exceeds the {} MiB download limit.",
+                    MAX_UPLOAD_BYTES / (1024 * 1024)
+                ));
+            }
             content_str.as_bytes().to_vec()
         };
+        if bytes.len() > MAX_UPLOAD_BYTES as usize {
+            return Err(format!(
+                "Remote file '{remote_path}' exceeds the {} MiB download limit.",
+                MAX_UPLOAD_BYTES / (1024 * 1024)
+            ));
+        }
         if let Some(parent) = local_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating local directory: {e}"))?;
@@ -1014,7 +1046,21 @@ pub(crate) fn resolve_workspace_path(
         }
         Ok(canon)
     } else {
-        // Verify the deepest existing ancestor stays inside workspace root.
+        // Walk every component from `root` downward using `symlink_metadata` so
+        // dangling symlinks inside the workspace can never redirect writes outside.
+        let mut cur = root.clone();
+        for comp in candidate.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to write through symlink inside workspace: '{trimmed}'."
+                        ));
+                    }
+                }
+            }
+        }
         let mut ancestor = normalized.as_path();
         while !ancestor.exists() {
             ancestor = ancestor

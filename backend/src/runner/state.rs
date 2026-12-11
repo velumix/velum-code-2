@@ -1,5 +1,12 @@
 use super::*;
 
+pub(crate) fn same_workspace(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
 impl AgentState {
     pub fn set_startup_pending(&self, pending: bool) {
         self.startup_pending.store(pending, Ordering::SeqCst);
@@ -21,14 +28,14 @@ impl AgentState {
             .lock()
             .map_err(|_| "Agent state unavailable.")?;
         for session in sessions.values() {
-            let running = *session
-                .running
-                .lock()
-                .map_err(|_| "Agent state unavailable.")?;
             let queue = session
                 .queue
                 .lock()
                 .map_err(|_| "Message queue unavailable.")?;
+            let running = *session
+                .running
+                .lock()
+                .map_err(|_| "Agent state unavailable.")?;
             if running || (!queue.paused && !queue.items.is_empty()) {
                 return Err("Finish or stop running conversations and pause pending queues before restarting to update.".into());
             }
@@ -71,7 +78,7 @@ impl AgentState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(id)
         {
-            if session.workspace == workspace {
+            if same_workspace(&session.workspace, workspace) {
                 session
                     .access
                     .lock()
@@ -153,9 +160,10 @@ impl AgentState {
     }
 
     pub fn workspace_busy(&self, workspace: &str) -> bool {
-        let workspace = std::fs::canonicalize(workspace).ok();
-        let busy = self
-            .sessions
+        let Ok(workspace) = std::fs::canonicalize(workspace) else {
+            return false;
+        };
+        self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
@@ -163,9 +171,9 @@ impl AgentState {
                 *s.running
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    && std::fs::canonicalize(&s.workspace).ok() == workspace
-            });
-        busy
+                    && std::fs::canonicalize(&s.workspace)
+                        .is_ok_and(|other| other == workspace)
+            })
     }
 
     /// True while any session for this bot is mid-turn (any workspace), so

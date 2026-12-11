@@ -68,19 +68,32 @@
   }
 
   function connectEvents() {
+    if (state.refreshTimer) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
     }
     const es = new EventSource("/api/events");
     es.addEventListener("change", () => {
-      if (state.activeSessionId) {
-        loadSession(state.activeSessionId);
-      } else {
-        loadSessions();
-      }
+      if (state.refreshTimer || state.eventSource !== es) return;
+      state.refreshTimer = setTimeout(() => {
+        state.refreshTimer = null;
+        if (state.eventSource !== es || !state.device) return;
+        if (state.activeSessionId) {
+          loadSession(state.activeSessionId, { silent: true });
+        } else {
+          loadSessions({ silent: true });
+        }
+      }, 250);
     });
     es.addEventListener("revoked", () => {
+      if (state.refreshTimer) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = null;
+      }
       es.close();
       state.eventSource = null;
       state.device = null;
@@ -93,14 +106,18 @@
     state.eventSource = es;
   }
 
-  async function loadSessions() {
+  async function loadSessions(opts) {
+    const silent = Boolean(opts && opts.silent);
     hideAllViews();
     show($("view-sessions"), true);
     state.activeSessionId = null;
     const listEl = $("sessions-list");
-    listEl.textContent = "Loading sessions...";
+    if (!silent) {
+      listEl.textContent = "Loading sessions...";
+    }
     try {
       const data = await api("/api/sessions");
+      if (state.activeSessionId !== null) return;
       const sessions = Array.isArray(data.sessions) ? data.sessions : [];
       listEl.textContent = "";
       if (sessions.length === 0) {
@@ -132,42 +149,79 @@
     }
   }
 
-  async function loadSession(id) {
+  function buildTranscriptTurns(events) {
+    const turns = [];
+    for (const entry of events) {
+      const ev = entry && entry.event ? entry.event : entry;
+      if (!ev || typeof ev !== "object") continue;
+      const kind = ev.kind || ev.role || "";
+      if (kind === "turn_start" && typeof ev.prompt === "string" && ev.prompt.trim()) {
+        turns.push({ role: "You", text: ev.prompt });
+      } else if (kind === "assistant_delta" && typeof ev.text === "string") {
+        const prev = turns[turns.length - 1];
+        if (prev && prev.role === "Assistant") {
+          prev.text += ev.text;
+        } else {
+          turns.push({ role: "Assistant", text: ev.text });
+        }
+      } else if (kind === "assistant_message" && typeof ev.text === "string" && ev.text.trim()) {
+        turns.push({ role: "Assistant", text: ev.text });
+      } else if (kind === "notice" && typeof ev.text === "string" && ev.text.trim()) {
+        turns.push({ role: "Notice", text: ev.text });
+      } else if (kind === "error" && typeof ev.message === "string" && ev.message.trim()) {
+        turns.push({ role: "Error", text: ev.message });
+      } else if (kind === "tool_start" && typeof ev.name === "string") {
+        const label = ev.detail ? ev.name + ": " + ev.detail : ev.name;
+        turns.push({ role: "Tool", text: label });
+      } else {
+        const fallback = ev.text || ev.prompt || ev.message || ev.content;
+        if (typeof fallback === "string" && fallback.trim()) {
+          turns.push({ role: kind || "event", text: fallback });
+        }
+      }
+    }
+    return turns.filter((t) => typeof t.text === "string" && t.text.trim());
+  }
+
+  async function loadSession(id, opts) {
+    const silent = Boolean(opts && opts.silent);
     hideAllViews();
     show($("view-detail"), true);
     show($("btn-back"), true);
     state.activeSessionId = id;
     const turnsEl = $("detail-turns");
-    turnsEl.textContent = "Loading transcript...";
+    if (!silent) {
+      turnsEl.textContent = "Loading transcript...";
+    }
     const canControl = Boolean(state.device && state.device.control);
     show($("composer-box"), canControl);
     show($("readonly-note"), !canControl);
     try {
       const data = await api("/api/sessions/" + encodeURIComponent(id));
-      const summary = data.summary || {};
+      if (state.activeSessionId !== id) return;
+      const summary = data.session || data.summary || {};
       $("detail-title").textContent = summary.title || summary.workspace || id;
       $("detail-meta").textContent = [summary.provider, summary.running ? "running" : "idle"]
         .filter(Boolean)
         .join(" · ");
       const events = Array.isArray(data.events) ? data.events : [];
+      const turns = buildTranscriptTurns(events);
       turnsEl.textContent = "";
-      if (events.length === 0) {
+      if (turns.length === 0) {
         const empty = document.createElement("div");
         empty.className = "muted";
         empty.textContent = "No messages in this session yet.";
         turnsEl.appendChild(empty);
         return;
       }
-      for (const ev of events.slice(-80)) {
-        const text = ev.text || ev.prompt || ev.message || ev.content;
-        if (typeof text !== "string" || !text.trim()) continue;
+      for (const turn of turns.slice(-80)) {
         const box = document.createElement("div");
         box.className = "turn";
         const role = document.createElement("div");
         role.className = "turn-role";
-        role.textContent = ev.kind || ev.role || "event";
+        role.textContent = turn.role;
         const body = document.createElement("div");
-        body.textContent = text;
+        body.textContent = turn.text;
         box.appendChild(role);
         box.appendChild(body);
         turnsEl.appendChild(box);
@@ -200,24 +254,28 @@
         });
         $("pair-code").textContent = (res.pending && res.pending.code) || "";
         show($("pair-pending"), true);
-        if (state.pairPollTimer) clearInterval(state.pairPollTimer);
-        state.pairPollTimer = setInterval(async () => {
+        if (state.pairPollTimer) {
+          clearTimeout(state.pairPollTimer);
+          state.pairPollTimer = null;
+        }
+        const poll = async () => {
           try {
             const done = await api("/api/pair/finish", { claim });
             if (done.status === "paired") {
-              clearInterval(state.pairPollTimer);
               state.pairPollTimer = null;
               window.history.replaceState(null, "", "/");
               await boot();
+              return;
             }
+            state.pairPollTimer = setTimeout(poll, 1500);
           } catch (pollErr) {
-            clearInterval(state.pairPollTimer);
             state.pairPollTimer = null;
             pairBtn.disabled = false;
             errEl.textContent = pollErr.message;
             show(errEl, true);
           }
-        }, 1500);
+        };
+        state.pairPollTimer = setTimeout(poll, 1500);
       } catch (err) {
         pairBtn.disabled = false;
         errEl.textContent = err.message;

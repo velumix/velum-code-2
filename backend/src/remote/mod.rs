@@ -653,15 +653,12 @@ async fn boundary(
 }
 
 fn credential(headers: &HeaderMap, transport: Transport) -> Option<&str> {
-    headers
-        .get("cookie")?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|part| {
-            let (name, value) = part.trim().split_once('=')?;
-            (name == transport.cookie_name()).then_some(value)
+    headers.get_all("cookie").iter().find_map(|value| {
+        value.to_str().ok()?.split(';').find_map(|part| {
+            let (name, val) = part.trim().split_once('=')?;
+            (name == transport.cookie_name()).then_some(val)
         })
+    })
 }
 fn authenticate(state: &WebState, headers: &HeaderMap, control: bool) -> Result<Device, ApiError> {
     let inner = state
@@ -720,33 +717,32 @@ struct Claim {
     name: String,
 }
 async fn claim(State(state): State<WebState>, Json(body): Json<Claim>) -> ApiResult {
-    if !state
-        .core
-        .inner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .auth
-        .pairing
-        .as_ref()
-        .is_some_and(|pair| Transport::of_pairing(pair) == state.transport)
-    {
-        return Err(bad(
-            "Start pairing again using this connection on your desktop.",
-        ));
-    }
-    let pending = state
-        .core
-        .inner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .auth
-        .claim(
-            &body.invitation,
-            &body.claim,
-            &body.name,
-            remote_auth::now(),
-        )
-        .map_err(bad)?;
+    let pending = {
+        let mut inner = state
+            .core
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !inner
+            .auth
+            .pairing
+            .as_ref()
+            .is_some_and(|pair| Transport::of_pairing(pair) == state.transport)
+        {
+            return Err(bad(
+                "Start pairing again using this connection on your desktop.",
+            ));
+        }
+        inner
+            .auth
+            .claim(
+                &body.invitation,
+                &body.claim,
+                &body.name,
+                remote_auth::now(),
+            )
+            .map_err(bad)?
+    };
     if let Some(app) = &state.app {
         publish(app, &state.core);
     }
@@ -761,7 +757,7 @@ async fn finish(
     State(state): State<WebState>,
     Json(body): Json<Finish>,
 ) -> Result<Response, ApiError> {
-    let inner = state
+    let mut inner = state
         .core
         .inner
         .lock()
@@ -791,7 +787,7 @@ async fn finish(
         "set-cookie",
         HeaderValue::from_str(
             &state.cookie(
-                token,
+                &token,
                 device
                     .effective_expires_at()
                     .saturating_sub(remote_auth::now()),
@@ -799,6 +795,10 @@ async fn finish(
         )
         .map_err(|_| bad("Invalid login."))?,
     );
+    drop(inner);
+    if let Some(app) = &state.app {
+        publish(app, &state.core);
+    }
     Ok(response)
 }
 

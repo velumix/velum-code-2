@@ -222,8 +222,23 @@ enum Action {
 /// One Team Room message produced as a side effect of applying actions.
 /// Collected while the board mutates and posted only after the board and
 /// its schedule were saved, so the room never announces unsaved work.
-/// `(actions applied, pending handoff, room posts)` from `apply_to_board`.
-pub type AppliedActions = (usize, Option<(String, String)>, Vec<TeamPost>);
+pub struct AppliedActions {
+    pub board_actions: usize,
+    pub room_actions: usize,
+    pub handoff: Option<(String, String)>,
+    pub posts: Vec<TeamPost>,
+}
+
+/// A deferred teammate wake-up returned by `apply()`. Must be dispatched
+/// *after* releasing `AgentState::sessions` to avoid self-deadlocking the
+/// global sessions mutex.
+pub struct PendingWake {
+    pub target_id: String,
+    pub asker_id: String,
+    pub asker_name: String,
+    pub question: String,
+    pub depth: u32,
+}
 
 pub struct TeamPost {
     pub kind: &'static str,
@@ -477,6 +492,17 @@ fn summary(value: &str) -> Result<(), String> {
     }
 }
 
+fn truncate_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 fn apply_to_board(
     board: &mut kanban::Board,
     bots_store: &bots::Store,
@@ -500,13 +526,19 @@ fn apply_to_board(
     if !profile.enabled {
         return Err("This bot was disabled before the actions completed.".into());
     }
-    if board.revision != context.revision {
+    let has_board_action = request.actions.iter().any(|a| {
+        !matches!(
+            a,
+            Action::Say { .. } | Action::Ask { .. } | Action::Decide { .. }
+        )
+    });
+    if has_board_action && board.revision != context.revision {
         return Err("The board changed while this bot was working. No bot actions were applied; refresh and ask it to check again.".into());
     }
     let mut handoff = None;
     let mut posts: Vec<TeamPost> = vec![];
     let mut room_posts = 0usize;
-    let count = request.actions.len();
+    let mut board_actions = 0usize;
     let interactive = is_interactive(&context.task_id);
     // Room reply turns post their answer text as the reply, so a `say` there
     // would duplicate it. Replies woken by a teammate (depth > 0) were not
@@ -581,6 +613,7 @@ fn apply_to_board(
                 card.column = column.clone();
                 card.last_summary = text.clone();
                 card.last_run = Some(session_id.into());
+                board_actions += 1;
                 posts.push(TeamPost {
                     kind: "board",
                     text: format!("{} → {column}: {text}", card.title),
@@ -628,6 +661,9 @@ fn apply_to_board(
                 let assignment = match to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(target) => {
                         let next = resolve_assignee(bots_store, target, profile)?;
+                        if next.id != profile.id && !profile.allow_handoffs {
+                            return Err("Assigning tasks to teammates is disabled for this bot (teammate handoffs are off).".into());
+                        }
                         Some(automation::Assignment {
                             bot_id: next.id.clone(),
                             cron: next.default_cron.clone(),
@@ -637,6 +673,7 @@ fn apply_to_board(
                     }
                     None => None,
                 };
+                board_actions += 1;
                 let id = uuid::Uuid::new_v4().to_string();
                 posts.push(TeamPost {
                     kind: "board",
@@ -694,9 +731,13 @@ fn apply_to_board(
                     },
                 );
                 board.trash.truncate(50);
+                board_actions += 1;
             }
             Action::ClearDone { summary: text } => {
                 summary(&text)?;
+                if !interactive {
+                    return Err("Scheduled runs can only update their assigned task.".into());
+                }
                 posts.push(TeamPost {
                     kind: "board",
                     text: format!("Cleared Done cards to Trash: {text}"),
@@ -705,9 +746,6 @@ fn apply_to_board(
                     mentions: vec![],
                     wake: false,
                 });
-                if !interactive {
-                    return Err("Scheduled runs can only update their assigned task.".into());
-                }
                 let mut moved: Vec<kanban::Card> = vec![];
                 let mut kept: Vec<kanban::Card> = vec![];
                 for c in board.cards.drain(..) {
@@ -731,9 +769,13 @@ fn apply_to_board(
                     );
                 }
                 board.trash.truncate(50);
+                board_actions += 1;
             }
             Action::ClearAll { summary: text } => {
                 summary(&text)?;
+                if !interactive {
+                    return Err("Scheduled runs can only update their assigned task.".into());
+                }
                 posts.push(TeamPost {
                     kind: "board",
                     text: format!("Cleared all cards to Trash: {text}"),
@@ -742,9 +784,6 @@ fn apply_to_board(
                     mentions: vec![],
                     wake: false,
                 });
-                if !interactive {
-                    return Err("Scheduled runs can only update their assigned task.".into());
-                }
                 let mut moved: Vec<kanban::Card> = vec![];
                 moved.append(&mut board.cards);
                 for mut c in moved {
@@ -760,6 +799,7 @@ fn apply_to_board(
                     );
                 }
                 board.trash.truncate(50);
+                board_actions += 1;
             }
             Action::Handoff {
                 card_id,
@@ -779,8 +819,9 @@ fn apply_to_board(
                     timezone: next.timezone.clone(),
                     automatic,
                 });
+                let handoff_note = truncate_bytes(&format!("{} → {}: {text}", profile.name, next.name), 4000);
                 card.column = "backlog".into();
-                card.last_summary = format!("{} → {}: {text}", profile.name, next.name);
+                card.last_summary = handoff_note.clone();
                 card.last_run = Some(session_id.into());
                 posts.push(TeamPost {
                     kind: "handoff",
@@ -790,10 +831,8 @@ fn apply_to_board(
                     mentions: vec![next.id.clone()],
                     wake: false,
                 });
-                handoff = Some((
-                    card.id.clone(),
-                    format!("{} → {}: {text}", profile.name, next.name),
-                ));
+                handoff = Some((card.id.clone(), handoff_note));
+                board_actions += 1;
             }
             Action::Delegate {
                 title,
@@ -805,8 +844,24 @@ fn apply_to_board(
                 if !profile.allow_handoffs || chain >= 4 || handoff.is_some() {
                     return Err("Delegation is disabled or its limit was reached.".into());
                 }
+                let title = title.trim().to_string();
+                if title.is_empty()
+                    || title.chars().count() > 160
+                    || title.chars().any(char::is_control)
+                {
+                    return Err(
+                        "Use a title up to 160 characters without control characters.".into(),
+                    );
+                }
+                if details.chars().count() > 8000 {
+                    return Err("Details exceed 8,000 characters.".into());
+                }
+                if board.cards.len() >= 300 {
+                    return Err("This board is full (300 maximum).".into());
+                }
                 let next = resolve_teammate(bots_store, &to, &profile.id)?;
                 let id = uuid::Uuid::new_v4().to_string();
+                let handoff_note = truncate_bytes(&format!("{} → {}: {text}", profile.name, next.name), 4000);
                 posts.push(TeamPost {
                     kind: "delegate",
                     text: format!("Delegated \"{title}\" to {}: {text}", next.name),
@@ -829,11 +884,12 @@ fn apply_to_board(
                         // receiving bot's configured automatic setting.
                         automatic: next.automatic,
                     }),
-                    last_summary: format!("{} → {}: {text}", profile.name, next.name),
+                    last_summary: handoff_note.clone(),
                     last_run: Some(session_id.into()),
                     ..Default::default()
                 });
-                handoff = Some((id, format!("{} → {}: {text}", profile.name, next.name)));
+                handoff = Some((id, handoff_note));
+                board_actions += 1;
             }
             Action::Say { text, card_id } => {
                 if text.trim().is_empty() || text.len() > 2000 {
@@ -921,7 +977,12 @@ fn apply_to_board(
             return Err("Cannot delete a task that is being handed off in the same batch.".into());
         }
     }
-    Ok((count, handoff, posts))
+    Ok(AppliedActions {
+        board_actions,
+        room_actions: room_posts,
+        handoff,
+        posts,
+    })
 }
 
 pub fn apply(
@@ -930,7 +991,7 @@ pub fn apply(
     session_id: &str,
     context: &Context,
     json: &str,
-) -> Result<String, String> {
+) -> Result<(String, Vec<PendingWake>), String> {
     let bots_store = app.state::<bots::Store>();
     let profile = bots_store.get(&context.bot_id)?;
     let mut board = app
@@ -938,7 +999,7 @@ pub fn apply(
         .request(workspace, kanban::Request::Load {})?;
     let chain = automation::chain(app, session_id);
     let prior = automation::run_handoff(app, session_id);
-    let (count, handoff, posts) = apply_to_board(
+    let applied = apply_to_board(
         &mut board,
         &bots_store,
         &profile,
@@ -947,36 +1008,43 @@ pub fn apply(
         chain,
         json,
     )?;
-    let updated = app.state::<kanban::Store>().request(
-        workspace,
-        kanban::Request::Replace {
-            revision: context.revision,
-            cards: board.cards,
-            trash: Some(board.trash),
-        },
-    )?;
-    automation::sync(app, workspace, &updated)
-        .map_err(|e| format!("The board was updated, but its schedule could not be saved: {e}"))?;
-    {
-        let _ = app.emit("kanban-changed", workspace);
-    }
-    if let Some((id, text)) = handoff {
-        automation::handoff(
-            app,
+    if applied.board_actions > 0 {
+        let updated = app.state::<kanban::Store>().request(
             workspace,
-            &id,
-            &compose_handoff(&prior, &text),
-            chain + 1,
-        )
-        .map_err(|e| {
-            format!("The board was updated, but the handoff schedule could not be saved: {e}")
-        })?;
+            kanban::Request::Replace {
+                revision: context.revision,
+                cards: board.cards,
+                trash: Some(board.trash),
+            },
+        )?;
+        automation::sync(app, workspace, &updated)
+            .map_err(|e| format!("The board was updated, but its schedule could not be saved: {e}"))?;
+        let _ = app.emit("kanban-changed", workspace);
+        if let Some((id, text)) = applied.handoff {
+            automation::handoff(
+                app,
+                workspace,
+                &id,
+                &compose_handoff(&prior, &text),
+                chain + 1,
+            )
+            .map_err(|e| {
+                format!("The board was updated, but the handoff schedule could not be saved: {e}")
+            })?;
+        }
     }
+    let depth = crate::team::next_depth(session_id);
     let mut wakes = vec![];
-    for post in posts {
+    for post in applied.posts {
         if post.wake {
             if let Some(target) = post.mentions.first() {
-                wakes.push((target.clone(), post.text.clone()));
+                wakes.push(PendingWake {
+                    target_id: target.clone(),
+                    asker_id: profile.id.clone(),
+                    asker_name: profile.name.clone(),
+                    question: post.text.clone(),
+                    depth,
+                });
             }
         }
         crate::team::record(
@@ -992,23 +1060,37 @@ pub fn apply(
             post.mentions,
         );
     }
-    // Asked teammates answer live in the room (bounded in `team::wake`).
-    for (target, question) in wakes {
-        if let Ok(teammate) = bots_store.get(&target) {
-            crate::team::wake(
+    let report = match (applied.board_actions, applied.room_actions) {
+        (0, 0) => "No board or Team Room actions were applied.".into(),
+        (b, 0) => format!("Applied {b} Kanban action(s). Open the board to see the result."),
+        (0, r) => format!("Posted {r} Team Room update(s)."),
+        (b, r) => format!(
+            "Applied {b} Kanban action(s) and posted {r} Team Room update(s)."
+        ),
+    };
+    Ok((report, wakes))
+}
+
+/// Dispatches deferred `Action::Ask` teammate wakes after `AgentState::sessions`
+/// has been released.
+pub fn dispatch_wakes(app: &crate::AppHandle, workspace: &str, wakes: Vec<PendingWake>) {
+    if wakes.is_empty() {
+        return;
+    }
+    let bots_store = app.state::<bots::Store>();
+    for wake in wakes {
+        if let Ok(teammate) = bots_store.get(&wake.target_id) {
+            let _ = crate::team::wake(
                 app,
                 workspace,
                 &teammate,
-                &profile.id,
-                &profile.name,
-                &question,
-                crate::team::next_depth(session_id),
+                &wake.asker_id,
+                &wake.asker_name,
+                &wake.question,
+                wake.depth,
             );
         }
     }
-    Ok(format!(
-        "Applied {count} Kanban action(s). Open the board or Team room to see the result."
-    ))
 }
 
 #[cfg(test)]

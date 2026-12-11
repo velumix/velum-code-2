@@ -38,19 +38,53 @@ pub enum Event {
     AutomationChanged,
     /// A Team Room message was posted or the room was cleared.
     TeamChanged,
+    /// Bot profiles were saved or deleted.
+    BotsChanged,
+}
+
+static ACTIVE_APP: std::sync::OnceLock<std::sync::Mutex<Option<AppHandle>>> =
+    std::sync::OnceLock::new();
+
+fn active_app_slot() -> &'static std::sync::Mutex<Option<AppHandle>> {
+    ACTIVE_APP.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Runs backend teardown (flushes buffered history, stops tunnels/processes,
+/// clears notifications) at most once during app quit or update restart.
+pub fn shutdown_active() {
+    let app = active_app_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(app) = app {
+        headless::shutdown(&app);
+    }
+}
+
+pub fn begin_update(app: &AppHandle) -> Result<(), String> {
+    headless::begin_update(app)
+}
+
+pub fn cancel_update(app: &AppHandle) {
+    headless::cancel_update(app);
+}
+
+pub fn flush_history(app: &AppHandle) -> Result<(), String> {
+    headless::flush_history(app)
 }
 
 /// Starts the backend thread. Resolves to its handle once setup finishes;
 /// backend messages stream into the returned receiver.
 pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>) {
-    // The backend's updater compares releases against the shell version.
-    std::env::set_var("VELUM_APP_VERSION", env!("CARGO_PKG_VERSION"));
     let (ready_tx, ready_rx) = oneshot::channel();
     let (event_tx, event_rx) = mpsc::unbounded();
     std::thread::Builder::new()
         .name("velum-backend".into())
         .spawn(move || {
             headless::run(move |app| {
+                *active_app_slot()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(app.clone());
                 let events = event_tx.clone();
                 headless::on_agent_event(&app, move |payload| {
                     let _ = events.unbounded_send(Event::Agent(payload.to_owned()));
@@ -66,6 +100,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 let team_events = event_tx.clone();
                 headless::on_team_changed(&app, move || {
                     let _ = team_events.unbounded_send(Event::TeamChanged);
+                });
+                let bots_events = event_tx.clone();
+                headless::on_bots_changed(&app, move || {
+                    let _ = bots_events.unbounded_send(Event::BotsChanged);
                 });
                 headless::on_agent_interactions(&app, move |payload| {
                     let _ = event_tx.unbounded_send(Event::Interactions(payload.to_owned()));

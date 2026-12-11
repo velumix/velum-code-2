@@ -124,13 +124,14 @@ pub fn agent_new(
     let state = app.state::<AgentState>();
     let workspace = resolve_workspace(workspace)?;
     let provider = provider.unwrap_or_default();
-    let bot = bot_id
+    let mut bot = bot_id
         .as_ref()
         .and_then(|id| app.state::<crate::bots::Store>().get(id).ok());
-    let bot_id = bot.as_ref().map(|b| b.id.clone());
+    let mut bot_id = bot.as_ref().map(|b| b.id.clone());
     // An explicit selection (including an empty one) wins; otherwise new
     // conversations start from the bot's default skills.
-    let skill_ids = crate::skills::sanitize_selection(skill_ids.unwrap_or_else(|| {
+    let explicit_skills = skill_ids.is_some();
+    let mut skill_ids = crate::skills::sanitize_selection(skill_ids.unwrap_or_else(|| {
         bot.as_ref()
             .map(|b| b.skill_ids.clone())
             .unwrap_or_default()
@@ -151,7 +152,7 @@ pub fn agent_new(
                 live.tab_id == tab_id
                     && live.workspace == workspace
                     && live.provider == provider
-                    && live.bot_id == bot_id
+                    && (bot_id.is_none() || live.bot_id == bot_id)
                     && live.task_id == task_id
             })
             .max_by_key(|(_, live)| live.registration)
@@ -202,12 +203,32 @@ pub fn agent_new(
     }
     let history = app.state::<crate::history::HistoryState>();
     let saved = if resume.unwrap_or(false) {
-        history
-            .load(&tab_id, &workspace.display().to_string(), provider)?
-            .filter(|saved| saved.bot_id == bot_id)
+        let loaded = history.load(&tab_id, &workspace.display().to_string(), provider)?;
+        if bot_id.is_some() {
+            loaded.filter(|saved| saved.bot_id == bot_id)
+        } else {
+            loaded
+        }
     } else {
         None
     };
+    if bot_id.is_none() {
+        if let Some(saved_bot_id) = saved.as_ref().and_then(|s| s.bot_id.as_deref()) {
+            let resolved = app.state::<crate::bots::Store>().get(saved_bot_id).ok();
+            if !explicit_skills {
+                if let Some(ref profile) = resolved {
+                    skill_ids = crate::skills::sanitize_selection(profile.skill_ids.clone());
+                }
+            }
+            bot_id = Some(
+                resolved
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| saved_bot_id.to_owned()),
+            );
+            bot = resolved;
+        }
+    }
     let session_id = if let Some(saved) = &saved {
         saved.session_id.clone()
     } else {
@@ -302,8 +323,12 @@ pub fn agent_new(
         session_id,
         skill_ids,
         workspace: workspace.display().to_string(),
-        workspace_notice: crate::workspace_access::project_required(&workspace, provider, false)
-            .then(|| crate::workspace_access::PROFILE_ROOT_GUIDANCE.into()),
+        workspace_notice: crate::workspace_access::project_required(
+            &workspace,
+            provider,
+            initial_mode.unwrap_or(false),
+        )
+        .then(|| crate::workspace_access::PROFILE_ROOT_GUIDANCE.into()),
         restored,
         truncated,
     })

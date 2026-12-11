@@ -411,19 +411,27 @@ struct Workspace {
     auto_desc_input: Entity<TextareaState>,
     auto_cron_input: Entity<TextareaState>,
     auto_tz_input: Entity<TextareaState>,
-    /// Team Room (War Room + bot group chat) state.
+    /// Team Room (Mission Control + bot group chat) state.
     team_view_data: Option<backend::TeamView>,
     team_loading: bool,
     team_notice: Option<(String, bool)>,
     team_filter: workspace::TeamFilter,
     team_input: Entity<TextareaState>,
-    /// Newest room timestamp the user has seen; drives the unread badge.
-    team_seen_ts: u64,
+    /// Newest room message ID the user has seen; drives the unread badge.
+    team_seen_id: Option<String>,
+    /// True once the initial Team Room snapshot for the active workspace has been seen.
+    team_seen_initialized: bool,
     /// Team Room feed scroll; pinned to the newest message on arrival.
     team_scroll: ScrollHandle,
     /// Newest message id rendered so far; a change scrolls the feed down.
     team_last_id: Option<String>,
     team_confirm_clear: bool,
+    /// Whether the right-hand Team Overview inspector panel is open.
+    team_overview_open: bool,
+    /// Optional bot ID filter to focus the Team Room stream on one bot.
+    team_bot_filter: Option<String>,
+    /// Monotonic generation counter to discard stale async Team Room snapshots.
+    team_req_gen: u64,
     /// Agent Tools / MCP Bridge permissions, workspace access probe, and diagnostics.
     tools_permissions: backend::ToolBridgePermissions,
     tools_status: Option<serde_json::Value>,
@@ -803,7 +811,7 @@ impl Workspace {
         let github_issue_title = input("Issue title…", 1, window, cx);
         let github_issue_body = input("Describe the issue (Markdown supported)…", 6, window, cx);
         let team_input = input(
-            "Message the room… @BotName asks that bot to work (Enter sends)",
+            "Message the team… @mention a bot for a live reply (Enter sends)",
             3,
             window,
             cx,
@@ -811,10 +819,14 @@ impl Workspace {
         let team_input_events = cx.subscribe_in(
             &team_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
                     this.send_team_message(window, cx);
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         );
         let auto_title_input = input("Job title (e.g. Nightly Test & Audit)", 1, window, cx);
@@ -1306,10 +1318,17 @@ impl Workspace {
                                 this.sync_remote_snapshot(cx);
                             }
                             CoalescedEvent::AutomationChanged => {
-                                this.load_automations(cx);
+                                if matches!(this.view, ViewKind::Automations | ViewKind::Team)
+                                    || this.automation_view.is_none()
+                                {
+                                    this.load_automations(cx);
+                                }
                             }
                             CoalescedEvent::TeamChanged => {
                                 this.load_team(cx);
+                            }
+                            CoalescedEvent::BotsChanged => {
+                                this.load_bots(cx);
                             }
                         }
                     }
@@ -1489,12 +1508,16 @@ impl Workspace {
             team_view_data: None,
             team_loading: false,
             team_notice: None,
-            team_filter: workspace::TeamFilter::All,
+            team_filter: workspace::TeamFilter::Chat,
             team_input,
-            team_seen_ts: 0,
+            team_seen_id: None,
+            team_seen_initialized: false,
             team_scroll: ScrollHandle::new(),
             team_last_id: None,
             team_confirm_clear: false,
+            team_overview_open: true,
+            team_bot_filter: None,
+            team_req_gen: 0,
             tools_permissions: backend::ToolBridgePermissions::default(),
             tools_status: None,
             workspace_access: None,
@@ -2455,6 +2478,9 @@ fn apply_sidecar_env() {
 
 fn main() {
     apply_sidecar_env();
+    // Set shell version before any worker threads start so the backend updater
+    // compares releases against this binary without mutating env concurrently.
+    std::env::set_var("VELUM_APP_VERSION", env!("CARGO_PKG_VERSION"));
     // The backend relaunches this executable as its per-turn MCP tool adapter.
     if velum_code_lib::headless::tool_adapter_main() {
         return;
@@ -2529,6 +2555,7 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+    backend::shutdown_active();
 }
 
 /// Strips Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
@@ -2580,6 +2607,7 @@ enum CoalescedEvent {
     RemoteChanged,
     AutomationChanged,
     TeamChanged,
+    BotsChanged,
 }
 
 enum PendingDelta {
@@ -2714,6 +2742,10 @@ fn coalesce_event(
         BackendEvent::TeamChanged => {
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::TeamChanged);
+        }
+        BackendEvent::BotsChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::BotsChanged);
         }
     }
 }

@@ -660,6 +660,7 @@ fn execute_direct_ws_inner(
 
     let mut saw_error = false;
     let mut saw_busy = false;
+    let mut saw_idle = false;
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
     while let Some((fin, opcode, data)) = read_ws_server_frame(&mut reader)? {
@@ -710,6 +711,7 @@ fn execute_direct_ws_inner(
                         if state == "busy" {
                             saw_busy = true;
                         } else if state == "idle" && saw_busy {
+                            saw_idle = true;
                             break;
                         }
                     }
@@ -725,6 +727,9 @@ fn execute_direct_ws_inner(
                 }
             }
         }
+    }
+    if !saw_idle {
+        return Err("Jupyter kernel connection closed before cell execution completed.".into());
     }
     Ok(!saw_error)
 }

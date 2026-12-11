@@ -380,7 +380,12 @@ pub(super) fn spawn_reader(
                     match &event {
                         AgentEvent::AssistantDelta { text } => {
                             if answer.len() < 16000 {
-                                answer.extend(text.chars().take(16000 - answer.len()));
+                                let remaining = 16000 - answer.len();
+                                let mut take = text.len().min(remaining);
+                                while take > 0 && !text.is_char_boundary(take) {
+                                    take -= 1;
+                                }
+                                answer.push_str(&text[..take]);
                             }
                             if is_bot_run
                                 && last_live_push.elapsed() >= std::time::Duration::from_millis(600)
@@ -518,12 +523,16 @@ pub(super) fn spawn_reader(
                 std::thread::sleep(std::time::Duration::from_millis(PROCESS_POLL_MS));
             }
         }
-        // A finished turn hands its process tree to the background so
+        // A cleanly finished turn hands its process tree to the background so
         // long-running commands (servers, builds) keep running and can be
-        // checked by a later turn. A stopped, timed-out or still-settling
-        // turn keeps whole-tree cleanup. Completion never waits for
-        // inherited pipe EOF.
-        if exit.is_some() {
+        // checked by a later turn. A stopped, timed-out, crashed or
+        // still-settling turn keeps whole-tree cleanup.
+        let clean_exit = exit == Some(Some(0))
+            && supervisor_failure.is_none()
+            && terminal.as_ref().is_none_or(
+                |e| matches!(e, AgentEvent::TurnEnd { status, .. } if status == "completed"),
+            );
+        if clean_exit {
             child.release();
             output.drain_in_background();
         } else {
@@ -679,6 +688,7 @@ pub(super) fn spawn_reader(
         }
         let run_usage = turn_usage.clone();
         let mut outcome = None;
+        let mut pending_wakes = Vec::new();
         if current {
             emit(
                 &app,
@@ -707,7 +717,14 @@ pub(super) fn spawn_reader(
                 memory_filter.finish()
             };
             if !tail.is_empty() {
-                answer.push_str(&tail);
+                if answer.len() < 16000 {
+                    let remaining = 16000 - answer.len();
+                    let mut take = tail.len().min(remaining);
+                    while take > 0 && !tail.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    answer.push_str(&tail[..take]);
+                }
                 emit(&app, &id, AgentEvent::AssistantDelta { text: tail });
             }
             if !matches!(&terminal,Some(AgentEvent::TurnEnd{status,..}) if status=="completed") {
@@ -800,7 +817,8 @@ pub(super) fn spawn_reader(
                                 &action,
                             );
                             let text = match result {
-                                Ok(text) => {
+                                Ok((text, wakes)) => {
+                                    pending_wakes = wakes;
                                     action_report = Some(text.clone());
                                     text
                                 }
@@ -869,6 +887,13 @@ pub(super) fn spawn_reader(
                 );
             }
             crate::team::finish_reply(&app, &id, &status, &answer);
+            // Dispatch deferred `Action::Ask` teammate wakes after `sessions`
+            // is unlocked and `finish_reply` has posted/cleaned up this turn.
+            crate::bot_actions::dispatch_wakes(
+                &app,
+                &session.workspace.display().to_string(),
+                pending_wakes,
+            );
             if status == "completed" {
                 start_next(&app, &id);
             }

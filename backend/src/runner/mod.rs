@@ -231,6 +231,7 @@ mod turn;
 pub use attachments::*;
 pub use dispatch::*;
 pub use sessions::*;
+pub(crate) use state::same_workspace;
 #[allow(unused_imports)]
 pub use supervision::{silence_state, Silence, SILENCE_FAIL_MS, SILENCE_WARN_MS};
 

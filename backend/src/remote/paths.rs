@@ -52,18 +52,42 @@ pub(super) fn allowed_browse_roots(app: &crate::AppHandle) -> Vec<std::path::Pat
     for s in app.state::<SessionLog>().summaries() {
         if let Some(canon) = clean_existing_dir(&s.workspace) {
             if !roots.iter().any(|r| canon.starts_with(r)) {
-                roots.push(
-                    canon
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                        .unwrap_or(canon),
-                );
+                // Only widen to the parent folder when it is not a filesystem root
+                // (e.g. never widen `C:\proj` to `C:\` or `/tmp` to `/`).
+                let candidate = canon
+                    .parent()
+                    .filter(|p| p.parent().is_some())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or(canon);
+                if !roots.iter().any(|r| candidate.starts_with(r)) {
+                    roots.push(candidate);
+                }
             }
         }
     }
     roots
 }
 
+fn is_sensitive_segment(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".ssh" | ".aws" | ".gnupg" | ".kube" | "appdata"
+    )
+}
+
 pub(super) fn path_within_roots(candidate: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
-    roots.iter().any(|root| candidate.starts_with(root))
+    roots.iter().any(|root| {
+        if let Ok(rel) = candidate.strip_prefix(root) {
+            !rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(s)
+                        if s.to_str().is_some_and(is_sensitive_segment)
+                )
+            })
+        } else {
+            false
+        }
+    })
 }

@@ -99,6 +99,11 @@ pub fn on_team_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     app.listen_any("team-changed", move |_| f());
 }
 
+/// Calls `f` whenever bot profiles are saved or deleted (`bots-changed` event).
+pub fn on_bots_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    app.listen_any("bots-changed", move |_| f());
+}
+
 /// Registers a session; see `agent_new` for the WebView equivalent.
 /// `tab` is the durable conversation id history is keyed by; it defaults to
 /// `id` for conversations that only exist in this shell.
@@ -219,7 +224,28 @@ pub fn stop(app: &AppHandle, id: &str) -> Result<(), String> {
     crate::runner::agent_stop(app.clone(), app.state(), id.to_owned())
 }
 
-/// Ends the app, running the same shutdown as the WebView build.
+/// Runs backend teardown (flushes history, stops remote tunnels, cleans up
+/// provider processes and notifications) without calling `std::process::exit`.
+pub fn shutdown(app: &AppHandle) {
+    crate::shutdown(app);
+}
+
+/// Admits an application update only when no conversations or queues are active.
+pub fn begin_update(app: &AppHandle) -> Result<(), String> {
+    app.state::<crate::runner::AgentState>().begin_update()
+}
+
+/// Clears the update lock if downloading or launching the installer fails.
+pub fn cancel_update(app: &AppHandle) {
+    app.state::<crate::runner::AgentState>().cancel_update();
+}
+
+/// Flushes buffered conversation history synchronously before restarting.
+pub fn flush_history(app: &AppHandle) -> Result<(), String> {
+    crate::history::flush_before_update(app)
+}
+
+/// Ends the app, running backend shutdown and exiting.
 pub fn exit(app: &AppHandle) {
     app.exit(0);
 }
@@ -483,17 +509,16 @@ pub fn preferences(app: &AppHandle) -> Result<Option<serde_json::Value>, String>
 /// preferences profile, preserving every other key the WebView app saved.
 pub fn save_shell_preferences(app: &AppHandle, gpui: serde_json::Value) -> Result<(), String> {
     let store = app.state::<crate::preferences::PreferenceStore>();
-    let mut profile = store
-        .load()?
-        .unwrap_or_else(|| serde_json::json!({"version": 1, "settings": {}}));
-    let Some(settings) = profile
-        .get_mut("settings")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return Err("Saved settings profile is malformed.".into());
-    };
-    settings.insert("gpui".into(), gpui);
-    store.save(&profile)
+    store.update(|profile| {
+        let Some(settings) = profile
+            .get_mut("settings")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Err("Saved settings profile is malformed.".into());
+        };
+        settings.insert("gpui".into(), gpui);
+        Ok(())
+    })
 }
 
 /// Lists installed Velum command plugins (`velum-plugin.json`).

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+#[cfg(windows)]
 const DOWNLOAD_URL: &str =
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
 const SUFFIX: &str = ".trycloudflare.com";
@@ -75,38 +76,110 @@ pub async fn ensure_executable() -> Result<PathBuf, String> {
     if let Some(path) = executable() {
         return Ok(path);
     }
-    let dest =
-        managed_path().ok_or("Could not determine the app directory for the tunnel helper.")?;
-    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let parent = dest.parent().ok_or("Invalid tunnel helper directory.")?;
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create bin folder: {e}"))?;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .user_agent("VelumCode-Desktop/1.0")
-            .build()
-            .map_err(|e| format!("Could not initialize download client: {e}"))?;
-        let mut response = client
-            .get(DOWNLOAD_URL)
-            .send()
-            .map_err(|e| format!("Could not download the tunnel helper: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "Tunnel helper download failed with HTTP {}.",
-                response.status()
-            ));
-        }
-        let temp = dest.with_extension("exe.tmp");
-        let mut file = std::fs::File::create(&temp)
-            .map_err(|e| format!("Could not create tunnel helper file: {e}"))?;
-        std::io::copy(&mut response, &mut file)
-            .map_err(|e| format!("Could not save tunnel helper: {e}"))?;
-        drop(file);
-        std::fs::rename(&temp, &dest)
-            .map_err(|e| format!("Could not finalize tunnel helper: {e}"))?;
-        Ok(dest)
-    })
-    .await
-    .map_err(|e| format!("Tunnel helper setup failed: {e}"))?
+    #[cfg(not(windows))]
+    {
+        Err(
+            "Install `cloudflared` via your system package manager and ensure it is on PATH."
+                .into(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let dest =
+            managed_path().ok_or("Could not determine the app directory for the tunnel helper.")?;
+        tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            use std::io::{Read, Write};
+            const MAX_BYTES: u64 = 128 * 1024 * 1024;
+            const MIN_BYTES: u64 = 1024 * 1024;
+            let parent = dest.parent().ok_or("Invalid tunnel helper directory.")?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create bin folder: {e}"))?;
+            let policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("Too many redirects while downloading cloudflared.");
+                }
+                let url = attempt.url();
+                let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+                let allowed = url.scheme() == "https"
+                    && matches!(
+                        host.as_str(),
+                        "github.com"
+                            | "objects.githubusercontent.com"
+                            | "release-assets.githubusercontent.com"
+                            | "github-releases.githubusercontent.com"
+                    );
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.error("Blocked redirect to untrusted host while downloading cloudflared.")
+                }
+            });
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(120))
+                .redirect(policy)
+                .user_agent("VelumCode-Desktop/1.0")
+                .build()
+                .map_err(|e| format!("Could not initialize download client: {e}"))?;
+            let response = client
+                .get(DOWNLOAD_URL)
+                .send()
+                .map_err(|e| format!("Could not download the tunnel helper: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Tunnel helper download failed with HTTP {}.",
+                    response.status()
+                ));
+            }
+            let temp = dest.with_extension(format!("exe.{}.tmp", uuid::Uuid::new_v4()));
+            let mut file = std::fs::File::create(&temp)
+                .map_err(|e| format!("Could not create tunnel helper file: {e}"))?;
+            let mut reader = response.take(MAX_BYTES + 1);
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            let mut header = [0u8; 2];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(format!("Could not save tunnel helper: {e}"));
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                if total < 2 {
+                    let offset = total as usize;
+                    let take = n.min(2 - offset);
+                    header[offset..offset + take].copy_from_slice(&buf[..take]);
+                }
+                total += n as u64;
+                if total > MAX_BYTES {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp);
+                    return Err("Tunnel helper download exceeded 128 MiB safety limit.".into());
+                }
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(format!("Could not save tunnel helper: {e}"));
+                }
+            }
+            drop(file);
+            if total < MIN_BYTES || header != *b"MZ" {
+                let _ = std::fs::remove_file(&temp);
+                return Err("Downloaded tunnel helper was invalid or truncated.".into());
+            }
+            if let Err(e) = std::fs::rename(&temp, &dest) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("Could not finalize tunnel helper: {e}"));
+            }
+            Ok(dest)
+        })
+        .await
+        .map_err(|e| format!("Tunnel helper setup failed: {e}"))?
+    }
 }
 
 fn valid_hostname(host: &str) -> bool {

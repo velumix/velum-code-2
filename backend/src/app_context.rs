@@ -229,7 +229,7 @@ pub fn diagnostics(app: &crate::AppHandle, workspace: &str, id: Option<&str>) ->
         }
         access["permissions"]["requested_mode"] = json!("untested");
     }
-    let providers: Vec<Value> = [crate::providers::Provider::Muse, crate::providers::Provider::Codex, crate::providers::Provider::Claude, crate::providers::Provider::Antigravity, crate::providers::Provider::Bonsai]
+    let providers: Vec<Value> = crate::providers::Provider::ALL
         .into_iter().map(|p| json!({"provider":p,"installed":p.resolve().is_some(),"authentication":"not checked","tool_connections":"not checked"})).collect();
     let memory = app.state::<crate::memory::Store>().request(
         workspace,
@@ -246,7 +246,7 @@ pub fn diagnostics(app: &crate::AppHandle, workspace: &str, id: Option<&str>) ->
     let sessions = app.state::<crate::session_log::SessionLog>().summaries();
     let sessions: Vec<_> = sessions
         .iter()
-        .filter(|s| Path::new(&s.workspace) == path)
+        .filter(|s| crate::runner::same_workspace(Path::new(&s.workspace), path))
         .collect();
     let runtime = sessions.iter().find(|s| Some(s.id.as_str()) == id).map(|s| json!({
         "provider":s.provider,"turn_status":s.status,"running":s.running,

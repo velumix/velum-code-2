@@ -214,6 +214,7 @@ impl Workspace {
         match res {
             Ok(all) => {
                 self.installed_extensions = all;
+                self.colab_mcp.clear_active_server();
                 self.ext_host.restart();
                 self.ext_status_items.clear();
                 self.ext_progress = None;
@@ -232,6 +233,16 @@ impl Workspace {
     }
 
     pub(crate) fn remove_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        // Stop the Extension Host first so Windows releases file handles on the
+        // extension's unpacked directory before `remove_dir_all`.
+        let is_runtime = self
+            .installed_extensions
+            .iter()
+            .any(|e| e.id == id && e.main_entry.is_some());
+        if is_runtime {
+            self.colab_mcp.clear_active_server();
+            self.ext_host.restart();
+        }
         match extensions::uninstall_extension(&id) {
             Ok(all) => {
                 self.installed_extensions = all;
@@ -239,7 +250,10 @@ impl Workspace {
                 if self.pending_runtime_ext_enable.as_deref() == Some(id.as_str()) {
                     self.pending_runtime_ext_enable = None;
                 }
-                self.ext_host.restart();
+                if !is_runtime {
+                    self.colab_mcp.clear_active_server();
+                    self.ext_host.restart();
+                }
                 self.ext_status_items.clear();
                 self.ext_progress = None;
                 self.ext_commands.clear();

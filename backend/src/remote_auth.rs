@@ -273,7 +273,7 @@ impl Auth {
         Ok(())
     }
 
-    pub fn finish(&self, claim: &str, time: u64) -> Result<Option<(&Device, &str)>, &'static str> {
+    pub fn finish(&mut self, claim: &str, time: u64) -> Result<Option<(Device, String)>, &'static str> {
         let pair = self
             .pairing
             .as_ref()
@@ -286,11 +286,19 @@ impl Auth {
         if pair.expires_at <= time || !claim_matches {
             return Err("Pairing expired. Scan a new code.");
         }
-        Ok(pair
+        let approved = pair
             .device
             .as_ref()
             .filter(|device| self.saved.devices.iter().any(|d| d.id == device.id))
-            .map(|device| (device, pair.credential.as_str())))
+            .is_some();
+        if !approved {
+            return Ok(None);
+        }
+        // One-shot credential delivery: immediately clear the in-memory
+        // pairing slot so the plaintext session cookie cannot be replayed.
+        let completed = self.pairing.take().expect("pairing verified above");
+        let device = completed.device.expect("device verified above");
+        Ok(Some((device, completed.credential)))
     }
 
     pub fn authenticate(&self, credential: &str, time: u64) -> Option<Device> {

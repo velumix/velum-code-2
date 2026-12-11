@@ -352,7 +352,7 @@ impl LspClient {
                 }
             });
             let rx = init_client.request("initialize", params);
-            if futures::executor::block_on(rx).is_ok() && init_client.is_alive() {
+            if matches!(futures::executor::block_on(rx), Ok(Ok(_))) && init_client.is_alive() {
                 init_client.notify("initialized", json!({}));
                 init_client.ready.store(true, Ordering::Release);
                 let _ = sync_tx.send(SyncOp::ServerReady {

@@ -15,6 +15,9 @@ impl PreferenceStore {
             .access
             .lock()
             .map_err(|_| "Settings lock unavailable")?;
+        self.load_unlocked()
+    }
+    fn load_unlocked(&self) -> Result<Option<Value>, String> {
         if !self.path.exists() {
             return Ok(None);
         }
@@ -26,13 +29,20 @@ impl PreferenceStore {
         validate(&profile)?;
         Ok(Some(profile))
     }
-    pub(crate) fn save(&self, profile: &Value) -> Result<(), String> {
-        validate(profile)?;
+    pub(crate) fn update(
+        &self,
+        edit: impl FnOnce(&mut Value) -> Result<(), String>,
+    ) -> Result<(), String> {
         let _guard = self
             .access
             .lock()
             .map_err(|_| "Settings lock unavailable")?;
-        crate::storage::write_json(&self.path, profile)
+        let mut profile = self
+            .load_unlocked()?
+            .unwrap_or_else(|| serde_json::json!({"version": 1, "settings": {}}));
+        edit(&mut profile)?;
+        validate(&profile)?;
+        crate::storage::write_json(&self.path, &profile)
     }
 }
 fn validate(profile: &Value) -> Result<(), String> {
@@ -51,7 +61,9 @@ fn validate(profile: &Value) -> Result<(), String> {
     Ok(())
 }
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let config = crate::paths::config_dir_override().unwrap_or(app.path().app_config_dir()?);
+    let config = crate::paths::config_dir_override()
+        .map(Ok)
+        .unwrap_or_else(|| app.path().app_config_dir())?;
     app.manage(PreferenceStore {
         path: config.join("appearance.json"),
         access: Mutex::new(()),

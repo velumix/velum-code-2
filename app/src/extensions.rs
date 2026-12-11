@@ -15,7 +15,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    LazyLock, Mutex, RwLock,
+};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -372,21 +375,47 @@ fn load_installed_from_root(root: &Path) -> Vec<InstalledExtension> {
     reg.extensions
 }
 
+static REGISTRY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static REGISTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Matches Google Colab whether installed from Colab Hub (`google.colab`) or
+/// Open VSX (`vsx:Google.colab`).
+pub fn is_google_colab_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("google.colab") || id.eq_ignore_ascii_case("vsx:google.colab")
+}
+
 fn save_installed(list: &[InstalledExtension]) -> Result<(), String> {
     save_installed_to_root(&extensions_root(), list)
 }
 
 fn save_installed_to_root(root: &Path, list: &[InstalledExtension]) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     fs::create_dir_all(root).map_err(|e| format!("Could not create extensions folder: {e}"))?;
     let payload = serde_json::to_string_pretty(&RegistryFile {
         extensions: list.to_vec(),
     })
     .map_err(|e| format!("Failed to serialize extensions registry: {e}"))?;
-    let tmp = root.join("registry.json.tmp");
+    let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!("registry.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, payload).map_err(|e| format!("Failed to write registry: {e}"))?;
-    fs::rename(&tmp, registry_path_in(root))
-        .map_err(|e| format!("Failed to save registry: {e}"))?;
-    Ok(())
+    let dest = registry_path_in(root);
+    let mut last_err = None;
+    for _ in 0..5 {
+        match fs::rename(&tmp, &dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Failed to save registry: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 /// Collects all active file associations from enabled extensions and pushes
@@ -1197,17 +1226,19 @@ fn scan_vscode_icon_themes(ext_id: &str, dir: &Path) -> Vec<InstalledIconTheme> 
 
 fn resolve_icon_asset(base: &Path, raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_start_matches("./");
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.contains('\0') || Path::new(trimmed).is_absolute() {
         return None;
     }
     let joined = base.join(trimmed);
     let canonical = joined.canonicalize().ok()?;
     let base_canon = base.canonicalize().ok()?;
-    // Allow sibling `../icons/` inside the same extension folder while rejecting escapes above extensions root.
+    // Allow sibling `../icons/` inside the same extension folder while never
+    // allowing traversal up into the shared `extensions/` root directory.
+    let ext_root_canon = extensions_root().canonicalize().ok();
     let parent_ok = canonical.starts_with(&base_canon)
-        || base_canon
-            .parent()
-            .is_some_and(|p| canonical.starts_with(p));
+        || base_canon.parent().is_some_and(|p| {
+            ext_root_canon.as_deref() != Some(p) && canonical.starts_with(p)
+        });
     if parent_ok && canonical.is_file() {
         Some(canonical)
     } else {
@@ -1608,17 +1639,17 @@ pub fn parse_zed_language_config(raw: &str) -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------
 
 /// Strips `//` line comments, `/* ... */` block comments, and trailing commas
-/// from JSONC files (common in VS Code themes).
+/// from JSONC files (common in VS Code themes) while preserving all UTF-8 bytes.
 pub fn strip_jsonc(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut no_comments = String::with_capacity(input.len());
+    let mut no_comments = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_str = false;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            no_comments.push(b as char);
+            no_comments.push(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -1631,7 +1662,7 @@ pub fn strip_jsonc(input: &str) -> String {
         }
         if b == b'"' {
             in_str = true;
-            no_comments.push('"');
+            no_comments.push(b'"');
             i += 1;
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
@@ -1645,21 +1676,20 @@ pub fn strip_jsonc(input: &str) -> String {
             }
             i = (i + 2).min(bytes.len());
         } else {
-            no_comments.push(b as char);
+            no_comments.push(b);
             i += 1;
         }
     }
 
     // Remove trailing commas before `}` or `]`.
-    let nb = no_comments.as_bytes();
-    let mut out = String::with_capacity(nb.len());
+    let mut out = Vec::with_capacity(no_comments.len());
     let mut j = 0;
     in_str = false;
     escaped = false;
-    while j < nb.len() {
-        let b = nb[j];
+    while j < no_comments.len() {
+        let b = no_comments[j];
         if in_str {
-            out.push(b as char);
+            out.push(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -1672,25 +1702,25 @@ pub fn strip_jsonc(input: &str) -> String {
         }
         if b == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b'"');
             j += 1;
         } else if b == b',' {
             let mut k = j + 1;
-            while k < nb.len() && nb[k].is_ascii_whitespace() {
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if k < nb.len() && (nb[k] == b'}' || nb[k] == b']') {
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
                 j += 1;
                 continue;
             }
-            out.push(',');
+            out.push(b',');
             j += 1;
         } else {
-            out.push(b as char);
+            out.push(b);
             j += 1;
         }
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }
 
 fn parse_hex_rgba(raw: &str) -> Option<(u8, u8, u8, u8)> {

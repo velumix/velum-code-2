@@ -455,9 +455,13 @@ impl Output {
     /// otherwise stop on a broken pipe or SIGPIPE at its next write.
     pub fn drain_in_background(self) {
         let Output { stdout, stderr } = self;
-        std::thread::spawn(move || stdout.drain());
+        if !stdout.closed {
+            std::thread::spawn(move || stdout.drain());
+        }
         if let Some(stderr) = stderr {
-            std::thread::spawn(move || stderr.drain());
+            if !stderr.closed {
+                std::thread::spawn(move || stderr.drain());
+            }
         }
     }
 }

@@ -378,6 +378,23 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
     if scope.revoked.load(Ordering::Relaxed) || !scope.permissions.enabled || !current.enabled {
         return false;
     }
+    // Bot-initiated Team Room replies (depth > 0) are strictly read-only so
+    // untrusted room chatter cannot escalate into file deletion, browser/native
+    // control, Colab execution, or unbounded swarm spawning.
+    if crate::team::reply_depth(&scope.session).is_some_and(|d| d > 0)
+        && (matches!(
+            name,
+            "delete_file"
+                | "native_input"
+                | "delegate_task"
+                | "run_swarm"
+                | "list_swarm_providers"
+                | "swarm_board"
+        ) || name.starts_with("browser_")
+            || name.starts_with("colab_"))
+    {
+        return false;
+    }
     if crate::workspace_access::is_profile_root(&scope.workspace)
         && matches!(
             name,
@@ -389,11 +406,14 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
                 | "git_branches"
                 | "git_diff"
                 | "git_log"
+                | "colab_exec"
                 | "colab_upload_file"
                 | "colab_download_file"
                 | "colab_notebook_read"
                 | "colab_notebook_edit"
                 | "colab_notebook_run_cell"
+                | "delegate_task"
+                | "run_swarm"
         )
     {
         return false;
@@ -795,7 +815,7 @@ fn call(inner: &Inner, scope: &Scope, name: &str, args: &Value) -> Result<Value,
             handler(name, &scope.workspace, args)
         }
         "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" => {
-            call_bonsai_swarm(name, &scope.workspace, args)
+            call_bonsai_swarm(scope, name, &scope.workspace, args)
         }
         _ => Err("Unknown tool.".into()),
     }

@@ -88,20 +88,29 @@ pub(super) async fn maintain_usb(app: &AppHandle) {
                         continue;
                     }
                     if let Ok(Some(package)) = usb::find_installed_package(&device.serial).await {
-                        let url = {
+                        let maybe_url = {
                             let mut inner = core
                                 .inner
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let (token, _) = inner.auth.invite(remote_auth::now());
-                            inner.auth.mark_pairing(false, false, true);
-                            inner.pushed_tunnel = Some((device.serial.clone(), origin.clone()));
-                            format!("{origin}/#pair={token}")
+                            let now = remote_auth::now();
+                            // Do not clobber an active unexpired QR pairing session.
+                            if inner.auth.pairing.as_ref().is_some_and(|p| p.expires_at > now) {
+                                None
+                            } else {
+                                let (token, _) = inner.auth.invite(now);
+                                inner.auth.mark_pairing(false, false, true);
+                                inner.pushed_tunnel =
+                                    Some((device.serial.clone(), origin.clone()));
+                                Some(format!("{origin}/#pair={token}"))
+                            }
                         };
-                        if usb::open(&device.serial, package, &url).await.is_ok() {
-                            publish(app, &core);
+                        if let Some(url) = maybe_url {
+                            if usb::open(&device.serial, package, &url).await.is_ok() {
+                                publish(app, &core);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }

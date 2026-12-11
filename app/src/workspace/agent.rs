@@ -543,10 +543,12 @@ impl Workspace {
                         .iter()
                         .position(|t| t.session.as_deref() == Some(session_id.as_str()))
                     {
-                        this.threads[target_ix].running = false;
-                        this.threads[target_ix]
-                            .monitor
-                            .on_turn_end("failed", Some(&error));
+                        if !already_running {
+                            this.threads[target_ix].running = false;
+                            this.threads[target_ix]
+                                .monitor
+                                .on_turn_end("failed", Some(&error));
+                        }
                         this.push(
                             target_ix,
                             Entry::Notice {
@@ -730,7 +732,10 @@ impl Workspace {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             tray::Command::Hide => tray::hide_main_window(),
-            tray::Command::Quit => cx.quit(),
+            tray::Command::Quit => {
+                backend::shutdown_active();
+                cx.quit();
+            }
         }
     }
 

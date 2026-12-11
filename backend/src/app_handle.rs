@@ -35,12 +35,22 @@ struct Inner {
 }
 
 #[cfg(windows)]
-struct InstanceLock(#[allow(dead_code)] windows::Win32::Foundation::HANDLE);
+struct InstanceLock(windows::Win32::Foundation::HANDLE);
 // The mutex handle is only held (never waited on) after creation.
 #[cfg(windows)]
 unsafe impl Send for InstanceLock {}
 #[cfg(windows)]
 unsafe impl Sync for InstanceLock {}
+#[cfg(windows)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 /// Cheaply cloneable handle to the whole backend, passed everywhere
 /// `crate::AppHandle` used to go.

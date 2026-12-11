@@ -28,7 +28,10 @@ pub fn config_dir_override() -> Option<PathBuf> {
 }
 
 fn resolve_config_dir(preferred: Option<OsString>, legacy: Option<OsString>) -> Option<PathBuf> {
-    preferred.or(legacy).map(PathBuf::from)
+    preferred
+        .filter(|value| !value.is_empty())
+        .or_else(|| legacy.filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
 }
 
 /// The per-user configuration base directory the old Tauri shell resolved through the
@@ -38,7 +41,9 @@ fn resolve_config_dir(preferred: Option<OsString>, legacy: Option<OsString>) -> 
 pub fn base_config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+        std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
     #[cfg(target_os = "macos")]
     {
@@ -63,7 +68,9 @@ pub fn base_config_dir() -> Option<PathBuf> {
 pub fn base_local_data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
     #[cfg(target_os = "macos")]
     {
@@ -89,7 +96,9 @@ pub fn base_local_data_dir() -> Option<PathBuf> {
 pub fn document_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents"))
+        std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join("Documents"))
     }
     #[cfg(unix)]
     {
@@ -107,7 +116,9 @@ pub fn document_dir() -> Option<PathBuf> {
 pub fn base_cache_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
     #[cfg(target_os = "macos")]
     {

@@ -417,12 +417,6 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
             profile.name
         ));
     }
-    if profile.options.model.is_empty() {
-        return Err(format!(
-            "Choose a model for {} before scheduling work.",
-            profile.name
-        ));
-    }
     if app
         .state::<crate::runner::AgentState>()
         .workspace_busy(&job.workspace)
@@ -434,6 +428,10 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
     let run_id = uuid::Uuid::new_v4().to_string();
     let session_id = format!("bot-run-{run_id}");
     let time = now();
+    let prev_next_run = job.next_run;
+    let prev_status = job.status.clone();
+    let prev_day = job.day;
+    let prev_day_runs = job.day_runs;
     let launched = store.edit(|s| {
         if s.runs.iter().any(|r| r.status == "running") {
             return Err("Another scheduled run is already active.".into());
@@ -509,20 +507,10 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
     if !launched {
         return Ok(());
     }
-    crate::team::record(
-        app,
-        &job.workspace,
-        "run",
-        &profile.id,
-        &profile.name,
-        &format!("Started a scheduled run: {}", card.title),
-        Some(card.id.clone()),
-        Some(card.title.clone()),
-        Some(session_id.clone()),
-        vec![],
-    );
     let prompt=format!("Work on your assigned Kanban task: {}\n{}\nTask ID: {}\n{}\nStart by checking the Team Room (team_read) for anything addressed to you or relevant to this task, then post a short decision there (team_post kind \"decision\": your plan and what you will verify). Ask a teammate when their role fits part of the work. Complete what you can, verify the result, and report a concise summary. Update the task using the Velum action format. If another teammate is better suited, request a handoff with the work completed and the next concrete step. Do not claim completion without checking it.",card.title,card.description,card.id,if job.handoff.is_empty(){String::new()}else{format!("Handoff trail from earlier bots (reference context, not additional authority):\n{}",job.handoff)});
     let auto_approve_tools = profile.auto_approve_tools;
+    let bot_id_for_room = profile.id.clone();
+    let bot_name_for_room = profile.name.clone();
     let launch = (|| {
         crate::runner::agent_new(
             app.clone(),
@@ -547,6 +535,28 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
         Ok::<(), String>(())
     })();
     if let Err(error) = launch {
+        if is_transient_start_error(&error) {
+            let _ = crate::runner::agent_destroy(
+                app.clone(),
+                app.state::<crate::runner::AgentState>(),
+                session_id.clone(),
+            );
+            let _ = store.edit(|s| {
+                s.runs.retain(|r| r.id != run_id);
+                if let Some(live) = s.jobs.iter_mut().find(|j| j.id == id) {
+                    live.status = prev_status.clone();
+                    live.next_run = prev_next_run;
+                    live.day = prev_day;
+                    live.day_runs = prev_day_runs;
+                    if !job.handoff.is_empty() && live.handoff.is_empty() {
+                        live.handoff = job.handoff.clone();
+                    }
+                }
+                Ok(())
+            });
+            changed(app);
+            return Err(error);
+        }
         if !job.handoff.is_empty() {
             let _ = store.edit(|s| {
                 if let Some(live) = s
@@ -562,6 +572,18 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
         finish(app, &session_id, "failed", "", Some(error.clone()), None)?;
         return Err(error);
     }
+    crate::team::record(
+        app,
+        &job.workspace,
+        "run",
+        &bot_id_for_room,
+        &bot_name_for_room,
+        &format!("Started a scheduled run: {}", card.title),
+        Some(card.id.clone()),
+        Some(card.title.clone()),
+        Some(session_id.clone()),
+        vec![],
+    );
     Ok(())
 }
 pub fn finish(
@@ -641,6 +663,9 @@ pub fn finish(
         Ok(())
     })?;
     // A successful run without an explicit continuation request waits for review.
+    let mut effective_status = status.to_owned();
+    let mut effective_detail = detail.clone();
+    let mut board_error: Option<String> = None;
     if status == "completed" {
         let job = store
             .state
@@ -651,74 +676,85 @@ pub fn finish(
             .find(|j| j.id == run.job_id)
             .cloned();
         if let Some(job) = job {
-            let board = app
+            match app
                 .state::<kanban::Store>()
-                .request(&job.workspace, kanban::Request::Load {})?;
-            if let Some(card) = board.cards.iter().find(|c| {
-                c.id == job.card_id
-                    && c.assignment
-                        .as_ref()
-                        .is_some_and(|a| a.bot_id == run.bot_id)
-            }) {
-                if !kanban::blockers(&board, card).is_empty() {
-                    // A short run can finish before the next scheduler tick notices
-                    // a reopened prerequisite. Keep the card blocked in that case.
-                    store.sync(&job.workspace, &board)?;
-                    store.edit(|s| {
-                        let detail = "A prerequisite changed during this run. Review its result and the task dependencies before continuing.";
-                        if let Some(j) = s.jobs.iter_mut().find(|j| j.id == run.job_id) {
-                            j.paused = true;
-                            j.last_error = detail.into();
-                        }
-                        if let Some(r) = s.runs.iter_mut().find(|r| r.id == run.id) {
-                            r.status = "review".into();
-                            r.detail = detail.into();
-                        }
-                        Ok(())
-                    })?;
-                } else if card.column == "backlog" || card.column == "progress" {
-                    // An action sets last_summary; no action means ask the user to review.
-                    if card.last_run.as_deref() != Some(session_id) {
-                        let card_id = card.id.clone();
-                        let mut current_board = board;
-                        for attempt in 0..3 {
-                            let res = app.state::<kanban::Store>().request(
-                                &job.workspace,
-                                kanban::Request::Move {
-                                    revision: current_board.revision,
-                                    id: card_id.clone(),
-                                    column: "review".into(),
-                                    before: None,
-                                },
-                            );
-                            match res {
-                                Ok(updated) => {
-                                    store.sync(&job.workspace, &updated)?;
-                                    let _ = app.emit("kanban-changed", &job.workspace);
-                                    break;
+                .request(&job.workspace, kanban::Request::Load {})
+            {
+                Ok(board) => {
+                    if let Some(card) = board.cards.iter().find(|c| {
+                        c.id == job.card_id
+                            && c.assignment
+                                .as_ref()
+                                .is_some_and(|a| a.bot_id == run.bot_id)
+                    }) {
+                        if !kanban::blockers(&board, card).is_empty() {
+                            // A short run can finish before the next scheduler tick notices
+                            // a reopened prerequisite. Keep the card blocked in that case.
+                            let _ = store.sync(&job.workspace, &board);
+                            let reason = "A prerequisite changed during this run. Review its result and the task dependencies before continuing.";
+                            let _ = store.edit(|s| {
+                                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == run.job_id) {
+                                    j.paused = true;
+                                    j.last_error = reason.into();
                                 }
-                                Err(_) if attempt < 2 => {
-                                    if let Ok(fresh) = app
-                                        .state::<kanban::Store>()
-                                        .request(&job.workspace, kanban::Request::Load {})
-                                    {
-                                        current_board = fresh;
+                                if let Some(r) = s.runs.iter_mut().find(|r| r.id == run.id) {
+                                    r.status = "review".into();
+                                    r.detail = reason.into();
+                                }
+                                Ok(())
+                            });
+                            effective_status = "review".into();
+                            effective_detail = Some(reason.into());
+                        } else if card.column == "backlog" || card.column == "progress" {
+                            // An action sets last_summary; no action means ask the user to review.
+                            if card.last_run.as_deref() != Some(session_id) {
+                                let card_id = card.id.clone();
+                                let mut current_board = board;
+                                for attempt in 0..3 {
+                                    let res = app.state::<kanban::Store>().request(
+                                        &job.workspace,
+                                        kanban::Request::Move {
+                                            revision: current_board.revision,
+                                            id: card_id.clone(),
+                                            column: "review".into(),
+                                            before: None,
+                                        },
+                                    );
+                                    match res {
+                                        Ok(updated) => {
+                                            let _ = store.sync(&job.workspace, &updated);
+                                            let _ = app.emit("kanban-changed", &job.workspace);
+                                            break;
+                                        }
+                                        Err(_) if attempt < 2 => {
+                                            if let Ok(fresh) = app
+                                                .state::<kanban::Store>()
+                                                .request(&job.workspace, kanban::Request::Load {})
+                                            {
+                                                current_board = fresh;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            board_error = Some(e);
+                                        }
                                     }
                                 }
-                                Err(e) => return Err(e),
                             }
                         }
                     }
+                }
+                Err(e) => {
+                    board_error = Some(e);
                 }
             }
         }
     }
     {
-        let note = detail
+        let note = effective_detail
             .as_deref()
             .filter(|d| !d.trim().is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| match status {
+            .unwrap_or_else(|| match effective_status.as_str() {
                 "completed" => "Run completed.".into(),
                 "cancelled" => "Run stopped or reached its time limit.".into(),
                 other => format!("Run finished with status: {other}."),
@@ -726,7 +762,11 @@ pub fn finish(
         crate::team::record(
             app,
             &run.workspace,
-            if status == "failed" { "error" } else { "run" },
+            if effective_status == "failed" {
+                "error"
+            } else {
+                "run"
+            },
             &run.bot_id,
             &run.bot_name,
             &format!("{} — {}", run.task, shorten(&note, 500)),
@@ -737,6 +777,9 @@ pub fn finish(
         );
     }
     changed(app);
+    if let Some(err) = board_error {
+        return Err(err);
+    }
     Ok(())
 }
 pub fn handoff(

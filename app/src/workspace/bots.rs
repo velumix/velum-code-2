@@ -842,6 +842,7 @@ impl Workspace {
         };
         let target_id = profile.id.clone();
         let target_name = profile.name.clone();
+        let win_handle = self.window_handle;
         self.bot_studio.busy = true;
         self.bot_studio.notice = None;
         cx.notify();
@@ -868,6 +869,9 @@ impl Workspace {
                             let bot_yolo = p.auto_approve_tools;
                             let saved_id = p.id.clone();
                             this.bot_studio.draft = Some(p);
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                this.sync_bot_inputs_from_draft(window, cx);
+                            });
                             let app_for_sync = this.app_handle();
                             for thread in &mut this.threads {
                                 if thread.bot_id.as_deref() == Some(saved_id.as_str())
@@ -900,18 +904,28 @@ impl Workspace {
     }
 
     fn toggle_selected_bot_enabled(&mut self, cx: &mut Context<Self>) {
-        let Some(mut profile) = self.current_bot_draft(cx) else {
+        if self.bot_studio.is_new_draft {
+            if let Some(draft) = self.bot_studio.draft.as_mut() {
+                draft.enabled = !draft.enabled;
+                cx.notify();
+            }
+            return;
+        }
+        // Toggle against the saved profile so clicking Active/Paused never
+        // accidentally commits half-edited draft text or leaves stale state on error.
+        let Some(selected_id) = self.bot_studio.selected_id.as_deref() else {
+            return;
+        };
+        let Some(mut profile) = self
+            .bots_view
+            .as_ref()
+            .and_then(|v| v.profiles.iter().find(|p| p.id == selected_id))
+            .cloned()
+        else {
             return;
         };
         profile.enabled = !profile.enabled;
-        if let Some(draft) = self.bot_studio.draft.as_mut() {
-            draft.enabled = profile.enabled;
-        }
-        if !self.bot_studio.is_new_draft {
-            self.save_bot_profile_direct(profile, false, cx);
-        } else {
-            cx.notify();
-        }
+        self.save_bot_profile_direct(profile, false, cx);
     }
 
     fn delete_selected_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {

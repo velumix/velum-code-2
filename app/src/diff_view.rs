@@ -655,9 +655,11 @@ impl DiffPanel {
     }
 
     fn git_pull(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action(
+        self.run_git_action_with_reload(
             vec!["pull".into(), "--ff-only".into()],
+            None,
             Some("Pulled latest changes.".into()),
+            true,
             true,
             cx,
         );

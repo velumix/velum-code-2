@@ -111,16 +111,22 @@ fn send_inner(
                 .running
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-            && std::fs::canonicalize(&other.workspace).ok()
-                == std::fs::canonicalize(&session.workspace).ok()
+            && same_workspace(&other.workspace, &session.workspace)
             && (managed || app.state::<crate::automation::Store>().managed(other_id))
     }) {
         return Err("Scheduled work and chat cannot run together in the same workspace. Wait for the current turn or stop it first.".into());
     }
-    let bot = session
-        .bot_id
-        .as_ref()
-        .and_then(|id| app.state::<crate::bots::Store>().get(id).ok());
+    let bot = match session.bot_id.as_ref() {
+        Some(bot_id) => Some(
+            app.state::<crate::bots::Store>()
+                .get(bot_id)
+                .map_err(|_| {
+                    "This conversation's bot was deleted. Start a new chat or recreate the bot."
+                        .to_owned()
+                })?,
+        ),
+        None => None,
+    };
     if bot.as_ref().is_some_and(|bot| !bot.enabled) {
         return Err("This bot is disabled. Enable it from Bots before starting work.".into());
     }

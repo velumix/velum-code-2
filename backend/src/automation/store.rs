@@ -104,6 +104,16 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut next = state.clone();
         let result = f(&mut next)?;
+        // Never write a snapshot exceeding the 4 MB load limit on next startup.
+        while next.runs.len() > 1
+            && serde_json::to_vec(&next).is_ok_and(|bytes| bytes.len() > 3_500_000)
+        {
+            if let Some(ix) = next.runs.iter().position(|r| r.status != "running") {
+                next.runs.remove(ix);
+            } else {
+                break;
+            }
+        }
         storage::write_json(&self.path, &next)?;
         *state = next;
         Ok(result)
@@ -177,19 +187,28 @@ impl Store {
                 let blocked_by = kanban::blockers(board, card);
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     if job.assignment != *assignment || job.status == "complete" && !complete {
+                        let only_auto_toggled = job.assignment.bot_id == assignment.bot_id
+                            && job.assignment.cron == assignment.cron
+                            && job.assignment.timezone == assignment.timezone
+                            && job.status != "complete";
+                        let was_running = job.status == "running";
                         job.assignment = assignment.clone();
                         job.next_run = next_due(&assignment.cron, &assignment.timezone, now())?;
-                        job.paused = false;
-                        job.chain = 0;
-                        job.handoff.clear();
-                        job.failures = 0;
-                        job.last_error.clear();
-                        job.status = if assignment.automatic {
-                            "scheduled"
-                        } else {
-                            "approval"
+                        if !only_auto_toggled {
+                            job.paused = false;
+                            job.chain = 0;
+                            job.handoff.clear();
+                            job.failures = 0;
+                            job.last_error.clear();
                         }
-                        .into();
+                        if !was_running {
+                            job.status = if assignment.automatic {
+                                "scheduled"
+                            } else {
+                                "approval"
+                            }
+                            .into();
+                        }
                     }
                     job.title = card.title.clone();
                     job.blocked_by = blocked_by;

@@ -863,10 +863,9 @@ impl Workspace {
                 "env" => ("Connected (GITHUB_TOKEN env)".into(), c::green()),
                 _ => ("Not connected".into(), c::yellow()),
             };
-            let has_colab = self
-                .installed_extensions
-                .iter()
-                .any(|ext| ext.enabled && ext.id.eq_ignore_ascii_case("google.colab"));
+            let has_colab = self.installed_extensions.iter().any(|ext| {
+                ext.can_activate_runtime() && crate::extensions::is_google_colab_id(&ext.id)
+            });
             let (colab_label, colab_color) = if !self.colab_node_available {
                 ("Node.js v18+ Required", c::red())
             } else if !has_colab {

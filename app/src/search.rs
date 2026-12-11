@@ -994,8 +994,9 @@ fn build_match_snippet(line: &str, m_start: usize, m_end: usize) -> (String, usi
     if win_end_char < chars.len() {
         out.push('…');
     }
-    let adj_start = prefix_len + rel_start.saturating_sub(byte_start);
-    let adj_end = (prefix_len + rel_end.saturating_sub(byte_start)).min(out.len());
+    let content_end = prefix_len + (byte_end - byte_start);
+    let adj_start = (prefix_len + rel_start.saturating_sub(byte_start)).min(content_end);
+    let adj_end = (prefix_len + rel_end.saturating_sub(byte_start)).min(content_end);
     (out, adj_start, adj_end)
 }
 

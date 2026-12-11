@@ -514,6 +514,7 @@ let nextJobSeq = 1;
 
 // Scoped auto-pick queue for non-interactive MCP invocations (e.g. colab_connect / colab_remove_server).
 let activeAutoPick = null;
+let autoPickChain = Promise.resolve();
 
 function consumeAutoPickQuickPick(normalized) {
   if (!activeAutoPick || activeAutoPick.length === 0) return null;
@@ -559,13 +560,17 @@ async function withAutoPick(picks, fn) {
   if (!Array.isArray(picks) || picks.length === 0) {
     return await fn();
   }
-  const prev = activeAutoPick;
-  activeAutoPick = picks.slice();
-  try {
-    return await fn();
-  } finally {
-    activeAutoPick = prev;
-  }
+  const run = autoPickChain.then(async () => {
+    const prev = activeAutoPick;
+    activeAutoPick = picks.slice();
+    try {
+      return await fn();
+    } finally {
+      activeAutoPick = prev;
+    }
+  });
+  autoPickChain = run.catch(() => {});
+  return await run;
 }
 
 function getStatusBarSnapshot() {
@@ -1219,10 +1224,24 @@ Module._load = function (request, parent, isMain) {
 // Extension activation
 // ---------------------------------------------------------------------------
 
-async function activateExtension({ id, installDir, mainRel }) {
+const activationPromises = new Map();
+
+async function activateExtension(spec) {
+  const { id } = spec;
   if (loadedExtensions.has(id) && loadedExtensions.get(id).isActive) {
     return { id, active: true };
   }
+  if (activationPromises.has(id)) {
+    return await activationPromises.get(id);
+  }
+  const promise = activateExtensionInner(spec).finally(() => {
+    activationPromises.delete(id);
+  });
+  activationPromises.set(id, promise);
+  return await promise;
+}
+
+async function activateExtensionInner({ id, installDir, mainRel }) {
   const extRoot = fs.existsSync(path.join(installDir, 'extension', 'package.json'))
     ? path.join(installDir, 'extension')
     : installDir;
@@ -1590,12 +1609,12 @@ async function executeExtensionCell({ collectionId, serverId, cellId, code }) {
         ws.on('open', onOpen);
         ws.on('message', onMessage);
         ws.on('error', (err) => done(err));
-        ws.on('close', () => done(null));
+        ws.on('close', () => done(new Error('Kernel WebSocket closed before cell execution completed.')));
       } else {
         ws.addEventListener('open', onOpen);
         ws.addEventListener('message', onMessage);
         ws.addEventListener('error', () => done(new Error('WebSocket error')));
-        ws.addEventListener('close', () => done(null));
+        ws.addEventListener('close', () => done(new Error('Kernel WebSocket closed before cell execution completed.')));
       }
     });
 
@@ -1814,15 +1833,17 @@ function runKernelExec(kernel, collectionId, serverId, code, timeoutMs, maxOutpu
         }
       } else if (msgType === 'execute_result' || msgType === 'display_data' || msgType === 'update_display_data') {
         const bundle = normalizeMimeBundle(content.data);
+        let attachedImage = false;
         if (bundle.image_png && state.images.length < 4 && bundle.image_png.length <= 2_500_000) {
           state.images.push(bundle.image_png);
+          attachedImage = true;
         }
         state.results.push({
           kind: msgType,
           execution_count: content.execution_count ?? null,
           text_plain: bundle.text_plain ? truncateText(bundle.text_plain, 8192) : null,
           text_html: bundle.text_html ? truncateText(bundle.text_html, 4096) : null,
-          has_image: Boolean(bundle.image_png),
+          has_image: attachedImage,
         });
       } else if (msgType === 'error') {
         sawError = true;
@@ -1839,17 +1860,31 @@ function runKernelExec(kernel, collectionId, serverId, code, timeoutMs, maxOutpu
       ws.on('open', onOpen);
       ws.on('message', onMessage);
       ws.on('error', (err) => finalize(err, false));
-      ws.on('close', () => finalize(null, false));
+      ws.on('close', () => finalize(new Error('Kernel WebSocket closed before execution completed.'), false));
     } else {
       ws.addEventListener('open', onOpen);
       ws.addEventListener('message', onMessage);
       ws.addEventListener('error', () => finalize(new Error('WebSocket error'), false));
-      ws.addEventListener('close', () => finalize(null, false));
+      ws.addEventListener('close', () => finalize(new Error('Kernel WebSocket closed before execution completed.'), false));
     }
   });
 }
 
 async function executeJupyterSync({ collectionId, serverId, code, timeoutMs, maxOutputChars, background }) {
+  if (background && backgroundJobs.size >= 32) {
+    let evictKey = null;
+    for (const [k, v] of backgroundJobs.entries()) {
+      if (v.status !== 'running') {
+        evictKey = k;
+        break;
+      }
+    }
+    if (evictKey) {
+      backgroundJobs.delete(evictKey);
+    } else {
+      throw new Error('Too many concurrent background Colab jobs (32 running). Wait for one to finish.');
+    }
+  }
   try {
     const kernel = await ensureExtensionKernel(collectionId, serverId);
     if (background) {
@@ -1871,10 +1906,6 @@ async function executeJupyterSync({ collectionId, serverId, code, timeoutMs, max
         startedAt: Date.now(),
         finishedAt: null,
       };
-      if (backgroundJobs.size >= 32) {
-        const oldestKey = backgroundJobs.keys().next().value;
-        if (oldestKey) backgroundJobs.delete(oldestKey);
-      }
       backgroundJobs.set(jobId, job);
       const bgTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 3600_000;
       runKernelExec(kernel, collectionId, serverId, code, bgTimeout, maxOutputChars, job).catch((err) => {
@@ -1964,9 +1995,20 @@ async function jupyterFsRead({ collectionId, serverId, path: remotePath, format 
     const body = await resp.text().catch(() => '');
     throw new Error(`Failed to read Colab file '${remotePath}': HTTP ${resp.status} ${body}`);
   }
+  const MAX_FS_READ_BYTES = 24 * 1024 * 1024;
+  const contentLenHeader = Number(resp.headers && resp.headers.get ? resp.headers.get('content-length') : 0);
+  if (contentLenHeader > MAX_FS_READ_BYTES * 2) {
+    throw new Error(`Remote file '${remotePath}' exceeds the 24 MiB download safety limit.`);
+  }
   const data = await resp.json();
   if (data.type === 'directory') {
     throw new Error(`Remote path '${remotePath}' is a directory, not a file.`);
+  }
+  if (typeof data.size === 'number' && data.size > MAX_FS_READ_BYTES) {
+    throw new Error(`Remote file '${remotePath}' (${data.size} bytes) exceeds the 24 MiB download limit.`);
+  }
+  if (typeof data.content === 'string' && data.content.length > Math.ceil((MAX_FS_READ_BYTES * 4) / 3) + 16) {
+    throw new Error(`Remote file '${remotePath}' exceeds the 24 MiB download limit.`);
   }
   return {
     path: data.path || remotePath,

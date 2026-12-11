@@ -335,8 +335,6 @@ impl Workspace {
         self.goto_line_open = false;
         self.goto_line_query
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.problems_query
-            .update(cx, |s, cx| s.set_value("", window, cx));
         self.restore_primary_focus(window, cx);
         cx.notify();
     }
@@ -391,6 +389,7 @@ impl Workspace {
             || self.provider_menu
             || self.model_menu
             || self.reasoning_menu
+            || self.skills_menu
             || self.kernel_picker_open
             || self.ext_quick_pick.is_some()
             || self.ext_input_box.is_some()
@@ -413,7 +412,7 @@ impl Workspace {
         self.workspace_menu_open = false;
         self.notifications_open = false;
         self.more_menu = false;
-        self.cancel_ext_host_modals(cx);
+        self.cancel_ext_host_modals(window, cx);
         self.provider_menu = false;
         self.model_menu = false;
         self.reasoning_menu = false;
