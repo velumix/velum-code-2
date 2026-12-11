@@ -217,10 +217,13 @@ async fn real_tcp_listener_serves_embedded_phone_ui_and_enforces_auth() {
 
     let (html_bytes, html_mime) = bundled_asset("remote.html").expect("embedded remote.html");
     assert_eq!(html_mime, "text/html; charset=utf-8");
+    assert_eq!(html_bytes, EMBEDDED_REMOTE_HTML);
     assert!(String::from_utf8_lossy(&html_bytes).contains("/assets/remote.js"));
     let (js_bytes, js_mime) = bundled_asset("assets/remote.js").expect("embedded remote.js");
     assert_eq!(js_mime, "text/javascript; charset=utf-8");
-    assert!(!js_bytes.is_empty());
+    assert_eq!(js_bytes, EMBEDDED_REMOTE_JS);
+    assert!(bundled_asset("../remote.html").is_none());
+    assert!(bundled_asset("dist/remote.html").is_none());
 
     let (mut state, token) = fixture(false);
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

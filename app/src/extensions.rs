@@ -163,6 +163,19 @@ pub struct InstalledExtension {
     pub snippet_count: usize,
     #[serde(default)]
     pub main_entry: Option<String>,
+    /// True only after the user explicitly confirmed the code-execution warning
+    /// for a runtime (`main_entry`) extension. Legacy registry entries omit this
+    /// field and deserialize as `false`, preventing silent auto-activation.
+    #[serde(default)]
+    pub runtime_approved: bool,
+}
+
+impl InstalledExtension {
+    /// Returns true only when this extension has a Node.js `main` entrypoint,
+    /// is enabled, and was explicitly approved after the code-execution warning.
+    pub fn can_activate_runtime(&self) -> bool {
+        self.enabled && self.main_entry.is_some() && self.runtime_approved
+    }
 }
 
 #[derive(Default)]
@@ -295,12 +308,16 @@ pub fn extensions_root() -> PathBuf {
     std::env::temp_dir().join("velum-code-gpui-extensions")
 }
 
-fn registry_path() -> PathBuf {
-    extensions_root().join("registry.json")
+fn registry_path_in(root: &Path) -> PathBuf {
+    root.join("registry.json")
 }
 
 pub fn load_installed() -> Vec<InstalledExtension> {
-    let path = registry_path();
+    load_installed_from_root(&extensions_root())
+}
+
+fn load_installed_from_root(root: &Path) -> Vec<InstalledExtension> {
+    let path = registry_path_in(root);
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
@@ -330,30 +347,45 @@ pub fn load_installed() -> Vec<InstalledExtension> {
         {
             if let Some(main) = scan_vscode_main_entry(Path::new(&ext.install_dir)) {
                 ext.main_entry = Some(main);
+                ext.enabled = false;
+                ext.runtime_approved = false;
                 if !ext.provides.iter().any(|p| p == "runtime") {
                     ext.provides.push("runtime".into());
                 }
                 upgraded = true;
             }
         }
+        // Fail closed for pre-fix legacy registry entries that stored `enabled: true`
+        // for a runtime extension before explicit code-execution consent existed.
+        if ext.main_entry.is_some() && ext.enabled && !ext.runtime_approved {
+            ext.enabled = false;
+            if !ext.provides.iter().any(|p| p == "runtime") {
+                ext.provides.push("runtime".into());
+            }
+            upgraded = true;
+        }
     }
     reg.extensions.sort_by(|a, b| a.name.cmp(&b.name));
     if upgraded {
-        let _ = save_installed(&reg.extensions);
+        let _ = save_installed_to_root(root, &reg.extensions);
     }
     reg.extensions
 }
 
 fn save_installed(list: &[InstalledExtension]) -> Result<(), String> {
-    let root = extensions_root();
-    fs::create_dir_all(&root).map_err(|e| format!("Could not create extensions folder: {e}"))?;
+    save_installed_to_root(&extensions_root(), list)
+}
+
+fn save_installed_to_root(root: &Path, list: &[InstalledExtension]) -> Result<(), String> {
+    fs::create_dir_all(root).map_err(|e| format!("Could not create extensions folder: {e}"))?;
     let payload = serde_json::to_string_pretty(&RegistryFile {
         extensions: list.to_vec(),
     })
     .map_err(|e| format!("Failed to serialize extensions registry: {e}"))?;
     let tmp = root.join("registry.json.tmp");
     fs::write(&tmp, payload).map_err(|e| format!("Failed to write registry: {e}"))?;
-    fs::rename(&tmp, registry_path()).map_err(|e| format!("Failed to save registry: {e}"))?;
+    fs::rename(&tmp, registry_path_in(root))
+        .map_err(|e| format!("Failed to save registry: {e}"))?;
     Ok(())
 }
 
@@ -379,13 +411,35 @@ pub fn find_installed_theme<'a>(
         .find(|t| t.id == theme_id)
 }
 
-pub fn toggle_extension(id: &str, enabled: bool) -> Result<Vec<InstalledExtension>, String> {
-    let mut list = load_installed();
+fn set_extension_enabled_in_root(
+    root: &Path,
+    id: &str,
+    enabled: bool,
+    approve_runtime: bool,
+) -> Result<Vec<InstalledExtension>, String> {
+    let mut list = load_installed_from_root(root);
     let Some(item) = list.iter_mut().find(|e| e.id == id) else {
         return Err("Extension is not installed.".into());
     };
+    if enabled && item.main_entry.is_some() && !approve_runtime {
+        return Err(
+            "Runtime extensions require explicit code-execution approval before enabling.".into(),
+        );
+    }
     item.enabled = enabled;
-    save_installed(&list)?;
+    item.runtime_approved = enabled && item.main_entry.is_some() && approve_runtime;
+    save_installed_to_root(root, &list)?;
+    Ok(list)
+}
+
+pub fn toggle_extension(id: &str, enabled: bool) -> Result<Vec<InstalledExtension>, String> {
+    let list = set_extension_enabled_in_root(&extensions_root(), id, enabled, false)?;
+    sync_language_associations(&list);
+    Ok(list)
+}
+
+pub fn approve_and_enable_runtime_extension(id: &str) -> Result<Vec<InstalledExtension>, String> {
+    let list = set_extension_enabled_in_root(&extensions_root(), id, true, true)?;
     sync_language_associations(&list);
     Ok(list)
 }
@@ -836,6 +890,7 @@ fn build_installed_extension(
         file_associations,
         snippet_count,
         main_entry,
+        runtime_approved: false,
     }
 }
 
@@ -1459,7 +1514,7 @@ fn scan_vscode_main_entry(dir: &Path) -> Option<String> {
 pub fn fetch_google_colab_item() -> Result<MarketplaceItem, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("VelumCode/2.0")
+        .user_agent(EXTENSION_USER_AGENT)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let resp = client
@@ -2333,6 +2388,138 @@ mod tests {
         let static_ext =
             super::build_installed_extension(&item, dir, super::ExtensionAssets::default());
         assert!(static_ext.enabled);
+        assert!(!runtime_ext.runtime_approved);
+        assert!(!runtime_ext.can_activate_runtime());
+    }
+
+    #[test]
+    fn legacy_registry_disables_unapproved_runtime_extensions_on_load_and_backfill() {
+        let root =
+            std::env::temp_dir().join(format!("velum-ext-legacy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let backfill_dir = root.join("legacy-backfill");
+        std::fs::create_dir_all(backfill_dir.join("extension")).unwrap();
+        std::fs::write(
+            backfill_dir.join("extension").join("package.json"),
+            r#"{"name":"legacy-backfill","main":"./out/ext.js"}"#,
+        )
+        .unwrap();
+
+        let existing_main_dir = root.join("legacy-main");
+        std::fs::create_dir_all(&existing_main_dir).unwrap();
+        let static_dir = root.join("static-theme");
+        std::fs::create_dir_all(&static_dir).unwrap();
+
+        // Simulate a pre-fix registry.json (no `runtime_approved` field):
+        // 1) OpenVSX extension with `enabled: true` and `main_entry: null` (newly detected on disk)
+        // 2) OpenVSX extension with `enabled: true` and `main_entry: Some(...)` (pre-consent)
+        // 3) Static theme extension with `enabled: true` and no `main_entry`
+        let legacy_json = serde_json::json!({
+            "extensions": [
+                {
+                    "id": "vsx:acme.backfill",
+                    "name": "A Backfill",
+                    "version": "1.0.0",
+                    "description": "",
+                    "author": "acme",
+                    "source": "open-vsx",
+                    "enabled": true,
+                    "provides": [],
+                    "repository": "",
+                    "install_dir": backfill_dir.display().to_string(),
+                },
+                {
+                    "id": "vsx:acme.preconsent",
+                    "name": "B PreConsent",
+                    "version": "1.0.0",
+                    "description": "",
+                    "author": "acme",
+                    "source": "open-vsx",
+                    "enabled": true,
+                    "provides": ["runtime"],
+                    "repository": "",
+                    "install_dir": existing_main_dir.display().to_string(),
+                    "main_entry": "extension/out/index.js"
+                },
+                {
+                    "id": "zed:theme.static",
+                    "name": "C Static",
+                    "version": "1.0.0",
+                    "description": "",
+                    "author": "zed",
+                    "source": "zed",
+                    "enabled": true,
+                    "provides": ["themes"],
+                    "repository": "",
+                    "install_dir": static_dir.display().to_string(),
+                }
+            ]
+        });
+        std::fs::write(
+            root.join("registry.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = super::load_installed_from_root(&root);
+        assert_eq!(loaded.len(), 3);
+
+        let backfill = loaded.iter().find(|e| e.id == "vsx:acme.backfill").unwrap();
+        assert_eq!(backfill.main_entry.as_deref(), Some("./out/ext.js"));
+        assert!(
+            !backfill.enabled,
+            "backfilled runtime extension must be disabled"
+        );
+        assert!(!backfill.runtime_approved);
+        assert!(!backfill.can_activate_runtime());
+        assert!(backfill.provides.iter().any(|p| p == "runtime"));
+
+        let pre = loaded
+            .iter()
+            .find(|e| e.id == "vsx:acme.preconsent")
+            .unwrap();
+        assert!(
+            !pre.enabled,
+            "pre-consent runtime extension must be disabled"
+        );
+        assert!(!pre.runtime_approved);
+        assert!(!pre.can_activate_runtime());
+
+        let static_ext = loaded.iter().find(|e| e.id == "zed:theme.static").unwrap();
+        assert!(static_ext.enabled, "static extensions remain enabled");
+
+        // Enabling a runtime extension without explicit approval must fail closed.
+        assert!(
+            super::set_extension_enabled_in_root(&root, "vsx:acme.backfill", true, false).is_err()
+        );
+
+        // Explicit approval enables it and persists across reload.
+        let approved =
+            super::set_extension_enabled_in_root(&root, "vsx:acme.backfill", true, true).unwrap();
+        let backfill_approved = approved
+            .iter()
+            .find(|e| e.id == "vsx:acme.backfill")
+            .unwrap();
+        assert!(backfill_approved.can_activate_runtime());
+
+        let reloaded = super::load_installed_from_root(&root);
+        assert!(reloaded
+            .iter()
+            .find(|e| e.id == "vsx:acme.backfill")
+            .unwrap()
+            .can_activate_runtime());
+
+        // Disabling clears approval so re-enabling requires explicit confirmation again.
+        let disabled =
+            super::set_extension_enabled_in_root(&root, "vsx:acme.backfill", false, false).unwrap();
+        let backfill_disabled = disabled
+            .iter()
+            .find(|e| e.id == "vsx:acme.backfill")
+            .unwrap();
+        assert!(!backfill_disabled.enabled);
+        assert!(!backfill_disabled.runtime_approved);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

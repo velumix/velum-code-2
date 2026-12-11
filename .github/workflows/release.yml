@@ -23,6 +23,11 @@ on:
           - minor
           - major
           - none
+      allow_unsigned:
+        description: "Allow publishing an unsigned installer when signing secrets are absent (auto-update will refuse unsigned releases)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -172,6 +177,53 @@ jobs:
         shell: pwsh
         run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo metadata --format-version 1 | Out-Null }
 
+      - name: Prepare Authenticode signing certificate
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          ALLOW_UNSIGNED_VAR: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
+          ALLOW_UNSIGNED_INPUT: ${{ inputs.allow_unsigned }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64)) {
+            if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
+              throw "WINDOWS_SIGNING_CERT_BASE64 is set but WINDOWS_SIGNING_CERT_PASSWORD secret is missing."
+            }
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'velum-signing.pfx'
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64.Trim()))
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+              $pfxPath,
+              $env:WINDOWS_SIGNING_CERT_PASSWORD
+            )
+            try {
+              $subject = $cert.Subject
+              if ([string]::IsNullOrWhiteSpace($subject)) {
+                throw "Signing certificate has an empty Subject DN."
+              }
+              "WINDOWS_SIGNING_CERT_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+              "VELUM_AUTHENTICODE_SUBJECT=$subject" | Out-File -FilePath $env:GITHUB_ENV -Append
+              "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              Write-Host "Loaded Authenticode signing certificate: $subject (NotAfter: $($cert.NotAfter.ToUniversalTime().ToString('u')))"
+            } finally {
+              $cert.Dispose()
+            }
+          } elseif ($env:ALLOW_UNSIGNED_INPUT -eq 'true' -or $env:ALLOW_UNSIGNED_VAR -eq 'true') {
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Warning "Publishing an UNSIGNED installer (explicitly allowed). Auto-update will refuse unsigned builds until WINDOWS_SIGNING_CERT_BASE64 and WINDOWS_SIGNING_CERT_PASSWORD secrets are configured."
+          } else {
+            $msg = @(
+              "Authenticode code-signing secrets are not configured, and auto-update fails closed on unsigned installers.",
+              "Configure repository secrets:",
+              "  - WINDOWS_SIGNING_CERT_BASE64 (base64-encoded .pfx code-signing certificate)",
+              "  - WINDOWS_SIGNING_CERT_PASSWORD (password for the .pfx)",
+              "  - WINDOWS_SIGNING_TIMESTAMP_URL (optional, defaults to http://timestamp.digicert.com)",
+              "Or, to explicitly publish an unsigned manual-download release, set repository variable ALLOW_UNSIGNED_RELEASE=true or run workflow_dispatch with allow_unsigned=true."
+            ) -join "`n"
+            throw $msg
+          }
+
       # Run tests in --release mode so release.yml reuses the exact same release
       # dependency artifacts as `cargo build --release` instead of compiling a
       # separate debug build of GPUI + 36 Tree-sitter grammars + SQLite.
@@ -181,10 +233,27 @@ jobs:
 
       - name: Build release binary & Windows installer
         shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --release -p velum-code-2
-          .\app\installer\build-installer.ps1
+          if ($env:IS_SIGNED -eq 'true') {
+            .\app\installer\build-installer.ps1 -RequireSigning
+          } else {
+            .\app\installer\build-installer.ps1
+          }
+
+      - name: Remove temporary signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'velum-signing.pfx'
+          if (Test-Path $pfxPath) {
+            Remove-Item -Path $pfxPath -Force
+          }
 
       - name: Generate latest.json auto-updater manifest
         shell: pwsh
@@ -192,6 +261,7 @@ jobs:
           REL_VERSION: ${{ steps.version.outputs.version }}
           REL_TAG: ${{ steps.version.outputs.tag }}
           REPO: ${{ github.repository }}
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Get-Item "app/dist/VelumCodeGPUI-Setup.exe"
@@ -204,9 +274,10 @@ jobs:
             notes        = $notes
             release_url  = "https://github.com/$($env:REPO)/releases/tag/$($env:REL_TAG)"
             windows_x64  = [ordered]@{
-              installer_url = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
-              sha256        = $sha
-              size_bytes    = [int64]$installer.Length
+              installer_url       = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
+              sha256              = $sha
+              size_bytes          = [int64]$installer.Length
+              authenticode_signed = ($env:IS_SIGNED -eq 'true')
             }
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "app/dist/latest.json" -Encoding UTF8

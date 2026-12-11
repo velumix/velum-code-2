@@ -187,7 +187,7 @@ impl Workspace {
 
     pub(crate) fn confirm_enable_runtime_extension(&mut self, id: String, cx: &mut Context<Self>) {
         self.pending_runtime_ext_enable = None;
-        self.toggle_extension_enabled(id, true, cx);
+        self.apply_extension_enabled(id, true, true, cx);
     }
 
     pub(crate) fn toggle_extension_enabled(
@@ -196,7 +196,22 @@ impl Workspace {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        match extensions::toggle_extension(&id, enabled) {
+        self.apply_extension_enabled(id, enabled, false, cx);
+    }
+
+    fn apply_extension_enabled(
+        &mut self,
+        id: String,
+        enabled: bool,
+        approve_runtime: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let res = if enabled && approve_runtime {
+            extensions::approve_and_enable_runtime_extension(&id)
+        } else {
+            extensions::toggle_extension(&id, enabled)
+        };
+        match res {
             Ok(all) => {
                 self.installed_extensions = all;
                 self.ext_host.restart();

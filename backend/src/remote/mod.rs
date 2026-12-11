@@ -33,25 +33,10 @@ use tokio::sync::{oneshot, watch};
 const EMBEDDED_REMOTE_HTML: &[u8] = include_bytes!("assets/remote.html");
 const EMBEDDED_REMOTE_JS: &[u8] = include_bytes!("assets/remote.js");
 
-/// One bundled phone-interface file. Checks optional on-disk overrides beside
-/// the executable (`dist/` first, then `remote-assets/`) and falls back to the
-/// compile-time embedded companion UI (`remote.html` + `assets/remote.js`), so
-/// installed GPUI builds always have a working Remote Companion UI.
+/// One bundled phone-interface file served strictly from compile-time embedded
+/// assets (`remote.html` + `assets/remote.js`). Never loads unverified files
+/// from on-disk `dist/` or `remote-assets/` directories beside the executable.
 pub(super) fn bundled_asset(name: &str) -> Option<(Vec<u8>, &'static str)> {
-    if name.is_empty() || name.contains("..") || name.contains('\\') || name.starts_with('/') {
-        return None;
-    }
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
-        for folder in ["dist", "remote-assets"] {
-            let candidate = exe_dir.join(folder).join(name);
-            if let Ok(bytes) = std::fs::read(&candidate) {
-                return Some((bytes, mime_for(name)));
-            }
-        }
-    }
     match name {
         "remote.html" => Some((EMBEDDED_REMOTE_HTML.to_vec(), mime_for(name))),
         "assets/remote.js" => Some((EMBEDDED_REMOTE_JS.to_vec(), mime_for(name))),

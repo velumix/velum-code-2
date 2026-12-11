@@ -494,22 +494,175 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Verifies a Windows PE file's Authenticode signature via `WinVerifyTrust` and
-/// returns the verified signer's simple display name (publisher).
+/// Verified Windows Authenticode signer identity extracted from a `WinVerifyTrust`
+/// certificate chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticodeIdentity {
+    /// Simple display name (CN / Organization) for diagnostics.
+    pub display_name: String,
+    /// Full X.500 Subject Distinguished Name (e.g. `CN=..., O=..., L=..., S=..., C=...`).
+    pub subject_x500: String,
+    /// Full X.500 Issuer Distinguished Name.
+    pub issuer_x500: String,
+    /// Lowercase 64-hex SHA-256 digest of the DER-encoded leaf signer certificate.
+    pub cert_sha256: String,
+}
+
+/// Pinning policy enforced against a verified Windows Authenticode signer identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthenticodePin {
+    /// Exact lowercase 64-hex leaf certificate SHA-256 thumbprint pin.
+    CertSha256(String),
+    /// Pin to the currently running signed executable's identity: accepts either
+    /// the exact same certificate SHA-256 or a renewed certificate with the exact
+    /// same full X.500 Subject DN and Issuer DN.
+    RunningExecutable(AuthenticodeIdentity),
+    /// Exact full X.500 Subject Distinguished Name pin (e.g. baked in at release build time).
+    SubjectX500(String),
+    /// Fallback strict publisher pin requiring both display name and X.500 `O=`
+    /// organization attribute to match (never accepting bare CN-only spoofs).
+    PublisherOrg(String),
+}
+
+fn parse_x500_rdns(dn: &str) -> Option<Vec<(String, String)>> {
+    let mut rdns = Vec::new();
+    let mut rest = dn.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let (k, after_eq) = rest.split_once('=')?;
+        let mut key = k.trim().to_ascii_uppercase();
+        if key == "ST" {
+            key = "S".to_owned();
+        }
+        if key.is_empty() {
+            return None;
+        }
+        let after_eq = after_eq.trim_start();
+        let (val, next) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            let v = &quoted[..end];
+            let rem = quoted[end + 1..].trim_start();
+            (v, rem.strip_prefix(',').unwrap_or(rem).trim_start())
+        } else if let Some((v, rem)) = after_eq.split_once(',') {
+            (v.trim(), rem.trim_start())
+        } else {
+            (after_eq.trim(), "")
+        };
+        if val.is_empty() {
+            return None;
+        }
+        rdns.push((key, val.to_ascii_lowercase()));
+        rest = next;
+    }
+    rdns.sort();
+    Some(rdns)
+}
+
+fn x500_dn_eq(a: &str, b: &str) -> bool {
+    match (parse_x500_rdns(a), parse_x500_rdns(b)) {
+        (Some(lhs), Some(rhs)) => !lhs.is_empty() && lhs == rhs,
+        _ => false,
+    }
+}
+
+fn extract_x500_attr(subject_x500: &str, key: &str) -> Option<String> {
+    let mut target = key.trim().to_ascii_uppercase();
+    if target == "ST" {
+        target = "S".to_owned();
+    }
+    parse_x500_rdns(subject_x500)?
+        .into_iter()
+        .find(|(k, _)| k == &target)
+        .map(|(_, v)| v)
+}
+
+/// Evaluates a verified `AuthenticodeIdentity` against an `AuthenticodePin`.
+pub fn check_authenticode_identity(
+    identity: &AuthenticodeIdentity,
+    pin: &AuthenticodePin,
+) -> Result<(), String> {
+    match pin {
+        AuthenticodePin::CertSha256(expected_sha) => {
+            let expected = expected_sha.trim().to_ascii_lowercase();
+            if !is_valid_sha256(&expected) {
+                return Err("Invalid expected Authenticode certificate SHA-256 pin.".into());
+            }
+            if !constant_time_eq(identity.cert_sha256.as_bytes(), expected.as_bytes()) {
+                return Err(format!(
+                    "Update installer Authenticode certificate SHA-256 ({}) does not match pinned certificate ({expected}).",
+                    identity.cert_sha256
+                ));
+            }
+            Ok(())
+        }
+        AuthenticodePin::RunningExecutable(running) => {
+            if constant_time_eq(
+                identity.cert_sha256.as_bytes(),
+                running.cert_sha256.as_bytes(),
+            ) {
+                return Ok(());
+            }
+            if x500_dn_eq(&identity.subject_x500, &running.subject_x500)
+                && x500_dn_eq(&identity.issuer_x500, &running.issuer_x500)
+            {
+                return Ok(());
+            }
+            Err(format!(
+                "Update installer Authenticode identity (subject=\"{}\", issuer=\"{}\") does not match the running binary's verified certificate (subject=\"{}\", issuer=\"{}\").",
+                identity.subject_x500,
+                identity.issuer_x500,
+                running.subject_x500,
+                running.issuer_x500
+            ))
+        }
+        AuthenticodePin::SubjectX500(expected_subject) => {
+            let expected = expected_subject.trim();
+            if expected.is_empty() || !x500_dn_eq(&identity.subject_x500, expected) {
+                return Err(format!(
+                    "Update installer Authenticode subject \"{}\" does not match pinned subject \"{expected}\".",
+                    identity.subject_x500
+                ));
+            }
+            Ok(())
+        }
+        AuthenticodePin::PublisherOrg(expected_org) => {
+            let expected = expected_org.trim();
+            let org = extract_x500_attr(&identity.subject_x500, "O");
+            if !identity.display_name.eq_ignore_ascii_case(expected)
+                || !org.is_some_and(|o| o.eq_ignore_ascii_case(expected))
+            {
+                return Err(format!(
+                    "Update installer Authenticode publisher (display=\"{}\", subject=\"{}\") does not match expected organization \"{expected}\".",
+                    identity.display_name, identity.subject_x500
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Verifies a Windows PE file's Authenticode signature via `WinVerifyTrust`
+/// with whole-chain revocation checking (`WTD_REVOKE_WHOLECHAIN` +
+/// `WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT`) and returns the verified signer's
+/// full certificate identity.
 #[cfg(windows)]
-pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
+pub fn inspect_authenticode_identity(path: &Path) -> Result<AuthenticodeIdentity, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
     use windows::Win32::Security::Cryptography::{
-        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CertGetNameStringW, CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_RDN_TYPE,
+        CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_X500_NAME_STR,
     };
     use windows::Win32::Security::WinTrust::{
         WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
         WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
-        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
 
     const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
@@ -528,12 +681,13 @@ pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
     let mut trust_data = WINTRUST_DATA {
         cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
         dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 {
             pFile: &mut file_info,
         },
         dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
         ..Default::default()
     };
     let mut action_id = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -547,7 +701,7 @@ pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
     };
 
     let result = if status == 0 {
-        extract_signer_name(trust_data.hWVTStateData)
+        extract_signer_identity(trust_data.hWVTStateData)
     } else if status == TRUST_E_NOSIGNATURE {
         Err(
             "Update installer is not Authenticode-signed. Refusing to execute; download and verify manually from GitHub Releases."
@@ -572,7 +726,32 @@ pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
 
     return result;
 
-    fn extract_signer_name(state_data: HANDLE) -> Result<String, String> {
+    unsafe fn read_cert_name(
+        p_cert: *const CERT_CONTEXT,
+        name_type: u32,
+        flags: u32,
+        type_para: Option<*const c_void>,
+    ) -> Result<String, String> {
+        let len = CertGetNameStringW(p_cert, name_type, flags, type_para, None);
+        if len <= 1 {
+            return Err("Authenticode signer certificate is missing required name fields.".into());
+        }
+        let mut buf = vec![0u16; len as usize];
+        let written = CertGetNameStringW(p_cert, name_type, flags, type_para, Some(&mut buf));
+        if written <= 1 {
+            return Err("Could not read Authenticode signer certificate name.".into());
+        }
+        let name = String::from_utf16_lossy(&buf[..(written as usize - 1)])
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            Err("Authenticode signer certificate name is empty.".into())
+        } else {
+            Ok(name)
+        }
+    }
+
+    fn extract_signer_identity(state_data: HANDLE) -> Result<AuthenticodeIdentity, String> {
         if state_data.is_invalid() || state_data.0.is_null() {
             return Err("Authenticode verification returned no signer state.".into());
         }
@@ -590,72 +769,101 @@ pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
                 return Err("Authenticode signer certificate is missing.".into());
             }
             let p_cert = (*cert).pCert;
-            let len = CertGetNameStringW(p_cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None);
-            if len <= 1 {
-                return Err("Authenticode signer certificate has no publisher name.".into());
+            if (*p_cert).pbCertEncoded.is_null() || (*p_cert).cbCertEncoded == 0 {
+                return Err("Authenticode signer certificate bytes are missing.".into());
             }
-            let mut buf = vec![0u16; len as usize];
-            let written = CertGetNameStringW(
-                p_cert,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                0,
-                None,
-                Some(&mut buf),
+            let der = std::slice::from_raw_parts(
+                (*p_cert).pbCertEncoded,
+                (*p_cert).cbCertEncoded as usize,
             );
-            if written <= 1 {
-                return Err("Could not read Authenticode signer publisher name.".into());
-            }
-            let name = String::from_utf16_lossy(&buf[..(written as usize - 1)])
-                .trim()
-                .to_owned();
-            if name.is_empty() {
-                Err("Authenticode signer publisher name is empty.".into())
-            } else {
-                Ok(name)
-            }
+            let cert_sha256 = format_sha256_digest(&Sha256::digest(der));
+            let display_name = read_cert_name(p_cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None)?;
+            let x500_flag: u32 = CERT_X500_NAME_STR.0;
+            let subject_x500 = read_cert_name(
+                p_cert,
+                CERT_NAME_RDN_TYPE,
+                0,
+                Some(&x500_flag as *const u32 as *const c_void),
+            )?;
+            let issuer_x500 = read_cert_name(
+                p_cert,
+                CERT_NAME_RDN_TYPE,
+                CERT_NAME_ISSUER_FLAG,
+                Some(&x500_flag as *const u32 as *const c_void),
+            )?;
+            Ok(AuthenticodeIdentity {
+                display_name,
+                subject_x500,
+                issuer_x500,
+                cert_sha256,
+            })
         }
     }
 }
 
 #[cfg(not(windows))]
-pub fn inspect_authenticode_publisher(_path: &Path) -> Result<String, String> {
+pub fn inspect_authenticode_identity(_path: &Path) -> Result<AuthenticodeIdentity, String> {
     Err("Windows Authenticode verification is only supported on Windows.".into())
 }
 
-/// Verifies that `path` has a valid Windows Authenticode signature whose signer
-/// publisher matches `expected_publisher` (case-insensitive).
+/// Verifies a Windows PE file's Authenticode signature via `WinVerifyTrust` and
+/// returns the verified signer's simple display name (publisher).
+pub fn inspect_authenticode_publisher(path: &Path) -> Result<String, String> {
+    inspect_authenticode_identity(path).map(|id| id.display_name)
+}
+
+/// Verifies that `path` has a valid Windows Authenticode signature matching `pin`.
+pub fn verify_authenticode_with_pin(
+    path: &Path,
+    pin: &AuthenticodePin,
+) -> Result<AuthenticodeIdentity, String> {
+    let identity = inspect_authenticode_identity(path)?;
+    check_authenticode_identity(&identity, pin)?;
+    Ok(identity)
+}
+
+/// Verifies that `path` has a valid Windows Authenticode signature whose display
+/// name AND X.500 Organization (`O=`) match `expected_publisher` (case-insensitive).
 pub fn verify_authenticode_with_publisher(
     path: &Path,
     expected_publisher: &str,
 ) -> Result<String, String> {
-    let publisher = inspect_authenticode_publisher(path)?;
-    if !publisher.eq_ignore_ascii_case(expected_publisher.trim()) {
-        return Err(format!(
-            "Update installer Authenticode publisher \"{publisher}\" does not match expected publisher \"{expected_publisher}\"."
-        ));
-    }
-    Ok(publisher)
+    let pin = AuthenticodePin::PublisherOrg(expected_publisher.trim().to_owned());
+    verify_authenticode_with_pin(path, &pin).map(|id| id.display_name)
 }
 
-/// Resolves the expected Authenticode publisher: if the running executable is
-/// itself validly Authenticode-signed, pins updates to that verified publisher;
-/// otherwise requires `EXPECTED_AUTHENTICODE_PUBLISHER`.
-pub fn expected_authenticode_publisher() -> String {
+/// Resolves the expected Authenticode pin in priority order:
+/// 1. Compile-time leaf certificate SHA-256 (`VELUM_AUTHENTICODE_CERT_SHA256`), if set.
+/// 2. Currently running executable's verified Authenticode identity (pins exact cert
+///    SHA-256 or identical full X.500 Subject + Issuer DN on renewal).
+/// 3. Compile-time full X.500 Subject DN (`VELUM_AUTHENTICODE_SUBJECT`), if set.
+/// 4. Fallback strict Organization + display name pin (`EXPECTED_AUTHENTICODE_PUBLISHER`).
+pub fn expected_authenticode_pin() -> AuthenticodePin {
+    if let Some(sha) = option_env!("VELUM_AUTHENTICODE_CERT_SHA256")
+        .map(str::trim)
+        .filter(|s| is_valid_sha256(s))
+    {
+        return AuthenticodePin::CertSha256(sha.to_ascii_lowercase());
+    }
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
-        if let Ok(publisher) = inspect_authenticode_publisher(&exe) {
-            if !publisher.is_empty() {
-                return publisher;
-            }
+        if let Ok(identity) = inspect_authenticode_identity(&exe) {
+            return AuthenticodePin::RunningExecutable(identity);
         }
     }
-    EXPECTED_AUTHENTICODE_PUBLISHER.to_owned()
+    if let Some(subject) = option_env!("VELUM_AUTHENTICODE_SUBJECT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return AuthenticodePin::SubjectX500(subject.to_owned());
+    }
+    AuthenticodePin::PublisherOrg(EXPECTED_AUTHENTICODE_PUBLISHER.to_owned())
 }
 
-/// Verifies a downloaded installer against the expected Authenticode publisher.
+/// Verifies a downloaded installer against the expected Authenticode pin.
 pub fn verify_authenticode_publisher(path: &Path) -> Result<String, String> {
-    let expected = expected_authenticode_publisher();
-    verify_authenticode_with_publisher(path, &expected)
+    let pin = expected_authenticode_pin();
+    verify_authenticode_with_pin(path, &pin).map(|id| id.display_name)
 }
 
 fn sanitize_version_slug(version: &str) -> String {
@@ -1302,9 +1510,21 @@ mod tests {
             // PowerShell ships with an embedded Microsoft Authenticode signature on Windows.
             let ps_exe = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
             if ps_exe.is_file() {
-                if let Ok(publisher) = inspect_authenticode_publisher(ps_exe) {
-                    assert!(!publisher.is_empty());
-                    assert!(verify_authenticode_with_publisher(ps_exe, &publisher).is_ok());
+                if let Ok(identity) = inspect_authenticode_identity(ps_exe) {
+                    assert!(!identity.display_name.is_empty());
+                    assert!(!identity.subject_x500.is_empty());
+                    assert!(!identity.issuer_x500.is_empty());
+                    assert!(is_valid_sha256(&identity.cert_sha256));
+                    assert!(verify_authenticode_with_pin(
+                        ps_exe,
+                        &AuthenticodePin::RunningExecutable(identity.clone())
+                    )
+                    .is_ok());
+                    assert!(verify_authenticode_with_pin(
+                        ps_exe,
+                        &AuthenticodePin::CertSha256(identity.cert_sha256.clone())
+                    )
+                    .is_ok());
                     assert!(verify_authenticode_with_publisher(
                         ps_exe,
                         EXPECTED_AUTHENTICODE_PUBLISHER
@@ -1313,5 +1533,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn authenticode_pin_rejects_cn_only_spoofs_and_enforces_subject_issuer_or_sha() {
+        let legit = AuthenticodeIdentity {
+            display_name: "Velumix".into(),
+            subject_x500: "CN=Velumix, O=Velumix, L=Austin, S=Texas, C=US".into(),
+            issuer_x500: "CN=Trusted Code Signing CA, O=Example CA, C=US".into(),
+            cert_sha256: VALID_SHA.into(),
+        };
+        let cn_spoof_no_org = AuthenticodeIdentity {
+            display_name: "Velumix".into(),
+            subject_x500: "CN=Velumix".into(),
+            issuer_x500: "CN=Evil CA, C=ZZ".into(),
+            cert_sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
+        };
+        let cn_spoof_other_org = AuthenticodeIdentity {
+            display_name: "Velumix".into(),
+            subject_x500: "CN=Velumix, O=Other Corp, C=US".into(),
+            issuer_x500: "CN=Trusted Code Signing CA, O=Example CA, C=US".into(),
+            cert_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        };
+        let renewed_same_ca = AuthenticodeIdentity {
+            display_name: "Velumix".into(),
+            subject_x500: "CN=Velumix, O=Velumix, L=Austin, S=Texas, C=US".into(),
+            issuer_x500: "CN=Trusted Code Signing CA, O=Example CA, C=US".into(),
+            cert_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        };
+        let same_subject_diff_issuer = AuthenticodeIdentity {
+            display_name: "Velumix".into(),
+            subject_x500: "CN=Velumix, O=Velumix, L=Austin, S=Texas, C=US".into(),
+            issuer_x500: "CN=Rogue CA, O=Evil, C=ZZ".into(),
+            cert_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+        };
+
+        // PublisherOrg rejects CN-only certs without matching O=.
+        let org_pin = AuthenticodePin::PublisherOrg("Velumix".into());
+        assert!(check_authenticode_identity(&legit, &org_pin).is_ok());
+        assert!(check_authenticode_identity(&cn_spoof_no_org, &org_pin).is_err());
+        assert!(check_authenticode_identity(&cn_spoof_other_org, &org_pin).is_err());
+
+        // RunningExecutable accepts exact cert SHA-256 or identical full Subject + Issuer DN.
+        let running_pin = AuthenticodePin::RunningExecutable(legit.clone());
+        assert!(check_authenticode_identity(&legit, &running_pin).is_ok());
+        assert!(check_authenticode_identity(&renewed_same_ca, &running_pin).is_ok());
+        assert!(check_authenticode_identity(&same_subject_diff_issuer, &running_pin).is_err());
+        assert!(check_authenticode_identity(&cn_spoof_other_org, &running_pin).is_err());
+
+        // CertSha256 accepts only the exact leaf cert hash.
+        let sha_pin = AuthenticodePin::CertSha256(VALID_SHA.into());
+        assert!(check_authenticode_identity(&legit, &sha_pin).is_ok());
+        assert!(check_authenticode_identity(&renewed_same_ca, &sha_pin).is_err());
+
+        // SubjectX500 requires exact full Subject DN (order-independent across Win32/.NET RDN formatting).
+        let subj_pin =
+            AuthenticodePin::SubjectX500("C=US, ST=Texas, L=Austin, O=Velumix, CN=Velumix".into());
+        assert!(check_authenticode_identity(&legit, &subj_pin).is_ok());
+        assert!(check_authenticode_identity(&cn_spoof_no_org, &subj_pin).is_err());
+        assert!(check_authenticode_identity(&cn_spoof_other_org, &subj_pin).is_err());
     }
 }

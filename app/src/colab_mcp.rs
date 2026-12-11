@@ -85,15 +85,13 @@ impl ColabMcpBridge {
         let mut colab_installed = false;
         let mut runtime_exts = Vec::new();
         for ext in installed {
-            if !ext.enabled {
+            if !ext.can_activate_runtime() {
                 continue;
             }
             if ext.id.eq_ignore_ascii_case("google.colab") {
                 colab_installed = true;
             }
-            if ext.main_entry.is_some() {
-                runtime_exts.push(ext);
-            }
+            runtime_exts.push(ext);
         }
         // Activate Google.colab first if present, then any other runtime extensions.
         runtime_exts.sort_by_key(|e| !e.id.eq_ignore_ascii_case("google.colab"));

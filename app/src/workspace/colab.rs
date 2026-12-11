@@ -189,12 +189,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Activates all enabled Open VSX extensions that ship a Node.js `"main"` entrypoint.
+    /// Activates all enabled, explicitly approved Open VSX extensions that ship a Node.js `"main"` entrypoint.
     pub(crate) fn activate_runtime_extensions(&mut self, cx: &mut Context<Self>) {
         let candidates: Vec<(String, String, Option<String>)> = self
             .installed_extensions
             .iter()
-            .filter(|e| e.enabled && e.main_entry.is_some())
+            .filter(|e| e.can_activate_runtime())
             .map(|e| (e.id.clone(), e.install_dir.clone(), e.main_entry.clone()))
             .collect();
         for (id, dir, main) in candidates {
@@ -443,7 +443,7 @@ impl Workspace {
         let runtime_exts: Vec<(String, String, Option<String>)> = self
             .installed_extensions
             .iter()
-            .filter(|e| e.enabled && e.main_entry.is_some())
+            .filter(|e| e.can_activate_runtime())
             .map(|e| (e.id.clone(), e.install_dir.clone(), e.main_entry.clone()))
             .collect();
         let host = self.ext_host.clone();
