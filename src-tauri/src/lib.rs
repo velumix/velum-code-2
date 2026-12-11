@@ -43,6 +43,7 @@ mod skills;
 mod storage;
 mod subq;
 mod tailscale;
+mod team;
 mod terminal_links;
 mod tool_bridge;
 mod tool_control;
@@ -150,6 +151,7 @@ fn builder(headless: bool) -> tauri::Builder<tauri::Wry> {
             skill_catalog::setup(app.handle());
             kanban::setup(app.handle());
             history::setup(app.handle());
+            team::setup(app.handle());
             automation::setup(app.handle());
             desktop::setup(app, !headless)?;
             preferences::setup(app)?;

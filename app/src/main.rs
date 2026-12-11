@@ -134,6 +134,7 @@ enum ViewKind {
     Kanban,
     Automations,
     Bots,
+    Team,
     Memory,
     Extensions,
     Settings,
@@ -407,6 +408,15 @@ struct Workspace {
     auto_desc_input: Entity<TextareaState>,
     auto_cron_input: Entity<TextareaState>,
     auto_tz_input: Entity<TextareaState>,
+    /// Team Room (War Room + bot group chat) state.
+    team_view_data: Option<backend::TeamView>,
+    team_loading: bool,
+    team_notice: Option<(String, bool)>,
+    team_filter: workspace::TeamFilter,
+    team_input: Entity<TextareaState>,
+    /// Newest room timestamp the user has seen; drives the unread badge.
+    team_seen_ts: u64,
+    team_confirm_clear: bool,
     /// Agent Tools / MCP Bridge permissions, workspace access probe, and diagnostics.
     tools_permissions: backend::ToolBridgePermissions,
     tools_status: Option<serde_json::Value>,
@@ -783,6 +793,21 @@ impl Workspace {
         );
         let github_issue_title = input("Issue title…", 1, window, cx);
         let github_issue_body = input("Describe the issue (Markdown supported)…", 6, window, cx);
+        let team_input = input(
+            "Message the room… @BotName asks that bot to work (Enter sends)",
+            3,
+            window,
+            cx,
+        );
+        let team_input_events = cx.subscribe_in(
+            &team_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.send_team_message(window, cx);
+                }
+            },
+        );
         let auto_title_input = input("Job title (e.g. Nightly Test & Audit)", 1, window, cx);
         let auto_desc_input = input("Instructions for the bot on each run…", 4, window, cx);
         let auto_cron_input = input("5-field cron (e.g. 0 9 * * *)", 1, window, cx);
@@ -1274,6 +1299,9 @@ impl Workspace {
                             CoalescedEvent::AutomationChanged => {
                                 this.load_automations(cx);
                             }
+                            CoalescedEvent::TeamChanged => {
+                                this.load_team(cx);
+                            }
                         }
                     }
                 });
@@ -1448,6 +1476,13 @@ impl Workspace {
             auto_desc_input,
             auto_cron_input,
             auto_tz_input,
+            team_view_data: None,
+            team_loading: false,
+            team_notice: None,
+            team_filter: workspace::TeamFilter::All,
+            team_input,
+            team_seen_ts: 0,
+            team_confirm_clear: false,
             tools_permissions: backend::ToolBridgePermissions::default(),
             tools_status: None,
             workspace_access: None,
@@ -1533,6 +1568,7 @@ impl Workspace {
                 subq_key_events,
                 github_pat_events,
                 github_repo_events,
+                team_input_events,
                 thread_search_events,
                 installed_ext_query_events,
                 problems_query_events,
@@ -1632,6 +1668,10 @@ impl Render for Workspace {
             ViewKind::Bots => v_flex()
                 .size_full()
                 .child(self.bots_studio_panel(cx))
+                .into_any_element(),
+            ViewKind::Team => v_flex()
+                .size_full()
+                .child(self.team_panel(cx))
                 .into_any_element(),
             ViewKind::Memory => v_flex()
                 .size_full()
@@ -2526,6 +2566,7 @@ enum CoalescedEvent {
     Interactions(String),
     RemoteChanged,
     AutomationChanged,
+    TeamChanged,
 }
 
 enum PendingDelta {
@@ -2656,6 +2697,10 @@ fn coalesce_event(
         BackendEvent::AutomationChanged => {
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::AutomationChanged);
+        }
+        BackendEvent::TeamChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::TeamChanged);
         }
     }
 }

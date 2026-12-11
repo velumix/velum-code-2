@@ -23,6 +23,8 @@ impl Workspace {
             "GitHub Hub".into()
         } else if self.view == ViewKind::Automations {
             "Automations".into()
+        } else if self.view == ViewKind::Team {
+            "Team Room".into()
         } else if self.view == ViewKind::Notebook {
             let nb = self.notebook.read(cx);
             let name = nb
@@ -625,6 +627,16 @@ impl Workspace {
                             self.view == ViewKind::Bots,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
+                    )
+                    .child(
+                        nav_row(
+                            "team",
+                            IconName::User,
+                            "Team",
+                            self.team_badge(),
+                            self.view == ViewKind::Team,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Team, cx))),
                     )
                     .child(
                         nav_row(

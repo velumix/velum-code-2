@@ -40,6 +40,7 @@ pub use crate::skills::{
     Installed as SkillInstalled, LocalDraft as SkillLocalDraft, Preview as SkillPreview,
 };
 pub use crate::subq::KeyStatus as SubqKeyStatus;
+pub use crate::team::{Message as TeamMessage, Request as TeamRequest, View as TeamView};
 pub use crate::tool_bridge::{
     register_colab_handler, ColabHandler, Permissions as ToolBridgePermissions,
 };
@@ -110,6 +111,11 @@ pub fn on_remote_status(app: &AppHandle, f: impl Fn() + Send + 'static) {
 /// Calls `f` whenever automation jobs or runs change (`automation-changed` event).
 pub fn on_automation_changed(app: &AppHandle, f: impl Fn() + Send + 'static) {
     app.listen_any("automation-changed", move |_| f());
+}
+
+/// Calls `f` whenever a Team Room message is posted or cleared (`team-changed` event).
+pub fn on_team_changed(app: &AppHandle, f: impl Fn() + Send + 'static) {
+    app.listen_any("team-changed", move |_| f());
 }
 
 /// Registers a session; see `agent_new` for the WebView equivalent.
@@ -330,6 +336,17 @@ pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result
         .filter_map(serde_json::Value::as_u64)
         .collect();
     Ok(times)
+}
+
+/// Executes a Team Room request (list, post, clear) and broadcasts
+/// `team-changed` after mutations. Blocking file IO: call from a worker.
+pub fn team_view(app: &AppHandle, request: TeamRequest) -> Result<TeamView, String> {
+    let mutated = !matches!(request, TeamRequest::List { .. });
+    let view = app.state::<crate::team::Store>().request(request)?;
+    if mutated {
+        crate::team::changed(app);
+    }
+    Ok(view)
 }
 
 /// Generates a valid UUID v4 identifier for a new bot profile.

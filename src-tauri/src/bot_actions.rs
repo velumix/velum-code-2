@@ -195,6 +195,36 @@ enum Action {
         to: String,
         summary: String,
     },
+    /// Post a free-form message to the workspace Team Room (progress,
+    /// blockers, results). Never changes the board.
+    Say {
+        text: String,
+        #[serde(default)]
+        card_id: Option<String>,
+    },
+    /// Ask one teammate a question in the Team Room. The question is
+    /// visible to the user and lands in that teammate's next room context;
+    /// it does not start work by itself (use `delegate` for that).
+    Ask {
+        to: String,
+        text: String,
+        #[serde(default)]
+        card_id: Option<String>,
+    },
+}
+
+/// One Team Room message produced as a side effect of applying actions.
+/// Collected while the board mutates and posted only after the board and
+/// its schedule were saved, so the room never announces unsaved work.
+/// `(actions applied, pending handoff, room posts)` from `apply_to_board`.
+pub type AppliedActions = (usize, Option<(String, String)>, Vec<TeamPost>);
+
+pub struct TeamPost {
+    pub kind: &'static str,
+    pub text: String,
+    pub card_id: Option<String>,
+    pub card_title: Option<String>,
+    pub mentions: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -357,7 +387,11 @@ pub fn prepare(
         .state::<kanban::Store>()
         .request(workspace, kanban::Request::Load {})?;
     if task.is_none() && reuse_revision == Some(board.revision) {
-        let instructions = compact_kanban_stub(&board, profile.allow_handoffs, ticket);
+        let instructions = format!(
+            "{}{}",
+            compact_kanban_stub(&board, profile.allow_handoffs, ticket),
+            crate::team::prompt_block(app, workspace)
+        );
         return Ok((
             Context {
                 ticket: ticket.into(),
@@ -404,14 +438,21 @@ pub fn prepare(
             bot_id: profile.id.clone(),
             task_id: task.map(str::to_owned),
         },
-        instructions,
+        format!(
+            "{instructions}{TEAM_GUIDANCE}{}",
+            crate::team::prompt_block(app, workspace)
+        ),
         true,
     ))
 }
 
+/// Team Room actions share the board envelope, so their guidance travels
+/// with the Kanban instructions on every bot turn.
+const TEAM_GUIDANCE: &str = "Team Room: the user and all bots share one group chat per workspace. To speak there, add a say action to the same envelope: {\"action\":\"say\",\"text\":\"Progress, blockers, or results\"} (optional \"card_id\" links a task). To ask a teammate something: {\"action\":\"ask\",\"to\":\"BOT_UUID\",\"text\":\"Your question\"} — asking follows the same teammate setting as handoffs and never starts work by itself; use delegate when you want a teammate to actually take a task. At most two say/ask actions per turn, counting toward the five-action limit; keep posts short and factual (what you did, verified, or need). Board updates, handoffs, delegations and scheduled runs are mirrored into the room automatically, so do not repeat a summary as a say post.\n";
+
 fn compact_kanban_stub(board: &kanban::Board, allow_handoffs: bool, ticket: &str) -> String {
     format!(
-        "\n<velum-kanban>\nBoard unchanged at revision {} ({} tasks; full snapshot sent earlier in this conversation). To update the board this turn, append at most ONE fenced `velum-action` JSON object using ticket \"{}\" and revision {} (same schema as earlier; handoffs {}). Actions are applied only after a successful turn.\n</velum-kanban>\n",
+        "\n<velum-kanban>\nBoard unchanged at revision {} ({} tasks; full snapshot sent earlier in this conversation). To update the board this turn, append at most ONE fenced `velum-action` JSON object using ticket \"{}\" and revision {} (same schema as earlier, including Team Room say/ask actions; handoffs {}). Actions are applied only after a successful turn.\n</velum-kanban>\n",
         board.revision,
         board.cards.len(),
         ticket,
@@ -436,7 +477,7 @@ fn apply_to_board(
     context: &Context,
     chain: u32,
     json: &str,
-) -> Result<(usize, Option<(String, String)>), String> {
+) -> Result<AppliedActions, String> {
     if json.len() > 20_000 {
         return Err("Bot actions exceeded their size limit.".into());
     }
@@ -455,6 +496,8 @@ fn apply_to_board(
         return Err("The board changed while this bot was working. No bot actions were applied; refresh and ask it to check again.".into());
     }
     let mut handoff = None;
+    let mut posts: Vec<TeamPost> = vec![];
+    let mut room_posts = 0usize;
     let count = request.actions.len();
     let interactive = is_interactive(&context.task_id);
     for action in request.actions {
@@ -462,12 +505,17 @@ fn apply_to_board(
             Action::Update { card_id, .. }
             | Action::Delete { card_id, .. }
             | Action::Handoff { card_id, .. } => Some(card_id.as_str()),
+            Action::Say { card_id, .. } | Action::Ask { card_id, .. } => card_id.as_deref(),
             Action::Create { .. }
             | Action::ClearDone { .. }
             | Action::ClearAll { .. }
             | Action::Delegate { .. } => None,
         };
-        if !interactive {
+        // A room post without a card changes nothing on the board, so even
+        // scheduled runs may always report progress to the room.
+        let room_only =
+            matches!(&action, Action::Say { .. } | Action::Ask { .. }) && target.is_none();
+        if !interactive && !room_only {
             // Scheduled runs may update only their own task.
             if context.task_id.as_deref() != target {
                 return Err("Scheduled runs can only update their assigned task.".into());
@@ -507,9 +555,16 @@ fn apply_to_board(
                     return Err("Complete the task's prerequisites before progressing it. Report blockers in a backlog update.".into());
                 }
                 let card = board.cards.iter_mut().find(|c| c.id == card_id).unwrap();
-                card.column = column;
-                card.last_summary = text;
+                card.column = column.clone();
+                card.last_summary = text.clone();
                 card.last_run = Some(session_id.into());
+                posts.push(TeamPost {
+                    kind: "board",
+                    text: format!("{} → {column}: {text}", card.title),
+                    card_id: Some(card_id.clone()),
+                    card_title: Some(card.title.clone()),
+                    mentions: vec![],
+                });
             }
             Action::Create {
                 title,
@@ -559,6 +614,16 @@ fn apply_to_board(
                     None => None,
                 };
                 let id = uuid::Uuid::new_v4().to_string();
+                posts.push(TeamPost {
+                    kind: "board",
+                    text: format!("Created task \"{title}\": {text}"),
+                    card_id: Some(id.clone()),
+                    card_title: Some(title.clone()),
+                    mentions: assignment
+                        .as_ref()
+                        .map(|a| vec![a.bot_id.clone()])
+                        .unwrap_or_default(),
+                });
                 board.cards.push(kanban::Card {
                     id,
                     title,
@@ -585,6 +650,13 @@ fn apply_to_board(
                     .position(|c| c.id == card_id)
                     .ok_or("The task no longer exists.")?;
                 let mut card = board.cards.remove(index);
+                posts.push(TeamPost {
+                    kind: "board",
+                    text: format!("Moved \"{}\" to Trash: {text}", card.title),
+                    card_id: Some(card.id.clone()),
+                    card_title: Some(card.title.clone()),
+                    mentions: vec![],
+                });
                 card.last_summary = text;
                 card.last_run = Some(session_id.into());
                 board.trash.retain(|e| e.card.id != card.id);
@@ -599,6 +671,13 @@ fn apply_to_board(
             }
             Action::ClearDone { summary: text } => {
                 summary(&text)?;
+                posts.push(TeamPost {
+                    kind: "board",
+                    text: format!("Cleared Done cards to Trash: {text}"),
+                    card_id: None,
+                    card_title: None,
+                    mentions: vec![],
+                });
                 if !interactive {
                     return Err("Scheduled runs can only update their assigned task.".into());
                 }
@@ -628,6 +707,13 @@ fn apply_to_board(
             }
             Action::ClearAll { summary: text } => {
                 summary(&text)?;
+                posts.push(TeamPost {
+                    kind: "board",
+                    text: format!("Cleared all cards to Trash: {text}"),
+                    card_id: None,
+                    card_title: None,
+                    mentions: vec![],
+                });
                 if !interactive {
                     return Err("Scheduled runs can only update their assigned task.".into());
                 }
@@ -668,6 +754,13 @@ fn apply_to_board(
                 card.column = "backlog".into();
                 card.last_summary = format!("{} → {}: {text}", profile.name, next.name);
                 card.last_run = Some(session_id.into());
+                posts.push(TeamPost {
+                    kind: "handoff",
+                    text: format!("Handed off \"{}\" to {}: {text}", card.title, next.name),
+                    card_id: Some(card.id.clone()),
+                    card_title: Some(card.title.clone()),
+                    mentions: vec![next.id.clone()],
+                });
                 handoff = Some((
                     card.id.clone(),
                     format!("{} → {}: {text}", profile.name, next.name),
@@ -685,6 +778,13 @@ fn apply_to_board(
                 }
                 let next = resolve_teammate(bots_store, &to, &profile.id)?;
                 let id = uuid::Uuid::new_v4().to_string();
+                posts.push(TeamPost {
+                    kind: "delegate",
+                    text: format!("Delegated \"{title}\" to {}: {text}", next.name),
+                    card_id: Some(id.clone()),
+                    card_title: Some(title.clone()),
+                    mentions: vec![next.id.clone()],
+                });
                 board.cards.push(kanban::Card {
                     id: id.clone(),
                     title,
@@ -705,6 +805,59 @@ fn apply_to_board(
                 });
                 handoff = Some((id, format!("{} → {}: {text}", profile.name, next.name)));
             }
+            Action::Say { text, card_id } => {
+                if text.trim().is_empty() || text.len() > 2000 {
+                    return Err("Team room posts must be 1–2,000 bytes.".into());
+                }
+                room_posts += 1;
+                if room_posts > 2 {
+                    return Err("Use at most two say/ask posts per turn.".into());
+                }
+                let card_title = card_id.as_ref().and_then(|id| {
+                    board
+                        .cards
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .map(|c| c.title.clone())
+                });
+                posts.push(TeamPost {
+                    kind: "chat",
+                    text,
+                    card_id,
+                    card_title,
+                    mentions: vec![],
+                });
+            }
+            Action::Ask { to, text, card_id } => {
+                if text.trim().is_empty() || text.len() > 2000 {
+                    return Err("Team room posts must be 1–2,000 bytes.".into());
+                }
+                if !profile.allow_handoffs {
+                    return Err(
+                        "Asking teammates is disabled for this bot (teammate handoffs are off)."
+                            .into(),
+                    );
+                }
+                room_posts += 1;
+                if room_posts > 2 {
+                    return Err("Use at most two say/ask posts per turn.".into());
+                }
+                let next = resolve_teammate(bots_store, &to, &profile.id)?;
+                let card_title = card_id.as_ref().and_then(|id| {
+                    board
+                        .cards
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .map(|c| c.title.clone())
+                });
+                posts.push(TeamPost {
+                    kind: "chat",
+                    text: format!("@{} {text}", next.name),
+                    card_id,
+                    card_title,
+                    mentions: vec![next.id],
+                });
+            }
         }
     }
     if let Some((ref id, _)) = handoff {
@@ -712,7 +865,7 @@ fn apply_to_board(
             return Err("Cannot delete a task that is being handed off in the same batch.".into());
         }
     }
-    Ok((count, handoff))
+    Ok((count, handoff, posts))
 }
 
 pub fn apply(
@@ -729,7 +882,7 @@ pub fn apply(
         .request(workspace, kanban::Request::Load {})?;
     let chain = automation::chain(app, session_id);
     let prior = automation::run_handoff(app, session_id);
-    let (count, handoff) = apply_to_board(
+    let (count, handoff, posts) = apply_to_board(
         &mut board,
         &bots_store,
         &profile,
@@ -764,8 +917,22 @@ pub fn apply(
             format!("The board was updated, but the handoff schedule could not be saved: {e}")
         })?;
     }
+    for post in posts {
+        crate::team::record(
+            app,
+            workspace,
+            post.kind,
+            &profile.id,
+            &profile.name,
+            &post.text,
+            post.card_id,
+            post.card_title,
+            Some(session_id.into()),
+            post.mentions,
+        );
+    }
     Ok(format!(
-        "Applied {count} Kanban action(s). Open the board or Bot activity to see the result."
+        "Applied {count} Kanban action(s). Open the board or Team room to see the result."
     ))
 }
 
@@ -1051,7 +1218,7 @@ mod tests {
         {
             let mut copy = board.clone();
             let payload = serde_json::json!({"ticket":"t1","revision":7,"actions":[{"action":"update","card_id":c_neon.id,"column":"done","summary":"verified"}]});
-            let (count, handoff) = apply_to_board(
+            let (count, handoff, posts) = apply_to_board(
                 &mut copy,
                 &store,
                 &neon,
@@ -1064,6 +1231,9 @@ mod tests {
             assert_eq!(count, 1);
             assert!(handoff.is_none());
             assert_eq!(copy.cards[0].column, "done");
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].kind, "board");
+            assert!(posts[0].text.contains("→ done: verified"));
         }
 
         // Interactive bot can delete another bot's card, clear_done, and create cards (unassigned, self, or teammate).
@@ -1077,7 +1247,7 @@ mod tests {
                 {"action": "create", "title": "Unassigned note", "to": "  ", "summary": "Added backlog item"}
             ]
         });
-        let (count, handoff) = apply_to_board(
+        let (count, handoff, posts) = apply_to_board(
             &mut board,
             &store,
             &neon,
@@ -1089,6 +1259,9 @@ mod tests {
         .unwrap();
         assert_eq!(count, 4);
         assert!(handoff.is_none());
+        // delete + clear_done + 2 creates each mirror one board post.
+        assert_eq!(posts.len(), 4);
+        assert!(posts.iter().all(|p| p.kind == "board"));
         assert_eq!(board.cards.len(), 3); // c_neon + 2 created
         assert_eq!(board.trash.len(), 2); // c_other + c_done
         assert!(board
@@ -1153,6 +1326,129 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn team_room_say_and_ask_are_bounded_and_scoped() {
+        let root =
+            std::env::temp_dir().join(format!("velum-team-actions-{}", uuid::Uuid::new_v4()));
+        let store = bots::Store::new(root.join("bots"), root.join("vault"));
+        let neon = make_profile("Neon", true, false);
+        let teammate = make_profile("Sage", true, false);
+        for p in [&neon, &teammate] {
+            store
+                .request(bots::Request::Save {
+                    profile: Box::new(p.clone()),
+                })
+                .unwrap();
+        }
+        let own = kanban::Card {
+            id: "own".into(),
+            title: "Neon task".into(),
+            column: "progress".into(),
+            priority: "normal".into(),
+            assignment: Some(automation::Assignment {
+                bot_id: neon.id.clone(),
+                cron: neon.default_cron.clone(),
+                timezone: neon.timezone.clone(),
+                automatic: false,
+            }),
+            ..Default::default()
+        };
+        let other = kanban::Card {
+            id: "other".into(),
+            title: "Sage task".into(),
+            column: "backlog".into(),
+            priority: "normal".into(),
+            ..Default::default()
+        };
+        let board = kanban::Board {
+            revision: 3,
+            cards: vec![own, other],
+            trash: vec![],
+        };
+        let scheduled = Context {
+            ticket: "t".into(),
+            revision: 3,
+            bot_id: neon.id.clone(),
+            task_id: Some("own".into()),
+        };
+        // A scheduled run may always talk to the room and ask a teammate.
+        let payload = serde_json::json!({"ticket":"t","revision":3,"actions":[
+            {"action":"say","text":"Halfway done, build is green."},
+            {"action":"ask","to":teammate.id,"text":"Can you review the diff?"}
+        ]});
+        let (count, handoff, posts) = apply_to_board(
+            &mut board.clone(),
+            &store,
+            &neon,
+            "sess",
+            &scheduled,
+            0,
+            &payload.to_string(),
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert!(handoff.is_none());
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].kind, "chat");
+        assert!(posts[1].text.starts_with("@Sage "));
+        assert_eq!(posts[1].mentions, vec![teammate.id.clone()]);
+        // Third room post in one turn, talking about someone else's card
+        // from a scheduled run, and asking with handoffs off all fail.
+        let too_many = serde_json::json!({"ticket":"t","revision":3,"actions":[
+            {"action":"say","text":"one"},{"action":"say","text":"two"},{"action":"say","text":"three"}
+        ]});
+        assert!(apply_to_board(
+            &mut board.clone(),
+            &store,
+            &neon,
+            "sess",
+            &scheduled,
+            0,
+            &too_many.to_string()
+        )
+        .is_err());
+        let foreign = serde_json::json!({"ticket":"t","revision":3,"actions":[
+            {"action":"say","text":"About your card","card_id":"other"}
+        ]});
+        assert!(apply_to_board(
+            &mut board.clone(),
+            &store,
+            &neon,
+            "sess",
+            &scheduled,
+            0,
+            &foreign.to_string()
+        )
+        .is_err());
+        let mut solo = make_profile("Solo", true, false);
+        solo.allow_handoffs = false;
+        store
+            .request(bots::Request::Save {
+                profile: Box::new(solo.clone()),
+            })
+            .unwrap();
+        let solo_ctx = Context {
+            ticket: "t".into(),
+            revision: 3,
+            bot_id: solo.id.clone(),
+            task_id: None,
+        };
+        let ask = serde_json::json!({"ticket":"t","revision":3,"actions":[
+            {"action":"ask","to":teammate.id,"text":"Help?"}
+        ]});
+        assert!(apply_to_board(
+            &mut board.clone(),
+            &store,
+            &solo,
+            "sess",
+            &solo_ctx,
+            0,
+            &ask.to_string()
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

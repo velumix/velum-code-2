@@ -262,6 +262,11 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Bots),
         );
         push(
+            "Open Team Room (bot group chat & activity)".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Team),
+        );
+        push(
             "Open Memory".into(),
             "Command",
             PaletteItem::Show(ViewKind::Memory),

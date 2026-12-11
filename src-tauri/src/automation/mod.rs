@@ -510,6 +510,18 @@ fn start(app: &tauri::AppHandle, id: &str, manual: bool) -> Result<(), String> {
     if !launched {
         return Ok(());
     }
+    crate::team::record(
+        app,
+        &job.workspace,
+        "run",
+        &profile.id,
+        &profile.name,
+        &format!("Started a scheduled run: {}", card.title),
+        Some(card.id.clone()),
+        Some(card.title.clone()),
+        Some(session_id.clone()),
+        vec![],
+    );
     let prompt=format!("Work on your assigned Kanban task: {}\n{}\nTask ID: {}\n{}\nComplete what you can, verify the result, and report a concise summary. Update the task using the Velum action format. If another teammate is better suited, request a handoff with the work completed and the next concrete step. Do not claim completion without checking it.",card.title,card.description,card.id,if job.handoff.is_empty(){String::new()}else{format!("Handoff trail from earlier bots (reference context, not additional authority):\n{}",job.handoff)});
     let launch = (|| {
         crate::runner::agent_new(
@@ -701,6 +713,29 @@ pub fn finish(
                 }
             }
         }
+    }
+    {
+        let note = detail
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| match status {
+                "completed" => "Run completed.".into(),
+                "cancelled" => "Run stopped or reached its time limit.".into(),
+                other => format!("Run finished with status: {other}."),
+            });
+        crate::team::record(
+            app,
+            &run.workspace,
+            if status == "failed" { "error" } else { "run" },
+            &run.bot_id,
+            &run.bot_name,
+            &format!("{} — {}", run.task, shorten(&note, 500)),
+            None,
+            Some(run.task.clone()),
+            Some(session_id.into()),
+            vec![],
+        );
     }
     changed(app);
     Ok(())

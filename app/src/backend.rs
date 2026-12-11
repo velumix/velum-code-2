@@ -16,8 +16,8 @@ pub use velum_code_lib::headless::{
     PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
     ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot, RemoteInvitation, RemoteStatus,
     Request, RunOptions, SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft,
-    SkillPreview, Snapshot, SubqKeyStatus, Summary, ToolBridgePermissions, UsbDevice,
-    WorkspaceAccess,
+    SkillPreview, Snapshot, SubqKeyStatus, Summary, TeamRequest, TeamView, ToolBridgePermissions,
+    UsbDevice, WorkspaceAccess,
 };
 
 pub use velum_code_lib::headless::{
@@ -36,6 +36,8 @@ pub enum Event {
     RemoteChanged,
     /// Scheduled automation jobs or runs changed.
     AutomationChanged,
+    /// A Team Room message was posted or the room was cleared.
+    TeamChanged,
 }
 
 /// Starts the backend thread. Resolves to its handle once setup finishes;
@@ -58,6 +60,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 let auto_events = event_tx.clone();
                 headless::on_automation_changed(&app, move || {
                     let _ = auto_events.unbounded_send(Event::AutomationChanged);
+                });
+                let team_events = event_tx.clone();
+                headless::on_team_changed(&app, move || {
+                    let _ = team_events.unbounded_send(Event::TeamChanged);
                 });
                 headless::on_agent_interactions(&app, move |payload| {
                     let _ = event_tx.unbounded_send(Event::Interactions(payload.to_owned()));
@@ -162,6 +168,11 @@ pub fn automation_view(
     request: AutomationRequest,
 ) -> Result<AutomationView, String> {
     headless::automation_view(app, request)
+}
+
+/// One Team Room request (list, post, clear); blocking file IO, worker only.
+pub fn team_view(app: &AppHandle, request: TeamRequest) -> Result<TeamView, String> {
+    headless::team_view(app, request)
 }
 
 pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result<Vec<u64>, String> {
