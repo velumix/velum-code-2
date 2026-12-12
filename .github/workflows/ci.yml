@@ -39,7 +39,7 @@ jobs:
        !contains(github.event.head_commit.message, '[skip ci]'))
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Exclude workspace & Cargo home from Windows Defender
         shell: pwsh
