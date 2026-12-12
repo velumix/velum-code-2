@@ -574,11 +574,7 @@ impl Workspace {
             PaletteItem::NewThread => self.new_thread(cx),
             PaletteItem::Show(kind) => self.show_view(kind, cx),
             PaletteItem::SwitchBranch => self.toggle_branch_menu(window, cx),
-            PaletteItem::ToggleSidebar => {
-                self.sidebar_open = !self.sidebar_open;
-                self.save_shell_preferences();
-                cx.notify();
-            }
+            PaletteItem::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteItem::Stop => self.stop(cx),
             PaletteItem::CloseThread => self.close_thread(cx),
             PaletteItem::AddContext => self.add_context(cx),

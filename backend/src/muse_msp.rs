@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io::Write,
     process::ChildStdin,
     sync::{mpsc, Arc},
@@ -19,6 +19,7 @@ enum Pending {
     Policy,
     Model,
     Ready,
+    CancelStale,
     Turn,
     Refresh(String, u64),
     Decision(String, u64),
@@ -46,6 +47,10 @@ pub struct Client {
     /// `reviewCompleted`). Not presented as user prompts unless escalated via
     /// `approval/request` / `approval/requested`.
     reviewing: HashMap<String, Value>,
+    /// Unanswered `userInputId`s left over from an earlier ended turn when
+    /// resuming an idle session. Cancelled cleanly before starting the new turn.
+    stale_user_inputs: HashSet<String>,
+    stale_to_cancel: VecDeque<String>,
     before_turn: Vec<String>,
     before_turn_bytes: usize,
     interaction_epoch: u64,
@@ -111,6 +116,8 @@ impl Client {
             view: Default::default(),
             approvals: HashMap::new(),
             reviewing: HashMap::new(),
+            stale_user_inputs: HashSet::new(),
+            stale_to_cancel: VecDeque::new(),
             before_turn: vec![],
             before_turn_bytes: 0,
             interaction_epoch: 0,
@@ -322,7 +329,23 @@ impl Client {
                     self.present_approval(params)?;
                 }
             } else if matches!(method, "userInput/request" | "userInput/requested") {
-                self.present_question(params)?;
+                let id = string(params, "userInputId");
+                if !self.resume.is_empty() && self.run_id.is_none() && !self.completed {
+                    // Muse re-issues unsettled questions right after `session/resume`
+                    // even when the earlier turn was reconciled as cancelled. Acknowledge
+                    // the receipt (if server request) and let `Pending::Ready` cancel it
+                    // before starting the new turn.
+                    if !id.is_empty() {
+                        self.stale_user_inputs.insert(id);
+                    }
+                } else if !id.is_empty()
+                    && self.stale_user_inputs.contains(&id)
+                    && params["turnId"].as_str() != self.run_id.as_deref()
+                {
+                    // Late mirror or re-issue of a stale prompt already cleared on resume.
+                } else {
+                    self.present_question(params)?;
+                }
             } else if method == "approval/resolved" {
                 if self.run_id.is_none() || params["turnId"].as_str() != self.run_id.as_deref() {
                     return Ok(vec![]);
@@ -422,6 +445,16 @@ impl Client {
         };
         if let Some(error) = value.get("error") {
             let message = string(error, "message");
+            if matches!(pending, Pending::CancelStale) {
+                let kind = error["data"]["kind"].as_str().unwrap_or_default();
+                if matches!(kind, "userInputAlreadySettled" | "userInputNotFound") {
+                    self.cancel_next_stale_or_start_turn()?;
+                    return Ok(vec![]);
+                }
+                return Err(format!(
+                    "Muse could not clear an unanswered question from an earlier turn: {message}"
+                ));
+            }
             if let Pending::Decision(request_id, revision) = pending {
                 if !self.broker.snapshot().requests.iter().any(|request| {
                     request.id == request_id
@@ -478,6 +511,14 @@ impl Client {
                     return Err("Muse restored unfinished work. Continue that work in Muse's terminal or start a new conversation; no permission decision was sent.".into());
                 }
                 self.session_id = Some(id.into());
+                for pending_req in result["pendingRequests"].as_array().into_iter().flatten() {
+                    if pending_req["kind"].as_str() == Some("userInput") {
+                        let uid = string(pending_req, "userInputId");
+                        if !uid.is_empty() {
+                            self.stale_user_inputs.insert(uid);
+                        }
+                    }
+                }
                 self.call(
                     "session/setApprovalMode",
                     json!({"commandId":command_id(),"sessionId":id,"mode":self.mode}),
@@ -496,19 +537,34 @@ impl Client {
                 if result["approvals"]
                     .as_array()
                     .is_some_and(|v| !v.is_empty())
-                    || result["userInputs"]
-                        .as_array()
-                        .is_some_and(|v| !v.is_empty())
                 {
                     return Err("Muse restored pending requests from an earlier turn. Continue them in Muse's terminal or start a new conversation; no decision was sent.".into());
                 }
-                let command = command_id();
-                let mut params = json!({"commandId":command,"sessionId":self.session_id,"input":[{"type":"text","text":self.prompt}],"displayText":self.display,"workspaceRoots":[self.workspace],"ifBusy":"queue"});
-                if !self.options.reasoning.is_empty() {
-                    params["reasoningEffort"] = json!(self.options.reasoning);
+                let stale_questions = result["userInputs"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if !stale_questions.is_empty() {
+                    if self.resume.is_empty() {
+                        return Err("Muse restored pending requests from an earlier turn. Continue them in Muse's terminal or start a new conversation; no decision was sent.".into());
+                    }
+                    for question in stale_questions {
+                        let uid = string(question, "userInputId");
+                        if uid.is_empty() {
+                            return Err(
+                                "Muse restored an unanswered question without an identity.".into(),
+                            );
+                        }
+                        self.stale_user_inputs.insert(uid.clone());
+                        if !self.stale_to_cancel.contains(&uid) {
+                            self.stale_to_cancel.push_back(uid);
+                        }
+                    }
                 }
-                self.call("turn/start", params, Pending::Turn)?;
-                self.prompt.clear();
+                self.cancel_next_stale_or_start_turn()?;
+            }
+            Pending::CancelStale => {
+                self.cancel_next_stale_or_start_turn()?;
             }
             Pending::Turn => {
                 let turn = result["turnId"]
@@ -548,7 +604,13 @@ impl Client {
                     present.insert(id);
                 }
                 for question in result["userInputs"].as_array().into_iter().flatten() {
-                    let id = format!("question:{}", string(question, "userInputId"));
+                    let raw_id = string(question, "userInputId");
+                    if self.stale_user_inputs.contains(&raw_id)
+                        && question["turnId"].as_str() != self.run_id.as_deref()
+                    {
+                        continue;
+                    }
+                    let id = format!("question:{raw_id}");
                     self.present_question(question)?;
                     if id == rejected {
                         self.broker.settle(&id, "pending", None);
@@ -577,6 +639,33 @@ impl Client {
             json!({"sessionId":self.session_id}),
             Pending::Ready,
         )
+    }
+
+    fn cancel_next_stale_or_start_turn(&mut self) -> Result<(), String> {
+        if let Some(user_input_id) = self.stale_to_cancel.pop_front() {
+            return self.call(
+                "userInput/cancel",
+                json!({
+                    "commandId": command_id(),
+                    "sessionId": self.session_id,
+                    "userInputId": user_input_id,
+                    "reason": "The user moved on without answering in Velum Code."
+                }),
+                Pending::CancelStale,
+            );
+        }
+        self.start_turn()
+    }
+
+    fn start_turn(&mut self) -> Result<(), String> {
+        let command = command_id();
+        let mut params = json!({"commandId":command,"sessionId":self.session_id,"input":[{"type":"text","text":self.prompt}],"displayText":self.display,"workspaceRoots":[self.workspace],"ifBusy":"queue"});
+        if !self.options.reasoning.is_empty() {
+            params["reasoningEffort"] = json!(self.options.reasoning);
+        }
+        self.call("turn/start", params, Pending::Turn)?;
+        self.prompt.clear();
+        Ok(())
     }
 
     fn present_approval(&mut self, params: &Value) -> Result<(), String> {
@@ -779,6 +868,8 @@ mod tests {
                 view: Default::default(),
                 approvals: HashMap::new(),
                 reviewing: HashMap::new(),
+                stale_user_inputs: HashSet::new(),
+                stale_to_cancel: VecDeque::new(),
                 before_turn: vec![],
                 before_turn_bytes: 0,
                 interaction_epoch: 0,
@@ -964,5 +1055,230 @@ mod tests {
             persistence.as_slice(),
             [AgentEvent::Notice { text }] if text.contains("read-only policy file")
         ));
+    }
+
+    fn resuming_peer() -> (Client, mpsc::Receiver<Vec<u8>>) {
+        let (mut client, output) = peer();
+        client.resume = SESSION.into();
+        client.session_id = None;
+        client.run_id = None;
+        client.prompt = "use gojo".into();
+        client.display = "use gojo".into();
+        client.call(
+            "session/resume",
+            json!({"commandId": command_id(), "sessionId": SESSION, "excludeItems": true}),
+            Pending::Open,
+        )
+        .unwrap();
+        let _ = wire(&output);
+        (client, output)
+    }
+
+    fn stale_question(turn_id: &str, user_input_id: &str) -> Value {
+        json!({
+            "sessionId": SESSION,
+            "turnId": turn_id,
+            "userInputId": user_input_id,
+            "toolName": "request_user_input",
+            "questions": [{
+                "id": "studio_method",
+                "header": "Studio sync",
+                "question": "How should Studio push run?",
+                "selection": {"mode": "single"},
+                "options": [
+                    {"label": "Rojo", "description": "Rojo serve"},
+                    {"label": "Gojo", "description": "Studio MCP"}
+                ]
+            }]
+        })
+    }
+
+    #[test]
+    fn resume_clears_unanswered_question_from_previous_turn_and_starts_new_turn() {
+        const OLD_TURN: &str = "33333333-3333-4333-8333-333333333333";
+        const NEW_TURN: &str = "44444444-4444-4444-8444-444444444444";
+        let (mut client, output) = resuming_peer();
+
+        // 1. session/resume succeeds on an idle session with a lingering userInput pointer.
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "session": {"sessionId": SESSION, "status": "idle", "activeTurnId": null},
+                        "pendingRequests": [{"kind": "userInput", "userInputId": "q-old", "viewCursor": "v1"}]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let policy = wire(&output);
+        assert_eq!(policy["method"], "session/setApprovalMode");
+
+        // 2. Muse immediately re-issues the unsettled userInput/request from the dead turn.
+        let reissued = stale_question(OLD_TURN, "q-old");
+        let events = client
+            .observe_line(
+                &json!({"jsonrpc": "2.0", "id": 99, "method": "userInput/request", "params": reissued})
+                    .to_string(),
+            )
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(wire(&output), json!({"jsonrpc": "2.0", "id": 99, "result": {}}));
+        assert!(client.broker.snapshot().requests.is_empty());
+
+        // 3. Policy completes -> approval/listPending.
+        client
+            .observe_line(&json!({"jsonrpc": "2.0", "id": policy["id"], "result": {}}).to_string())
+            .unwrap();
+        let list_pending = wire(&output);
+        assert_eq!(list_pending["method"], "approval/listPending");
+
+        // 4. listPending returns the orphaned question -> client cancels it cleanly.
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": list_pending["id"],
+                    "result": {"approvals": [], "userInputs": [reissued]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let cancel = wire(&output);
+        assert_eq!(cancel["method"], "userInput/cancel");
+        assert_eq!(cancel["params"]["userInputId"], "q-old");
+
+        // 5. Settlement for the stale question produces no spurious notice.
+        let settled = observe(
+            &mut client,
+            "userInput/settled",
+            json!({"sessionId": SESSION, "userInputId": "q-old", "outcome": "cancelled"}),
+        )
+        .unwrap();
+        assert!(settled.is_empty());
+
+        // 6. Cancel ack triggers turn/start for the user's new prompt.
+        client
+            .observe_line(
+                &json!({"jsonrpc": "2.0", "id": cancel["id"], "result": {"status": "accepted"}})
+                    .to_string(),
+            )
+            .unwrap();
+        let turn_start = wire(&output);
+        assert_eq!(turn_start["method"], "turn/start");
+        assert_eq!(turn_start["params"]["displayText"], "use gojo");
+
+        // 7. New turn starts normally.
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": turn_start["id"],
+                    "result": {"turnId": NEW_TURN, "disposition": "started"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(client.run_id.as_deref(), Some(NEW_TURN));
+
+        // 8. A late mirror of the cancelled stale prompt is ignored, while an unknown
+        //    foreign-turn question is still rejected.
+        assert!(observe(&mut client, "userInput/requested", reissued)
+            .unwrap()
+            .is_empty());
+        let foreign = stale_question(OLD_TURN, "q-foreign");
+        assert!(observe(&mut client, "userInput/requested", foreign).is_err());
+    }
+
+    #[test]
+    fn resume_tolerates_already_settled_stale_question() {
+        const OLD_TURN: &str = "33333333-3333-4333-8333-333333333333";
+        let (mut client, output) = resuming_peer();
+
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "session": {"sessionId": SESSION, "status": "idle", "activeTurnId": null},
+                        "pendingRequests": []
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let policy = wire(&output);
+        client
+            .observe_line(&json!({"jsonrpc": "2.0", "id": policy["id"], "result": {}}).to_string())
+            .unwrap();
+        let list_pending = wire(&output);
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": list_pending["id"],
+                    "result": {"approvals": [], "userInputs": [stale_question(OLD_TURN, "q-old")]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let cancel = wire(&output);
+        assert_eq!(cancel["method"], "userInput/cancel");
+
+        // Another client or timeout settled the prompt right before cancel landed.
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": cancel["id"],
+                    "error": {
+                        "code": -32056,
+                        "message": "already settled",
+                        "data": {"kind": "userInputAlreadySettled"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let turn_start = wire(&output);
+        assert_eq!(turn_start["method"], "turn/start");
+    }
+
+    #[test]
+    fn resume_still_refuses_restored_approvals() {
+        let (mut client, output) = resuming_peer();
+        client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "session": {"sessionId": SESSION, "status": "idle", "activeTurnId": null},
+                        "pendingRequests": []
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let policy = wire(&output);
+        client
+            .observe_line(&json!({"jsonrpc": "2.0", "id": policy["id"], "result": {}}).to_string())
+            .unwrap();
+        let list_pending = wire(&output);
+        let err = client
+            .observe_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": list_pending["id"],
+                    "result": {"approvals": [approval()], "userInputs": []}
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert!(err.contains("no decision was sent"));
+        assert!(output.try_recv().is_err());
     }
 }

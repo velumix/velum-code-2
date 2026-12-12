@@ -16,6 +16,9 @@ use crate::{Notification, SidebarMode, SymbolMode, ViewKind, Workspace};
 
 impl Workspace {
     pub(crate) fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view.is_studio_panel() {
+            self.view = ViewKind::Editor;
+        }
         self.sidebar_open = true;
         self.sidebar_mode = SidebarMode::Search;
         self.save_shell_preferences();
@@ -25,6 +28,9 @@ impl Workspace {
     }
 
     pub(crate) fn open_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view.is_studio_panel() {
+            self.view = ViewKind::Editor;
+        }
         self.sidebar_open = true;
         self.sidebar_mode = SidebarMode::Search;
         self.save_shell_preferences();

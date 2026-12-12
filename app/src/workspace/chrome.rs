@@ -426,12 +426,14 @@ impl Workspace {
     }
 
     /// VS Code-style activity bar: the far-left icon column. The first three
-    /// items switch the sidebar (clicking the active one collapses it); the
-    /// rest open their view in the main area (clicking again returns to the
-    /// editor). Colors come from the theme's `activityBar.*` keys.
+    /// items switch the sidebar (clicking the active one collapses it, and
+    /// clicking one while in a studio panel returns to the editor with that
+    /// sidebar); the rest open their view in the main area and automatically
+    /// tuck the left sidebar away (clicking again returns to the editor).
     pub(crate) fn activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.sidebar_mode;
-        let sidebar_on = |m: SidebarMode| self.sidebar_open && mode == m;
+        let sidebar_on =
+            |m: SidebarMode| !self.view.is_studio_panel() && self.sidebar_open && mode == m;
         v_flex()
             .w(ACTIVITY_BAR_WIDTH)
             .h_full()
@@ -449,18 +451,14 @@ impl Workspace {
                     None,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let in_panel = !matches!(
-                        this.view,
-                        ViewKind::Editor | ViewKind::Notebook | ViewKind::Chat
-                    );
-                    if in_panel {
+                    if this.view.is_studio_panel() {
                         // Explorer means "files and the editor".
                         this.show_view(ViewKind::Editor, cx);
                         this.sidebar_open = true;
+                        this.sidebar_mode = SidebarMode::Files;
                     } else {
                         this.toggle_sidebar_mode(SidebarMode::Files);
                     }
-                    this.sidebar_mode = SidebarMode::Files;
                     this.save_shell_preferences();
                     cx.notify();
                 })),
@@ -474,7 +472,10 @@ impl Workspace {
                     None,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    if this.sidebar_open && this.sidebar_mode == SidebarMode::Search {
+                    if !this.view.is_studio_panel()
+                        && this.sidebar_open
+                        && this.sidebar_mode == SidebarMode::Search
+                    {
                         this.sidebar_open = false;
                         this.save_shell_preferences();
                         cx.notify();
@@ -492,7 +493,13 @@ impl Workspace {
                     self.running_threads_badge(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_sidebar_mode(SidebarMode::Threads);
+                    if this.view.is_studio_panel() {
+                        this.show_view(ViewKind::Editor, cx);
+                        this.sidebar_open = true;
+                        this.sidebar_mode = SidebarMode::Threads;
+                    } else {
+                        this.toggle_sidebar_mode(SidebarMode::Threads);
+                    }
                     this.save_shell_preferences();
                     cx.notify();
                 })),
@@ -609,6 +616,20 @@ impl Workspace {
             self.sidebar_open = true;
             self.sidebar_mode = mode;
         }
+    }
+
+    /// Toggles the left sidebar. When invoked while a studio panel is open
+    /// (where the left sidebar is auto-hidden), returns to the editor and
+    /// reveals the sidebar immediately.
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.view.is_studio_panel() {
+            self.show_view(ViewKind::Editor, cx);
+            self.sidebar_open = true;
+        } else {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        self.save_shell_preferences();
+        cx.notify();
     }
 
     fn running_threads_badge(&self) -> Option<String> {
@@ -977,9 +998,7 @@ impl Workspace {
                     "Toggle Explorer (Ctrl+B)",
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_open = !this.sidebar_open;
-                    this.save_shell_preferences();
-                    cx.notify();
+                    this.toggle_sidebar(cx);
                 })),
             )
             .child(

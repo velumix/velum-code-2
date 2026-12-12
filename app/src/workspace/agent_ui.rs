@@ -710,6 +710,9 @@ impl Workspace {
                                             .label("Pin in Sidebar")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.thread_picker_open = false;
+                                                if this.view.is_studio_panel() {
+                                                    this.show_view(ViewKind::Editor, cx);
+                                                }
                                                 this.sidebar_open = true;
                                                 this.sidebar_mode = SidebarMode::Threads;
                                                 this.save_shell_preferences();

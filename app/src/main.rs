@@ -145,6 +145,15 @@ enum ViewKind {
     Settings,
 }
 
+impl ViewKind {
+    /// Full-area studio/tool views shown in the center column. When one is
+    /// active, the left sidebar automatically steps aside so the opened view
+    /// gets clean space instead of leaving Explorer/Search/Threads dangling.
+    pub(crate) fn is_studio_panel(self) -> bool {
+        !matches!(self, Self::Editor | Self::Notebook | Self::Chat)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsCategory {
     Appearance,
@@ -1780,6 +1789,7 @@ impl Render for Workspace {
                 .child(self.settings_panel(cx))
                 .into_any_element(),
         };
+        let show_sidebar = self.sidebar_open && !self.view.is_studio_panel();
         let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;
         let terminal_visible = self.terminal_open && self.terminal.is_some();
         let terminal_el: AnyElement = match &self.terminal {
@@ -1793,7 +1803,7 @@ impl Render for Workspace {
                     .size(px(self.sidebar_width))
                     .size_range(px(180.)..px(480.))
                     .fixed()
-                    .visible(self.sidebar_open)
+                    .visible(show_sidebar)
                     .child(self.sidebar(cx)),
             )
             .child(
@@ -1847,9 +1857,7 @@ impl Render for Workspace {
                 this.new_terminal_tab(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
-                this.save_shell_preferences();
-                cx.notify();
+                this.toggle_sidebar(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleAgentDock, _, cx| {
                 this.toggle_agent_dock(cx);

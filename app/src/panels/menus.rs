@@ -12,7 +12,7 @@ use gpui_kit_assets::IconName as KitIcon;
 use super::folder_name;
 use crate::ui::UiStyled as _;
 use crate::workspace::format_tokens;
-use crate::{palette as c, SidebarMode, Workspace, CONTENT_WIDTH, MONO};
+use crate::{palette as c, SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 impl Workspace {
     /// Live LSP problems and session notices; click any row to jump to it.
@@ -331,6 +331,9 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.more_menu = false;
+                    if this.view.is_studio_panel() {
+                        this.show_view(ViewKind::Editor, cx);
+                    }
                     this.sidebar_open = true;
                     this.sidebar_mode = SidebarMode::Threads;
                     this.save_shell_preferences();
