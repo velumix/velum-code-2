@@ -225,8 +225,8 @@ impl Workspace {
                     .when(!query.is_empty(), |row| {
                         row.child(
                             div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child("Searching all categories"),
                         )
                     }),
@@ -242,7 +242,7 @@ impl Workspace {
                                 .id(("settings-cat", ix))
                                 .px_2p5()
                                 .py_1()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(if active { c::accent() } else { c::border() })
                                 .bg(if active {
@@ -250,7 +250,7 @@ impl Workspace {
                                 } else {
                                     c::bg()
                                 })
-                                .text_xs()
+                                .text_meta()
                                 .font_medium()
                                 .text_color(if active { c::text() } else { c::text_muted() })
                                 .cursor_pointer()
@@ -335,7 +335,7 @@ impl Workspace {
                         .id(("settings-provider-card", ix))
                         .p_2p5()
                         .gap_2()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(if selected {
@@ -360,12 +360,12 @@ impl Workspace {
                                 .text_color(if selected {
                                     c::accent()
                                 } else {
-                                    c::text_placeholder()
+                                    c::text_subtle()
                                 }),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_body()
                                     .font_medium()
                                     .text_color(c::text())
                                     .child(provider.label()),
@@ -377,7 +377,7 @@ impl Workspace {
                                     .rounded_sm()
                                     .bg(c::element())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(provider.command()),
                             )
@@ -389,8 +389,8 @@ impl Workspace {
                                     .bg(c::bg())
                                     .border_1()
                                     .border_color(c::border())
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child(provider.auth_kind_label()),
                             )
                             .child(
@@ -406,7 +406,7 @@ impl Workspace {
                                     .child(div().size(px(6.)).rounded_full().bg(auth_color))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(auth_color)
                                             .child(auth_label),
                                     ),
@@ -438,8 +438,8 @@ impl Workspace {
                     if cli_installed_opt == Some(false) {
                         card = card.child(
                             div()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child(provider.missing()),
                         );
                     }
@@ -688,8 +688,8 @@ impl Workspace {
                             }
                             card = card.child(row).child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child("Interactive multi-provider OAuth & API menu (Anthropic, OpenAI, GitHub Copilot, OpenRouter, or shared SubQ key)."),
                             );
                         }
@@ -705,7 +705,7 @@ impl Workspace {
                                                 .flex_1()
                                                 .px_2()
                                                 .py_0p5()
-                                                .rounded_md()
+                                                .radius_control()
                                                 .border_1()
                                                 .border_color(c::border_strong())
                                                 .bg(c::bg())
@@ -740,16 +740,16 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child("SubQ uses API keys (no OAuth). Stored encrypted in subq.json and automatically shared with OpenCode."),
                                 );
                         }
                         Provider::Bonsai | Provider::SillyTavern if cli_installed => {
                             card = card.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child("Runs locally on your machine — no cloud OAuth sign-in required."),
                             );
                         }
@@ -770,8 +770,8 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child(format!(
                                     "{installed_count}/{} provider CLIs detected · Default: {}. Credentials stay encrypted or in each CLI's native keyring.",
                                     Provider::ALL.len(),
@@ -810,7 +810,7 @@ impl Workspace {
                             .px_2p5()
                             .py_1p5()
                             .gap_2()
-                            .rounded_md()
+                            .radius_control()
                             .bg(c::surface())
                             .border_1()
                             .border_color(if is_err { c::red() } else { c::green() })
@@ -818,7 +818,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(if is_err { c::red() } else { c::green() })
                                     .child(msg),
                             )
@@ -880,7 +880,7 @@ impl Workspace {
             let mut gh_card = v_flex()
                 .p_2p5()
                 .gap_2()
-                .rounded_md()
+                .radius_control()
                 .bg(c::surface())
                 .border_1()
                 .border_color(c::border())
@@ -891,7 +891,7 @@ impl Workspace {
                         .flex_wrap()
                         .child(
                             div()
-                                .text_sm()
+                                .text_body()
                                 .font_medium()
                                 .text_color(c::text())
                                 .child("GitHub Account"),
@@ -904,8 +904,8 @@ impl Workspace {
                                 .bg(c::bg())
                                 .border_1()
                                 .border_color(c::border())
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child("OAuth / PAT"),
                         )
                         .child(
@@ -919,7 +919,7 @@ impl Workspace {
                                 .border_color(c::border())
                                 .items_center()
                                 .child(div().size(px(6.)).rounded_full().bg(gh_color))
-                                .child(div().text_xs().text_color(gh_color).child(gh_label)),
+                                .child(div().text_meta().text_color(gh_color).child(gh_label)),
                         )
                         .child(div().flex_1())
                         .child(
@@ -994,7 +994,7 @@ impl Workspace {
                                 .flex_1()
                                 .px_2()
                                 .py_0p5()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::bg())
@@ -1029,8 +1029,8 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(c::text_placeholder())
+                        .text_meta()
+                        .text_color(c::text_subtle())
                         .child("Powers GitHub PRs, Issues, and plugin previews. Authenticate via GitHub OAuth (`gh` CLI) or save an encrypted PAT."),
                 );
 
@@ -1041,7 +1041,7 @@ impl Workspace {
                     h_flex()
                         .p_2p5()
                         .gap_2()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(c::border())
@@ -1059,7 +1059,7 @@ impl Workspace {
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_body()
                                                 .font_medium()
                                                 .text_color(c::text())
                                                 .child("Google Colab Runtime & OAuth"),
@@ -1082,7 +1082,7 @@ impl Workspace {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .text_color(colab_color)
                                                         .child(colab_label),
                                                 ),
@@ -1090,8 +1090,8 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child("Sign in to Google Colab and attach GPU/TPU runtimes inside Velum's built-in Colab Hub. Session tokens are DPAPI-encrypted."),
                                 ),
                         )
@@ -1294,8 +1294,8 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child(
                                     "Auto-detects project languages (Roblox Luau, Rust, TS/JS, Python, Go, C/C++, Zig, C#) and installs LSP servers + Roblox type definitions into Velum's managed tools folder.",
                                 ),
@@ -1350,7 +1350,7 @@ impl Workspace {
                     } else if tc.detected_in_workspace {
                         (IconName::TriangleAlert, c::yellow())
                     } else {
-                        (IconName::Info, c::text_placeholder())
+                        (IconName::Info, c::text_subtle())
                     };
                     h_flex()
                         .id(("toolchain-row", ix))
@@ -1912,7 +1912,7 @@ impl Workspace {
         let mut box_el = v_flex()
             .p_2()
             .gap_2()
-            .rounded_md()
+            .radius_control()
             .bg(c::bg())
             .border_1()
             .border_color(c::accent())
@@ -1924,7 +1924,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text())
                             .child(flow.message),
                     )
@@ -1959,7 +1959,7 @@ impl Workspace {
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text_muted())
                             .child("One-time code:"),
                     )
@@ -1972,7 +1972,7 @@ impl Workspace {
                             .border_1()
                             .border_color(c::accent())
                             .font_family(MONO)
-                            .text_sm()
+                            .text_body()
                             .font_semibold()
                             .text_color(c::text())
                             .child(code),
@@ -2005,7 +2005,7 @@ impl Workspace {
                             .flex_1()
                             .px_2()
                             .py_0p5()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::surface())
@@ -2032,7 +2032,7 @@ impl Workspace {
 
     fn provider_auth_badge(&self, provider: Provider, installed: Option<bool>) -> (String, Hsla) {
         if installed == Some(false) && provider != Provider::SubQ {
-            return ("CLI not installed".into(), c::text_placeholder());
+            return ("CLI not installed".into(), c::text_subtle());
         }
         if installed.is_none() && provider != Provider::SubQ {
             return ("Checking…".into(), c::text_muted());

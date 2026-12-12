@@ -81,6 +81,13 @@ pub const ALL_TOOLCHAINS: &[ToolchainSpec] = &[
         install_hint: "Installs csharp-ls via `dotnet tool install`",
         languages: &["csharp"],
     },
+    ToolchainSpec {
+        key: "wgsl",
+        name: "WebGPU WGSL",
+        server_name: "wgsl-analyzer",
+        install_hint: "Downloads wgsl-analyzer (Windows x64) or installs via `cargo install`",
+        languages: &["wgsl"],
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +284,9 @@ pub fn detect_workspace_keys(workspace: &Path) -> HashSet<&'static str> {
                         "cs" => {
                             keys.insert("csharp");
                         }
+                        "wgsl" | "wesl" => {
+                            keys.insert("wgsl");
+                        }
                         _ => {}
                     }
                 }
@@ -430,6 +440,17 @@ pub fn resolve_command_for_key(key: &str, workspace: &Path) -> Option<ResolvedCo
                 source,
             })
         }
+        "wgsl" => {
+            let (program, source) = find_binary(
+                &["wgsl-analyzer.exe", "wgsl-analyzer"],
+                &[managed_bin_dir(), home_join(".cargo/bin")],
+            )?;
+            Some(ResolvedCommand {
+                program,
+                args: Vec::new(),
+                source,
+            })
+        }
         _ => None,
     }
 }
@@ -524,6 +545,7 @@ pub fn install_toolchain(key: &str) -> Result<String, String> {
         "c_cpp" => install_clangd(),
         "zig" => install_zls(),
         "csharp" => install_csharp_ls(),
+        "wgsl" => install_wgsl_analyzer(),
         _ => Err(format!("Unknown toolchain '{key}'.")),
     }
 }
@@ -758,6 +780,46 @@ fn install_csharp_ls() -> Result<String, String> {
         run_cmd_path(&dotnet, &["tool", "update", "--global", "csharp-ls"])?;
     }
     Ok("Installed csharp-ls via dotnet tool.".into())
+}
+
+fn install_wgsl_analyzer() -> Result<String, String> {
+    if let Some(cargo) = find_on_path(&["cargo.exe", "cargo"]) {
+        if run_cmd_path(&cargo, &["install", "--locked", "wgsl-analyzer"]).is_ok() {
+            return Ok("Installed wgsl-analyzer via cargo install.".into());
+        }
+    }
+    let exe_dest = managed_bin_dir().join("wgsl-analyzer.exe");
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$headers = @{{ 'User-Agent' = 'VelumCode-2.0' }}
+$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/wgsl-analyzer/wgsl-analyzer/releases/latest' -Headers $headers
+$asset = $rel.assets | Where-Object {{ $_.name -match 'windows.*\.zip$' -or $_.name -match 'win32-x64.*\.zip$' }} | Select-Object -First 1
+if (-not $asset) {{ throw 'Could not find Windows wgsl-analyzer release zip (install Rust cargo to build from crates.io).' }}
+$tmp = Join-Path $env:TEMP ('velum-wgsl-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force $tmp | Out-Null
+try {{
+    $zip = Join-Path $tmp 'wgsl.zip'
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -Headers $headers
+    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+    $bin = Get-ChildItem -Path $tmp -Filter 'wgsl-analyzer.exe' -Recurse | Select-Object -First 1
+    if (-not $bin) {{ throw 'wgsl-analyzer.exe not found inside archive.' }}
+    Copy-Item $bin.FullName -Destination '{exe_dest}' -Force
+}} finally {{
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}}
+Write-Output ("Installed wgsl-analyzer " + $rel.tag_name)
+"#,
+        exe_dest = ps_escape(&exe_dest),
+    );
+    let out = run_powershell(&script)?;
+    Ok(out
+        .lines()
+        .last()
+        .unwrap_or("Installed wgsl-analyzer.")
+        .trim()
+        .to_owned())
 }
 
 fn find_binary(names: &[&str], extra_dirs: &[PathBuf]) -> Option<(PathBuf, &'static str)> {

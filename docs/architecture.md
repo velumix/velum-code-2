@@ -40,7 +40,7 @@ VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-
 | `explorer.rs` | Lazy workspace file tree, inline New File/Folder, Rename (`F2`), Recycle-Bin Delete, collapsible Symbol Outline, and `Ctrl+P` fuzzy index |
 | `search.rs` | Off-thread literal/regex workspace search & replace (`Ctrl+Shift+F` / `Ctrl+Shift+H`) |
 | `diff_view.rs` | Source Control panel (`git status`, Stage/Unstage/Discard/Commit, Fetch/Pull/Push, Commit History `git show`, branch listing/checkout/create, file numstat & blame) |
-| `preview.rs`, `notebook.rs` | Native Image/SVG viewer, live Markdown preview, child `wry` WebView2 host synced to GPUI bounds, and native Jupyter `.ipynb` cell editor |
+| `preview.rs`, `gpu_viewport.rs`, `notebook.rs` | Native Image/SVG viewer, live Markdown preview, child `wry` WebView2 host, native `wgpu` DX12/Vulkan viewport (live `.wgsl` shaders, multi-material PBR `.glb`/`.gltf`/`.obj` 3D viewer, `@compute` runner, PNG snapshots), and native Jupyter `.ipynb` editor |
 | `terminal.rs` | Multi-tab `TerminalDock` over ConPTY + `alacritty_terminal` (`PowerShell`, `Git Bash`, `CMD`) with split terminals and `Ctrl+click` editor jumps |
 | `watcher.rs` | Debounced `notify` 9 OS filesystem watcher filtering caches while watching source files, `.git/HEAD`, and `.git/index` |
 | `extensions.rs`, `ext_host.rs` | Zed & Open VSX extension marketplace, icon theme loader, fail-closed Node.js runtime consent, and DPAPI-sealed extension secrets |

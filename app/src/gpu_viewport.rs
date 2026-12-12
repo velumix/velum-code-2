@@ -6,16 +6,18 @@
 //! - **Live `.wgsl` Shader Playground**: hot-reloads fragment shaders as you
 //!   type with `resolution`, `time`, `frame`, `mouse` uniforms, FPS/frame-time
 //!   HUD, and non-panicking `wgpu` validation error reporting.
-//! - **Native 3D Model Viewer (`.glb`, `.gltf`, `.obj`)**: parses meshes +
-//!   materials, auto-frames the camera, supports mouse orbit/pan/zoom, Lit /
-//!   Wireframe / Normals shading modes, optional auto-orbit, and mesh stats.
+//! - **Native 3D PBR Model Viewer (`.glb`, `.gltf`, `.obj`)**: loads multi-material
+//!   meshes with embedded PBR textures (albedo, metallic-roughness, normal maps)
+//!   and `.mtl` diffuse maps, Cook-Torrance GGX shading, toggleable ground grid,
+//!   Lit / Wireframe / Normals modes, mouse orbit/pan/zoom, and mesh stats.
 //! - **Compute Shader Runner (`@compute`)**: dispatches WGSL compute kernels
 //!   over a 256-element `storage, read_write` buffer + uniforms, reads back the
-//!   results for live `f32`/`u32`/`hex` inspection, and visualizes the buffer
-//!   as a live GPU bar/heatmap right on the viewport.
+//!   results for live `f32`/`hex` inspection, and renders a live GPU heatmap.
+//! - **Live PNG Snapshot**: renders the current GPU viewport into an offscreen
+//!   `COPY_SRC` target and saves a PNG ready to attach directly to Velum Agent.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,7 +33,7 @@ const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj"];
 pub fn is_wgsl_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("wgsl"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wgsl") || ext.eq_ignore_ascii_case("wesl"))
 }
 
 pub fn is_model_path(path: &Path) -> bool {
@@ -71,7 +73,7 @@ pub enum ShadingMode {
 impl ShadingMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Lit => "Lit",
+            Self::Lit => "Lit PBR",
             Self::Wireframe => "Wireframe",
             Self::Normals => "Normals",
         }
@@ -199,12 +201,25 @@ const MODEL_SHADER: &str = r#"struct ModelUniforms {
     mode_and_pad: vec4<u32>,
 };
 
+struct MaterialUniforms {
+    base_color: vec4<f32>,
+    pbr_params: vec4<f32>, // x = metallic, y = roughness, z = has_normal_map (0/1), w = unused
+};
+
 @group(0) @binding(0) var<uniform> m: ModelUniforms;
+
+@group(1) @binding(0) var<uniform> mat: MaterialUniforms;
+@group(1) @binding(1) var base_color_tex: texture_2d<f32>;
+@group(1) @binding(2) var mr_tex: texture_2d<f32>;
+@group(1) @binding(3) var normal_tex: texture_2d<f32>;
+@group(1) @binding(4) var mat_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) tangent: vec4<f32>,
 };
 
 struct VertexOut {
@@ -212,6 +227,8 @@ struct VertexOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) world_tangent: vec4<f32>,
 };
 
 @vertex
@@ -221,7 +238,51 @@ fn vs_model(v: VertexIn) -> VertexOut {
     out.world_pos = v.position;
     out.world_normal = normalize(v.normal);
     out.color = v.color;
+    out.uv = v.uv;
+    out.world_tangent = v.tangent;
     return out;
+}
+
+const PI: f32 = 3.14159265;
+
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 0.0001);
+}
+
+fn geometry_schlick_ggx(ndv: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return ndv / max(ndv * (1.0 - k) + k, 0.0001);
+}
+
+fn eval_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+) -> vec3<f32> {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let ndv = max(dot(n, v), 0.001);
+    let h = normalize(v + l);
+    let ndh = max(dot(n, h), 0.0);
+    let hdv = max(dot(h, v), 0.0);
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - hdv, 0.0, 1.0), 5.0);
+    let ndf = distribution_ggx(ndh, roughness);
+    let geom = geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+    let spec = (ndf * geom * fresnel) / max(4.0 * ndv * ndl, 0.001);
+    let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+    return (kd * albedo / PI + spec) * radiance * ndl;
 }
 
 @fragment
@@ -230,25 +291,79 @@ fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
     if (mode == 2u) {
         return vec4<f32>(0.45, 0.72, 0.96, 1.0);
     }
-    let n = normalize(in.world_normal);
+
+    var n = normalize(in.world_normal);
+    if (mat.pbr_params.z > 0.5) {
+        let map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+        let t = normalize(in.world_tangent.xyz - n * dot(in.world_tangent.xyz, n));
+        let b = cross(n, t) * in.world_tangent.w;
+        n = normalize(t * map_n.x + b * map_n.y + n * map_n.z);
+    }
+
     if (mode == 1u) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
     }
-    // Lit studio hemisphere + key directional + cool rim + Blinn-Phong specular
+
+    let tex_albedo = textureSample(base_color_tex, mat_sampler, in.uv);
+    let albedo = tex_albedo.rgb * mat.base_color.rgb * in.color.rgb;
+    let mr = textureSample(mr_tex, mat_sampler, in.uv);
+    let metallic = clamp(mr.b * mat.pbr_params.x, 0.0, 1.0);
+    let roughness = clamp(mr.g * mat.pbr_params.y, 0.06, 1.0);
+
+    let v = normalize(m.camera_pos.xyz - in.world_pos);
     let key_dir = normalize(vec3<f32>(0.55, 0.80, 0.45));
-    let rim_dir = normalize(vec3<f32>(-0.70, 0.35, -0.60));
-    let view_dir = normalize(m.camera_pos.xyz - in.world_pos);
-    let half_vec = normalize(key_dir + view_dir);
+    let fill_dir = normalize(vec3<f32>(-0.65, 0.40, 0.55));
+    let rim_dir = normalize(vec3<f32>(-0.45, 0.55, -0.75));
 
-    let ndl = max(dot(n, key_dir), 0.0);
-    let rim = max(dot(n, rim_dir), 0.0) * 0.28;
-    let spec = pow(max(dot(n, half_vec), 0.0), 40.0) * 0.25;
-    let hemi = mix(vec3<f32>(0.14, 0.16, 0.22), vec3<f32>(0.34, 0.37, 0.45), n.y * 0.5 + 0.5);
+    var color = vec3<f32>(0.0);
+    color += eval_light(n, v, key_dir, vec3<f32>(2.4, 2.35, 2.25), albedo, metallic, roughness);
+    color += eval_light(n, v, fill_dir, vec3<f32>(0.85, 0.95, 1.15), albedo, metallic, roughness);
+    color += eval_light(n, v, rim_dir, vec3<f32>(0.95, 0.80, 1.15), albedo, metallic, roughness);
 
-    let base = in.color.rgb;
-    let lit = base * (hemi + vec3<f32>(0.92, 0.90, 0.86) * ndl + vec3<f32>(0.45, 0.68, 0.95) * rim)
-        + vec3<f32>(spec);
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // Subtle studio hemisphere IBL ambient + specular reflection tint
+    let sky = vec3<f32>(0.26, 0.30, 0.38);
+    let ground = vec3<f32>(0.10, 0.11, 0.14);
+    let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
+    let r_vec = reflect(-v, n);
+    let env_spec = mix(ground, sky * 1.4, r_vec.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    color += albedo * (1.0 - metallic) * hemi + f0 * env_spec * 0.65;
+
+    // ACES-inspired filmic curve
+    let mapped = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+    return vec4<f32>(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+const GRID_SHADER: &str = r#"struct ModelUniforms {
+    mvp: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    mode_and_pad: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> m: ModelUniforms;
+
+struct GridIn {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct GridOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_grid(v: GridIn) -> GridOut {
+    var out: GridOut;
+    out.clip_pos = m.mvp * vec4<f32>(v.position, 1.0);
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_grid(in: GridOut) -> @location(0) vec4<f32> {
+    return in.color;
 }
 "#;
 
@@ -316,7 +431,6 @@ pub fn prepare_fragment_wgsl(user_source: &str) -> (String, String, String) {
         combined.push_str(FRAGMENT_PREAMBLE);
         combined.push('\n');
     } else {
-        // User declared Uniforms themselves; only inject the full-screen triangle vertex shader.
         combined.push_str(
             "@vertex\nfn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {\n    var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(3.0, 1.0), vec2<f32>(-1.0, 1.0));\n    return vec4<f32>(pos[vi], 0.0, 1.0);\n}\n",
         );
@@ -340,6 +454,27 @@ pub fn find_entry_point(source: &str, attr: &str) -> Option<String> {
     } else {
         Some(name)
     }
+}
+
+/// Rounds a row byte size up to WebGPU's `COPY_BYTES_PER_ROW_ALIGNMENT` (256 bytes).
+pub fn align_to_256(bytes: u32) -> u32 {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    bytes.div_ceil(align) * align
+}
+
+/// Unpacks tightly packed RGBA8 pixels from a 256-byte-aligned GPU readback buffer.
+pub fn strip_row_padding(padded: &[u8], width: u32, height: u32, padded_bpr: u32) -> Vec<u8> {
+    let unpadded_bpr = (width * 4) as usize;
+    let stride = padded_bpr as usize;
+    let mut out = Vec::with_capacity(unpadded_bpr * height as usize);
+    for row in 0..height as usize {
+        let start = row * stride;
+        let end = start + unpadded_bpr;
+        if end <= padded.len() {
+            out.extend_from_slice(&padded[start..end]);
+        }
+    }
+    out
 }
 
 #[repr(C)]
@@ -377,11 +512,64 @@ struct ModelUniforms {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialUniforms {
+    base_color: [f32; 4],
+    pbr_params: [f32; 4],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ModelVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 4],
+    pub uv: [f32; 2],
+    pub tangent: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GridVertex {
+    position: [f32; 3],
+    color: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedMaterial {
+    pub base_color_factor: [f32; 4],
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub base_color_tex: Option<LoadedTexture>,
+    pub mr_tex: Option<LoadedTexture>,
+    pub normal_tex: Option<LoadedTexture>,
+}
+
+impl Default for LoadedMaterial {
+    fn default() -> Self {
+        Self {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 0.55,
+            base_color_tex: None,
+            mr_tex: None,
+            normal_tex: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ModelDrawBatch {
+    pub index_start: u32,
+    pub index_count: u32,
+    pub material_index: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +578,7 @@ pub struct ModelStats {
     pub vertices: usize,
     pub triangles: usize,
     pub submeshes: usize,
+    pub textures: usize,
     pub bbox_min: [f32; 3],
     pub bbox_max: [f32; 3],
 }
@@ -405,8 +594,13 @@ impl ModelStats {
 
     pub fn summary_line(&self) -> String {
         let d = self.dimensions();
+        let tex = if self.textures > 0 {
+            format!(" · {} tex", self.textures)
+        } else {
+            String::new()
+        };
         format!(
-            "{} · {} tris · {} verts · {} mesh{} · {:.2}×{:.2}×{:.2} m",
+            "{} · {} tris · {} verts · {} mesh{}{tex} · {:.2}×{:.2}×{:.2} m",
             self.name,
             format_count(self.triangles),
             format_count(self.vertices),
@@ -434,13 +628,15 @@ pub struct LoadedModel {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub wire_indices: Vec<u32>,
+    pub batches: Vec<ModelDrawBatch>,
+    pub materials: Vec<LoadedMaterial>,
     pub stats: ModelStats,
     pub center: [f32; 3],
     pub radius: f32,
 }
 
-/// Builds a deduplicated-ish edge line-list index buffer from triangle indices
-/// so wireframe rendering works on every GPU without `POLYGON_MODE_LINE`.
+/// Builds a line-list index buffer from triangle indices so wireframe
+/// rendering works on every GPU without `POLYGON_MODE_LINE`.
 pub fn build_wireframe_indices(tri_indices: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(tri_indices.len() * 2);
     for &[a, b, c] in tri_indices.as_chunks::<3>().0 {
@@ -449,8 +645,8 @@ pub fn build_wireframe_indices(tri_indices: &[u32]) -> Vec<u32> {
     out
 }
 
-/// Loads a `.glb`, `.gltf`, or `.obj` 3D mesh from disk into GPU-ready vertex
-/// and index buffers with computed normals and bounding box statistics.
+/// Loads a `.glb`, `.gltf`, or `.obj` 3D mesh from disk into GPU-ready vertex,
+/// index, multi-material batch, and PBR texture buffers.
 pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
     let ext = path
         .extension()
@@ -463,7 +659,7 @@ pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
         .unwrap_or("Model")
         .to_owned();
 
-    let (vertices, indices, submeshes) = match ext.as_str() {
+    let (vertices, indices, batches, materials) = match ext.as_str() {
         "glb" | "gltf" => load_gltf_mesh(path)?,
         "obj" => load_obj_mesh(path)?,
         _ => {
@@ -499,11 +695,20 @@ pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
     }
     let radius = radius_sq.sqrt().max(0.05);
     let wire_indices = build_wireframe_indices(&indices);
+    let textures = materials
+        .iter()
+        .map(|m| {
+            usize::from(m.base_color_tex.is_some())
+                + usize::from(m.mr_tex.is_some())
+                + usize::from(m.normal_tex.is_some())
+        })
+        .sum();
     let stats = ModelStats {
         name,
         vertices: vertices.len(),
         triangles: indices.len() / 3,
-        submeshes: submeshes.max(1),
+        submeshes: batches.len().max(1),
+        textures,
         bbox_min: min_v,
         bbox_max: max_v,
     };
@@ -512,18 +717,133 @@ pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
         vertices,
         indices,
         wire_indices,
+        batches,
+        materials,
         stats,
         center,
         radius,
     })
 }
 
-fn load_gltf_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), String> {
-    let (doc, buffers, _images) =
+fn gltf_image_to_rgba(img: &gltf::image::Data) -> LoadedTexture {
+    let pixel_count = (img.width as usize) * (img.height as usize);
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    match img.format {
+        gltf::image::Format::R8G8B8A8 => rgba.extend_from_slice(&img.pixels),
+        gltf::image::Format::R8G8B8 => {
+            for &[r, g, b] in img.pixels.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        gltf::image::Format::R8G8 => {
+            for &[r, g] in img.pixels.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[r, g, 0, 255]);
+            }
+        }
+        gltf::image::Format::R8 => {
+            for &r in &img.pixels {
+                rgba.extend_from_slice(&[r, r, r, 255]);
+            }
+        }
+        gltf::image::Format::R16G16B16A16 => {
+            for c in img.pixels.as_chunks::<8>().0 {
+                rgba.extend_from_slice(&[c[1], c[3], c[5], c[7]]);
+            }
+        }
+        gltf::image::Format::R16G16B16 => {
+            for c in img.pixels.as_chunks::<6>().0 {
+                rgba.extend_from_slice(&[c[1], c[3], c[5], 255]);
+            }
+        }
+        gltf::image::Format::R16G16 => {
+            for c in img.pixels.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[c[1], c[3], 0, 255]);
+            }
+        }
+        gltf::image::Format::R16 => {
+            for c in img.pixels.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[c[1], c[1], c[1], 255]);
+            }
+        }
+        gltf::image::Format::R32G32B32FLOAT => {
+            for c in img.pixels.as_chunks::<12>().0 {
+                let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(0.0, 1.0);
+                let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]).clamp(0.0, 1.0);
+                let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]).clamp(0.0, 1.0);
+                rgba.extend_from_slice(&[
+                    (r * 255.0) as u8,
+                    (g * 255.0) as u8,
+                    (b * 255.0) as u8,
+                    255,
+                ]);
+            }
+        }
+        gltf::image::Format::R32G32B32A32FLOAT => {
+            for c in img.pixels.as_chunks::<16>().0 {
+                let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(0.0, 1.0);
+                let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]).clamp(0.0, 1.0);
+                let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]).clamp(0.0, 1.0);
+                let a = f32::from_le_bytes([c[12], c[13], c[14], c[15]]).clamp(0.0, 1.0);
+                rgba.extend_from_slice(&[
+                    (r * 255.0) as u8,
+                    (g * 255.0) as u8,
+                    (b * 255.0) as u8,
+                    (a * 255.0) as u8,
+                ]);
+            }
+        }
+    }
+    if rgba.len() < pixel_count * 4 {
+        rgba.resize(pixel_count * 4, 255);
+    }
+    LoadedTexture {
+        width: img.width.max(1),
+        height: img.height.max(1),
+        rgba,
+    }
+}
+
+type MeshLoadTuple = (
+    Vec<ModelVertex>,
+    Vec<u32>,
+    Vec<ModelDrawBatch>,
+    Vec<LoadedMaterial>,
+);
+
+fn load_gltf_mesh(path: &Path) -> Result<MeshLoadTuple, String> {
+    let (doc, buffers, images) =
         gltf::import(path).map_err(|e| format!("Failed to parse glTF/GLB: {e}"))?;
+
+    let decoded_images: Vec<LoadedTexture> = images.iter().map(gltf_image_to_rgba).collect();
+    let mut materials: Vec<LoadedMaterial> = doc
+        .materials()
+        .map(|mat| {
+            let pbr = mat.pbr_metallic_roughness();
+            let base_color_tex = pbr
+                .base_color_texture()
+                .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
+            let mr_tex = pbr
+                .metallic_roughness_texture()
+                .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
+            let normal_tex = mat
+                .normal_texture()
+                .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
+            LoadedMaterial {
+                base_color_factor: pbr.base_color_factor(),
+                metallic_factor: pbr.metallic_factor(),
+                roughness_factor: pbr.roughness_factor(),
+                base_color_tex,
+                mr_tex,
+                normal_tex,
+            }
+        })
+        .collect();
+    let default_mat_index = materials.len();
+    materials.push(LoadedMaterial::default());
+
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut submeshes = 0usize;
+    let mut batches = Vec::new();
 
     let identity = mat4_identity();
     let mut visited_scene = false;
@@ -534,9 +854,10 @@ fn load_gltf_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), St
                 &node,
                 &identity,
                 &buffers,
+                default_mat_index,
                 &mut vertices,
                 &mut indices,
-                &mut submeshes,
+                &mut batches,
             );
         }
     }
@@ -546,31 +867,49 @@ fn load_gltf_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), St
                 &mesh,
                 &identity,
                 &buffers,
+                default_mat_index,
                 &mut vertices,
                 &mut indices,
-                &mut submeshes,
+                &mut batches,
             );
         }
     }
 
-    Ok((vertices, indices, submeshes))
+    Ok((vertices, indices, batches, materials))
 }
 
 fn collect_gltf_node(
     node: &gltf::Node,
     parent: &[[f32; 4]; 4],
     buffers: &[gltf::buffer::Data],
+    default_mat_index: usize,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
-    submeshes: &mut usize,
+    batches: &mut Vec<ModelDrawBatch>,
 ) {
     let local = node.transform().matrix();
     let world = mat4_mul(parent, &local);
     if let Some(mesh) = node.mesh() {
-        collect_gltf_mesh(&mesh, &world, buffers, vertices, indices, submeshes);
+        collect_gltf_mesh(
+            &mesh,
+            &world,
+            buffers,
+            default_mat_index,
+            vertices,
+            indices,
+            batches,
+        );
     }
     for child in node.children() {
-        collect_gltf_node(&child, &world, buffers, vertices, indices, submeshes);
+        collect_gltf_node(
+            &child,
+            &world,
+            buffers,
+            default_mat_index,
+            vertices,
+            indices,
+            batches,
+        );
     }
 }
 
@@ -578,9 +917,10 @@ fn collect_gltf_mesh(
     mesh: &gltf::Mesh,
     world: &[[f32; 4]; 4],
     buffers: &[gltf::buffer::Data],
+    default_mat_index: usize,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
-    submeshes: &mut usize,
+    batches: &mut Vec<ModelDrawBatch>,
 ) {
     for prim in mesh.primitives() {
         if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -594,7 +934,6 @@ fn collect_gltf_mesh(
         if positions.is_empty() {
             continue;
         }
-        let base_color = prim.material().pbr_metallic_roughness().base_color_factor();
         let prim_indices: Vec<u32> = match reader.read_indices() {
             Some(read) => read.into_u32().collect(),
             None => (0..positions.len() as u32).collect(),
@@ -603,46 +942,107 @@ fn collect_gltf_mesh(
             Some(n_iter) => n_iter.map(|n| transform_normal(world, n)).collect(),
             None => compute_smooth_normals(&positions, &prim_indices),
         };
+        let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+            Some(tc) => tc.into_f32().collect(),
+            None => vec![[0.0, 0.0]; positions.len()],
+        };
+        let tangents: Vec<[f32; 4]> = match reader.read_tangents() {
+            Some(t_iter) => t_iter
+                .map(|t| {
+                    let wt = transform_normal(world, [t[0], t[1], t[2]]);
+                    [wt[0], wt[1], wt[2], t[3]]
+                })
+                .collect(),
+            None => normals.iter().map(|&n| fallback_tangent(n)).collect(),
+        };
         let vert_colors: Option<Vec<[f32; 4]>> =
             reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
 
+        let material_index = prim.material().index().unwrap_or(default_mat_index);
         let base_vertex = vertices.len() as u32;
         for (i, &pos) in positions.iter().enumerate() {
             let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let color = vert_colors
                 .as_ref()
                 .and_then(|vc| vc.get(i).copied())
-                .map(|c| {
-                    [
-                        c[0] * base_color[0],
-                        c[1] * base_color[1],
-                        c[2] * base_color[2],
-                        c[3] * base_color[3],
-                    ]
-                })
-                .unwrap_or(base_color);
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let tangent = tangents
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| fallback_tangent(normal));
             vertices.push(ModelVertex {
                 position: pos,
                 normal,
                 color,
+                uv,
+                tangent,
             });
         }
+        let index_start = indices.len() as u32;
         for idx in prim_indices {
             if (idx as usize) < positions.len() {
                 indices.push(base_vertex + idx);
             }
         }
-        *submeshes += 1;
+        let index_count = (indices.len() as u32).saturating_sub(index_start);
+        if index_count >= 3 {
+            batches.push(ModelDrawBatch {
+                index_start,
+                index_count,
+                material_index,
+            });
+        }
     }
 }
 
-fn load_obj_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), String> {
+fn load_image_file_rgba(path: &Path) -> Option<LoadedTexture> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(LoadedTexture {
+        width: width.max(1),
+        height: height.max(1),
+        rgba: img.into_raw(),
+    })
+}
+
+fn load_obj_mesh(path: &Path) -> Result<MeshLoadTuple, String> {
     let (models, materials_res) = tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS)
         .map_err(|e| format!("Failed to parse OBJ: {e}"))?;
-    let materials = materials_res.unwrap_or_default();
+    let raw_materials = materials_res.unwrap_or_default();
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut materials: Vec<LoadedMaterial> = raw_materials
+        .iter()
+        .map(|mat| {
+            let diffuse = mat
+                .diffuse
+                .map(|d| [d[0], d[1], d[2], 1.0])
+                .unwrap_or([0.80, 0.83, 0.88, 1.0]);
+            let base_color_tex = mat
+                .diffuse_texture
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|rel| load_image_file_rgba(&base_dir.join(rel)));
+            LoadedMaterial {
+                base_color_factor: diffuse,
+                metallic_factor: 0.05,
+                roughness_factor: 0.55,
+                base_color_tex,
+                mr_tex: None,
+                normal_tex: None,
+            }
+        })
+        .collect();
+    let default_mat_index = materials.len();
+    materials.push(LoadedMaterial {
+        base_color_factor: [0.76, 0.80, 0.86, 1.0],
+        ..Default::default()
+    });
+
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut submeshes = 0usize;
+    let mut batches = Vec::new();
 
     for model in models {
         let mesh = model.mesh;
@@ -660,30 +1060,59 @@ fn load_obj_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), Str
         } else {
             compute_smooth_normals(&positions, &mesh.indices)
         };
-        let color = mesh
-            .material_id
-            .and_then(|id| materials.get(id))
-            .and_then(|mat| mat.diffuse)
-            .map(|d| [d[0], d[1], d[2], 1.0])
-            .unwrap_or([0.76, 0.80, 0.86, 1.0]);
+        let uvs: Vec<[f32; 2]> = if mesh.texcoords.len() == positions.len() * 2 {
+            mesh.texcoords
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[u, v]| [u, 1.0 - v])
+                .collect()
+        } else {
+            vec![[0.0, 0.0]; positions.len()]
+        };
 
+        let material_index = mesh
+            .material_id
+            .filter(|&id| id < materials.len())
+            .unwrap_or(default_mat_index);
         let base_vertex = vertices.len() as u32;
         for (i, &pos) in positions.iter().enumerate() {
+            let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             vertices.push(ModelVertex {
                 position: pos,
-                normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
-                color,
+                normal,
+                color: [1.0, 1.0, 1.0, 1.0],
+                uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                tangent: fallback_tangent(normal),
             });
         }
+        let index_start = indices.len() as u32;
         for idx in mesh.indices {
             if (idx as usize) < positions.len() {
                 indices.push(base_vertex + idx);
             }
         }
-        submeshes += 1;
+        let index_count = (indices.len() as u32).saturating_sub(index_start);
+        if index_count >= 3 {
+            batches.push(ModelDrawBatch {
+                index_start,
+                index_count,
+                material_index,
+            });
+        }
     }
 
-    Ok((vertices, indices, submeshes))
+    Ok((vertices, indices, batches, materials))
+}
+
+fn fallback_tangent(normal: [f32; 3]) -> [f32; 4] {
+    let ref_up = if normal[1].abs() < 0.99 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t = normalize3(cross3(ref_up, normal));
+    [t[0], t[1], t[2], 1.0]
 }
 
 fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
@@ -706,6 +1135,52 @@ fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 
         }
     }
     accum.into_iter().map(normalize3).collect()
+}
+
+/// Builds a reference ground grid positioned cleanly at `y = bbox_min.y`.
+fn build_ground_grid(center: [f32; 3], min_y: f32, radius: f32) -> Vec<GridVertex> {
+    let half = (radius * 2.4).max(2.0);
+    let divisions = 12i32;
+    let step = half / (divisions as f32 * 0.5);
+    let half_span = step * (divisions as f32 * 0.5);
+    let y = min_y - 0.002;
+    let cx = center[0];
+    let cz = center[2];
+
+    let mut verts = Vec::with_capacity(((divisions + 1) * 4) as usize);
+    for i in -(divisions / 2)..=(divisions / 2) {
+        let offset = i as f32 * step;
+        let is_axis = i == 0;
+        let col_x = if is_axis {
+            [0.32, 0.52, 0.85, 0.85]
+        } else {
+            [0.24, 0.27, 0.34, 0.55]
+        };
+        let col_z = if is_axis {
+            [0.82, 0.36, 0.40, 0.85]
+        } else {
+            [0.24, 0.27, 0.34, 0.55]
+        };
+        // Line parallel to Z
+        verts.push(GridVertex {
+            position: [cx + offset, y, cz - half_span],
+            color: col_x,
+        });
+        verts.push(GridVertex {
+            position: [cx + offset, y, cz + half_span],
+            color: col_x,
+        });
+        // Line parallel to X
+        verts.push(GridVertex {
+            position: [cx - half_span, y, cz + offset],
+            color: col_z,
+        });
+        verts.push(GridVertex {
+            position: [cx + half_span, y, cz + offset],
+            color: col_z,
+        });
+    }
+    verts
 }
 
 /// Creates a lightweight procedural fallback cube mesh so Model mode always has
@@ -775,15 +1250,19 @@ pub fn demo_cube_model() -> LoadedModel {
         ),
     ];
 
+    let quad_uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
     let mut vertices = Vec::with_capacity(24);
     let mut indices = Vec::with_capacity(36);
     for (normal, quad, color) in faces {
         let base = vertices.len() as u32;
-        for pos in quad {
+        let tangent = fallback_tangent(normal);
+        for (i, pos) in quad.into_iter().enumerate() {
             vertices.push(ModelVertex {
                 position: pos,
                 normal,
                 color,
+                uv: quad_uvs[i],
+                tangent,
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -793,11 +1272,25 @@ pub fn demo_cube_model() -> LoadedModel {
         vertices,
         indices,
         wire_indices,
+        batches: vec![ModelDrawBatch {
+            index_start: 0,
+            index_count: 36,
+            material_index: 0,
+        }],
+        materials: vec![LoadedMaterial {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.15,
+            roughness_factor: 0.35,
+            base_color_tex: None,
+            mr_tex: None,
+            normal_tex: None,
+        }],
         stats: ModelStats {
             name: "Velum Demo Cube".into(),
             vertices: 24,
             triangles: 12,
             submeshes: 1,
+            textures: 0,
             bbox_min: [-0.6, -0.6, -0.6],
             bbox_max: [0.6, 0.6, 0.6],
         },
@@ -815,7 +1308,7 @@ pub struct ComputeReadback {
 }
 
 impl ComputeReadback {
-    /// Formats a compact human-readable table of the first 16 values as `f32`, `u32`, and `hex`.
+    /// Formats a compact human-readable table of the first 24 values as `f32` and `hex`.
     pub fn preview_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for (row, chunk) in self
@@ -852,6 +1345,8 @@ pub struct GpuStatus {
     pub compile_error: Option<String>,
     pub model_stats: Option<ModelStats>,
     pub compute_readback: Option<ComputeReadback>,
+    pub snapshot_seq: u64,
+    pub last_snapshot: Option<Result<PathBuf, String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -908,6 +1403,7 @@ struct SharedState {
     visible: bool,
     paused: bool,
     auto_orbit: bool,
+    show_grid: bool,
     shading: ShadingMode,
     size: (u32, u32),
     resize_dirty: bool,
@@ -917,6 +1413,7 @@ struct SharedState {
     dispatch_requested: bool,
     workgroups: u32,
     pending_model: Option<LoadedModel>,
+    pending_snapshot: Option<PathBuf>,
     reset_time: bool,
     reset_camera: bool,
     camera: OrbitCamera,
@@ -1004,6 +1501,7 @@ impl GpuViewportHost {
                     visible: true,
                     paused: false,
                     auto_orbit: false,
+                    show_grid: true,
                     shading: ShadingMode::Lit,
                     size: (px_w as u32, px_h as u32),
                     resize_dirty: false,
@@ -1017,6 +1515,7 @@ impl GpuViewportHost {
                     dispatch_requested: initial_mode == GpuMode::Compute,
                     workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
                     pending_model: initial_model,
+                    pending_snapshot: None,
                     reset_time: false,
                     reset_camera: false,
                     camera,
@@ -1193,9 +1692,25 @@ impl GpuViewportHost {
         self.shared.notify();
     }
 
+    pub fn set_show_grid(&self, show_grid: bool) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.show_grid = show_grid;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
     pub fn reset_camera(&self) {
         if let Ok(mut st) = self.shared.state.lock() {
             st.reset_camera = true;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn request_snapshot(&self, dest: PathBuf) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pending_snapshot = Some(dest);
             st.redraw_dirty = true;
         }
         self.shared.notify();
@@ -1252,12 +1767,12 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
     let mut fps_frames: u32 = 0;
 
     loop {
-        // Pull commands & wait if idle/hidden (0.0% idle CPU).
         let (
             mode,
             visible,
             paused,
             auto_orbit,
+            show_grid,
             shading,
             size,
             resize_dirty,
@@ -1266,8 +1781,8 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             dispatch_requested,
             workgroups,
             pending_model,
+            pending_snapshot,
             reset_time,
-            reset_camera,
             camera,
             mouse,
             should_render,
@@ -1287,6 +1802,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                     || st.pending_shader.is_some()
                     || st.pending_compute.is_some()
                     || st.pending_model.is_some()
+                    || st.pending_snapshot.is_some()
                     || st.dispatch_requested
                     || st.reset_time
                     || st.reset_camera
@@ -1309,6 +1825,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 st.visible,
                 st.paused,
                 st.auto_orbit,
+                st.show_grid,
                 st.shading,
                 st.size,
                 st.resize_dirty,
@@ -1317,8 +1834,8 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 st.dispatch_requested,
                 st.workgroups,
                 st.pending_model.take(),
+                st.pending_snapshot.take(),
                 st.reset_time,
-                st.reset_camera,
                 st.camera,
                 [
                     st.mouse_xy[0],
@@ -1336,7 +1853,6 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             out
         };
 
-        let _ = reset_camera;
         if reset_time {
             elapsed_time = 0.0;
             frame_index = 0;
@@ -1373,14 +1889,40 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             }
         }
 
+        let active_cam = if auto_orbit {
+            shared.state.lock().map(|s| s.camera).unwrap_or(camera)
+        } else {
+            camera
+        };
+
+        if let Some(dest) = pending_snapshot {
+            let res = engine.capture_snapshot_png(
+                &dest,
+                mode,
+                shading,
+                show_grid,
+                elapsed_time,
+                frame_index,
+                mouse,
+                active_cam,
+            );
+            if let Ok(mut st) = shared.status.lock() {
+                st.snapshot_seq = st.snapshot_seq.wrapping_add(1);
+                st.last_snapshot = Some(res);
+            }
+        }
+
         if should_render {
             let render_start = Instant::now();
-            let active_cam = if auto_orbit {
-                shared.state.lock().map(|s| s.camera).unwrap_or(camera)
-            } else {
-                camera
-            };
-            engine.render_frame(mode, shading, elapsed_time, frame_index, mouse, active_cam);
+            engine.render_frame(
+                mode,
+                shading,
+                show_grid,
+                elapsed_time,
+                frame_index,
+                mouse,
+                active_cam,
+            );
             let frame_ms = render_start.elapsed().as_secs_f32() * 1000.0;
 
             fps_accum += dt;
@@ -1400,7 +1942,6 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             }
         }
 
-        // Frame pacing (~60 FPS when animating; immediately wakes on input/edits).
         let animating = visible
             && ((mode == GpuMode::Shader && !paused) || (mode == GpuMode::Model && auto_orbit));
         if animating {
@@ -1411,6 +1952,13 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             }
         }
     }
+}
+
+#[cfg(windows)]
+struct GpuMaterial {
+    _uniform_buf: wgpu::Buffer,
+    _textures: Vec<wgpu::Texture>,
+    bind_group: wgpu::BindGroup,
 }
 
 #[cfg(windows)]
@@ -1427,16 +1975,25 @@ struct GpuEngine {
     shader_bg: wgpu::BindGroup,
     shader_pipeline: Option<wgpu::RenderPipeline>,
 
-    // 3D model viewer resources
+    // 3D PBR model viewer + reference ground grid
     model_uniform_buf: wgpu::Buffer,
     model_bg: wgpu::BindGroup,
+    material_bgl: wgpu::BindGroupLayout,
+    material_sampler: wgpu::Sampler,
+    fallback_white_view: wgpu::TextureView,
+    fallback_mr_view: wgpu::TextureView,
+    fallback_normal_view: wgpu::TextureView,
     model_lit_pipeline: wgpu::RenderPipeline,
     model_wire_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
     model_vbuf: wgpu::Buffer,
     model_ibuf: wgpu::Buffer,
     model_wbuf: wgpu::Buffer,
-    model_index_count: u32,
+    model_batches: Vec<ModelDrawBatch>,
+    model_materials: Vec<GpuMaterial>,
     model_wire_count: u32,
+    grid_vbuf: wgpu::Buffer,
+    grid_vert_count: u32,
 
     // Compute shader runner + visualizer resources
     compute_storage_buf: wgpu::Buffer,
@@ -1550,7 +2107,7 @@ impl GpuEngine {
             }],
         });
 
-        // --- 3D model viewer ---
+        // --- 3D PBR model viewer + ground grid ---
         let model_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model-uniforms"),
             size: std::mem::size_of::<ModelUniforms>() as u64,
@@ -1578,13 +2135,102 @@ impl GpuEngine {
                 resource: model_uniform_buf.as_entire_binding(),
             }],
         });
+        let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pbr-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let (_, fallback_white_view) = create_rgba_texture(
+            &device,
+            &queue,
+            "fallback-white",
+            1,
+            1,
+            &[255, 255, 255, 255],
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (_, fallback_mr_view) = create_rgba_texture(
+            &device,
+            &queue,
+            "fallback-mr",
+            1,
+            1,
+            &[255, 255, 255, 255],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_, fallback_normal_view) = create_rgba_texture(
+            &device,
+            &queue,
+            "fallback-normal",
+            1,
+            1,
+            &[128, 128, 255, 255],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+
         let model_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("velum-model-shader"),
             source: wgpu::ShaderSource::Wgsl(MODEL_SHADER.into()),
         });
         let model_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("model-layout"),
-            bind_group_layouts: &[Some(&model_bgl)],
+            bind_group_layouts: &[Some(&model_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
         let vertex_layout = wgpu::VertexBufferLayout {
@@ -1606,6 +2252,16 @@ impl GpuEngine {
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x4,
                 },
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
             ],
         };
         let model_lit_pipeline = create_model_pipeline(
@@ -1624,9 +2280,81 @@ impl GpuEngine {
             format,
             wgpu::PrimitiveTopology::LineList,
         );
+
+        let grid_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("velum-grid-shader"),
+            source: wgpu::ShaderSource::Wgsl(GRID_SHADER.into()),
+        });
+        let grid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grid-layout"),
+            bind_group_layouts: &[Some(&model_bgl)],
+            immediate_size: 0,
+        });
+        let grid_vlayout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GridVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("velum-grid-pipeline"),
+            layout: Some(&grid_layout),
+            vertex: wgpu::VertexState {
+                module: &grid_module,
+                entry_point: Some("vs_grid"),
+                buffers: &[Some(grid_vlayout)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &grid_module,
+                entry_point: Some("fs_grid"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let fallback_model = demo_cube_model();
-        let (model_vbuf, model_ibuf, model_wbuf, model_index_count, model_wire_count) =
+        let (model_vbuf, model_ibuf, model_wbuf, model_wire_count, grid_vbuf, grid_vert_count) =
             create_model_buffers(&device, &queue, &fallback_model);
+        let model_materials = build_gpu_materials(
+            &device,
+            &queue,
+            &material_bgl,
+            &material_sampler,
+            &fallback_white_view,
+            &fallback_mr_view,
+            &fallback_normal_view,
+            &fallback_model.materials,
+        );
+        let model_batches = fallback_model.batches.clone();
         if let Ok(mut st) = shared.status.lock() {
             st.model_stats = Some(fallback_model.stats);
         }
@@ -1785,13 +2513,22 @@ impl GpuEngine {
             shader_pipeline: None,
             model_uniform_buf,
             model_bg,
+            material_bgl,
+            material_sampler,
+            fallback_white_view,
+            fallback_mr_view,
+            fallback_normal_view,
             model_lit_pipeline,
             model_wire_pipeline,
+            grid_pipeline,
             model_vbuf,
             model_ibuf,
             model_wbuf,
-            model_index_count,
+            model_batches,
+            model_materials,
             model_wire_count,
+            grid_vbuf,
+            grid_vert_count,
             compute_storage_buf,
             compute_readback_buf,
             compute_uniform_buf,
@@ -1953,7 +2690,6 @@ impl GpuEngine {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        // Read back the storage buffer to CPU for live inspection.
         let slice = self.compute_readback_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -1981,23 +2717,201 @@ impl GpuEngine {
     }
 
     fn upload_model(&mut self, model: LoadedModel, shared: &Arc<GpuShared>) {
-        let (vbuf, ibuf, wbuf, icount, wcount) =
+        let (vbuf, ibuf, wbuf, wcount, gbuf, gcount) =
             create_model_buffers(&self.device, &self.queue, &model);
+        let materials = build_gpu_materials(
+            &self.device,
+            &self.queue,
+            &self.material_bgl,
+            &self.material_sampler,
+            &self.fallback_white_view,
+            &self.fallback_mr_view,
+            &self.fallback_normal_view,
+            &model.materials,
+        );
         self.model_vbuf = vbuf;
         self.model_ibuf = ibuf;
         self.model_wbuf = wbuf;
-        self.model_index_count = icount;
         self.model_wire_count = wcount;
+        self.model_batches = model.batches;
+        self.model_materials = materials;
+        self.grid_vbuf = gbuf;
+        self.grid_vert_count = gcount;
         if let Ok(mut st) = shared.status.lock() {
             st.model_stats = Some(model.stats);
             st.compile_error = None;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scene_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        mode: GpuMode,
+        shading: ShadingMode,
+        show_grid: bool,
+        elapsed: f32,
+        frame: u32,
+        mouse: [f32; 4],
+        camera: OrbitCamera,
+    ) {
+        match mode {
+            GpuMode::Shader => {
+                let uniforms = ShaderUniforms {
+                    resolution: [width as f32, height as f32],
+                    time: elapsed,
+                    frame,
+                    mouse,
+                };
+                self.queue
+                    .write_buffer(&self.shader_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shader-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.08,
+                                g: 0.09,
+                                b: 0.12,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = &self.shader_pipeline {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.shader_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            GpuMode::Model => {
+                let aspect = width as f32 / height.max(1) as f32;
+                let (mvp, eye) = camera.mvp(aspect);
+                let uniforms = ModelUniforms {
+                    mvp,
+                    camera_pos: [eye[0], eye[1], eye[2], 1.0],
+                    mode_and_pad: [shading.shader_index(), 0, 0, 0],
+                };
+                self.queue
+                    .write_buffer(&self.model_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("model-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.09,
+                                g: 0.10,
+                                b: 0.13,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.model_bg, &[]);
+                if show_grid && self.grid_vert_count >= 2 {
+                    pass.set_pipeline(&self.grid_pipeline);
+                    pass.set_vertex_buffer(0, self.grid_vbuf.slice(..));
+                    pass.draw(0..self.grid_vert_count, 0..1);
+                }
+                pass.set_vertex_buffer(0, self.model_vbuf.slice(..));
+                if shading == ShadingMode::Wireframe {
+                    pass.set_pipeline(&self.model_wire_pipeline);
+                    if let Some(mat) = self.model_materials.first() {
+                        pass.set_bind_group(1, &mat.bind_group, &[]);
+                    }
+                    pass.set_index_buffer(self.model_wbuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.model_wire_count, 0, 0..1);
+                } else {
+                    pass.set_pipeline(&self.model_lit_pipeline);
+                    pass.set_index_buffer(self.model_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    for batch in &self.model_batches {
+                        let mat = self
+                            .model_materials
+                            .get(batch.material_index)
+                            .or_else(|| self.model_materials.first());
+                        if let Some(mat) = mat {
+                            pass.set_bind_group(1, &mat.bind_group, &[]);
+                            pass.draw_indexed(
+                                batch.index_start..(batch.index_start + batch.index_count),
+                                0,
+                                0..1,
+                            );
+                        }
+                    }
+                }
+            }
+            GpuMode::Compute => {
+                let vis = VisUniforms {
+                    resolution: [width as f32, height as f32],
+                    len: COMPUTE_BUFFER_LEN as u32,
+                    _pad: 0,
+                };
+                self.queue
+                    .write_buffer(&self.vis_uniform_buf, 0, bytemuck::bytes_of(&vis));
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("compute-vis-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.09,
+                                g: 0.10,
+                                b: 0.14,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.vis_pipeline);
+                pass.set_bind_group(0, &self.vis_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,
         mode: GpuMode,
         shading: ShadingMode,
+        show_grid: bool,
         elapsed: f32,
         frame: u32,
         mouse: [f32; 4],
@@ -2024,134 +2938,302 @@ impl GpuEngine {
                 label: Some("viewport-render-enc"),
             });
 
-        match mode {
-            GpuMode::Shader => {
-                let uniforms = ShaderUniforms {
-                    resolution: [self.config.width as f32, self.config.height as f32],
-                    time: elapsed,
-                    frame,
-                    mouse,
-                };
-                self.queue
-                    .write_buffer(&self.shader_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("shader-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.08,
-                                g: 0.09,
-                                b: 0.12,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                });
-                if let Some(pipeline) = &self.shader_pipeline {
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &self.shader_bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-            }
-            GpuMode::Model => {
-                let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-                let (mvp, eye) = camera.mvp(aspect);
-                let uniforms = ModelUniforms {
-                    mvp,
-                    camera_pos: [eye[0], eye[1], eye[2], 1.0],
-                    mode_and_pad: [shading.shader_index(), 0, 0, 0],
-                };
-                self.queue
-                    .write_buffer(&self.model_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("model-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.09,
-                                g: 0.10,
-                                b: 0.13,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                });
-                pass.set_bind_group(0, &self.model_bg, &[]);
-                pass.set_vertex_buffer(0, self.model_vbuf.slice(..));
-                if shading == ShadingMode::Wireframe {
-                    pass.set_pipeline(&self.model_wire_pipeline);
-                    pass.set_index_buffer(self.model_wbuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..self.model_wire_count, 0, 0..1);
-                } else {
-                    pass.set_pipeline(&self.model_lit_pipeline);
-                    pass.set_index_buffer(self.model_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..self.model_index_count, 0, 0..1);
-                }
-            }
-            GpuMode::Compute => {
-                let vis = VisUniforms {
-                    resolution: [self.config.width as f32, self.config.height as f32],
-                    len: COMPUTE_BUFFER_LEN as u32,
-                    _pad: 0,
-                };
-                self.queue
-                    .write_buffer(&self.vis_uniform_buf, 0, bytemuck::bytes_of(&vis));
-
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("compute-vis-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.09,
-                                g: 0.10,
-                                b: 0.14,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.vis_pipeline);
-                pass.set_bind_group(0, &self.vis_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
+        self.encode_scene_pass(
+            &mut encoder,
+            &view,
+            &self.depth_view,
+            self.config.width,
+            self.config.height,
+            mode,
+            shading,
+            show_grid,
+            elapsed,
+            frame,
+            mouse,
+            camera,
+        );
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_tex);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_snapshot_png(
+        &mut self,
+        dest: &Path,
+        mode: GpuMode,
+        shading: ShadingMode,
+        show_grid: bool,
+        elapsed: f32,
+        frame: u32,
+        mouse: [f32; 4],
+        camera: OrbitCamera,
+    ) -> Result<PathBuf, String> {
+        let width = self.config.width.max(16);
+        let height = self.config.height.max(16);
+        let padded_bpr = align_to_256(width * 4);
+        let buf_size = (padded_bpr as u64) * (height as u64);
+
+        let offscreen = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("snapshot-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snapshot-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("snapshot-enc"),
+            });
+        self.encode_scene_pass(
+            &mut encoder,
+            &color_view,
+            &self.depth_view,
+            width,
+            height,
+            mode,
+            shading,
+            show_grid,
+            elapsed,
+            frame,
+            mouse,
+            camera,
+        );
+        encoder.copy_texture_to_buffer(
+            offscreen.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| "Snapshot readback channel closed.".to_owned())?
+            .map_err(|e| format!("Snapshot buffer map failed: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("Snapshot range read failed: {e}"))?;
+        let mut pixels = strip_row_padding(&mapped, width, height, padded_bpr);
+        drop(mapped);
+        readback.unmap();
+
+        // Convert BGRA swapchain format to RGBA for PNG encoding.
+        if matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        image::save_buffer(dest, &pixels, width, height, image::ColorType::Rgba8)
+            .map_err(|e| format!("Failed saving PNG snapshot: {e}"))?;
+        Ok(dest.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+fn create_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.max(1) * 4),
+            rows_per_image: Some(height.max(1)),
+        },
+        wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_materials(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    fallback_white: &wgpu::TextureView,
+    fallback_mr: &wgpu::TextureView,
+    fallback_normal: &wgpu::TextureView,
+    materials: &[LoadedMaterial],
+) -> Vec<GpuMaterial> {
+    let source_mats: &[LoadedMaterial] = if materials.is_empty() { &[] } else { materials };
+    let mut out = Vec::with_capacity(source_mats.len().max(1));
+    let iter_mats: Vec<LoadedMaterial> = if source_mats.is_empty() {
+        vec![LoadedMaterial::default()]
+    } else {
+        source_mats.to_vec()
+    };
+
+    for mat in iter_mats {
+        let mut owned_textures = Vec::new();
+        let base_view_owned = mat.base_color_tex.as_ref().map(|t| {
+            let (tex, view) = create_rgba_texture(
+                device,
+                queue,
+                "pbr-albedo",
+                t.width,
+                t.height,
+                &t.rgba,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            );
+            owned_textures.push(tex);
+            view
+        });
+        let mr_view_owned = mat.mr_tex.as_ref().map(|t| {
+            let (tex, view) = create_rgba_texture(
+                device,
+                queue,
+                "pbr-mr",
+                t.width,
+                t.height,
+                &t.rgba,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            owned_textures.push(tex);
+            view
+        });
+        let normal_view_owned = mat.normal_tex.as_ref().map(|t| {
+            let (tex, view) = create_rgba_texture(
+                device,
+                queue,
+                "pbr-normal",
+                t.width,
+                t.height,
+                &t.rgba,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            owned_textures.push(tex);
+            view
+        });
+
+        let uniforms = MaterialUniforms {
+            base_color: mat.base_color_factor,
+            pbr_params: [
+                mat.metallic_factor,
+                mat.roughness_factor,
+                if normal_view_owned.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
+        };
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material-uniforms"),
+            size: std::mem::size_of::<MaterialUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material-bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        base_view_owned.as_ref().unwrap_or(fallback_white),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        mr_view_owned.as_ref().unwrap_or(fallback_mr),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        normal_view_owned.as_ref().unwrap_or(fallback_normal),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+
+        out.push(GpuMaterial {
+            _uniform_buf: uniform_buf,
+            _textures: owned_textures,
+            bind_group,
+        });
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -2225,7 +3307,14 @@ fn create_model_buffers(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     model: &LoadedModel,
-) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u32, u32) {
+) -> (
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    u32,
+    wgpu::Buffer,
+    u32,
+) {
     let vbytes = bytemuck::cast_slice(&model.vertices);
     let ibytes = bytemuck::cast_slice(&model.indices);
     let wbytes = bytemuck::cast_slice(&model.wire_indices);
@@ -2254,12 +3343,23 @@ fn create_model_buffers(
     });
     queue.write_buffer(&wbuf, 0, wbytes);
 
+    let grid_verts = build_ground_grid(model.center, model.stats.bbox_min[1], model.radius);
+    let gbytes = bytemuck::cast_slice(&grid_verts);
+    let gbuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grid-vbuf"),
+        size: gbytes.len().max(16) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&gbuf, 0, gbytes);
+
     (
         vbuf,
         ibuf,
         wbuf,
-        model.indices.len() as u32,
         model.wire_indices.len() as u32,
+        gbuf,
+        grid_verts.len() as u32,
     )
 }
 
@@ -2560,6 +3660,7 @@ mod tests {
     #[test]
     fn detects_wgsl_and_3d_model_extensions() {
         assert!(is_wgsl_path(Path::new("shaders/plasma.wgsl")));
+        assert!(is_wgsl_path(Path::new("shader.wesl")));
         assert!(is_wgsl_path(Path::new("COMPUTE.WGSL")));
         assert!(!is_wgsl_path(Path::new("main.rs")));
 
@@ -2588,20 +3689,63 @@ mod tests {
     }
 
     #[test]
-    fn loads_obj_mesh_computes_normals_bbox_and_wireframe() {
-        let tmp = std::env::temp_dir().join(format!("velum-gpu-test-{}.obj", std::process::id()));
-        let obj_src = "v 0 0 0\nv 2 0 0\nv 0 3 0\nf 1 2 3\n";
-        std::fs::write(&tmp, obj_src).unwrap();
-        let loaded = load_3d_model(&tmp).expect("OBJ should load cleanly");
-        let _ = std::fs::remove_file(&tmp);
+    fn loads_obj_mesh_with_mtl_texture_batches_and_normals() {
+        let dir = std::env::temp_dir().join(format!("velum-gpu-obj-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tex_path = dir.join("albedo.png");
+        let mtl_path = dir.join("mesh.mtl");
+        let obj_path = dir.join("mesh.obj");
+
+        image::save_buffer(
+            &tex_path,
+            &[
+                255u8, 0, 128, 255, 0, 255, 64, 255, 10, 20, 30, 255, 40, 50, 60, 255,
+            ],
+            2,
+            2,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        std::fs::write(
+            &mtl_path,
+            "newmtl MatA\nKd 0.8 0.6 0.4\nmap_Kd albedo.png\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &obj_path,
+            "mtllib mesh.mtl\nusemtl MatA\nv 0 0 0\nv 2 0 0\nv 0 3 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+
+        let loaded = load_3d_model(&obj_path).expect("OBJ with MTL texture should load");
+        let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(loaded.stats.vertices, 3);
         assert_eq!(loaded.stats.triangles, 1);
-        assert_eq!(loaded.stats.submeshes, 1);
+        assert_eq!(loaded.stats.textures, 1);
+        assert_eq!(loaded.batches.len(), 1);
+        assert!(loaded.materials[0].base_color_tex.is_some());
         assert_eq!(loaded.wire_indices.len(), 6);
         assert!((loaded.stats.dimensions()[0] - 2.0).abs() < 1e-4);
         assert!((loaded.stats.dimensions()[1] - 3.0).abs() < 1e-4);
         assert!(loaded.vertices[0].normal[2] > 0.99);
+    }
+
+    #[test]
+    fn aligns_and_unpacks_gpu_snapshot_row_padding() {
+        assert_eq!(align_to_256(4), 256);
+        assert_eq!(align_to_256(256), 256);
+        assert_eq!(align_to_256(260), 512);
+
+        let padded_bpr = align_to_256(8); // 2 pixels * 4 bytes = 8, padded to 256
+        let mut padded = vec![0u8; (padded_bpr * 2) as usize];
+        padded[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        padded[256..264].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+        let unpacked = strip_row_padding(&padded, 2, 2, padded_bpr);
+        assert_eq!(
+            unpacked,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
     }
 
     #[test]

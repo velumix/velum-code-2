@@ -90,6 +90,7 @@ fn lsp_language_id(canonical: &str) -> &'static str {
         "go" => "go",
         "zig" => "zig",
         "csharp" => "csharp",
+        "wgsl" => "wgsl",
         _ => "plaintext",
     }
 }

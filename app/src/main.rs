@@ -1104,8 +1104,10 @@ impl Workspace {
 
         let diff_panel = cx.new(|cx| DiffPanel::new(initial_workspace.clone(), window, cx));
         let preview = cx.new(|cx| PreviewPane::new(window, cx));
-        let preview_events =
-            cx.subscribe(&preview, |this, _, event: &PreviewEvent, cx| match event {
+        let preview_events = cx.subscribe_in(
+            &preview,
+            window,
+            |this, _, event: &PreviewEvent, window, cx| match event {
                 PreviewEvent::Close => {
                     this.preview_open = false;
                     this.preview.update(cx, |p, cx| p.set_obscured(true, cx));
@@ -1130,7 +1132,23 @@ impl Workspace {
                         }
                     }
                 }
-            });
+                PreviewEvent::OpenInEditor(path) => {
+                    this.open_in_editor(path.clone(), None, None, window, cx);
+                }
+                PreviewEvent::AttachSnapshotToAgent(path) => {
+                    this.attach_context_path(path.display().to_string());
+                    if this.view != ViewKind::Chat {
+                        this.agent_dock_open = true;
+                    }
+                    this.toast(
+                        "Attached WebGPU snapshot to Agent context.",
+                        workspace::ToastKind::Success,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            },
+        );
         let diff_events = cx.subscribe_in(
             &diff_panel,
             window,

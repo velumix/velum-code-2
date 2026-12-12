@@ -26,6 +26,7 @@ use gpui_component::{
 use super::bots::bot_initials;
 use crate::backend::{self, BotProfile, TeamMessage, TeamRequest};
 use crate::panels::{bot_color, folder_name};
+use crate::ui::UiStyled as _;
 use crate::workspace::relative_time;
 use crate::{markdown_style, palette as c, ViewKind, Workspace, MONO};
 
@@ -294,7 +295,7 @@ fn avatar(label: String, color: Hsla, size: f32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_xs()
+        .text_meta()
         .font_semibold()
         .text_color(c::bg())
         .child(label)
@@ -713,7 +714,7 @@ impl Workspace {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(format!("ROSTER · {}", bots.len())),
@@ -735,11 +736,11 @@ impl Workspace {
                 v_flex()
                     .p_2p5()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::bg())
-                    .child(div().text_xs().text_color(c::text_muted()).child(
+                    .child(div().text_meta().text_color(c::text_muted()).child(
                         "No specialists yet. Create bots in Bots Studio to collaborate here.",
                     ))
                     .child(
@@ -763,7 +764,7 @@ impl Workspace {
             let filter_bot_id = bot.id.clone();
             let chat_bot = bot.clone();
             let (badge_label, badge_color) = if !bot.enabled {
-                ("Paused", c::text_placeholder())
+                ("Paused", c::text_subtle())
             } else if is_replying {
                 ("Replying", c::green())
             } else if is_working {
@@ -775,7 +776,7 @@ impl Workspace {
                 .id(("team-bot", ix))
                 .p_2()
                 .gap_1p5()
-                .rounded_md()
+                .radius_control()
                 .border_1()
                 .border_color(if is_filtered {
                     c::accent()
@@ -807,7 +808,7 @@ impl Workspace {
                                         .bg(if is_working {
                                             c::green()
                                         } else if bot.enabled {
-                                            c::text_placeholder()
+                                            c::text_subtle()
                                         } else {
                                             c::red()
                                         }),
@@ -825,7 +826,7 @@ impl Workspace {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_xs()
+                                                .text_meta()
                                                 .font_semibold()
                                                 .text_color(if bot.enabled {
                                                     c::text()
@@ -838,14 +839,14 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .flex_none()
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(badge_color)
                                                 .child(badge_label),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .truncate()
                                         .child(if let Some(task) = &activity {
@@ -988,7 +989,7 @@ impl Workspace {
             let mut box_el = v_flex()
                 .p_2p5()
                 .gap_1p5()
-                .rounded_md()
+                .radius_control()
                 .bg(c::bg())
                 .border_1()
                 .border_color(if !approvals.is_empty() {
@@ -1009,14 +1010,14 @@ impl Workspace {
                         ))
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .font_semibold()
                                 .text_color(c::text())
                                 .child("NEEDS ATTENTION"),
                         ),
                 );
             if !approvals.is_empty() {
-                box_el = box_el.child(div().text_xs().text_color(c::yellow()).child(format!(
+                box_el = box_el.child(div().text_meta().text_color(c::yellow()).child(format!(
                     "{} tool approval(s) waiting in the room banner.",
                     approvals.len()
                 )));
@@ -1029,7 +1030,7 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::red())
                                 .child(format!("{error_count} error event(s) in room")),
                         )
@@ -1052,7 +1053,7 @@ impl Workspace {
         // 2. Live Now (workspace-scoped).
         let mut live_sec = v_flex().gap_1p5().child(
             div()
-                .text_xs()
+                .text_meta()
                 .font_semibold()
                 .text_color(c::text_muted())
                 .child("LIVE NOW"),
@@ -1061,11 +1062,11 @@ impl Workspace {
             live_sec = live_sec.child(
                 div()
                     .p_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::bg())
                     .border_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::text_muted())
                     .child("All quiet. @mention a bot below to start a live discussion."),
             );
@@ -1082,7 +1083,7 @@ impl Workspace {
                         .px_2()
                         .py_1p5()
                         .gap_1p5()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::bg())
                         .border_1()
                         .border_color(c::green().opacity(0.45))
@@ -1092,7 +1093,7 @@ impl Workspace {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text())
                                 .truncate()
                                 .child(format!("{name} · replying")),
@@ -1115,7 +1116,7 @@ impl Workspace {
                         .px_2()
                         .py_1p5()
                         .gap_1p5()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::bg())
                         .border_1()
                         .border_color(c::border())
@@ -1125,7 +1126,7 @@ impl Workspace {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text())
                                 .truncate()
                                 .child(format!("{name} · {}", clip(&title, 28))),
@@ -1148,7 +1149,7 @@ impl Workspace {
                         .px_2()
                         .py_1p5()
                         .gap_1p5()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::bg())
                         .border_1()
                         .border_color(c::border())
@@ -1158,7 +1159,7 @@ impl Workspace {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text())
                                 .truncate()
                                 .child(format!("{} · {}", run.bot_name, clip(&run.task, 26))),
@@ -1183,7 +1184,7 @@ impl Workspace {
                 .items_center()
                 .child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .font_semibold()
                         .text_color(c::text_muted())
                         .child("RECENT DECISIONS"),
@@ -1207,11 +1208,11 @@ impl Workspace {
             dec_sec = dec_sec.child(
                 div()
                     .p_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::bg())
                     .border_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::text_muted())
                     .child("No team decisions recorded yet."),
             );
@@ -1223,7 +1224,7 @@ impl Workspace {
                         .id(("team-ov-dec", ix))
                         .p_2()
                         .gap_0p5()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::bg())
                         .border_1()
                         .border_color(accent.opacity(0.35))
@@ -1236,7 +1237,7 @@ impl Workspace {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_meta()
                                         .font_semibold()
                                         .text_color(c::text())
                                         .truncate()
@@ -1244,14 +1245,14 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
                                         .child(relative_time(dec.ts)),
                                 ),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(clip(&dec.text, 110)),
                         ),
@@ -1264,13 +1265,13 @@ impl Workspace {
         let mut pulse = v_flex()
             .p_2p5()
             .gap_2()
-            .rounded_md()
+            .radius_control()
             .bg(c::bg())
             .border_1()
             .border_color(c::border())
             .child(
                 div()
-                    .text_xs()
+                    .text_meta()
                     .font_semibold()
                     .text_color(c::text_muted())
                     .child("WORKSPACE PULSE"),
@@ -1294,7 +1295,7 @@ impl Workspace {
                             .py_0p5()
                             .rounded_sm()
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text_muted())
                             .child(format!("{todo} backlog")),
                     )
@@ -1304,7 +1305,7 @@ impl Workspace {
                             .py_0p5()
                             .rounded_sm()
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::accent())
                             .child(format!("{prog} active")),
                     )
@@ -1314,7 +1315,7 @@ impl Workspace {
                             .py_0p5()
                             .rounded_sm()
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::yellow())
                             .child(format!("{rev} review")),
                     )
@@ -1324,14 +1325,14 @@ impl Workspace {
                             .py_0p5()
                             .rounded_sm()
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::green())
                             .child(format!("{done} done")),
                     ),
             );
         }
         pulse = pulse
-            .child(div().text_xs().text_color(c::text_muted()).child(format!(
+            .child(div().text_meta().text_color(c::text_muted()).child(format!(
                 "{active_scheduled} scheduled job(s) in this workspace"
             )))
             .child(
@@ -1388,7 +1389,7 @@ impl Workspace {
                 .id(("team-approval", ix))
                 .p_2p5()
                 .gap_1p5()
-                .rounded_md()
+                .radius_control()
                 .bg(c::surface())
                 .border_1()
                 .border_color(c::yellow())
@@ -1403,7 +1404,7 @@ impl Workspace {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .font_semibold()
                                 .text_color(c::yellow())
                                 .child(format!("Approval needed · {source_label}")),
@@ -1411,7 +1412,7 @@ impl Workspace {
                         .child(div().flex_1())
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .font_medium()
                                 .text_color(c::text())
                                 .child(req.title.clone()),
@@ -1424,15 +1425,15 @@ impl Workspace {
                         .rounded_sm()
                         .bg(c::bg())
                         .font_family(MONO)
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text_muted())
                         .child(req.details.chars().take(360).collect::<String>()),
                 );
             }
             card = card.child(if req.status != "pending" {
                 div()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
+                    .text_meta()
+                    .text_color(c::text_subtle())
                     .child("Waiting for confirmation…")
                     .into_any_element()
             } else {
@@ -1500,7 +1501,7 @@ impl Workspace {
         let key = msg_key(&msg.id);
         let accent = self.author_accent(bots, msg);
         let author_bot = bots.iter().find(|b| b.id == msg.author_id);
-        let body = div().text_sm().text_color(c::text()).child(
+        let body = div().text_body().text_color(c::text()).child(
             TextView::markdown(("team-md", key), emphasize_mentions(&msg.text, bots))
                 .style(markdown_style(cx))
                 .selectable(true),
@@ -1509,7 +1510,7 @@ impl Workspace {
         if !continued {
             let mut meta = h_flex().gap_2().items_center().flex_wrap().child(
                 div()
-                    .text_sm()
+                    .text_body()
                     .font_semibold()
                     .text_color(if author_bot.is_some() {
                         accent
@@ -1521,15 +1522,15 @@ impl Workspace {
             if let Some(bot) = author_bot.filter(|b| !b.role.trim().is_empty()) {
                 meta = meta.child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text_muted())
                         .child(bot.role.clone()),
                 );
             }
             meta = meta.child(
                 div()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
+                    .text_meta()
+                    .text_color(c::text_subtle())
                     .child(clock(msg.ts)),
             );
             if msg.card_id.is_some() {
@@ -1584,7 +1585,7 @@ impl Workspace {
             .child(Icon::new(IconName::CircleCheck).small().text_color(accent))
             .child(
                 div()
-                    .text_xs()
+                    .text_meta()
                     .font_semibold()
                     .font_family(MONO)
                     .text_color(accent)
@@ -1592,15 +1593,15 @@ impl Workspace {
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_body()
                     .font_semibold()
                     .text_color(c::text())
                     .child(msg.author_name.clone()),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
+                    .text_meta()
+                    .text_color(c::text_subtle())
                     .child(clock(msg.ts)),
             );
         if msg.card_id.is_some() {
@@ -1613,7 +1614,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .items_stretch()
-                    .rounded_md()
+                    .radius_control()
                     .overflow_hidden()
                     .border_1()
                     .border_color(accent.opacity(0.45))
@@ -1628,7 +1629,7 @@ impl Workspace {
                             .gap_1()
                             .child(header)
                             .child(
-                                div().text_sm().text_color(c::text()).child(
+                                div().text_body().text_color(c::text()).child(
                                     TextView::markdown(
                                         ("team-md", key),
                                         emphasize_mentions(&msg.text, bots),
@@ -1670,7 +1671,7 @@ impl Workspace {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
+                    .text_meta()
                     .text_color(if msg.kind == "error" {
                         c::red()
                     } else {
@@ -1701,8 +1702,8 @@ impl Workspace {
         row.child(
             div()
                 .flex_none()
-                .text_xs()
-                .text_color(c::text_placeholder())
+                .text_meta()
+                .text_color(c::text_subtle())
                 .child(clock(msg.ts)),
         )
         .into_any_element()
@@ -1718,7 +1719,7 @@ impl Workspace {
             .child(div().flex_1().h(px(1.)).bg(c::border()))
             .child(
                 div()
-                    .text_xs()
+                    .text_meta()
                     .font_semibold()
                     .text_color(c::text_muted())
                     .child(label),
@@ -1738,7 +1739,7 @@ impl Workspace {
             .m_4()
             .p_4()
             .gap_3()
-            .rounded_md()
+            .radius_control()
             .bg(c::surface())
             .border_1()
             .border_color(c::border())
@@ -1754,7 +1755,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_body()
                             .text_color(c::text_muted())
                             .child("Coordinate your bots in one place. @mention a bot to get a live reply here, track team decisions in the Overview panel, or switch to Activity for mirrored runs and board updates."),
                     ),
@@ -1853,49 +1854,47 @@ impl Workspace {
             .collect();
 
         // Top bar: room identity, live status pill, filter tabs, overview toggle.
-        let mut header = h_flex()
-            .h(px(46.))
-            .flex_none()
-            .px_4()
-            .gap_2()
-            .bg(c::surface())
-            .border_b_1()
-            .border_color(c::border())
-            .items_center()
-            .child(Icon::new(IconName::User).small().text_color(c::accent()))
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(c::text())
-                    .child(format!("#{room_name}")),
-            )
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_0p5()
-                    .gap_1()
-                    .rounded_full()
-                    .bg(c::bg())
-                    .border_1()
-                    .border_color(c::border())
-                    .items_center()
-                    .child(div().size(px(6.)).rounded_full().bg(if working > 0 {
-                        c::green()
-                    } else {
-                        c::text_placeholder()
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child(if working > 0 {
+        let mut header =
+            h_flex()
+                .h(px(46.))
+                .flex_none()
+                .px_4()
+                .gap_2()
+                .bg(c::surface())
+                .border_b_1()
+                .border_color(c::border())
+                .items_center()
+                .child(Icon::new(IconName::User).small().text_color(c::accent()))
+                .child(
+                    div()
+                        .text_body()
+                        .font_semibold()
+                        .text_color(c::text())
+                        .child(format!("#{room_name}")),
+                )
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_0p5()
+                        .gap_1()
+                        .rounded_full()
+                        .bg(c::bg())
+                        .border_1()
+                        .border_color(c::border())
+                        .items_center()
+                        .child(div().size(px(6.)).rounded_full().bg(if working > 0 {
+                            c::green()
+                        } else {
+                            c::text_subtle()
+                        }))
+                        .child(div().text_meta().text_color(c::text_muted()).child(
+                            if working > 0 {
                                 format!("{working} working")
                             } else {
                                 format!("{enabled_count} ready")
-                            }),
-                    ),
-            );
+                            },
+                        )),
+                );
 
         if !approvals.is_empty() {
             header = header.child(
@@ -1913,7 +1912,7 @@ impl Workspace {
                             .xsmall()
                             .text_color(c::yellow()),
                     )
-                    .child(div().text_xs().text_color(c::yellow()).child(format!(
+                    .child(div().text_meta().text_color(c::yellow()).child(format!(
                         "{} approval{}",
                         approvals.len(),
                         if approvals.len() == 1 { "" } else { "s" }
@@ -2005,7 +2004,7 @@ impl Workspace {
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::accent())
                             .child(format!("Focused: @{bot_name}")),
                     )
@@ -2035,11 +2034,11 @@ impl Workspace {
                 div()
                     .m_3()
                     .p_2p5()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::yellow())
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::yellow())
                     .child(warn),
             );
@@ -2071,7 +2070,7 @@ impl Workspace {
             feed = feed.child(
                 div()
                     .p_4()
-                    .text_sm()
+                    .text_body()
                     .text_color(c::text_muted())
                     .child(empty_msg),
             );
@@ -2125,7 +2124,7 @@ impl Workspace {
                     ))
                     .child(
                         div()
-                            .text_sm()
+                            .text_body()
                             .italic()
                             .text_color(c::text_muted())
                             .child(format!("{} is replying…", bot.name)),
@@ -2160,12 +2159,12 @@ impl Workspace {
                     .px_2p5()
                     .py_1()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::bg())
                     .border_1()
                     .border_color(tone)
                     .items_center()
-                    .child(div().flex_1().text_xs().text_color(tone).child(msg))
+                    .child(div().flex_1().text_meta().text_color(tone).child(msg))
                     .child(
                         Button::new("team-notice-dismiss")
                             .ghost()
@@ -2184,7 +2183,7 @@ impl Workspace {
         let wake_preview = if draft_mentions.is_empty() {
             (
                 "Room note only · @mention a bot for a live reply".to_owned(),
-                c::text_placeholder(),
+                c::text_subtle(),
             )
         } else {
             let names = draft_mentions
@@ -2240,7 +2239,7 @@ impl Workspace {
         }
         mention_bar = mention_bar.child(div().flex_1()).child(
             div()
-                .text_xs()
+                .text_meta()
                 .text_color(wake_preview.1)
                 .child(wake_preview.0),
         );

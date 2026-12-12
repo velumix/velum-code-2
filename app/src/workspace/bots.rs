@@ -13,6 +13,7 @@ use gpui_component::{
 
 use crate::backend::{self, BotProfile, MemoryRequest, MemoryView, Provider, RunOptions};
 use crate::panels::bot_color;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, Workspace, MONO};
 
 pub(crate) const BOT_COLORS: &[(&str, &str)] = &[
@@ -1350,7 +1351,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(format!("BOTS ({})", profiles.len())),
@@ -1389,14 +1390,14 @@ impl Workspace {
                             .py_0p5()
                             .gap_1p5()
                             .items_center()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::surface())
                             .child(
                                 Icon::new(IconName::Search)
                                     .xsmall()
-                                    .text_color(c::text_placeholder()),
+                                    .text_color(c::text_subtle()),
                             )
                             .child(
                                 div()
@@ -1427,7 +1428,7 @@ impl Workspace {
                         d.child(
                             div()
                                 .p_3()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Loading bots…"),
                         )
@@ -1437,13 +1438,13 @@ impl Workspace {
                             v_flex()
                                 .p_3()
                                 .gap_2()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border())
                                 .bg(c::surface())
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child(if profiles.is_empty() {
                                             "No bots created yet. Pick a blueprint or describe one on the right."
@@ -1469,7 +1470,7 @@ impl Workspace {
                             .id(("bot-roster-item", ix))
                             .p_2()
                             .gap_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(if selected { c::accent() } else { c::border() })
                             .bg(if selected { c::element() } else { c::surface() })
@@ -1491,7 +1492,7 @@ impl Workspace {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_xs()
+                                            .text_meta()
                                             .font_semibold()
                                             .text_color(c::bg())
                                             .child(initials),
@@ -1512,7 +1513,7 @@ impl Workspace {
                                                             .bg(if bot.enabled {
                                                                 c::green()
                                                             } else {
-                                                                c::text_placeholder()
+                                                                c::text_subtle()
                                                             }),
                                                     )
                                                     .child(
@@ -1520,7 +1521,7 @@ impl Workspace {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_xs()
+                                                            .text_meta()
                                                             .font_semibold()
                                                             .text_color(c::text())
                                                             .child(bot.name.clone()),
@@ -1529,8 +1530,8 @@ impl Workspace {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_xs()
-                                                    .text_color(c::text_placeholder())
+                                                    .text_meta()
+                                                    .text_color(c::text_subtle())
                                                     .child(format!(
                                                         "{} · {}",
                                                         bot.provider.label(),
@@ -1553,7 +1554,7 @@ impl Workspace {
                                 d.child(
                                     div()
                                         .truncate()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child(bot.role.clone()),
                                 )
@@ -1612,7 +1613,7 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(if is_err { c::red() } else { c::green() })
                                 .child(msg),
                         )
@@ -1636,7 +1637,7 @@ impl Workspace {
                         .border_b_1()
                         .border_color(c::yellow())
                         .bg(c::yellow().opacity(0.08))
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::yellow())
                         .child(warnings.join(" · ")),
                 )
@@ -1694,7 +1695,7 @@ impl Workspace {
                                     .bg(c::surface())
                                     .border_1()
                                     .border_color(c::border())
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(format!(
                                         "Defaults to {} · {}",
@@ -1705,7 +1706,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text_muted())
                             .child("Each bot carries its own identity (soul.md), working playbook (agent.md), model, default skills, private memory vault, and optional schedule — across any provider."),
                     ),
@@ -1714,7 +1715,7 @@ impl Workspace {
                 v_flex()
                     .p_3p5()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::accent().opacity(0.6))
                     .bg(c::surface())
@@ -1725,21 +1726,21 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_meta()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child("DESCRIBE YOUR BOT — INSTANT DRAFT"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c::text_placeholder())
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
                                     .child("Auto-generates soul.md, agent.md & schedule"),
                             ),
                     )
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
@@ -1782,9 +1783,9 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
-                            .text_color(c::text_placeholder())
+                            .text_color(c::text_subtle())
                             .child("OR START FROM A SPECIALIST BLUEPRINT"),
                     )
                     .children(BOT_BLUEPRINTS.iter().enumerate().map(|(ix, bp)| {
@@ -1795,7 +1796,7 @@ impl Workspace {
                             .p_3()
                             .gap_3()
                             .items_center()
-                            .rounded_lg()
+                            .radius_surface()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
@@ -1808,7 +1809,7 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
+                                    .text_meta()
                                     .font_semibold()
                                     .text_color(c::bg())
                                     .child(initials),
@@ -1824,7 +1825,7 @@ impl Workspace {
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_body()
                                                     .font_semibold()
                                                     .text_color(c::text())
                                                     .child(bp.name),
@@ -1839,7 +1840,7 @@ impl Workspace {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child(bp.tagline),
                                     ),
@@ -1941,7 +1942,7 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_sm()
+                                    .text_body()
                                     .font_semibold()
                                     .text_color(c::bg())
                                     .child(initials),
@@ -1969,7 +1970,7 @@ impl Workspace {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .truncate()
                                             .child(if draft.role.is_empty() {
@@ -2143,8 +2144,8 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
-                            .text_color(if dirty { c::yellow() } else { c::text_placeholder() })
+                            .text_meta()
+                            .text_color(if dirty { c::yellow() } else { c::text_subtle() })
                             .child(if is_new {
                                 "New bot draft — save to register it in your roster, Kanban & automations."
                             } else if dirty {
@@ -2210,7 +2211,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2274,7 +2275,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2405,7 +2406,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2448,11 +2449,11 @@ impl Workspace {
                                     )))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(if soul_bytes > 11_000 {
                                                 c::red()
                                             } else {
-                                                c::text_placeholder()
+                                                c::text_subtle()
                                             })
                                             .child(format!("{soul_bytes} / 12,000 B")),
                                     ),
@@ -2469,11 +2470,11 @@ impl Workspace {
                                     )))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(if agent_bytes > 11_000 {
                                                 c::red()
                                             } else {
-                                                c::text_placeholder()
+                                                c::text_subtle()
                                             })
                                             .child(format!("{agent_bytes} / 12,000 B")),
                                     ),
@@ -2490,13 +2491,13 @@ impl Workspace {
                             v_flex()
                                 .p_2p5()
                                 .gap_1()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::bg())
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .font_semibold()
                                         .text_color(c::text_muted())
                                         .child("EXACT <velum-bot> BLOCK INJECTED ON TURN 1"),
@@ -2504,7 +2505,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .font_family(MONO)
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child(text),
                                 ),
@@ -2536,7 +2537,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2554,7 +2555,7 @@ impl Workspace {
                     .when(skills.is_empty(), |card| {
                         card.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("No Velum skills installed yet. Install skills in Extensions > Skills to attach them to bots."),
                         )
@@ -2594,7 +2595,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2647,7 +2648,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2680,7 +2681,7 @@ impl Workspace {
                     .when(self.bot_studio.is_new_draft, |card| {
                         card.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Save this bot first to view and add private memory notes isolated to this bot."),
                         )
@@ -2689,7 +2690,7 @@ impl Workspace {
                         card.when(notes.is_empty(), |c2| {
                             c2.child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child("No private notes yet. Add rules, conventions, or domain facts that only this bot recalls."),
                             )
@@ -2702,7 +2703,7 @@ impl Workspace {
                                 .p_2()
                                 .gap_2()
                                 .items_start()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border())
                                 .bg(c::bg())
@@ -2713,7 +2714,7 @@ impl Workspace {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_meta()
                                                 .font_semibold()
                                                 .text_color(c::text())
                                                 .child(note.meta.title.clone()),
@@ -2721,7 +2722,7 @@ impl Workspace {
                                         .when(!note.body.trim().is_empty(), |d| {
                                             d.child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_meta()
                                                     .text_color(c::text_muted())
                                                     .child(note.body.clone()),
                                             )
@@ -2789,7 +2790,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -2819,7 +2820,7 @@ impl Workspace {
                                     cx.notify();
                                 }))
                             })
-                            .child(div().text_xs().text_color(c::text_muted()).child(
+                            .child(div().text_meta().text_color(c::text_muted()).child(
                                 if !draft.allow_handoffs {
                                     "Teammate roster hidden from this bot's prompt.".to_owned()
                                 } else if teammates.is_empty() {
@@ -2855,7 +2856,7 @@ impl Workspace {
                                     cx.notify();
                                 }))
                             })
-                            .child(div().text_xs().text_color(if draft.auto_approve_tools {
+                            .child(div().text_meta().text_color(if draft.auto_approve_tools {
                                 c::yellow()
                             } else {
                                 c::text_muted()
@@ -2894,7 +2895,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
@@ -3003,9 +3004,9 @@ impl Workspace {
                                     wait_mins % 60
                                 )
                             };
-                            div().text_xs().text_color(c::green()).child(summary)
+                            div().text_meta().text_color(c::green()).child(summary)
                         }
-                        Err(err) => div().text_xs().text_color(c::red()).child(err),
+                        Err(err) => div().text_meta().text_color(c::red()).child(err),
                     }),
             )
             .into_any_element()
@@ -3014,16 +3015,16 @@ impl Workspace {
 
 fn section_label(text: &str) -> AnyElement {
     div()
-        .text_xs()
+        .text_meta()
         .font_semibold()
-        .text_color(c::text_placeholder())
+        .text_color(c::text_subtle())
         .child(text.to_owned())
         .into_any_element()
 }
 
 fn field_label(text: &str) -> AnyElement {
     div()
-        .text_xs()
+        .text_meta()
         .text_color(c::text_muted())
         .child(text.to_owned())
         .into_any_element()
@@ -3031,7 +3032,7 @@ fn field_label(text: &str) -> AnyElement {
 
 fn input_frame(state: &Entity<TextareaState>) -> AnyElement {
     div()
-        .rounded_md()
+        .radius_control()
         .border_1()
         .border_color(c::border_strong())
         .bg(c::bg())
@@ -3049,7 +3050,7 @@ fn bot_meta_pill(text: String) -> AnyElement {
         .bg(c::bg())
         .border_1()
         .border_color(c::border())
-        .text_xs()
+        .text_meta()
         .text_color(c::text_muted())
         .child(text)
         .into_any_element()

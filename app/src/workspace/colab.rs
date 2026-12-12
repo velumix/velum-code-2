@@ -947,11 +947,11 @@ impl Workspace {
                         row.child(
                             div()
                                 .w(px(14.))
-                                .text_xs()
+                                .text_meta()
                                 .text_color(if checked {
                                     c::accent()
                                 } else {
-                                    c::text_placeholder()
+                                    c::text_subtle()
                                 })
                                 .child(if checked { "☑" } else { "☐" }),
                         )
@@ -1068,7 +1068,7 @@ impl Workspace {
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child(format!("{picked_count} selected")),
                                 )
@@ -1146,7 +1146,7 @@ impl Workspace {
                     })
                     .when(ib.password, |d| {
                         d.child(
-                            div().text_xs().text_color(c::yellow()).child(
+                            div().text_meta().text_color(c::yellow()).child(
                                 "Sensitive token / secret — encrypted at rest via OS DPAPI.",
                             ),
                         )
@@ -1315,7 +1315,7 @@ impl Workspace {
                     .child(Icon::new(IconName::Cpu).small().text_color(c::accent()))
                     .child(
                         div()
-                            .text_sm()
+                            .text_body()
                             .font_semibold()
                             .text_color(c::text())
                             .child("Google Colab"),
@@ -1331,7 +1331,7 @@ impl Workspace {
                             .child(div().size(px(6.)).rounded_full().bg(status_color))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(status_color)
                                     .child(status_label),
                             ),
@@ -1395,20 +1395,20 @@ impl Workspace {
                             v_flex()
                                 .p_3()
                                 .gap_1()
-                                .rounded_lg()
+                                .radius_surface()
                                 .border_1()
                                 .border_color(c::red())
                                 .bg(c::red().opacity(0.08))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_body()
                                         .font_semibold()
                                         .text_color(c::red())
                                         .child("Node.js v18+ not detected on PATH"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .child(
                                             "Install Node.js LTS to sign in to Google Colab GPUs/TPUs natively, or connect a direct Jupyter URL below.",
@@ -1421,7 +1421,7 @@ impl Workspace {
                             h_flex()
                                 .p_3p5()
                                 .gap_3()
-                                .rounded_lg()
+                                .radius_surface()
                                 .border_1()
                                 .border_color(c::accent())
                                 .bg(c::surface())
@@ -1432,14 +1432,14 @@ impl Workspace {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_body()
                                                 .font_semibold()
                                                 .text_color(c::text())
                                                 .child("Built-in Google Colab GPU & TPU Runtime"),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::text_muted())
                                                 .child(
                                                     "Provision Google Colab's runtime engine once to authenticate with Google OAuth (DPAPI encrypted) and run local .ipynb notebooks directly on Colab T4, L4, A100, and TPU backends.",
@@ -1466,11 +1466,11 @@ impl Workspace {
                         d.child(
                             div()
                                 .p_2p5()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::red())
                                 .bg(c::red().opacity(0.08))
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::red())
                                 .child(msg),
                         )
@@ -1479,7 +1479,7 @@ impl Workspace {
                         v_flex()
                             .p_3p5()
                             .gap_2()
-                            .rounded_lg()
+                            .radius_surface()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
@@ -1490,9 +1490,9 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_xs()
+                                            .text_meta()
                                             .font_semibold()
-                                            .text_color(c::text_placeholder())
+                                            .text_color(c::text_subtle())
                                             .child("ACTIVE NOTEBOOK KERNEL"),
                                     )
                                     .child(
@@ -1501,7 +1501,7 @@ impl Workspace {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(c::bg())
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(
                                                 if self.tools_permissions.enabled
                                                     && self.tools_permissions.colab
@@ -1553,7 +1553,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_sm()
+                                            .text_body()
                                             .font_medium()
                                             .text_color(c::text())
                                             .child(label),
@@ -1586,7 +1586,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child(
                                                 "No kernel attached yet. Select a Colab runtime below or connect a Jupyter URL.",
@@ -1608,7 +1608,7 @@ impl Workspace {
                         v_flex()
                             .p_3p5()
                             .gap_2()
-                            .rounded_lg()
+                            .radius_surface()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
@@ -1619,15 +1619,15 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_xs()
+                                            .text_meta()
                                             .font_semibold()
-                                            .text_color(c::text_placeholder())
+                                            .text_color(c::text_subtle())
                                             .child("COLAB RUNTIMES & ACTIONS"),
                                     )
                                     .when(self.kernel_picker_loading, |row| {
                                         row.child(
                                             div()
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::accent())
                                                 .child("Querying Colab…"),
                                         )
@@ -1641,7 +1641,7 @@ impl Workspace {
                                         .px_2p5()
                                         .py_2()
                                         .gap_2()
-                                        .rounded_md()
+                                        .radius_control()
                                         .bg(c::editor_dark())
                                         .border_1()
                                         .border_color(c::border())
@@ -1653,7 +1653,7 @@ impl Workspace {
                                                 .min_w_0()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .font_medium()
                                                         .text_color(c::text())
                                                         .truncate()
@@ -1661,8 +1661,8 @@ impl Workspace {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(c::text_placeholder())
+                                                        .text_meta()
+                                                        .text_color(c::text_subtle())
                                                         .child(srv.collection_label),
                                                 ),
                                         )
@@ -1715,7 +1715,7 @@ impl Workspace {
                                 |d| {
                                     d.child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child(
                                                 "No Colab runtimes returned yet. Click Refresh above or open Colab Web in Split Preview.",
@@ -1728,7 +1728,7 @@ impl Workspace {
                         v_flex()
                             .p_3p5()
                             .gap_2()
-                            .rounded_lg()
+                            .radius_surface()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
@@ -1739,9 +1739,9 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_xs()
+                                            .text_meta()
                                             .font_semibold()
-                                            .text_color(c::text_placeholder())
+                                            .text_color(c::text_subtle())
                                             .child(format!(
                                                 "WORKSPACE NOTEBOOKS ({})",
                                                 workspace_notebooks.len()
@@ -1767,7 +1767,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::text_muted())
                                                 .child("No .ipynb notebooks in this workspace yet."),
                                         )
@@ -1789,7 +1789,7 @@ impl Workspace {
                                         .px_2p5()
                                         .py_1p5()
                                         .gap_2()
-                                        .rounded_md()
+                                        .radius_control()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(c::element_hover()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1809,15 +1809,15 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::text())
                                                 .truncate()
                                                 .child(file.rel),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
+                                                .text_meta()
+                                                .text_color(c::text_subtle())
                                                 .child("Open"),
                                         )
                                 },
@@ -1827,15 +1827,15 @@ impl Workspace {
                         v_flex()
                             .p_3p5()
                             .gap_2()
-                            .rounded_lg()
+                            .radius_surface()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .font_semibold()
-                                    .text_color(c::text_placeholder())
+                                    .text_color(c::text_subtle())
                                     .child("DIRECT JUPYTER / COLAB RUNTIME URL"),
                             )
                             .child(
@@ -1847,7 +1847,7 @@ impl Workspace {
                                             .flex_1()
                                             .px_2()
                                             .py_1()
-                                            .rounded_md()
+                                            .radius_control()
                                             .border_1()
                                             .border_color(c::border_strong())
                                             .bg(c::editor_dark())

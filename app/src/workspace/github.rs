@@ -9,6 +9,7 @@ use gpui_component::{
 };
 
 use crate::backend::{self, GitHubIssue, GitHubPullRequest};
+use crate::ui::UiStyled as _;
 use crate::{palette as c, SettingsCategory, ViewKind, Workspace, MONO};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +240,7 @@ impl Workspace {
             .child(Icon::new(IconName::Github).small().text_color(c::accent()))
             .child(
                 div()
-                    .text_sm()
+                    .text_body()
                     .font_semibold()
                     .text_color(c::text())
                     .child("GitHub Hub"),
@@ -255,7 +256,7 @@ impl Workspace {
                     .border_color(c::border())
                     .items_center()
                     .child(div().size(px(6.)).rounded_full().bg(acct_color))
-                    .child(div().text_xs().text_color(acct_color).child(acct_label)),
+                    .child(div().text_meta().text_color(acct_color).child(acct_label)),
             )
             .child(div().flex_1())
             .child(
@@ -263,7 +264,7 @@ impl Workspace {
                     .w(px(210.))
                     .px_2()
                     .py_0p5()
-                    .rounded_md()
+                    .radius_control()
                     .border_1()
                     .border_color(c::border_strong())
                     .bg(c::bg())
@@ -313,7 +314,7 @@ impl Workspace {
                     .px_2p5()
                     .py_1p5()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(if is_err { c::red() } else { c::green() })
@@ -321,7 +322,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_meta()
                             .text_color(if is_err { c::red() } else { c::green() })
                             .child(msg),
                     )
@@ -343,15 +344,15 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::yellow())
-                    .child(div().text_xs().text_color(c::yellow()).child(err))
+                    .child(div().text_meta().text_color(c::yellow()).child(err))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child("Tip: Enter any `owner/repo` in the top bar (e.g. `velumix/velum-code-2`) and press Enter, or connect GitHub OAuth/PAT in Settings."),
                     ),
             );
@@ -367,7 +368,7 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::border())
@@ -389,7 +390,7 @@ impl Workspace {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(c::element())
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(details.visibility),
                             )
@@ -408,13 +409,13 @@ impl Workspace {
                             }),
                     )
                     .when_some(details.description, |d, desc| {
-                        d.child(div().text_xs().text_color(c::text_muted()).child(desc))
+                        d.child(div().text_meta().text_color(c::text_muted()).child(desc))
                     })
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .font_family(MONO)
-                            .text_color(c::text_placeholder())
+                            .text_color(c::text_subtle())
                             .child(stats),
                     )
                     .when(!details.topics.is_empty(), |d| {
@@ -425,7 +426,7 @@ impl Workspace {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(c::element_selected())
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::accent())
                                     .child(topic)
                             }),
@@ -440,7 +441,7 @@ impl Workspace {
                 .id(id)
                 .px_2p5()
                 .py_1()
-                .rounded_md()
+                .radius_control()
                 .border_1()
                 .border_color(if active { c::accent() } else { c::border() })
                 .bg(if active {
@@ -448,7 +449,7 @@ impl Workspace {
                 } else {
                     c::surface()
                 })
-                .text_xs()
+                .text_meta()
                 .font_medium()
                 .text_color(if active { c::text() } else { c::text_muted() })
                 .cursor_pointer()
@@ -516,7 +517,7 @@ impl Workspace {
         match tab {
             GitHubHubTab::Pulls => {
                 if self.github_pulls.is_empty() {
-                    body = body.child(div().py_6().text_xs().text_color(c::text_muted()).child(
+                    body = body.child(div().py_6().text_meta().text_color(c::text_muted()).child(
                         if self.github_loading {
                             "Loading pull requests…"
                         } else {
@@ -544,7 +545,7 @@ impl Workspace {
                             .id(("gh-pr-card", ix))
                             .p_2p5()
                             .gap_1p5()
-                            .rounded_md()
+                            .radius_control()
                             .bg(c::surface())
                             .border_1()
                             .border_color(c::border())
@@ -556,7 +557,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .font_family(MONO)
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::accent())
                                             .child(format!("#{}", pr.number)),
                                     )
@@ -568,7 +569,7 @@ impl Workspace {
                                             .bg(c::bg())
                                             .border_1()
                                             .border_color(c::border())
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(state_color)
                                             .child(state_text),
                                     )
@@ -576,7 +577,7 @@ impl Workspace {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_sm()
+                                            .text_body()
                                             .font_medium()
                                             .text_color(c::text())
                                             .child(pr.title.clone()),
@@ -613,26 +614,26 @@ impl Workspace {
                                             .rounded_sm()
                                             .bg(c::element())
                                             .font_family(MONO)
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child(format!("{} → {}", pr.head_ref, pr.base_ref)),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .child(format!("by @{}", pr.user_login)),
                                     ),
                             )
                             .when_some(excerpt, |d, text| {
-                                d.child(div().text_xs().text_color(c::text_muted()).child(text))
+                                d.child(div().text_meta().text_color(c::text_muted()).child(text))
                             })
                     }));
                 }
             }
             GitHubHubTab::Issues => {
                 if self.github_issues.is_empty() {
-                    body = body.child(div().py_6().text_xs().text_color(c::text_muted()).child(
+                    body = body.child(div().py_6().text_meta().text_color(c::text_muted()).child(
                         if self.github_loading {
                             "Loading issues…"
                         } else {
@@ -659,7 +660,7 @@ impl Workspace {
                                 .id(("gh-issue-card", ix))
                                 .p_2p5()
                                 .gap_1p5()
-                                .rounded_md()
+                                .radius_control()
                                 .bg(c::surface())
                                 .border_1()
                                 .border_color(c::border())
@@ -671,7 +672,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .font_family(MONO)
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(c::accent())
                                                 .child(format!("#{}", issue.number)),
                                         )
@@ -683,7 +684,7 @@ impl Workspace {
                                                 .bg(c::bg())
                                                 .border_1()
                                                 .border_color(c::border())
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(state_color)
                                                 .child(state_text),
                                         )
@@ -691,7 +692,7 @@ impl Workspace {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_sm()
+                                                .text_body()
                                                 .font_medium()
                                                 .text_color(c::text())
                                                 .child(issue.title.clone()),
@@ -728,13 +729,12 @@ impl Workspace {
                                         .items_center()
                                         .flex_wrap()
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
-                                                .child(format!(
+                                            div().text_meta().text_color(c::text_subtle()).child(
+                                                format!(
                                                     "by @{} · {} comments",
                                                     issue.user_login, issue.comments
-                                                )),
+                                                ),
+                                            ),
                                         )
                                         .children(issue.labels.iter().take(6).map(|lbl| {
                                             let color = parse_label_hex(&lbl.color);
@@ -750,14 +750,16 @@ impl Workspace {
                                                 .child(div().size(px(6.)).rounded_full().bg(color))
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .text_color(c::text_muted())
                                                         .child(lbl.name.clone()),
                                                 )
                                         })),
                                 )
                                 .when_some(excerpt, |d, text| {
-                                    d.child(div().text_xs().text_color(c::text_muted()).child(text))
+                                    d.child(
+                                        div().text_meta().text_color(c::text_muted()).child(text),
+                                    )
                                 })
                         }));
                 }
@@ -767,13 +769,13 @@ impl Workspace {
                     v_flex()
                         .p_3()
                         .gap_2p5()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(c::border())
                         .child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .font_semibold()
                                 .text_color(c::text_muted())
                                 .child("CREATE GITHUB ISSUE"),
@@ -782,7 +784,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::bg())
@@ -797,7 +799,7 @@ impl Workspace {
                                 .min_h(px(120.))
                                 .px_2()
                                 .py_1()
-                                .rounded_md()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::bg())

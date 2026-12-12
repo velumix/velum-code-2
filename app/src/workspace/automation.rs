@@ -12,6 +12,7 @@ use gpui_component::{
 };
 
 use crate::backend::{self, AutomationAssignment, AutomationRequest, Decision};
+use crate::ui::UiStyled as _;
 use crate::workspace::relative_time;
 use crate::{palette as c, Workspace, MONO};
 
@@ -375,7 +376,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_body()
                     .font_semibold()
                     .text_color(c::text())
                     .child("Automations"),
@@ -397,7 +398,7 @@ impl Workspace {
                     }))
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .text_color(if scheduler_enabled {
                                 c::green()
                             } else {
@@ -471,7 +472,7 @@ impl Workspace {
                     .px_2p5()
                     .py_1p5()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(if is_err { c::red() } else { c::green() })
@@ -479,7 +480,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_meta()
                             .text_color(if is_err { c::red() } else { c::green() })
                             .child(msg),
                     )
@@ -500,11 +501,11 @@ impl Workspace {
             body = body.child(
                 div()
                     .p_2p5()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::yellow())
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::yellow())
                     .child(warn),
             );
@@ -521,13 +522,13 @@ impl Workspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::accent())
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child("NEW SCHEDULED AGENT JOB"),
@@ -584,7 +585,7 @@ impl Workspace {
                             .join("  ·  ");
                         d.child(
                             div()
-                                .text_xs()
+                                .text_meta()
                                 .font_family(MONO)
                                 .text_color(c::accent())
                                 .child(format!("Upcoming runs: {summary}")),
@@ -597,14 +598,14 @@ impl Workspace {
                             .items_center()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child("Assigned Bot:"),
                             )
                             .when(bots.is_empty(), |r| {
                                 r.child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::yellow())
                                         .child("No bots found — create one in the Bots panel."),
                                 )
@@ -652,7 +653,7 @@ impl Workspace {
         // Scheduled Jobs section.
         body = body.child(
             div()
-                .text_xs()
+                .text_meta()
                 .font_semibold()
                 .text_color(c::text_muted())
                 .child(format!("SCHEDULED JOBS ({})", jobs.len())),
@@ -661,11 +662,11 @@ impl Workspace {
             body = body.child(
                 div()
                     .p_3()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::text_muted())
                     .child("No scheduled automation jobs yet. Click New Job above to schedule a recurring bot task on this workspace."),
             );
@@ -723,7 +724,7 @@ impl Workspace {
                     .id(("auto-job", ix))
                     .p_2p5()
                     .gap_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(if is_running { c::accent() } else { c::border() })
@@ -736,7 +737,7 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
+                                    .text_body()
                                     .font_medium()
                                     .text_color(c::text())
                                     .child(job.title),
@@ -749,7 +750,7 @@ impl Workspace {
                                     .bg(c::bg())
                                     .border_1()
                                     .border_color(c::border())
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(st_color)
                                     .child(st_label),
                             )
@@ -814,22 +815,25 @@ impl Workspace {
                                     .rounded_sm()
                                     .bg(c::element())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(format!(
                                         "{} ({})",
                                         job.assignment.cron, job.assignment.timezone
                                     )),
                             )
-                            .child(div().text_xs().text_color(c::text_placeholder()).child(
-                                format!(
-                                    "Bot: {} · {} · {} run(s) today",
-                                    bot_label, next_text, job.day_runs
-                                ),
-                            )),
+                            .child(
+                                div()
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
+                                    .child(format!(
+                                        "Bot: {} · {} · {} run(s) today",
+                                        bot_label, next_text, job.day_runs
+                                    )),
+                            ),
                     )
                     .when(!job.last_error.is_empty(), |d| {
-                        d.child(div().text_xs().text_color(c::red()).child(job.last_error))
+                        d.child(div().text_meta().text_color(c::red()).child(job.last_error))
                     })
             }));
         }
@@ -838,7 +842,7 @@ impl Workspace {
         body = body.child(
             div()
                 .pt_2()
-                .text_xs()
+                .text_meta()
                 .font_semibold()
                 .text_color(c::text_muted())
                 .child(format!("RECENT RUN HISTORY ({})", runs.len())),
@@ -846,8 +850,8 @@ impl Workspace {
         if runs.is_empty() {
             body = body.child(
                 div()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
+                    .text_meta()
+                    .text_color(c::text_subtle())
                     .child("No automation runs recorded yet."),
             );
         } else {
@@ -897,7 +901,7 @@ impl Workspace {
                                 .id(("auto-run", ix))
                                 .p_2()
                                 .gap_1()
-                                .rounded_md()
+                                .radius_control()
                                 .bg(c::surface())
                                 .border_1()
                                 .border_color(if !pending_requests.is_empty() {
@@ -912,7 +916,7 @@ impl Workspace {
                                         .flex_wrap()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_meta()
                                                 .font_medium()
                                                 .text_color(c::text())
                                                 .child(run.task),
@@ -923,27 +927,26 @@ impl Workspace {
                                                 .py_0p5()
                                                 .rounded_full()
                                                 .bg(c::bg())
-                                                .text_xs()
+                                                .text_meta()
                                                 .text_color(st_color)
                                                 .child(run.status),
                                         )
                                         .child(div().flex_1())
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
-                                                .child(format!(
+                                            div().text_meta().text_color(c::text_subtle()).child(
+                                                format!(
                                                     "{} ({}) · {}{tok_label}",
                                                     run.bot_name,
                                                     run.provider.label(),
                                                     relative_time(run.started_at)
-                                                )),
+                                                ),
+                                            ),
                                         ),
                                 )
                                 .when(!summary_text.is_empty(), |d| {
                                     d.child(
                                         div()
-                                            .text_xs()
+                                            .text_meta()
                                             .text_color(c::text_muted())
                                             .child(summary_text),
                                     )
@@ -957,13 +960,13 @@ impl Workspace {
                                                 .mt_1()
                                                 .p_2()
                                                 .gap_1p5()
-                                                .rounded_md()
+                                                .radius_control()
                                                 .bg(c::bg())
                                                 .border_1()
                                                 .border_color(c::yellow())
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_meta()
                                                         .font_semibold()
                                                         .text_color(c::yellow())
                                                         .child(req.title.clone()),
@@ -972,7 +975,7 @@ impl Workspace {
                                                     card.child(
                                                         div()
                                                             .font_family(MONO)
-                                                            .text_xs()
+                                                            .text_meta()
                                                             .text_color(c::text_muted())
                                                             .child(
                                                                 req.details
@@ -984,8 +987,8 @@ impl Workspace {
                                                 })
                                                 .child(if req.status != "pending" {
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(c::text_placeholder())
+                                                        .text_meta()
+                                                        .text_color(c::text_subtle())
                                                         .child("Waiting for confirmation…")
                                                         .into_any_element()
                                                 } else {

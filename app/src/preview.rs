@@ -135,6 +135,7 @@ pub enum PreviewContent {
         model_error: Option<String>,
         paused: bool,
         auto_orbit: bool,
+        show_grid: bool,
         shading: ShadingMode,
         workgroups: u32,
     },
@@ -144,6 +145,8 @@ pub enum PreviewEvent {
     Close,
     OpenExternalUrl(String),
     OpenLocalFile(PathBuf),
+    OpenInEditor(PathBuf),
+    AttachSnapshotToAgent(PathBuf),
 }
 
 impl EventEmitter<PreviewEvent> for PreviewPane {}
@@ -164,6 +167,7 @@ pub struct PreviewPane {
     gpu: Rc<RefCell<Option<GpuViewportHost>>>,
     gpu_error: Rc<RefCell<Option<String>>>,
     gpu_poll_task: Option<Task<()>>,
+    last_snapshot_seq: u64,
     /// Set by `Workspace` whenever GPUI overlays or another view covers the preview.
     obscured: bool,
     _sub: Subscription,
@@ -199,6 +203,7 @@ impl PreviewPane {
             gpu: Rc::new(RefCell::new(None)),
             gpu_error: Rc::new(RefCell::new(None)),
             gpu_poll_task: None,
+            last_snapshot_seq: 0,
             obscured: true,
             _sub: sub,
         }
@@ -249,6 +254,7 @@ impl PreviewPane {
                     let still_active =
                         !this.obscured && matches!(this.content, PreviewContent::Gpu { .. });
                     if still_active {
+                        this.check_gpu_snapshot_ready(cx);
                         cx.notify();
                     }
                     still_active
@@ -266,6 +272,16 @@ impl PreviewPane {
             .as_ref()
             .map(GpuViewportHost::status)
             .unwrap_or_default()
+    }
+
+    fn check_gpu_snapshot_ready(&mut self, cx: &mut Context<Self>) {
+        let status = self.gpu_status();
+        if status.snapshot_seq > self.last_snapshot_seq {
+            self.last_snapshot_seq = status.snapshot_seq;
+            if let Some(Ok(path)) = status.last_snapshot {
+                cx.emit(PreviewEvent::AttachSnapshotToAgent(path));
+            }
+        }
     }
 
     pub fn open_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -364,6 +380,7 @@ impl PreviewPane {
             model_error: None,
             paused: false,
             auto_orbit: false,
+            show_grid: true,
             shading: ShadingMode::Lit,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
@@ -443,6 +460,7 @@ impl PreviewPane {
             model_error,
             paused: false,
             auto_orbit: false,
+            show_grid: true,
             shading: ShadingMode::Lit,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
@@ -470,6 +488,7 @@ impl PreviewPane {
             model_error: None,
             paused: false,
             auto_orbit: false,
+            show_grid: true,
             shading: ShadingMode::Lit,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
@@ -522,6 +541,47 @@ impl PreviewPane {
             }
             cx.notify();
         }
+    }
+
+    fn toggle_gpu_grid(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { show_grid, .. } = &mut self.content {
+            *show_grid = !*show_grid;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_show_grid(*show_grid);
+            }
+            cx.notify();
+        }
+    }
+
+    fn open_wgsl_scratchpad(&mut self, compute: bool, cx: &mut Context<Self>) {
+        let dir = std::env::temp_dir().join("velum-wgsl-scratch");
+        let _ = std::fs::create_dir_all(&dir);
+        let (filename, template) = if compute {
+            ("velum-compute.wgsl", DEFAULT_COMPUTE_SHADER)
+        } else {
+            ("velum-shader.wgsl", DEFAULT_DEMO_SHADER)
+        };
+        let path = dir.join(filename);
+        if !path.is_file() {
+            let _ = std::fs::write(&path, template);
+        }
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|_| template.to_owned());
+        self.open_wgsl(path.clone(), src, cx);
+        cx.emit(PreviewEvent::OpenInEditor(path));
+    }
+
+    fn request_gpu_snapshot(&mut self, cx: &mut Context<Self>) {
+        let dir = std::env::temp_dir().join("velum-gpu-snapshots");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest = dir.join(format!("webgpu-snapshot-{ts}.png"));
+        if let Some(host) = self.gpu.borrow().as_ref() {
+            host.request_snapshot(dest);
+        }
+        cx.notify();
     }
 
     fn reset_gpu_camera(&mut self, cx: &mut Context<Self>) {
@@ -959,6 +1019,7 @@ impl PreviewPane {
                 title,
                 paused,
                 auto_orbit,
+                show_grid,
                 shading,
                 workgroups,
                 ..
@@ -1053,6 +1114,17 @@ impl PreviewPane {
                                     .child(perf_label),
                             )
                             .child(
+                                Button::new("gpu-snapshot")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Eye)
+                                    .label("Snapshot")
+                                    .tooltip("Capture PNG snapshot & attach to Velum Agent")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_gpu_snapshot(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("gpu-switch-web")
                                     .ghost()
                                     .xsmall()
@@ -1142,6 +1214,19 @@ impl PreviewPane {
                                         })),
                                 )
                                 .child(
+                                    Button::new("gpu-shader-scratch")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::FileText)
+                                        .label("Scratchpad")
+                                        .tooltip(
+                                            "Open editable WGSL shader scratchpad side-by-side",
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_wgsl_scratchpad(false, cx);
+                                        })),
+                                )
+                                .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
@@ -1194,6 +1279,16 @@ impl PreviewPane {
                                             this.set_gpu_shading(ShadingMode::Normals, cx);
                                         },
                                     )),
+                                )
+                                .child(
+                                    Button::new("gpu-grid-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if *show_grid { "Grid: On" } else { "Grid" })
+                                        .tooltip("Toggle reference ground grid")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_gpu_grid(cx);
+                                        })),
                                 )
                                 .child(
                                     Button::new("gpu-orbit-toggle")
@@ -1258,6 +1353,19 @@ impl PreviewPane {
                                                 _ => 1,
                                             };
                                             this.run_gpu_compute(Some(next), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gpu-compute-scratch")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::FileText)
+                                        .label("Scratchpad")
+                                        .tooltip(
+                                            "Open editable @compute WGSL scratchpad side-by-side",
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_wgsl_scratchpad(true, cx);
                                         })),
                                 )
                                 .child(

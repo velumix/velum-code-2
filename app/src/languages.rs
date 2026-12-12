@@ -241,6 +241,11 @@ pub const ALL_LANGUAGES: &[LanguageSpec] = &[
         label: "ERB",
         color: 0xd07277,
     },
+    LanguageSpec {
+        id: "wgsl",
+        label: "WGSL",
+        color: 0x56b6c2,
+    },
 ];
 
 /// Looks up a language spec by canonical id or common alias.
@@ -266,6 +271,7 @@ pub fn spec_by_id(id: &str) -> LanguageSpec {
         "makefile" => "make",
         "md" | "mdx" => "markdown",
         "patch" => "diff",
+        "wesl" => "wgsl",
         "plain" | "plaintext" | "" => "text",
         other => other,
     };
@@ -368,6 +374,7 @@ fn detect_extension(ext: &str) -> Option<&'static str> {
         "diff" | "patch" => Some("diff"),
         "ejs" => Some("ejs"),
         "erb" => Some("erb"),
+        "wgsl" | "wesl" => Some("wgsl"),
         _ => None,
     }
 }
@@ -441,6 +448,8 @@ pub fn register_aliases() {
         ("sc", "scala"),
         ("sbt", "scala"),
         ("zon", "zig"),
+        ("wgsl", "rust"),
+        ("wesl", "rust"),
     ];
     let registry = LanguageRegistry::singleton();
     for &(alias, canonical) in ALIASES {

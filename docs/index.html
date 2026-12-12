@@ -68,6 +68,7 @@
         <a href="#themes">Theme Roles &amp; Extensions</a>
         <a href="#toolchains">LSP, Toolchains &amp; Gojo</a>
         <a href="#preview">Split Preview &amp; Notebooks</a>
+        <a href="#webgpu">Native WebGPU Viewport</a>
         <a href="#git">Git &amp; GitHub Hub</a>
         <a href="#terminal">Multi-Tab Terminal</a>
       </div>
@@ -140,8 +141,8 @@
             <div class="stat-label">Idle CPU at 240 Hz (demand vsync)</div>
           </div>
           <div class="stat-card">
-            <div class="stat-value">36 + 8 LSPs</div>
-            <div class="stat-label">Tree-sitter grammars &amp; auto-LSPs</div>
+            <div class="stat-value">37 + 9 LSPs</div>
+            <div class="stat-label">Tree-sitter + WGSL &amp; auto-LSPs</div>
           </div>
           <div class="stat-card">
             <div class="stat-value">9 Providers</div>
@@ -592,6 +593,12 @@
                 <td><code>csharp-ls</code></td>
                 <td><code>dotnet tool install --global csharp-ls</code></td>
               </tr>
+              <tr>
+                <td><strong>WebGPU WGSL</strong></td>
+                <td><code>*.wgsl</code>, <code>*.wesl</code></td>
+                <td><code>wgsl-analyzer</code></td>
+                <td><code>cargo install wgsl-analyzer</code> or Windows release zip</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -660,6 +667,43 @@
             <p>
               Connect Google Colab via native OAuth from the Activity Bar, manage GPU runtimes, execute cells
               remotely, and expose Colab tools to your AI agents through the built-in Colab MCP bridge.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="webgpu">
+        <h2>Native WebGPU (<code>wgpu</code>) Viewport — Zero Browser</h2>
+        <p class="section-intro">
+          Embedded directly inside GPUI via a DPI-aware child Win32 <code>HWND</code> running native
+          <code>wgpu</code> (DirectX 12 / Vulkan) on a dedicated render thread (0.0% idle CPU/GPU when hidden or paused).
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-badge purple">Live WGSL</span>
+            <h3>Hot-Reload Shader Playground</h3>
+            <p>
+              Open any <code>.wgsl</code> file — or click <strong>Scratchpad</strong> — for live side-by-side GPU
+              rendering with <code>u.resolution</code>, <code>u.time</code>, <code>u.frame</code>, <code>u.mouse</code>,
+              FPS HUD, and non-panicking validation errors as you type.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge green">PBR 3D Viewer</span>
+            <h3>Native <code>.glb</code> / <code>.gltf</code> / <code>.obj</code></h3>
+            <p>
+              Click any 3D asset in Explorer for multi-material Cook-Torrance PBR textures (albedo, metallic-roughness,
+              normal maps), toggleable reference ground grid, Lit / Wireframe / Normals modes, orbit/pan/zoom, and
+              bounding-box / triangle stats.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge yellow">@compute + Snapshot</span>
+            <h3>Compute Runner &amp; Agent Vision</h3>
+            <p>
+              Dispatch WGSL <code>@compute</code> kernels over a 256-float storage buffer, inspect readback
+              <code>f32</code> / <code>hex</code> values alongside a live GPU heatmap, and click <strong>Snapshot</strong>
+              to capture a PNG straight into the Velum Agent composer.
             </p>
           </div>
         </div>
@@ -1005,7 +1049,7 @@ cargo run --release -p velum-code-2</pre>
               <code>main.rs</code>, <code>editor.rs</code>, <code>themes.rs</code>, <code>palette.rs</code>,
               <code>ui.rs</code>, <code>motion.rs</code>, <code>languages.rs</code>, <code>lsp.rs</code>,
               <code>toolchains.rs</code>, <code>explorer.rs</code>, <code>search.rs</code>,
-              <code>diff_view.rs</code>, <code>preview.rs</code>, <code>notebook.rs</code>,
+              <code>diff_view.rs</code>, <code>preview.rs</code>, <code>gpu_viewport.rs</code>, <code>notebook.rs</code>,
               <code>terminal.rs</code>, <code>watcher.rs</code>, <code>extensions.rs</code>,
               <code>ext_host.rs</code>, <code>workspace/</code> (Activity Bar, Bots, Automations, Team Room,
               Colab, GitHub), <code>transcript.rs</code>, <code>backend.rs</code>, <code>tray.rs</code>.
