@@ -50,6 +50,81 @@ pub fn spawn(sender: UnboundedSender<Command>) -> Option<Tray> {
     (thread_id != 0).then_some(Tray { thread_id })
 }
 
+/// Registers the exact top-level GPUI window HWND so tray show/hide and
+/// window controls always target the main window directly.
+pub fn register_main_window(window: &gpui::Window) {
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = hwnd_from_window(window) {
+            MAIN_WINDOW.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+/// Minimizes the GPUI window directly (bypasses fragile Windows `WM_NCLBUTTON` hit-test).
+pub fn minimize_window(window: &mut gpui::Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd_from_window(window).or_else(main_window) {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_MINIMIZE};
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+        }
+        return;
+    }
+    window.minimize_window();
+}
+
+/// Toggles between Maximized and Normal window state (GPUI's `zoom_window()` on
+/// Windows only maximizes and never restores).
+pub fn toggle_maximize_window(window: &mut gpui::Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd_from_window(window).or_else(main_window) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsZoomed, ShowWindowAsync, SW_MAXIMIZE, SW_RESTORE,
+        };
+        unsafe {
+            let cmd = if IsZoomed(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            let _ = ShowWindowAsync(hwnd, cmd);
+        }
+        return;
+    }
+    window.zoom_window();
+}
+
+/// Requests window close via `WM_CLOSE` so `on_window_should_close` (hide-to-tray
+/// or exit) runs consistently with Alt+F4.
+pub fn close_window(window: &mut gpui::Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd_from_window(window).or_else(main_window) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM::default(), LPARAM::default());
+        }
+        return;
+    }
+    window.remove_window();
+}
+
+#[cfg(windows)]
+static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+fn hwnd_from_window(window: &gpui::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
 /// Brings the shell window back from the tray.
 pub fn show_main_window() {
     #[cfg(windows)]
@@ -80,7 +155,7 @@ pub fn hide_main_window() {
 
 #[cfg(windows)]
 fn main_window() -> Option<windows::Win32::Foundation::HWND> {
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::Ordering;
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -89,7 +164,6 @@ fn main_window() -> Option<windows::Win32::Foundation::HWND> {
 
     // The GPUI window is created once and lives for the whole process, so the
     // handle stays valid even while it is hidden.
-    static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
     let cached = MAIN_WINDOW.load(Ordering::Relaxed);
     if cached != 0 {
         return Some(HWND(cached as *mut _));

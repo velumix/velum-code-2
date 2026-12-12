@@ -1260,6 +1260,8 @@ impl Workspace {
             },
         );
 
+        // Register the exact GPUI HWND before spawning tray so show/hide & close never miss.
+        tray::register_main_window(window);
         // The tray icon runs a Win32 message loop on its own thread; its menu
         // clicks arrive here as commands.
         let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
@@ -2045,7 +2047,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.open_view(ViewKind::Settings, cx);
             }))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .child(
                 h_flex()
                     .relative()

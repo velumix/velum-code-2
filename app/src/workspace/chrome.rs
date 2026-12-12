@@ -5,11 +5,12 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Textarea,
-    v_flex, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    v_flex, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
 use crate::palette as c;
 use crate::sample::Entry;
+use crate::tray;
 use crate::ui::UiStyled as _;
 use crate::updater;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
@@ -20,7 +21,7 @@ use crate::workspace::{
 use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
-    pub(crate) fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title: SharedString = if self.view == ViewKind::Colab {
             "Google Colab".into()
         } else if self.view == ViewKind::GitHub {
@@ -73,14 +74,27 @@ impl Workspace {
             .unwrap_or_default()
             .to_owned();
         let errors = self.notifications.iter().filter(|note| note.error).count();
-        TitleBar::new()
-            .bg(c::title_bar())
-            .text_color(c::title_bar_fg())
-            .border_b_1()
-            .border_color(c::border())
+        let maximized = window.is_maximized();
+        let show_win_controls = !cfg!(target_os = "macos") && !cfg!(target_family = "wasm");
+
+        let drag_bar = h_flex()
+            .id("title-bar-inner")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl(if cfg!(target_os = "macos") {
+                px(80.)
+            } else {
+                px(12.)
+            })
+            .pr_1()
+            .gap_1()
+            .items_center()
             .child(
                 h_flex()
+                    .flex_none()
                     .gap_1()
+                    .items_center()
                     .text_label()
                     .child(
                         chip(
@@ -170,22 +184,36 @@ impl Workspace {
                                     })),
                             )
                         },
-                    )
+                    ),
+            )
+            // Dedicated OS drag & double-click-to-maximize region between left chips and right tools.
+            .child(
+                h_flex()
+                    .id("title-bar-drag")
+                    .flex_1()
+                    .min_w(px(24.))
+                    .h_full()
+                    .pl_2()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
-                            .pl_3()
                             .max_w(px(260.))
                             .truncate()
+                            .text_label()
                             .text_color(c::text_subtle())
                             .child(title),
                     ),
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .gap_1()
-                    .pr_2()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    .pr_1()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
+                        cx.stop_propagation();
                     })
                     .child(
                         icon_button(
@@ -306,8 +334,9 @@ impl Workspace {
                             .font_semibold()
                             .text_color(c::bg())
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                 window.prevent_default();
+                                cx.stop_propagation();
                             })
                             .on_click(
                                 cx.listener(|this, _, _, cx| {
@@ -316,7 +345,84 @@ impl Workspace {
                             )
                             .child("C"),
                     ),
-            )
+            );
+
+        let win_btn = |id: &'static str, icon: IconName, danger: bool| {
+            let fg = c::title_bar_fg();
+            let hover_bg = if danger { c::red() } else { c::element_hover() };
+            let hover_fg = if danger { gpui::white() } else { c::text() };
+            let active_bg = if danger {
+                c::red().opacity(0.85)
+            } else {
+                c::element_selected()
+            };
+            div()
+                .id(id)
+                .w(px(44.))
+                .h_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(fg)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(move |s| s.bg(active_bg).text_color(hover_fg))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(Icon::new(icon).small())
+        };
+
+        h_flex()
+            .id("velum-title-bar")
+            .h(px(34.))
+            .w_full()
+            .flex_none()
+            .items_center()
+            .bg(c::title_bar())
+            .text_color(c::title_bar_fg())
+            .border_b_1()
+            .border_color(c::border())
+            .child(drag_bar)
+            .when(show_win_controls, |bar| {
+                bar.child(
+                    h_flex()
+                        .h_full()
+                        .flex_none()
+                        .items_center()
+                        .child(
+                            win_btn("win-minimize", IconName::WindowMinimize, false).on_click(
+                                |_, window, cx| {
+                                    cx.stop_propagation();
+                                    tray::minimize_window(window);
+                                },
+                            ),
+                        )
+                        .child(
+                            win_btn(
+                                "win-maximize",
+                                if maximized {
+                                    IconName::WindowRestore
+                                } else {
+                                    IconName::WindowMaximize
+                                },
+                                false,
+                            )
+                            .on_click(|_, window, cx| {
+                                cx.stop_propagation();
+                                tray::toggle_maximize_window(window);
+                            }),
+                        )
+                        .child(win_btn("win-close", IconName::WindowClose, true).on_click(
+                            |_, window, cx| {
+                                cx.stop_propagation();
+                                tray::close_window(window);
+                            },
+                        )),
+                )
+            })
     }
 
     /// VS Code-style activity bar: the far-left icon column. The first three
