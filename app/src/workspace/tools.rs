@@ -7,6 +7,7 @@ use gpui_component::{
 };
 
 use crate::backend::{self, Provider, ToolBridgePermissions};
+use crate::ui::UiStyled as _;
 use crate::{palette as c, ViewKind, Workspace, MONO};
 
 impl Workspace {
@@ -280,51 +281,76 @@ impl Workspace {
             .and_then(|s| s["colab_available"].as_bool())
             .unwrap_or(false);
 
-        let toggle_chip =
-            |id: &'static str, label: &'static str, on: bool, next: ToolBridgePermissions| {
-                let btn = Button::new(id)
-                    .small()
-                    .label(format!("{label}: {}", if on { "On" } else { "Off" }));
-                let btn = if on { btn.primary() } else { btn };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_tool_permissions(next.clone(), cx);
-                }))
-            };
-
-        let mut root = v_flex().gap_2().child(
-            h_flex()
-                .gap_2()
+        let toggle_row = |id: &'static str,
+                          title: &'static str,
+                          desc: &'static str,
+                          on: bool,
+                          next: ToolBridgePermissions,
+                          border_top: bool| {
+            let mut row = h_flex()
+                .px_3p5()
+                .py_2p5()
+                .gap_4()
                 .items_center()
-                .flex_wrap()
+                .justify_between()
                 .child(
-                    div()
+                    v_flex()
                         .flex_1()
-                        .text_xs()
-                        .text_color(c::text_placeholder())
-                        .child("Control Velum's local MCP tool bridge capabilities, inspect provider registrations, probe workspace access, and export sanitized diagnostics."),
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_label()
+                                .font_medium()
+                                .text_color(c::text())
+                                .child(title),
+                        )
+                        .child(div().text_meta().text_color(c::text_subtle()).child(desc)),
                 )
                 .child(
-                    Button::new("tools-refresh")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .disabled(self.tools_loading)
-                        .label(if self.tools_loading {
-                            "Checking…"
+                    h_flex()
+                        .id(id)
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .radius_control()
+                        .border_1()
+                        .border_color(if on { c::accent() } else { c::border_strong() })
+                        .bg(if on { c::element_selected() } else { c::bg() })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_tool_permissions(next.clone(), cx);
+                        }))
+                        .child(div().size(px(7.)).rounded_full().bg(if on {
+                            c::accent()
                         } else {
-                            "Refresh"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_agent_tools(cx))),
-                ),
-        );
+                            c::text_subtle()
+                        }))
+                        .child(
+                            div()
+                                .text_meta()
+                                .font_medium()
+                                .text_color(if on { c::text() } else { c::text_muted() })
+                                .child(if on { "On" } else { "Off" }),
+                        ),
+                );
+            if border_top {
+                row = row.border_t_1().border_color(c::border());
+            }
+            row
+        };
+
+        let mut root = v_flex().gap_5();
 
         if let Some((msg, is_err)) = self.tools_notice.clone() {
             root = root.child(
                 h_flex()
-                    .px_2p5()
-                    .py_1p5()
+                    .px_3()
+                    .py_2()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(if is_err { c::red() } else { c::green() })
@@ -332,7 +358,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_meta()
                             .text_color(if is_err { c::red() } else { c::green() })
                             .child(msg),
                     )
@@ -367,103 +393,162 @@ impl Workspace {
         let mut p_colab = perms.clone();
         p_colab.colab = !perms.colab;
 
-        root =
-            root.child(
-                v_flex()
-                    .p_2p5()
-                    .gap_2()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(c::border())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(c::text())
-                                    .child("MCP Tool Bridge Capabilities"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(c::bg())
-                                    .text_xs()
-                                    .text_color(if ready { c::green() } else { c::yellow() })
-                                    .child(if ready { "Bridge Ready" } else { "Bridge Off" }),
-                            )
-                            .child(div().text_xs().text_color(c::text_placeholder()).child(
-                                format!(
-                                    "Browser: {} · Native OS: {} · Google Colab MCP: {}",
-                                    if browser_ok {
-                                        "available"
-                                    } else {
-                                        "unavailable"
-                                    },
-                                    if native_ok {
-                                        "available"
-                                    } else {
-                                        "unavailable"
-                                    },
-                                    if colab_ok { "available" } else { "unavailable" }
+        let caps_summary = format!(
+            "Browser: {} · Native OS: {} · Google Colab MCP: {}",
+            if browser_ok { "ready" } else { "unavailable" },
+            if native_ok { "ready" } else { "unavailable" },
+            if colab_ok { "ready" } else { "unavailable" }
+        );
+
+        root = root.child(
+            v_flex()
+                .radius_surface()
+                .bg(c::surface())
+                .border_1()
+                .border_color(c::border())
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px_3p5()
+                        .py_2p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(c::panel())
+                        .border_b_1()
+                        .border_color(c::border())
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_label()
+                                                .font_semibold()
+                                                .text_color(c::text())
+                                                .child("MCP Tool Bridge Capabilities"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .px_2()
+                                                .py_0p5()
+                                                .gap_1()
+                                                .rounded_full()
+                                                .bg(c::bg())
+                                                .border_1()
+                                                .border_color(c::border())
+                                                .items_center()
+                                                .child(div().size(px(6.)).rounded_full().bg(
+                                                    if ready { c::green() } else { c::yellow() },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_caption()
+                                                        .text_color(if ready {
+                                                            c::green()
+                                                        } else {
+                                                            c::yellow()
+                                                        })
+                                                        .child(if ready {
+                                                            "Bridge Ready"
+                                                        } else {
+                                                            "Bridge Off"
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child(caps_summary),
                                 ),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child(toggle_chip(
-                                "mcp-enabled",
-                                "MCP Bridge",
-                                perms.enabled,
-                                p_enabled,
-                            ))
-                            .child(toggle_chip(
-                                "mcp-file-del",
-                                "File Delete",
-                                perms.file_delete,
-                                p_delete,
-                            ))
-                            .child(toggle_chip(
-                                "mcp-vault",
-                                "Vault Search",
-                                perms.vault_search,
-                                p_vault,
-                            ))
-                            .child(toggle_chip(
-                                "mcp-browser",
-                                "Browser",
-                                perms.browser,
-                                p_browser,
-                            ))
-                            .child(toggle_chip("mcp-swarm", "Swarm", perms.swarm, p_swarm))
-                            .child(toggle_chip(
-                                "mcp-colab",
-                                "Google Colab",
-                                perms.colab,
-                                p_colab,
-                            ))
-                            .child(toggle_chip(
-                                "mcp-shot",
-                                "Screenshots",
-                                perms.native_screenshot,
-                                p_shot,
-                            ))
-                            .child(toggle_chip(
-                                "mcp-ctrl",
-                                "Desktop Control",
-                                perms.native_control,
-                                p_ctrl,
-                            )),
-                    ),
-            );
+                        )
+                        .child(
+                            Button::new("tools-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .disabled(self.tools_loading)
+                                .label(if self.tools_loading {
+                                    "Checking…"
+                                } else {
+                                    "Refresh"
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.refresh_agent_tools(cx)),
+                                ),
+                        ),
+                )
+                .child(toggle_row(
+                    "mcp-enabled",
+                    "MCP Bridge",
+                    "Expose VelumCode's local MCP tool bridge to connected AI providers.",
+                    perms.enabled,
+                    p_enabled,
+                    false,
+                ))
+                .child(toggle_row(
+                    "mcp-file-del",
+                    "File Delete",
+                    "Allow agents to delete files inside the workspace through MCP.",
+                    perms.file_delete,
+                    p_delete,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-vault",
+                    "Vault Search",
+                    "Allow agents to query saved workspace memory and knowledge notes.",
+                    perms.vault_search,
+                    p_vault,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-browser",
+                    "Browser Automation",
+                    "Enable headless/live browser inspection and navigation tools.",
+                    perms.browser,
+                    p_browser,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-swarm",
+                    "Multi-Agent Swarm",
+                    "Permit spawning and coordinating parallel subagent workers.",
+                    perms.swarm,
+                    p_swarm,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-colab",
+                    "Google Colab",
+                    "Expose connected Colab GPU/TPU notebook execution tools.",
+                    perms.colab,
+                    p_colab,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-shot",
+                    "Native Screenshots",
+                    "Allow capturing desktop or window screenshots for visual debugging.",
+                    perms.native_screenshot,
+                    p_shot,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-ctrl",
+                    "Desktop Control",
+                    "Allow OS-level pointer and keyboard automation via native bridge.",
+                    perms.native_control,
+                    p_ctrl,
+                    true,
+                )),
+        );
 
         // Card 2: Provider MCP Registrations
         if let Some(providers) = status
@@ -473,18 +558,25 @@ impl Workspace {
         {
             root = root.child(
                 v_flex()
-                    .p_2p5()
-                    .gap_1p5()
-                    .rounded_md()
+                    .radius_surface()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::border())
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(c::text_muted())
-                            .child("PROVIDER MCP REGISTRATIONS"),
+                            .px_3p5()
+                            .py_2p5()
+                            .bg(c::panel())
+                            .border_b_1()
+                            .border_color(c::border())
+                            .child(
+                                div()
+                                    .text_label()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child("Provider MCP Registrations"),
+                            ),
                     )
                     .children(providers.into_iter().enumerate().map(|(ix, item)| {
                         let prov: Option<Provider> =
@@ -497,19 +589,21 @@ impl Workspace {
                             .to_owned();
                         let can_disconnect = reg == "configured"
                             && matches!(prov, Some(Provider::Muse | Provider::Antigravity));
-                        h_flex()
+                        let mut row = h_flex()
                             .id(("mcp-prov", ix))
+                            .px_3p5()
+                            .py_2()
                             .gap_2()
                             .items_center()
                             .child(
                                 div()
-                                    .w(px(110.))
-                                    .text_xs()
+                                    .w(px(120.))
+                                    .text_label()
                                     .font_medium()
                                     .text_color(if installed {
                                         c::text()
                                     } else {
-                                        c::text_placeholder()
+                                        c::text_subtle()
                                     })
                                     .child(label),
                             )
@@ -518,9 +612,11 @@ impl Workspace {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(c::element())
+                                    .bg(c::bg())
+                                    .border_1()
+                                    .border_color(c::border())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_caption()
                                     .text_color(c::text_muted())
                                     .child(reg),
                             )
@@ -536,7 +632,11 @@ impl Workspace {
                                             this.disconnect_mcp_provider(p, cx);
                                         })),
                                 )
-                            })
+                            });
+                        if ix > 0 {
+                            row = row.border_t_1().border_color(c::border());
+                        }
+                        row
                     })),
             );
         }
@@ -553,97 +653,110 @@ impl Workspace {
                 },
                 a.path
             ),
-            None => "Click Probe Read/Write to verify host & agent workspace access.".into(),
+            None => "Run a probe to verify host & agent workspace read/write access.".into(),
         };
         let diag_copy = self.diagnostics_json.clone();
         root = root.child(
             v_flex()
-                .p_2p5()
-                .gap_2()
-                .rounded_md()
+                .radius_surface()
                 .bg(c::surface())
                 .border_1()
                 .border_color(c::border())
+                .overflow_hidden()
                 .child(
                     div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(c::text())
-                        .child("Workspace Access & Sanitized Diagnostics"),
+                        .px_3p5()
+                        .py_2p5()
+                        .bg(c::panel())
+                        .border_b_1()
+                        .border_color(c::border())
+                        .child(
+                            div()
+                                .text_label()
+                                .font_semibold()
+                                .text_color(c::text())
+                                .child("Workspace Access & Sanitized Diagnostics"),
+                        ),
                 )
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(c::text_muted())
-                        .child(access_summary),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1p5()
+                    v_flex()
+                        .p_3p5()
+                        .gap_2p5()
                         .child(
-                            Button::new("tools-probe-write")
-                                .small()
-                                .disabled(self.tools_loading)
-                                .label("Probe Read/Write")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_workspace_write_probe(cx);
-                                })),
+                            div()
+                                .text_meta()
+                                .text_color(c::text_subtle())
+                                .child(access_summary),
                         )
                         .child(
-                            Button::new("tools-check-agent")
-                                .small()
-                                .label("Test Agent Access")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_agent_access_check(cx);
-                                })),
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("tools-probe-write")
+                                        .xsmall()
+                                        .disabled(self.tools_loading)
+                                        .label("Probe Read/Write")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_workspace_write_probe(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("tools-check-agent")
+                                        .xsmall()
+                                        .label("Test Agent Access")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_agent_access_check(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("tools-gen-diag")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(self.tools_loading)
+                                        .label("Generate Diagnostics")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.generate_diagnostics_report(cx);
+                                        })),
+                                )
+                                .when_some(diag_copy, |r, json_text| {
+                                    r.child(
+                                        Button::new("tools-copy-diag")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label("Copy JSON")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    json_text.clone(),
+                                                ));
+                                                this.tools_notice = Some((
+                                                    "Copied sanitized diagnostics JSON to clipboard."
+                                                        .into(),
+                                                    false,
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
-                        .child(
-                            Button::new("tools-gen-diag")
-                                .primary()
-                                .small()
-                                .disabled(self.tools_loading)
-                                .label("Generate Diagnostics")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.generate_diagnostics_report(cx);
-                                })),
-                        )
-                        .when_some(diag_copy, |r, json_text| {
-                            r.child(
-                                Button::new("tools-copy-diag")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .label("Copy JSON")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            json_text.clone(),
-                                        ));
-                                        this.tools_notice = Some((
-                                            "Copied sanitized diagnostics JSON to clipboard."
-                                                .into(),
-                                            false,
-                                        ));
-                                        cx.notify();
-                                    })),
+                        .when_some(self.diagnostics_json.clone(), |d, text| {
+                            let preview: String =
+                                text.lines().take(28).collect::<Vec<_>>().join("\n");
+                            d.child(
+                                div()
+                                    .p_2p5()
+                                    .radius_control()
+                                    .bg(c::bg())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .font_family(MONO)
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child(preview),
                             )
                         }),
-                )
-                .when_some(self.diagnostics_json.clone(), |d, text| {
-                    let preview: String = text.lines().take(28).collect::<Vec<_>>().join("\n");
-                    d.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(c::bg())
-                            .border_1()
-                            .border_color(c::border())
-                            .font_family(MONO)
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child(preview),
-                    )
-                }),
+                ),
         );
 
         root.into_any_element()

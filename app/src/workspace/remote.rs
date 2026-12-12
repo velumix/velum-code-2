@@ -8,6 +8,7 @@ use gpui_component::{
 };
 
 use crate::backend;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, Workspace, MONO};
 
 impl Workspace {
@@ -265,42 +266,15 @@ impl Workspace {
             .remote_active_badge()
             .unwrap_or_else(|| "All transports off".into());
 
-        let mut root = v_flex().gap_2().child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(c::text_placeholder())
-                        .child(format!(
-                            "Connect your phone or tablet to monitor and steer VelumCode over LAN, Tailscale, Cloudflare Tunnel, or USB. Status: {active_label}."
-                        )),
-                )
-                .child(
-                    Button::new("remote-refresh")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .label(if self.remote_busy {
-                            "Checking…"
-                        } else {
-                            "Refresh"
-                        })
-                        .disabled(self.remote_busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_remote_status(cx))),
-                ),
-        );
+        let mut root = v_flex().gap_5();
 
         if let Some((msg, is_err)) = self.remote_notice.clone() {
             root = root.child(
                 h_flex()
-                    .px_2p5()
-                    .py_1p5()
+                    .px_3()
+                    .py_2()
                     .gap_2()
-                    .rounded_md()
+                    .radius_control()
                     .bg(c::surface())
                     .border_1()
                     .border_color(if is_err { c::red() } else { c::green() })
@@ -308,7 +282,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_meta()
                             .text_color(if is_err { c::red() } else { c::green() })
                             .child(msg),
                     )
@@ -332,9 +306,9 @@ impl Workspace {
             let is_lan = pending.lan;
             root = root.child(
                 v_flex()
-                    .p_2p5()
-                    .gap_2()
-                    .rounded_md()
+                    .p_3p5()
+                    .gap_2p5()
+                    .radius_surface()
                     .bg(c::surface())
                     .border_1()
                     .border_color(c::yellow())
@@ -345,7 +319,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_label()
                                     .font_semibold()
                                     .text_color(c::yellow())
                                     .child(format!(
@@ -360,7 +334,7 @@ impl Workspace {
                                     .rounded_sm()
                                     .bg(c::bg())
                                     .font_family(MONO)
-                                    .text_sm()
+                                    .text_body()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child(pending.code),
@@ -369,8 +343,8 @@ impl Workspace {
                     .when(is_lan, |col| {
                         col.child(
                             div()
-                                .text_xs()
-                                .text_color(c::text_muted())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child("Local Wi-Fi (LAN) uses unencrypted HTTP and is restricted to View-Only with an 8-hour session. Use Tailscale, Cloudflare Tunnel, or USB for Full Control."),
                         )
                     })
@@ -380,7 +354,7 @@ impl Workspace {
                             .flex_wrap()
                             .child(
                                 Button::new("remote-approve-view")
-                                    .small()
+                                    .xsmall()
                                     .when(is_lan, |b| b.primary())
                                     .label("Approve View-Only")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -391,7 +365,7 @@ impl Workspace {
                                 row.child(
                                     Button::new("remote-approve-control")
                                         .primary()
-                                        .small()
+                                        .xsmall()
                                         .label("Approve Full Control")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve_remote_device(code_ctrl.clone(), true, cx);
@@ -401,7 +375,7 @@ impl Workspace {
                             .child(
                                 Button::new("remote-approve-reject")
                                     .ghost()
-                                    .small()
+                                    .xsmall()
                                     .label("Reject")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_remote_pairing(cx);
@@ -418,10 +392,10 @@ impl Workspace {
             let open_url = inv.url.clone();
             root = root.child(
                 v_flex()
-                    .p_2p5()
+                    .p_3p5()
                     .gap_2()
-                    .rounded_md()
-                    .bg(c::bg())
+                    .radius_surface()
+                    .bg(c::surface())
                     .border_1()
                     .border_color(c::accent())
                     .child(
@@ -431,7 +405,7 @@ impl Workspace {
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_caption()
                                     .font_semibold()
                                     .text_color(c::accent())
                                     .child("PAIRING INVITATION"),
@@ -441,11 +415,11 @@ impl Workspace {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(c::surface())
+                                    .bg(c::bg())
                                     .border_1()
                                     .border_color(c::accent())
                                     .font_family(MONO)
-                                    .text_sm()
+                                    .text_body()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child(inv.code),
@@ -502,7 +476,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_meta()
                             .font_family(MONO)
                             .text_color(c::text_muted())
                             .truncate()
@@ -510,6 +484,56 @@ impl Workspace {
                     ),
             );
         }
+
+        // Grouped Companion Transports card
+        let mut transports_card = v_flex()
+            .radius_surface()
+            .bg(c::surface())
+            .border_1()
+            .border_color(c::border())
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .bg(c::panel())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_label()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child("Companion Transports"),
+                            )
+                            .child(
+                                div()
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
+                                    .child(format!("Status: {active_label}")),
+                            ),
+                    )
+                    .child(
+                        Button::new("remote-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label(if self.remote_busy {
+                                "Checking…"
+                            } else {
+                                "Refresh"
+                            })
+                            .disabled(self.remote_busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_remote_status(cx))),
+                    ),
+            );
 
         if let Some(s) = status {
             // 1. Local Wi-Fi (LAN)
@@ -522,14 +546,11 @@ impl Workspace {
             } else {
                 ("Unavailable", c::yellow())
             };
-            root = root.child(
+            transports_card = transports_card.child(
                 v_flex()
-                    .p_2p5()
-                    .gap_1p5()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(if lan_enabled { c::green() } else { c::border() })
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_1()
                     .child(
                         h_flex()
                             .gap_2()
@@ -537,20 +558,28 @@ impl Workspace {
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_label()
                                     .font_medium()
                                     .text_color(c::text())
                                     .child("Local Wi-Fi (LAN · View-Only, 8h)"),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .px_2()
                                     .py_0p5()
+                                    .gap_1()
                                     .rounded_full()
                                     .bg(c::bg())
-                                    .text_xs()
-                                    .text_color(lan_badge.1)
-                                    .child(lan_badge.0),
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .items_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(lan_badge.1))
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(lan_badge.1)
+                                            .child(lan_badge.0),
+                                    ),
                             )
                             .child(div().flex_1())
                             .when(lan_enabled, |r| {
@@ -569,14 +598,14 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .disabled(self.remote_busy)
-                                    .label(if lan_enabled { "Disable" } else { "Enable LAN" })
+                                    .label(if lan_enabled { "Disable" } else { "Enable" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_remote_lan(!lan_enabled, cx);
                                     })),
                             ),
                     )
                     .child(
-                        div().text_xs().text_color(c::text_placeholder()).child(
+                        div().text_meta().text_color(c::text_subtle()).child(
                             lan_url
                                 .or(s.lan_error)
                                 .unwrap_or_else(|| s.lan.message.clone()),
@@ -594,16 +623,15 @@ impl Workspace {
             } else if s.tailscale.installed {
                 ("Installed", c::yellow())
             } else {
-                ("Not installed", c::text_placeholder())
+                ("Not installed", c::text_subtle())
             };
-            root = root.child(
+            transports_card = transports_card.child(
                 v_flex()
-                    .p_2p5()
-                    .gap_1p5()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(if ts_enabled { c::green() } else { c::border() })
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(c::border())
                     .child(
                         h_flex()
                             .gap_2()
@@ -611,20 +639,28 @@ impl Workspace {
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_label()
                                     .font_medium()
                                     .text_color(c::text())
                                     .child("Tailscale Private Mesh"),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .px_2()
                                     .py_0p5()
+                                    .gap_1()
                                     .rounded_full()
                                     .bg(c::bg())
-                                    .text_xs()
-                                    .text_color(ts_badge.1)
-                                    .child(ts_badge.0),
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .items_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(ts_badge.1))
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(ts_badge.1)
+                                            .child(ts_badge.0),
+                                    ),
                             )
                             .child(div().flex_1())
                             .when(ts_enabled, |r| {
@@ -643,18 +679,14 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .disabled(self.remote_busy)
-                                    .label(if ts_enabled {
-                                        "Disable"
-                                    } else {
-                                        "Enable Tailscale"
-                                    })
+                                    .label(if ts_enabled { "Disable" } else { "Enable" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_remote_tailscale(!ts_enabled, cx);
                                     })),
                             ),
                     )
                     .child(
-                        div().text_xs().text_color(c::text_placeholder()).child(
+                        div().text_meta().text_color(c::text_subtle()).child(
                             ts_url
                                 .or(s.error)
                                 .unwrap_or_else(|| s.tailscale.message.clone()),
@@ -670,16 +702,15 @@ impl Workspace {
             } else if s.tunnel.installed {
                 ("Ready", c::text_muted())
             } else {
-                ("cloudflared not found", c::text_placeholder())
+                ("cloudflared not found", c::text_subtle())
             };
-            root = root.child(
+            transports_card = transports_card.child(
                 v_flex()
-                    .p_2p5()
-                    .gap_1p5()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(if tun_enabled { c::green() } else { c::border() })
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(c::border())
                     .child(
                         h_flex()
                             .gap_2()
@@ -687,20 +718,28 @@ impl Workspace {
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_label()
                                     .font_medium()
                                     .text_color(c::text())
                                     .child("Cloudflare Tunnel (Anywhere)"),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .px_2()
                                     .py_0p5()
+                                    .gap_1()
                                     .rounded_full()
                                     .bg(c::bg())
-                                    .text_xs()
-                                    .text_color(tun_badge.1)
-                                    .child(tun_badge.0),
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .items_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(tun_badge.1))
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(tun_badge.1)
+                                            .child(tun_badge.0),
+                                    ),
                             )
                             .child(div().flex_1())
                             .when(tun_enabled, |r| {
@@ -719,18 +758,14 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .disabled(self.remote_busy)
-                                    .label(if tun_enabled {
-                                        "Disable"
-                                    } else {
-                                        "Enable Tunnel"
-                                    })
+                                    .label(if tun_enabled { "Disable" } else { "Enable" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_remote_tunnel(!tun_enabled, cx);
                                     })),
                             ),
                     )
                     .child(
-                        div().text_xs().text_color(c::text_placeholder()).child(
+                        div().text_meta().text_color(c::text_subtle()).child(
                             tun_url
                                 .or(s.tunnel_error)
                                 .unwrap_or_else(|| s.tunnel.message.clone()),
@@ -740,24 +775,19 @@ impl Workspace {
 
             // 4. Android USB (ADB)
             let usb_active = s.usb.clone();
-            let mut usb_card = v_flex()
-                .p_2p5()
+            let mut usb_row = v_flex()
+                .px_3p5()
+                .py_2p5()
                 .gap_1p5()
-                .rounded_md()
-                .bg(c::surface())
-                .border_1()
-                .border_color(if usb_active.is_some() {
-                    c::green()
-                } else {
-                    c::border()
-                })
+                .border_t_1()
+                .border_color(c::border())
                 .child(
                     h_flex()
                         .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .text_sm()
+                                .text_label()
                                 .font_medium()
                                 .text_color(c::text())
                                 .child("Android USB (ADB)"),
@@ -777,39 +807,43 @@ impl Workspace {
                         }),
                 );
             if let Some(dev) = usb_active {
-                usb_card = usb_card.child(
+                usb_row = usb_row.child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::green())
                         .child(format!("Connected: {} ({})", dev.name, dev.serial)),
                 );
             } else if self.remote_usb_devices.is_empty() {
-                usb_card = usb_card.child(
+                usb_row = usb_row.child(
                     div()
-                        .text_xs()
-                        .text_color(c::text_placeholder())
+                        .text_meta()
+                        .text_color(c::text_subtle())
                         .child("No Android USB devices detected via ADB. Plug in a device with USB debugging enabled and click Refresh."),
                 );
             } else {
-                usb_card = usb_card.children(self.remote_usb_devices.iter().enumerate().map(
+                usb_row = usb_row.children(self.remote_usb_devices.iter().enumerate().map(
                     |(ix, dev)| {
                         let serial = dev.serial.clone();
                         h_flex()
                             .id(("remote-usb-dev", ix))
                             .gap_2()
                             .items_center()
-                            .child(div().flex_1().text_xs().text_color(c::text_muted()).child(
-                                format!(
-                                    "{} ({}){}",
-                                    dev.name,
-                                    dev.serial,
-                                    if dev.authorized {
-                                        ""
-                                    } else {
-                                        " · unauthorized"
-                                    }
-                                ),
-                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child(format!(
+                                        "{} ({}){}",
+                                        dev.name,
+                                        dev.serial,
+                                        if dev.authorized {
+                                            ""
+                                        } else {
+                                            " · unauthorized"
+                                        }
+                                    )),
+                            )
                             .child(
                                 Button::new(("remote-usb-conn", ix))
                                     .primary()
@@ -823,78 +857,103 @@ impl Workspace {
                     },
                 ));
             }
-            root = root.child(usb_card);
+            transports_card = transports_card.child(usb_row);
+            root = root.child(transports_card);
 
             // Paired devices list
             if !s.devices.is_empty() {
-                root = root
-                    .child(
-                        div()
-                            .pt_1()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(c::text_muted())
-                            .child(format!("PAIRED DEVICES ({})", s.devices.len())),
-                    )
-                    .children(s.devices.into_iter().enumerate().map(|(ix, dev)| {
-                        let id = dev.id.clone();
-                        let transport = if dev.usb {
-                            "USB"
-                        } else if dev.lan {
-                            "LAN"
-                        } else if dev.tunnel {
-                            "Tunnel"
-                        } else {
-                            "Tailscale"
-                        };
-                        let role = if dev.control {
-                            "Full Control"
-                        } else {
-                            "View-Only"
-                        };
-                        h_flex()
-                            .id(("remote-dev", ix))
-                            .p_2()
-                            .gap_2()
-                            .items_center()
-                            .rounded_md()
-                            .bg(c::surface())
-                            .border_1()
-                            .border_color(c::border())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(c::text())
-                                    .child(dev.name),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(c::element())
-                                    .text_xs()
-                                    .text_color(c::text_muted())
-                                    .child(format!("{transport} · {role}")),
-                            )
-                            .child(
-                                Button::new(("remote-dev-revoke", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Revoke")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.revoke_remote_device(id.clone(), cx);
-                                    })),
-                            )
-                    }));
+                root = root.child(
+                    v_flex()
+                        .radius_surface()
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(c::border())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px_3p5()
+                                .py_2p5()
+                                .bg(c::panel())
+                                .border_b_1()
+                                .border_color(c::border())
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(format!("Paired Devices ({})", s.devices.len())),
+                                ),
+                        )
+                        .children(s.devices.into_iter().enumerate().map(|(ix, dev)| {
+                            let id = dev.id.clone();
+                            let transport = if dev.usb {
+                                "USB"
+                            } else if dev.lan {
+                                "LAN"
+                            } else if dev.tunnel {
+                                "Tunnel"
+                            } else {
+                                "Tailscale"
+                            };
+                            let role = if dev.control {
+                                "Full Control"
+                            } else {
+                                "View-Only"
+                            };
+                            let mut row = h_flex()
+                                .id(("remote-dev", ix))
+                                .px_3p5()
+                                .py_2p5()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_label()
+                                        .font_medium()
+                                        .text_color(c::text())
+                                        .child(dev.name),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(c::bg())
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .text_caption()
+                                        .text_color(c::text_muted())
+                                        .child(format!("{transport} · {role}")),
+                                )
+                                .child(
+                                    Button::new(("remote-dev-revoke", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Revoke")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revoke_remote_device(id.clone(), cx);
+                                        })),
+                                );
+                            if ix > 0 {
+                                row = row.border_t_1().border_color(c::border());
+                            }
+                            row
+                        })),
+                );
             }
         } else {
-            root =
-                root.child(div().py_2().text_xs().text_color(c::text_muted()).child(
-                    "Click Refresh to check LAN, Tailscale, Tunnel, and USB companion status.",
-                ));
+            transports_card = transports_card.child(
+                div()
+                    .px_3p5()
+                    .py_3()
+                    .text_meta()
+                    .text_color(c::text_subtle())
+                    .child(
+                        "Click Refresh to check LAN, Tailscale, Tunnel, and USB companion status.",
+                    ),
+            );
+            root = root.child(transports_card);
         }
 
         root.into_any_element()

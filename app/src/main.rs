@@ -147,41 +147,52 @@ enum ViewKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsCategory {
-    All,
+    Appearance,
+    EditorLsp,
+    Shortcuts,
     ProvidersAuth,
     ToolsMcp,
     RemoteAccess,
-    Appearance,
-    EditorLsp,
     Toolchains,
     WorkspaceUpdates,
-    Shortcuts,
 }
 
 impl SettingsCategory {
-    pub(crate) const ALL: [Self; 9] = [
-        Self::All,
-        Self::ProvidersAuth,
-        Self::ToolsMcp,
-        Self::RemoteAccess,
-        Self::Appearance,
-        Self::EditorLsp,
-        Self::Toolchains,
-        Self::WorkspaceUpdates,
-        Self::Shortcuts,
+    pub(crate) const GROUPS: [(&'static str, &'static [Self]); 3] = [
+        (
+            "GENERAL",
+            &[Self::Appearance, Self::EditorLsp, Self::Shortcuts],
+        ),
+        (
+            "AI & CLOUD",
+            &[Self::ProvidersAuth, Self::ToolsMcp, Self::RemoteAccess],
+        ),
+        ("DEVELOPMENT", &[Self::Toolchains, Self::WorkspaceUpdates]),
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::Appearance => "Appearance",
+            Self::EditorLsp => "Editor & Layout",
+            Self::Shortcuts => "Shortcuts",
             Self::ProvidersAuth => "Providers & Auth",
             Self::ToolsMcp => "Tools & MCP",
             Self::RemoteAccess => "Remote Access",
-            Self::Appearance => "Appearance",
-            Self::EditorLsp => "Editor & LSP",
-            Self::Toolchains => "Languages",
+            Self::Toolchains => "Languages & LSP",
             Self::WorkspaceUpdates => "Workspace & Updates",
-            Self::Shortcuts => "Shortcuts",
+        }
+    }
+
+    pub(crate) fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Customize color themes, extension palettes, and file icon packs.",
+            Self::EditorLsp => "Configure editor formatting, typography, indentation, and panel dimensions.",
+            Self::Shortcuts => "Quick reference for navigation, editing, terminal, and AI agent keybindings.",
+            Self::ProvidersAuth => "Manage AI provider CLIs, OAuth sessions, API keys, and cloud integrations.",
+            Self::ToolsMcp => "Control agent tool approval policy, MCP bridge capabilities, and diagnostics.",
+            Self::RemoteAccess => "Monitor and steer VelumCode from a phone or tablet over LAN, Tailscale, Tunnel, or USB.",
+            Self::Toolchains => "Auto-detect workspace languages and manage local LSP servers (including WebGPU WGSL & Roblox Luau).",
+            Self::WorkspaceUpdates => "Inspect active workspace details, Ed25519-signed updates, and runtime status.",
         }
     }
 }
@@ -375,6 +386,10 @@ struct Workspace {
     /// Live search query input & active category tab for the Settings panel.
     settings_query: Entity<TextareaState>,
     settings_category: SettingsCategory,
+    /// Currently expanded AI provider row in Settings -> Providers & Auth.
+    settings_expanded_provider: Option<backend::Provider>,
+    /// Whether the GitHub account auth drawer is expanded in Settings -> Providers & Auth.
+    settings_github_expanded: bool,
     /// Live provider & GitHub authentication status and interactive sign-in state.
     auth_overview: backend::ProviderAuthOverview,
     auth_loading: bool,
@@ -1495,7 +1510,9 @@ impl Workspace {
             modal_selected_index: 0,
             modal_scroll: ScrollHandle::new(),
             settings_query,
-            settings_category: SettingsCategory::All,
+            settings_category: SettingsCategory::Appearance,
+            settings_expanded_provider: None,
+            settings_github_expanded: false,
             auth_overview: backend::ProviderAuthOverview::default(),
             auth_loading: false,
             auth_busy: false,
