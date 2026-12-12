@@ -287,9 +287,8 @@ impl Store {
         {
             return Err("Team author name is invalid.".into());
         }
-        let is_bot_post = author_id != "user"
-            && author_id != "system"
-            && matches!(kind, "chat" | "decision");
+        let is_bot_post =
+            author_id != "user" && author_id != "system" && matches!(kind, "chat" | "decision");
         let ts = now();
         let message = Message {
             id: uuid::Uuid::new_v4().to_string(),

@@ -95,13 +95,17 @@ pub(super) async fn maintain_usb(app: &AppHandle) {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             let now = remote_auth::now();
                             // Do not clobber an active unexpired QR pairing session.
-                            if inner.auth.pairing.as_ref().is_some_and(|p| p.expires_at > now) {
+                            if inner
+                                .auth
+                                .pairing
+                                .as_ref()
+                                .is_some_and(|p| p.expires_at > now)
+                            {
                                 None
                             } else {
                                 let (token, _) = inner.auth.invite(now);
                                 inner.auth.mark_pairing(false, false, true);
-                                inner.pushed_tunnel =
-                                    Some((device.serial.clone(), origin.clone()));
+                                inner.pushed_tunnel = Some((device.serial.clone(), origin.clone()));
                                 Some(format!("{origin}/#pair={token}"))
                             }
                         };

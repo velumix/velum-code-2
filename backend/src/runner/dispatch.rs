@@ -117,14 +117,9 @@ fn send_inner(
         return Err("Scheduled work and chat cannot run together in the same workspace. Wait for the current turn or stop it first.".into());
     }
     let bot = match session.bot_id.as_ref() {
-        Some(bot_id) => Some(
-            app.state::<crate::bots::Store>()
-                .get(bot_id)
-                .map_err(|_| {
-                    "This conversation's bot was deleted. Start a new chat or recreate the bot."
-                        .to_owned()
-                })?,
-        ),
+        Some(bot_id) => Some(app.state::<crate::bots::Store>().get(bot_id).map_err(|_| {
+            "This conversation's bot was deleted. Start a new chat or recreate the bot.".to_owned()
+        })?),
         None => None,
     };
     if bot.as_ref().is_some_and(|bot| !bot.enabled) {

@@ -161,7 +161,10 @@ fn find_mention_span(text: &str, name: &str) -> Option<(usize, usize)> {
     if trimmed.is_empty() {
         return None;
     }
-    let needle_chars: Vec<String> = trimmed.chars().map(|ch| ch.to_lowercase().to_string()).collect();
+    let needle_chars: Vec<String> = trimmed
+        .chars()
+        .map(|ch| ch.to_lowercase().to_string())
+        .collect();
     let mut prev_char: Option<char> = None;
     for (at_byte, ch) in text.char_indices() {
         if ch == '@' && is_mention_boundary_before(prev_char) {
@@ -429,7 +432,10 @@ impl Workspace {
 
     /// Collects pending tool approvals for active `team-reply-*` sessions and
     /// active automation runs in this workspace so Team Room never deadlocks.
-    fn team_pending_approvals(&self, bots: &[BotProfile]) -> Vec<(String, String, backend::Request)> {
+    fn team_pending_approvals(
+        &self,
+        bots: &[BotProfile],
+    ) -> Vec<(String, String, backend::Request)> {
         let mut out = Vec::new();
         let ws_key = canonical_ws_key(&self.workspace_path());
         let reply_map: Vec<(String, String)> = self
@@ -451,7 +457,9 @@ impl Workspace {
             .unwrap_or_default();
 
         for (session_id, snap) in &self.automation_approvals {
-            let label = if let Some((_, bot_id)) = reply_map.iter().find(|(sid, _)| sid == session_id) {
+            let label = if let Some((_, bot_id)) =
+                reply_map.iter().find(|(sid, _)| sid == session_id)
+            {
                 let name = bots
                     .iter()
                     .find(|b| b.id == *bot_id)
@@ -717,9 +725,9 @@ impl Workspace {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("New")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_view(ViewKind::Bots, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Bots, cx)),
+                            ),
                     ),
             );
         if bots.is_empty() {
@@ -731,20 +739,17 @@ impl Workspace {
                     .border_1()
                     .border_color(c::border())
                     .bg(c::bg())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_muted())
-                            .child("No specialists yet. Create bots in Bots Studio to collaborate here."),
-                    )
+                    .child(div().text_xs().text_color(c::text_muted()).child(
+                        "No specialists yet. Create bots in Bots Studio to collaborate here.",
+                    ))
                     .child(
                         Button::new("team-create-bot")
                             .primary()
                             .xsmall()
                             .label("Open Bots Studio")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_view(ViewKind::Bots, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Bots, cx)),
+                            ),
                     ),
             );
         }
@@ -873,9 +878,11 @@ impl Workspace {
             card = card.child(
                 h_flex()
                     .gap_1()
-                    .child(mention_btn.on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_mention(mention_name.clone(), window, cx);
-                    })))
+                    .child(
+                        mention_btn.on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_mention(mention_name.clone(), window, cx);
+                        })),
+                    )
                     .child(filter_btn.on_click(cx.listener(move |this, _, _, cx| {
                         if this.team_bot_filter.as_deref() == Some(filter_bot_id.as_str()) {
                             this.team_bot_filter = None;
@@ -993,15 +1000,13 @@ impl Workspace {
                     h_flex()
                         .gap_1p5()
                         .items_center()
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .xsmall()
-                                .text_color(if !approvals.is_empty() {
-                                    c::yellow()
-                                } else {
-                                    c::red()
-                                }),
-                        )
+                        .child(Icon::new(IconName::TriangleAlert).xsmall().text_color(
+                            if !approvals.is_empty() {
+                                c::yellow()
+                            } else {
+                                c::red()
+                            },
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -1011,15 +1016,10 @@ impl Workspace {
                         ),
                 );
             if !approvals.is_empty() {
-                box_el = box_el.child(
-                    div()
-                        .text_xs()
-                        .text_color(c::yellow())
-                        .child(format!(
-                            "{} tool approval(s) waiting in the room banner.",
-                            approvals.len()
-                        )),
-                );
+                box_el = box_el.child(div().text_xs().text_color(c::yellow()).child(format!(
+                    "{} tool approval(s) waiting in the room banner.",
+                    approvals.len()
+                )));
             }
             if error_count > 0 {
                 box_el = box_el.child(
@@ -1231,11 +1231,7 @@ impl Workspace {
                             h_flex()
                                 .gap_1()
                                 .items_center()
-                                .child(
-                                    Icon::new(IconName::CircleCheck)
-                                        .xsmall()
-                                        .text_color(accent),
-                                )
+                                .child(Icon::new(IconName::CircleCheck).xsmall().text_color(accent))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1280,11 +1276,7 @@ impl Workspace {
                     .child("WORKSPACE PULSE"),
             );
         if let Some(board) = &self.board {
-            let todo = board
-                .cards
-                .iter()
-                .filter(|c| c.column == "backlog")
-                .count();
+            let todo = board.cards.iter().filter(|c| c.column == "backlog").count();
             let prog = board
                 .cards
                 .iter()
@@ -1352,9 +1344,9 @@ impl Workspace {
                             .xsmall()
                             .icon(IconName::LayoutDashboard)
                             .label("Board")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_view(ViewKind::Kanban, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Kanban, cx)),
+                            ),
                     )
                     .child(
                         Button::new("team-ov-auto")
@@ -1372,9 +1364,9 @@ impl Workspace {
                             .xsmall()
                             .icon(IconName::Bot)
                             .label("Bots")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_view(ViewKind::Bots, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_view(ViewKind::Bots, cx)),
+                            ),
                     ),
             );
         drawer = drawer.child(pulse);
@@ -1797,16 +1789,21 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .children(starters.into_iter().enumerate().map(|(ix, (label, prompt))| {
-                        Button::new(("team-starter", ix))
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowUp)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.prefill_team_prompt(prompt.clone(), window, cx);
-                            }))
-                    })),
+                    .children(
+                        starters
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, (label, prompt))| {
+                                Button::new(("team-starter", ix))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowUp)
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.prefill_team_prompt(prompt.clone(), window, cx);
+                                    }))
+                            }),
+                    ),
             );
         } else {
             card = card.child(
@@ -1888,13 +1885,16 @@ impl Workspace {
                     } else {
                         c::text_placeholder()
                     }))
-                    .child(div().text_xs().text_color(c::text_muted()).child(
-                        if working > 0 {
-                            format!("{working} working")
-                        } else {
-                            format!("{enabled_count} ready")
-                        },
-                    )),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c::text_muted())
+                            .child(if working > 0 {
+                                format!("{working} working")
+                            } else {
+                                format!("{enabled_count} ready")
+                            }),
+                    ),
             );
 
         if !approvals.is_empty() {
@@ -2182,7 +2182,10 @@ impl Workspace {
 
         let enabled_bots: Vec<&BotProfile> = bots.iter().filter(|b| b.enabled).collect();
         let wake_preview = if draft_mentions.is_empty() {
-            ("Room note only · @mention a bot for a live reply".to_owned(), c::text_placeholder())
+            (
+                "Room note only · @mention a bot for a live reply".to_owned(),
+                c::text_placeholder(),
+            )
         } else {
             let names = draft_mentions
                 .iter()
@@ -2192,11 +2195,8 @@ impl Workspace {
             (format!("Will wake: {names}"), c::green())
         };
 
-        let mut mention_bar = h_flex()
-            .gap_1()
-            .flex_wrap()
-            .items_center()
-            .children(enabled_bots.iter().enumerate().map(|(ix, bot)| {
+        let mut mention_bar = h_flex().gap_1().flex_wrap().items_center().children(
+            enabled_bots.iter().enumerate().map(|(ix, bot)| {
                 let name = bot.name.clone();
                 let active = draft_mentions.iter().any(|m| m.id == bot.id);
                 let btn = Button::new(("team-composer-mention", ix))
@@ -2206,7 +2206,8 @@ impl Workspace {
                 btn.on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_mention(name.clone(), window, cx);
                 }))
-            }));
+            }),
+        );
         if enabled_bots.len() > 1 {
             let team_names: Vec<String> = enabled_bots
                 .iter()
@@ -2244,29 +2245,27 @@ impl Workspace {
                 .child(wake_preview.0),
         );
 
-        composer = composer
-            .child(mention_bar)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_end()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Textarea::new(&self.team_input).appearance(true)),
-                    )
-                    .child(
-                        Button::new("team-send")
-                            .primary()
-                            .small()
-                            .label("Send")
-                            .disabled(draft_text.trim().is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_team_message(window, cx)
-                            })),
-                    ),
-            );
+        composer = composer.child(mention_bar).child(
+            h_flex()
+                .gap_2()
+                .items_end()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Textarea::new(&self.team_input).appearance(true)),
+                )
+                .child(
+                    Button::new("team-send")
+                        .primary()
+                        .small()
+                        .label("Send")
+                        .disabled(draft_text.trim().is_empty())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.send_team_message(window, cx)),
+                        ),
+                ),
+        );
 
         let mut body = h_flex()
             .flex_1()

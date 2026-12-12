@@ -819,7 +819,8 @@ fn apply_to_board(
                     timezone: next.timezone.clone(),
                     automatic,
                 });
-                let handoff_note = truncate_bytes(&format!("{} → {}: {text}", profile.name, next.name), 4000);
+                let handoff_note =
+                    truncate_bytes(&format!("{} → {}: {text}", profile.name, next.name), 4000);
                 card.column = "backlog".into();
                 card.last_summary = handoff_note.clone();
                 card.last_run = Some(session_id.into());
@@ -861,7 +862,8 @@ fn apply_to_board(
                 }
                 let next = resolve_teammate(bots_store, &to, &profile.id)?;
                 let id = uuid::Uuid::new_v4().to_string();
-                let handoff_note = truncate_bytes(&format!("{} → {}: {text}", profile.name, next.name), 4000);
+                let handoff_note =
+                    truncate_bytes(&format!("{} → {}: {text}", profile.name, next.name), 4000);
                 posts.push(TeamPost {
                     kind: "delegate",
                     text: format!("Delegated \"{title}\" to {}: {text}", next.name),
@@ -1017,8 +1019,9 @@ pub fn apply(
                 trash: Some(board.trash),
             },
         )?;
-        automation::sync(app, workspace, &updated)
-            .map_err(|e| format!("The board was updated, but its schedule could not be saved: {e}"))?;
+        automation::sync(app, workspace, &updated).map_err(|e| {
+            format!("The board was updated, but its schedule could not be saved: {e}")
+        })?;
         let _ = app.emit("kanban-changed", workspace);
         if let Some((id, text)) = applied.handoff {
             automation::handoff(
@@ -1064,9 +1067,7 @@ pub fn apply(
         (0, 0) => "No board or Team Room actions were applied.".into(),
         (b, 0) => format!("Applied {b} Kanban action(s). Open the board to see the result."),
         (0, r) => format!("Posted {r} Team Room update(s)."),
-        (b, r) => format!(
-            "Applied {b} Kanban action(s) and posted {r} Team Room update(s)."
-        ),
+        (b, r) => format!("Applied {b} Kanban action(s) and posted {r} Team Room update(s)."),
     };
     Ok((report, wakes))
 }

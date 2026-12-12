@@ -105,14 +105,14 @@ pub fn is_valid_ed25519_sig(raw: &str) -> bool {
 }
 
 fn decode_hex(raw: &str) -> Option<Vec<u8>> {
-    if raw.len() % 2 != 0 {
+    let (chunks, remainder) = raw.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
+    let mut out = Vec::with_capacity(chunks.len());
+    for &[hi_b, lo_b] in chunks {
+        let hi = (hi_b as char).to_digit(16)?;
+        let lo = (lo_b as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)

@@ -171,8 +171,7 @@ impl AgentState {
                 *s.running
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    && std::fs::canonicalize(&s.workspace)
-                        .is_ok_and(|other| other == workspace)
+                    && std::fs::canonicalize(&s.workspace).is_ok_and(|other| other == workspace)
             })
     }
 

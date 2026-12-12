@@ -273,7 +273,11 @@ impl Auth {
         Ok(())
     }
 
-    pub fn finish(&mut self, claim: &str, time: u64) -> Result<Option<(Device, String)>, &'static str> {
+    pub fn finish(
+        &mut self,
+        claim: &str,
+        time: u64,
+    ) -> Result<Option<(Device, String)>, &'static str> {
         let pair = self
             .pairing
             .as_ref()

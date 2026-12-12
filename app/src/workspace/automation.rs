@@ -856,125 +856,140 @@ impl Workspace {
             let mut ordered_runs = runs;
             ordered_runs.reverse();
             ordered_runs.sort_by_key(|r| if r.status == "running" { 0u8 } else { 1u8 });
-            body = body.children(ordered_runs.into_iter().take(25).enumerate().map(|(ix, run)| {
-                let st_color = match run.status.as_str() {
-                    "completed" | "done" | "ok" => c::green(),
-                    "running" => c::accent(),
-                    "failed" | "error" => c::red(),
-                    _ => c::yellow(),
-                };
-                let tok_label = match (run.input_tokens, run.output_tokens) {
-                    (Some(i), Some(o)) => format!(" · {i} in / {o} out tok"),
-                    (None, Some(o)) => format!(" · {o} out tok"),
-                    _ => String::new(),
-                };
-                let summary_text = if !run.output.trim().is_empty() {
-                    run.output.trim().chars().take(200).collect::<String>()
-                } else {
-                    run.detail.clone()
-                };
-                let pending_requests: Vec<_> = self
-                    .automation_approvals
-                    .get(&run.session_id)
-                    .map(|snap| {
-                        snap.requests
-                            .iter()
-                            .filter(|r| matches!(r.status.as_str(), "pending" | "submitting"))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let run_session_id = run.session_id.clone();
-                v_flex()
-                    .id(("auto-run", ix))
-                    .p_2()
-                    .gap_1()
-                    .rounded_md()
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(if !pending_requests.is_empty() {
-                        c::yellow()
-                    } else {
-                        c::border()
-                    })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(c::text())
-                                    .child(run.task),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(c::bg())
-                                    .text_xs()
-                                    .text_color(st_color)
-                                    .child(run.status),
-                            )
-                            .child(div().flex_1())
-                            .child(div().text_xs().text_color(c::text_placeholder()).child(
-                                format!(
-                                    "{} ({}) · {}{tok_label}",
-                                    run.bot_name,
-                                    run.provider.label(),
-                                    relative_time(run.started_at)
-                                ),
-                            )),
-                    )
-                    .when(!summary_text.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(c::text_muted())
-                                .child(summary_text),
-                        )
-                    })
-                    .when(!pending_requests.is_empty(), |d| {
-                        d.children(pending_requests.into_iter().enumerate().map(|(ri, req)| {
-                            let req_id = req.id.clone();
-                            let sid = run_session_id.clone();
+            body =
+                body.children(
+                    ordered_runs
+                        .into_iter()
+                        .take(25)
+                        .enumerate()
+                        .map(|(ix, run)| {
+                            let st_color = match run.status.as_str() {
+                                "completed" | "done" | "ok" => c::green(),
+                                "running" => c::accent(),
+                                "failed" | "error" => c::red(),
+                                _ => c::yellow(),
+                            };
+                            let tok_label = match (run.input_tokens, run.output_tokens) {
+                                (Some(i), Some(o)) => format!(" · {i} in / {o} out tok"),
+                                (None, Some(o)) => format!(" · {o} out tok"),
+                                _ => String::new(),
+                            };
+                            let summary_text = if !run.output.trim().is_empty() {
+                                run.output.trim().chars().take(200).collect::<String>()
+                            } else {
+                                run.detail.clone()
+                            };
+                            let pending_requests: Vec<_> = self
+                                .automation_approvals
+                                .get(&run.session_id)
+                                .map(|snap| {
+                                    snap.requests
+                                        .iter()
+                                        .filter(|r| {
+                                            matches!(r.status.as_str(), "pending" | "submitting")
+                                        })
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let run_session_id = run.session_id.clone();
                             v_flex()
-                                .mt_1()
+                                .id(("auto-run", ix))
                                 .p_2()
-                                .gap_1p5()
+                                .gap_1()
                                 .rounded_md()
-                                .bg(c::bg())
+                                .bg(c::surface())
                                 .border_1()
-                                .border_color(c::yellow())
+                                .border_color(if !pending_requests.is_empty() {
+                                    c::yellow()
+                                } else {
+                                    c::border()
+                                })
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(c::yellow())
-                                        .child(req.title.clone()),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(c::text())
+                                                .child(run.task),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(c::bg())
+                                                .text_xs()
+                                                .text_color(st_color)
+                                                .child(run.status),
+                                        )
+                                        .child(div().flex_1())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c::text_placeholder())
+                                                .child(format!(
+                                                    "{} ({}) · {}{tok_label}",
+                                                    run.bot_name,
+                                                    run.provider.label(),
+                                                    relative_time(run.started_at)
+                                                )),
+                                        ),
                                 )
-                                .when(!req.details.is_empty(), |card| {
-                                    card.child(
+                                .when(!summary_text.is_empty(), |d| {
+                                    d.child(
                                         div()
-                                            .font_family(MONO)
                                             .text_xs()
                                             .text_color(c::text_muted())
-                                            .child(
-                                                req.details.chars().take(400).collect::<String>(),
-                                            ),
+                                            .child(summary_text),
                                     )
                                 })
-                                .child(if req.status != "pending" {
-                                    div()
-                                        .text_xs()
-                                        .text_color(c::text_placeholder())
-                                        .child("Waiting for confirmation…")
-                                        .into_any_element()
-                                } else {
-                                    h_flex()
+                                .when(!pending_requests.is_empty(), |d| {
+                                    d.children(pending_requests.into_iter().enumerate().map(
+                                        |(ri, req)| {
+                                            let req_id = req.id.clone();
+                                            let sid = run_session_id.clone();
+                                            v_flex()
+                                                .mt_1()
+                                                .p_2()
+                                                .gap_1p5()
+                                                .rounded_md()
+                                                .bg(c::bg())
+                                                .border_1()
+                                                .border_color(c::yellow())
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(c::yellow())
+                                                        .child(req.title.clone()),
+                                                )
+                                                .when(!req.details.is_empty(), |card| {
+                                                    card.child(
+                                                        div()
+                                                            .font_family(MONO)
+                                                            .text_xs()
+                                                            .text_color(c::text_muted())
+                                                            .child(
+                                                                req.details
+                                                                    .chars()
+                                                                    .take(400)
+                                                                    .collect::<String>(),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(if req.status != "pending" {
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c::text_placeholder())
+                                                        .child("Waiting for confirmation…")
+                                                        .into_any_element()
+                                                } else {
+                                                    h_flex()
                                         .gap_1p5()
                                         .flex_wrap()
                                         .children(req.choices.iter().enumerate().map(
@@ -1010,10 +1025,12 @@ impl Workspace {
                                             },
                                         ))
                                         .into_any_element()
+                                                })
+                                        },
+                                    ))
                                 })
-                        }))
-                    })
-            }));
+                        }),
+                );
         }
 
         v_flex()

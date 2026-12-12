@@ -111,7 +111,8 @@ pub async fn ensure_executable() -> Result<PathBuf, String> {
                 if allowed {
                     attempt.follow()
                 } else {
-                    attempt.error("Blocked redirect to untrusted host while downloading cloudflared.")
+                    attempt
+                        .error("Blocked redirect to untrusted host while downloading cloudflared.")
                 }
             });
             let client = reqwest::blocking::Client::builder()

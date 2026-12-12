@@ -1236,9 +1236,9 @@ fn resolve_icon_asset(base: &Path, raw: &str) -> Option<PathBuf> {
     // allowing traversal up into the shared `extensions/` root directory.
     let ext_root_canon = extensions_root().canonicalize().ok();
     let parent_ok = canonical.starts_with(&base_canon)
-        || base_canon.parent().is_some_and(|p| {
-            ext_root_canon.as_deref() != Some(p) && canonical.starts_with(p)
-        });
+        || base_canon
+            .parent()
+            .is_some_and(|p| ext_root_canon.as_deref() != Some(p) && canonical.starts_with(p));
     if parent_ok && canonical.is_file() {
         Some(canonical)
     } else {
