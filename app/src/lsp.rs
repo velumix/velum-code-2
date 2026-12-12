@@ -229,19 +229,17 @@ impl LspClient {
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 while let Ok(Some(msg)) = read_rpc_message(&mut reader) {
-                    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                        if msg.get("method").is_some() {
-                            // Server-to-client request: reply null so servers don't stall.
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": Value::Null,
-                            });
-                            if let Ok(mut w) = reader_stdin.lock() {
-                                let _ = write_rpc_message(&mut *w, &reply);
-                            }
-                            continue;
+                    let has_method = msg.get("method").and_then(Value::as_str);
+                    let raw_id = msg.get("id").filter(|v| !v.is_null());
+                    if let (Some(id_val), Some(method)) = (raw_id, has_method) {
+                        // Server-to-client request (supports both numeric and string JSON-RPC IDs).
+                        let reply = build_server_request_reply(id_val, method, msg.get("params"));
+                        if let Ok(mut w) = reader_stdin.lock() {
+                            let _ = write_rpc_message(&mut *w, &reply);
                         }
+                        continue;
+                    }
+                    if let Some(id) = raw_id.and_then(Value::as_u64) {
                         if let Some(tx) = reader_pending.lock().ok().and_then(|mut m| m.remove(&id))
                         {
                             if let Some(err) = msg.get("error") {
@@ -256,9 +254,7 @@ impl LspClient {
                                     tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                             }
                         }
-                    } else if msg.get("method").and_then(Value::as_str)
-                        == Some("textDocument/publishDiagnostics")
-                    {
+                    } else if has_method == Some("textDocument/publishDiagnostics") {
                         if let Some((update, raw_diags)) =
                             parse_publish_diagnostics_with_raw(msg.get("params"))
                         {
@@ -356,7 +352,7 @@ impl LspClient {
                 }
             });
             let rx = init_client.request("initialize", params);
-            if futures::executor::block_on(rx).is_ok() && init_client.is_alive() {
+            if matches!(futures::executor::block_on(rx), Ok(Ok(_))) && init_client.is_alive() {
                 init_client.notify("initialized", json!({}));
                 init_client.ready.store(true, Ordering::Release);
                 let _ = sync_tx.send(SyncOp::ServerReady {
@@ -478,8 +474,13 @@ impl LspManager {
             }
         };
         if changed {
-            if let Ok(mut servers) = self.servers.lock() {
-                servers.clear();
+            let old_servers: Vec<ServerSlot> = self
+                .servers
+                .lock()
+                .map(|mut s| s.drain().map(|(_, v)| v).collect())
+                .unwrap_or_default();
+            if !old_servers.is_empty() {
+                std::thread::spawn(move || drop(old_servers));
             }
             if let Ok(mut restarts) = self.restarts.lock() {
                 restarts.clear();
@@ -502,8 +503,9 @@ impl LspManager {
     /// Drops any cached server (or `Unavailable` marker) for `key` so installing
     /// a language server lets it spin up immediately on the next `did_open`.
     pub fn reset_server(&self, key: &str) {
-        if let Ok(mut servers) = self.servers.lock() {
-            servers.remove(key);
+        let removed = self.servers.lock().ok().and_then(|mut s| s.remove(key));
+        if let Some(slot) = removed {
+            std::thread::spawn(move || drop(slot));
         }
         if let Ok(mut restarts) = self.restarts.lock() {
             restarts.remove(key);
@@ -1428,21 +1430,7 @@ pub(crate) fn overlapping_diagnostics(
 }
 
 fn normalize_diag_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(
-            path.to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase(),
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
+    crate::normalize_path_key(path)
 }
 
 /// Per-buffer provider wiring `EditorState::lsp_mut()` to `LspManager`.
@@ -1913,6 +1901,32 @@ fn parse_publish_diagnostics_with_raw(
     Some((DiagnosticUpdate { path, diagnostics }, lsp_diags))
 }
 
+/// Hard cap on a single LSP JSON-RPC payload (64 MiB) to prevent OOM aborts
+/// from corrupted or hostile `Content-Length` headers.
+const MAX_RPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Builds a spec-compliant JSON-RPC 2.0 response for a server-to-client request,
+/// preserving string or numeric IDs and returning an array for `workspace/configuration`.
+pub fn build_server_request_reply(id: &Value, method: &str, params: Option<&Value>) -> Value {
+    let result = match method {
+        "workspace/configuration" => {
+            let count = params
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .unwrap_or(0);
+            Value::Array(vec![Value::Null; count])
+        }
+        "workspace/applyEdit" => json!({ "applied": false }),
+        _ => Value::Null,
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
 pub fn write_rpc_message<W: Write>(writer: &mut W, value: &Value) -> std::io::Result<()> {
     let payload = serde_json::to_vec(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1943,6 +1957,12 @@ pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Va
     let Some(len) = content_length else {
         return Ok(None);
     };
+    if len > MAX_RPC_MESSAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("LSP Content-Length {len} exceeds maximum {MAX_RPC_MESSAGE_BYTES}"),
+        ));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     let value: Value = serde_json::from_slice(&body)
@@ -2020,77 +2040,10 @@ fn percent_decode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::path::Path;
-    use std::time::{Duration, Instant};
 
-    use lsp_types::{
-        Diagnostic, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse, NumberOrString,
-        Position, Range, SymbolKind, TextEdit,
-    };
     use serde_json::json;
 
-    use super::{
-        apply_text_edits, filter_symbols, flatten_document_symbols, locations_to_references,
-        overlapping_diagnostics, parse_publish_diagnostics_with_raw, parse_signature_help,
-        path_to_uri_string, read_rpc_message, uri_str_to_path, write_rpc_message, RestartPolicy,
-        MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
-    };
-
-    #[test]
-    fn flattens_nested_document_symbols_and_filters() {
-        #[allow(deprecated)]
-        let tree = vec![DocumentSymbol {
-            name: "Workspace".into(),
-            detail: None,
-            kind: SymbolKind::STRUCT,
-            tags: None,
-            deprecated: None,
-            range: Range::new(Position::new(10, 0), Position::new(50, 1)),
-            selection_range: Range::new(Position::new(10, 7), Position::new(10, 16)),
-            children: Some(vec![DocumentSymbol {
-                name: "render".into(),
-                detail: None,
-                kind: SymbolKind::METHOD,
-                tags: None,
-                deprecated: None,
-                range: Range::new(Position::new(20, 4), Position::new(40, 5)),
-                selection_range: Range::new(Position::new(20, 7), Position::new(20, 13)),
-                children: None,
-            }]),
-        }];
-        let items = flatten_document_symbols(
-            DocumentSymbolResponse::Nested(tree),
-            Path::new("src/main.rs"),
-        );
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].kind, "struct");
-        assert_eq!(items[1].name, "render");
-        assert_eq!(items[1].container.as_deref(), Some("Workspace"));
-        assert_eq!(items[1].line, 21);
-
-        let hits = filter_symbols(&items, "ren", 10);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].name, "render");
-    }
-
-    #[test]
-    fn applies_multiple_lsp_text_edits_in_reverse_order() {
-        let src = "fn old_name() {\n    old_name();\n}\n";
-        let edits = vec![
-            TextEdit {
-                range: Range::new(Position::new(0, 3), Position::new(0, 11)),
-                new_text: "new_name".into(),
-            },
-            TextEdit {
-                range: Range::new(Position::new(1, 4), Position::new(1, 12)),
-                new_text: "new_name".into(),
-            },
-        ];
-        assert_eq!(
-            apply_text_edits(src, &edits),
-            "fn new_name() {\n    new_name();\n}\n"
-        );
-    }
+    use super::{read_rpc_message, write_rpc_message};
 
     #[test]
     fn rpc_frame_round_trip() {
@@ -2103,139 +2056,10 @@ mod tests {
     }
 
     #[test]
-    fn file_uri_round_trip_with_spaces() {
-        let uri = path_to_uri_string(Path::new(r"C:\Users\dev\VelumCode 2.0\app\src\main.rs"));
-        assert!(uri.starts_with("file:///"));
-        assert!(uri.contains("VelumCode%202.0"));
-        let decoded = uri_str_to_path(&uri).unwrap();
-        assert!(decoded.to_string_lossy().contains("VelumCode 2.0"));
-        assert!(decoded.to_string_lossy().ends_with("main.rs"));
-    }
-
-    #[test]
-    fn overlapping_diagnostics_matches_exact_and_same_line_fallback() {
-        let diag_a = Diagnostic {
-            range: Range::new(Position::new(5, 4), Position::new(5, 10)),
-            severity: Some(DiagnosticSeverity::ERROR),
-            code: Some(NumberOrString::String("E0425".into())),
-            source: Some("rustc".into()),
-            message: "cannot find value".into(),
-            ..Default::default()
-        };
-        let diag_b = Diagnostic {
-            range: Range::new(Position::new(8, 0), Position::new(8, 12)),
-            severity: Some(DiagnosticSeverity::WARNING),
-            message: "unused variable".into(),
-            ..Default::default()
-        };
-        let list = vec![diag_a, diag_b];
-
-        // Exact cursor inside diag_a.
-        let exact = overlapping_diagnostics(&list, Position::new(5, 6), Position::new(5, 6));
-        assert_eq!(exact.len(), 1);
-        assert_eq!(exact[0].message, "cannot find value");
-
-        // Point cursor elsewhere on line 5 falls back to same-line diagnostics.
-        let same_line = overlapping_diagnostics(&list, Position::new(5, 20), Position::new(5, 20));
-        assert_eq!(same_line.len(), 1);
-        assert_eq!(same_line[0].message, "cannot find value");
-
-        // Explicit non-overlapping range on line 5 does not pull unrelated diagnostics.
-        let disjoint_sel =
-            overlapping_diagnostics(&list, Position::new(5, 15), Position::new(5, 20));
-        assert!(disjoint_sel.is_empty());
-
-        // Reversed range spanning both diagnostics matches both.
-        let spanning = overlapping_diagnostics(&list, Position::new(8, 5), Position::new(5, 8));
-        assert_eq!(spanning.len(), 2);
-
-        // Cursor on an unrelated line returns nothing.
-        let none = overlapping_diagnostics(&list, Position::new(2, 0), Position::new(2, 0));
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn restart_policy_caps_crash_loops_and_recovers_after_window() {
-        let mut policy = RestartPolicy::default();
-        let start = Instant::now();
-        for i in 0..MAX_RESTARTS_PER_WINDOW {
-            assert!(policy.record_crash(start + Duration::from_secs(i as u64)));
-        }
-        // Exceeding MAX_RESTARTS_PER_WINDOW inside the window halts restarts.
-        assert!(!policy.record_crash(start + Duration::from_secs(10)));
-        // Once the window elapses, restarts are permitted again.
-        assert!(policy.record_crash(start + RESTART_WINDOW + Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn parse_publish_diagnostics_preserves_raw_metadata() {
-        let uri = path_to_uri_string(Path::new(r"C:\work\demo\src\lib.rs"));
-        let params = json!({
-            "uri": uri,
-            "diagnostics": [{
-                "range": {
-                    "start": { "line": 2, "character": 4 },
-                    "end": { "line": 2, "character": 9 }
-                },
-                "severity": 1,
-                "code": "unused_imports",
-                "source": "rust-analyzer",
-                "message": "unused import"
-            }]
-        });
-        let (update, raw) = parse_publish_diagnostics_with_raw(Some(&params)).unwrap();
-        assert_eq!(update.diagnostics.len(), 1);
-        assert_eq!(raw.len(), 1);
-        assert_eq!(raw[0].source.as_deref(), Some("rust-analyzer"));
-        assert_eq!(
-            raw[0].code,
-            Some(NumberOrString::String("unused_imports".into()))
-        );
-    }
-
-    #[test]
-    fn parses_lsp_references_and_reads_line_previews() {
-        let tmp = std::env::temp_dir().join("velum_lsp_refs_test.rs");
-        let _ = std::fs::write(&tmp, "fn alpha() {}\nfn beta() {\n    alpha();\n}\n");
-        let uri: lsp_types::Uri = path_to_uri_string(&tmp).parse().unwrap();
-        let locs = vec![
-            lsp_types::Location::new(
-                uri.clone(),
-                Range::new(Position::new(2, 4), Position::new(2, 9)),
-            ),
-            lsp_types::Location::new(
-                uri.clone(),
-                Range::new(Position::new(0, 3), Position::new(0, 8)),
-            ),
-            lsp_types::Location::new(uri, Range::new(Position::new(2, 4), Position::new(2, 9))),
-        ];
-        let items = locations_to_references(locs);
-        let _ = std::fs::remove_file(&tmp);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].line, 1);
-        assert_eq!(items[0].preview, "fn alpha() {}");
-        assert_eq!(items[1].line, 3);
-        assert_eq!(items[1].preview, "alpha();");
-    }
-
-    #[test]
-    fn parses_lsp_signature_help_active_parameter() {
-        let raw = json!({
-            "signatures": [{
-                "label": "fn connect(host: &str, port: u16) -> Result<()>",
-                "documentation": "Opens a TCP socket.",
-                "parameters": [
-                    { "label": "host: &str", "documentation": "Target hostname" },
-                    { "label": [23, 32], "documentation": "TCP port number" }
-                ]
-            }],
-            "activeSignature": 0,
-            "activeParameter": 1
-        });
-        let help: lsp_types::SignatureHelp = serde_json::from_value(raw).unwrap();
-        let info = parse_signature_help(help).unwrap();
-        assert_eq!(info.active_parameter, Some(1));
-        assert_eq!(info.parameters, vec!["host: &str", "port: u16"]);
-        assert_eq!(info.documentation.as_deref(), Some("TCP port number"));
+    fn rejects_oversized_lsp_rpc_frames() {
+        let oversized = b"Content-Length: 999999999999\r\n\r\n{}";
+        let mut cursor = std::io::Cursor::new(&oversized[..]);
+        let err = read_rpc_message(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

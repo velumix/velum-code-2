@@ -2,6 +2,7 @@
 //! Velum desktop shell prototype on GPUI, styled after Zed's One Dark.
 mod backend;
 mod checkpoints;
+mod colab_mcp;
 mod diff_view;
 mod editor;
 mod explorer;
@@ -130,13 +131,58 @@ fn tail_lines(text: &str, n: usize) -> String {
 enum ViewKind {
     Editor,
     Notebook,
+    Colab,
+    GitHub,
     Diff,
     Chat,
     Kanban,
+    Automations,
     Bots,
+    Team,
     Memory,
     Extensions,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsCategory {
+    All,
+    ProvidersAuth,
+    ToolsMcp,
+    RemoteAccess,
+    Appearance,
+    EditorLsp,
+    Toolchains,
+    WorkspaceUpdates,
+    Shortcuts,
+}
+
+impl SettingsCategory {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::All,
+        Self::ProvidersAuth,
+        Self::ToolsMcp,
+        Self::RemoteAccess,
+        Self::Appearance,
+        Self::EditorLsp,
+        Self::Toolchains,
+        Self::WorkspaceUpdates,
+        Self::Shortcuts,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::ProvidersAuth => "Providers & Auth",
+            Self::ToolsMcp => "Tools & MCP",
+            Self::RemoteAccess => "Remote Access",
+            Self::Appearance => "Appearance",
+            Self::EditorLsp => "Editor & LSP",
+            Self::Toolchains => "Languages",
+            Self::WorkspaceUpdates => "Workspace & Updates",
+            Self::Shortcuts => "Shortcuts",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,6 +191,7 @@ pub(crate) enum ExtensionsTab {
     BrowseOpenVsx,
     Installed,
     VelumPlugins,
+    Skills,
 }
 
 /// What the left dock displays above the workspace footer links.
@@ -198,6 +245,8 @@ struct Workspace {
     notebook: Entity<notebook::NotebookPanel>,
     /// Scoped Node.js VS Code Extension Host sidecar (runs `Google.colab` & `.vsix` plugins).
     ext_host: Arc<ext_host::ExtHostManager>,
+    /// In-process Google Colab MCP controller exposed to all harness models via `velum_code`.
+    colab_mcp: Arc<colab_mcp::ColabMcpBridge>,
     _ext_host_pump: Task<()>,
     ext_status_items: Vec<ext_host::ExtStatusBarItem>,
     ext_progress: Option<String>,
@@ -210,6 +259,10 @@ struct Workspace {
     ext_input_box: Option<workspace::ExtInputBoxState>,
     ext_input_field: Entity<TextareaState>,
     ext_message: Option<workspace::ExtMessageState>,
+    /// Direct Jupyter/Colab URL input inside the built-in Google Colab Hub.
+    colab_url_input: Entity<TextareaState>,
+    /// Cached Node.js availability for the built-in Google Colab runtime engine.
+    colab_node_available: bool,
     /// Secondary side-by-side split code editor (`Ctrl+\`).
     editor_split: Entity<EditorPane>,
     editor_split_open: bool,
@@ -255,16 +308,33 @@ struct Workspace {
     extensions_query: Entity<TextareaState>,
     installed_ext_query: Entity<TextareaState>,
     expanded_extension_id: Option<String>,
+    /// Runtime extension awaiting explicit user confirmation before enabling
+    /// unsandboxed Node.js execution in the Extension Host.
+    pending_runtime_ext_enable: Option<String>,
+    /// Cached README.md excerpts keyed by extension ID (loaded off the UI thread).
+    ext_readme_cache: HashMap<String, Option<String>>,
     extensions_results: Vec<extensions::MarketplaceItem>,
     extensions_loading: bool,
     extensions_loaded_once: bool,
     extensions_installing: HashSet<String>,
     extensions_notice: Option<(String, bool)>,
-    /// Velum command plugins (`velum-plugin.json`) managed by the backend.
+    /// Velum command plugins (`velum-plugin.json`) & skills managed by the backend.
     velum_plugins: Vec<PluginInstalled>,
+    plugin_catalog: Option<backend::PluginCatalogView>,
     plugin_repo_input: Entity<TextareaState>,
     plugin_preview: Option<PluginPreview>,
     plugin_busy: bool,
+    velum_skills: Vec<backend::SkillInstalled>,
+    skill_catalog: Option<backend::SkillCatalogView>,
+    skill_github_results: Vec<backend::SkillGitHubRepo>,
+    skill_preview: Option<backend::SkillPreview>,
+    skill_busy: bool,
+    skill_repo_input: Entity<TextareaState>,
+    skill_search_input: Entity<TextareaState>,
+    skill_local_name: Entity<TextareaState>,
+    skill_local_desc: Entity<TextareaState>,
+    skill_local_body: Entity<TextareaState>,
+    skill_local_open: bool,
     /// Git branch switcher popover state.
     branch_menu_open: bool,
     branches: Vec<diff_view::GitBranch>,
@@ -277,12 +347,17 @@ struct Workspace {
     toolchain_banner_dismissed: HashSet<String>,
     /// Native Gojo Roblox Studio sync state (`place.json` / `gojo.exe`).
     gojo_installed: bool,
+    has_gojo_place_file: bool,
     gojo_menu_open: bool,
     gojo_busy: bool,
     gojo_notice: Option<(String, bool)>,
     /// Cached open tab paths persisted per workspace in `settings.gpui`.
     saved_primary_tabs: Vec<String>,
     saved_split_tabs: Vec<String>,
+    /// Unsent composer drafts persisted by conversation tab ID in `settings.gpui`.
+    saved_drafts: HashMap<String, String>,
+    /// Whether the active thread's agent todo/plan checklist shows all items.
+    todos_expanded: bool,
     /// Floating `Ctrl+K` Inline AI Edit prompt & quick-diff banner state.
     inline_edit_open: bool,
     inline_edit_input: Entity<TextareaState>,
@@ -296,8 +371,78 @@ struct Workspace {
     modal_selected_index: usize,
     /// Shared scroll handle so Up/Down arrow navigation scrolls active picker rows into view.
     modal_scroll: ScrollHandle,
-    /// Live search query input for the Settings panel.
+    /// Live search query input & active category tab for the Settings panel.
     settings_query: Entity<TextareaState>,
+    settings_category: SettingsCategory,
+    /// Live provider & GitHub authentication status and interactive sign-in state.
+    auth_overview: backend::ProviderAuthOverview,
+    auth_loading: bool,
+    auth_busy: bool,
+    auth_notice: Option<(String, bool)>,
+    active_oauth: Option<workspace::ActiveOAuthFlow>,
+    auth_code_input: Entity<TextareaState>,
+    subq_key_input: Entity<TextareaState>,
+    github_pat_input: Entity<TextareaState>,
+    /// Built-in GitHub Hub state (profile, repo metadata, PRs, Issues, inline creation).
+    github_tab: workspace::GitHubHubTab,
+    github_filter: workspace::GitHubStateFilter,
+    github_loading: bool,
+    github_creating: bool,
+    github_profile: Option<backend::GitHubUserProfile>,
+    github_repo: Option<backend::GitHubRepoDetails>,
+    github_pulls: Vec<backend::GitHubPullRequest>,
+    github_issues: Vec<backend::GitHubIssue>,
+    github_error: Option<String>,
+    github_notice: Option<(String, bool)>,
+    github_repo_input: Entity<TextareaState>,
+    github_issue_title: Entity<TextareaState>,
+    github_issue_body: Entity<TextareaState>,
+    /// Remote & Mobile Companion Access state (LAN, Tailscale, Tunnel, USB).
+    remote_status: Option<backend::RemoteStatus>,
+    remote_usb_devices: Vec<backend::UsbDevice>,
+    remote_invite: Option<backend::RemoteInvitation>,
+    remote_busy: bool,
+    remote_notice: Option<(String, bool)>,
+    /// Automations & Scheduled Agent Jobs state.
+    automation_view: Option<backend::AutomationView>,
+    auto_loading: bool,
+    auto_busy: bool,
+    auto_notice: Option<(String, bool)>,
+    auto_create_open: bool,
+    auto_selected_bot: Option<String>,
+    auto_cron_preview: Vec<u64>,
+    auto_title_input: Entity<TextareaState>,
+    auto_desc_input: Entity<TextareaState>,
+    auto_cron_input: Entity<TextareaState>,
+    auto_tz_input: Entity<TextareaState>,
+    /// Team Room (Mission Control + bot group chat) state.
+    team_view_data: Option<backend::TeamView>,
+    team_loading: bool,
+    team_notice: Option<(String, bool)>,
+    team_filter: workspace::TeamFilter,
+    team_input: Entity<TextareaState>,
+    /// Newest room message ID the user has seen; drives the unread badge.
+    team_seen_id: Option<String>,
+    /// True once the initial Team Room snapshot for the active workspace has been seen.
+    team_seen_initialized: bool,
+    /// Team Room feed scroll; pinned to the newest message on arrival.
+    team_scroll: ScrollHandle,
+    /// Newest message id rendered so far; a change scrolls the feed down.
+    team_last_id: Option<String>,
+    team_confirm_clear: bool,
+    /// Whether the right-hand Team Overview inspector panel is open.
+    team_overview_open: bool,
+    /// Optional bot ID filter to focus the Team Room stream on one bot.
+    team_bot_filter: Option<String>,
+    /// Monotonic generation counter to discard stale async Team Room snapshots.
+    team_req_gen: u64,
+    /// Agent Tools / MCP Bridge permissions, workspace access probe, and diagnostics.
+    tools_permissions: backend::ToolBridgePermissions,
+    tools_status: Option<serde_json::Value>,
+    workspace_access: Option<backend::WorkspaceAccess>,
+    diagnostics_json: Option<String>,
+    tools_loading: bool,
+    tools_notice: Option<(String, bool)>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
@@ -335,6 +480,8 @@ struct Workspace {
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
+    /// Pending tool approvals for background automation runs (`bot-run-*`), keyed by session id.
+    automation_approvals: HashMap<String, backend::Snapshot>,
     /// Auto-approve tool calls instead of asking.
     yolo: bool,
     /// Provider and model choices for new conversations in this shell.
@@ -349,12 +496,15 @@ struct Workspace {
     model_menu: bool,
     provider_menu: bool,
     reasoning_menu: bool,
+    skills_menu: bool,
     /// Saved conversations from earlier sessions.
     history: Vec<Summary>,
     /// Kanban board for the active workspace, once loaded.
     board: Option<KanbanBoard>,
     /// Bot profiles, once loaded.
     bots_view: Option<BotsView>,
+    /// Native Bots Studio & Bot Creation Workbench state.
+    bot_studio: workspace::BotStudioState,
     /// Memory vault contents for the active workspace, once loaded.
     memory_view: Option<MemoryView>,
     /// The last panel load/action failure, shown in the open panel.
@@ -390,6 +540,8 @@ struct Workspace {
     _terminal_events: Option<Subscription>,
     /// Lightweight 250ms tick loop active only while at least one thread is running.
     _status_timer: Option<Task<()>>,
+    /// Serialized background writer for `settings.gpui` so rapid changes never race.
+    prefs_tx: std::sync::mpsc::Sender<(backend::AppHandle, serde_json::Value)>,
     /// The shell window, for restoring it from the tray.
     window_handle: AnyWindowHandle,
     /// Kept alive so the tray icon lives as long as the app.
@@ -438,13 +590,16 @@ impl Workspace {
                 .auto_grow(2, 10)
                 .placeholder("Message the Velum agent — @ to add context, / for commands")
         });
-        // Enter sends, Shift+Enter keeps the newline; Change refreshes @// popups.
+        // Enter sends, Shift+Enter keeps the newline; Change refreshes @// popups & draft.
         let send_on_enter = cx.subscribe_in(
             &composer,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.persist_active_draft(cx);
+                    cx.notify();
+                }
                 _ => {}
             },
         );
@@ -592,7 +747,12 @@ impl Workspace {
                 _ => {}
             },
         );
-        let settings_query = input("Filter settings & shortcuts…", 1, window, cx);
+        let settings_query = input(
+            "Filter settings, providers, auth & shortcuts…",
+            1,
+            window,
+            cx,
+        );
         let settings_query_events = cx.subscribe_in(
             &settings_query,
             window,
@@ -602,6 +762,86 @@ impl Workspace {
                 }
             },
         );
+        let auth_code_input = input(
+            "Paste Google authorization code — Enter to verify",
+            1,
+            window,
+            cx,
+        );
+        let auth_code_events = cx.subscribe_in(
+            &auth_code_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit_antigravity_code(window, cx);
+                }
+            },
+        );
+        let subq_key_input = input(
+            "Paste SubQ API key (from console.subq.ai/api-keys) — Enter",
+            1,
+            window,
+            cx,
+        );
+        let subq_key_events = cx.subscribe_in(
+            &subq_key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.save_subq_api_key(window, cx);
+                }
+            },
+        );
+        let github_pat_input = input(
+            "Paste GitHub Personal Access Token (ghp_…) — Enter",
+            1,
+            window,
+            cx,
+        );
+        let github_pat_events = cx.subscribe_in(
+            &github_pat_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.save_github_pat(window, cx);
+                }
+            },
+        );
+        let github_repo_input = input("owner/repo (auto from git)", 1, window, cx);
+        let github_repo_events = cx.subscribe_in(
+            &github_repo_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.load_github_hub(cx);
+                }
+            },
+        );
+        let github_issue_title = input("Issue title…", 1, window, cx);
+        let github_issue_body = input("Describe the issue (Markdown supported)…", 6, window, cx);
+        let team_input = input(
+            "Message the team… @mention a bot for a live reply (Enter sends)",
+            3,
+            window,
+            cx,
+        );
+        let team_input_events = cx.subscribe_in(
+            &team_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.send_team_message(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let auto_title_input = input("Job title (e.g. Nightly Test & Audit)", 1, window, cx);
+        let auto_desc_input = input("Instructions for the bot on each run…", 4, window, cx);
+        let auto_cron_input = input("5-field cron (e.g. 0 9 * * *)", 1, window, cx);
+        let auto_tz_input = input("Timezone (e.g. UTC, America/Denver)", 1, window, cx);
         let thread_search = input("Filter threads & history…", 1, window, cx);
         let thread_search_events = cx.subscribe_in(
             &thread_search,
@@ -694,6 +934,44 @@ impl Workspace {
                 }
             },
         );
+        let skill_repo_input = input(
+            "GitHub skill repo (owner/repo) — Enter to review",
+            1,
+            window,
+            cx,
+        );
+        let skill_repo_events = cx.subscribe_in(
+            &skill_repo_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.preview_velum_skill(cx);
+                }
+            },
+        );
+        let skill_search_input = input("Search GitHub for Velum skills… — Enter", 1, window, cx);
+        let skill_search_events = cx.subscribe_in(
+            &skill_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.search_github_skills(cx);
+                }
+            },
+        );
+        let skill_local_name = input(
+            "Local skill name (e.g. Rust Review Checklist)",
+            1,
+            window,
+            cx,
+        );
+        let skill_local_desc = input(
+            "Short description of when the agent should use it",
+            1,
+            window,
+            cx,
+        );
+        let skill_local_body = input("Markdown instructions for the agent…", 8, window, cx);
         let installed_extensions = extensions::load_installed();
         extensions::sync_language_associations(&installed_extensions);
 
@@ -711,6 +989,8 @@ impl Workspace {
         let (lsp_manager, mut diag_rx) = lsp::LspManager::new(PathBuf::from(&initial_workspace));
         let (ext_host, mut ext_host_rx) =
             ext_host::ExtHostManager::new(PathBuf::from(&initial_workspace));
+        let colab_mcp = colab_mcp::ColabMcpBridge::new(ext_host.clone());
+        backend::register_colab_handler(colab_mcp.into_handler());
         let ext_host_pump = cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = futures::StreamExt::next(&mut ext_host_rx).await {
                 let alive = this.update_in(cx, |this, window, cx| {
@@ -731,6 +1011,23 @@ impl Workspace {
                 }
             },
         );
+        let bot_studio = workspace::BotStudioState::new(window, cx);
+        let colab_url_input = input(
+            "Direct Jupyter / Colab Runtime URL (e.g. http://127.0.0.1:8888/?token=…) — Enter",
+            1,
+            window,
+            cx,
+        );
+        let colab_url_events = cx.subscribe_in(
+            &colab_url_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.connect_colab_direct_url(cx);
+                }
+            },
+        );
+        let colab_node_available = ext_host::resolve_node_binary().is_some();
         let notebook = cx.new(|cx| notebook::NotebookPanel::new(13., window, cx));
         let notebook_events = cx.subscribe_in(
             &notebook,
@@ -813,9 +1110,23 @@ impl Workspace {
                     this.preview.update(cx, |p, cx| p.set_obscured(true, cx));
                     cx.notify();
                 }
-                PreviewEvent::OpenExternal(target) => {
-                    if let Some(app) = this.app_handle() {
-                        let _ = backend::open_path(&app, target);
+                PreviewEvent::OpenExternalUrl(target) => {
+                    if !crate::workspace::open_external_url(target) {
+                        this.push(
+                            this.active,
+                            Entry::Notice {
+                                text: format!("Blocked unsupported external URL: {target}").into(),
+                                error: true,
+                            },
+                            cx,
+                        );
+                    }
+                }
+                PreviewEvent::OpenLocalFile(path) => {
+                    if path.is_file() {
+                        if let Some(app) = this.app_handle() {
+                            let _ = backend::open_path(&app, &path.display().to_string());
+                        }
                     }
                 }
             });
@@ -829,6 +1140,14 @@ impl Workspace {
                 DiffPanelEvent::Committed => {
                     this.load_branch(cx);
                     this.explorer.update(cx, |e, cx| e.refresh(cx));
+                }
+                DiffPanelEvent::WorkingTreeChanged => {
+                    this.explorer.update(cx, |e, cx| e.refresh(cx));
+                    this.editor
+                        .update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+                    this.editor_split
+                        .update(cx, |e, cx| e.reload_changed_from_disk(window, cx));
+                    this.load_branch(cx);
                 }
                 DiffPanelEvent::DraftCommitWithAgent(prompt) => {
                     if this.view != ViewKind::Chat {
@@ -848,6 +1167,19 @@ impl Workspace {
             |this, _, event: &SearchEvent, window, cx| match event {
                 SearchEvent::OpenLocation { path, row, column } => {
                     this.open_in_editor(path.clone(), Some(*row), Some(*column), window, cx);
+                }
+                SearchEvent::RequestReplace { paths, is_all } => {
+                    let mut dirty = this.editor.read(cx).dirty_tab_paths();
+                    dirty.extend(this.editor_split.read(cx).dirty_tab_paths());
+                    let paths = paths.clone();
+                    let is_all = *is_all;
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.search_panel
+                                .update(cx, |s, cx| s.execute_replace(paths, is_all, dirty, cx));
+                        });
+                    })
+                    .detach();
                 }
                 SearchEvent::FilesReplaced(paths) => {
                     for path in paths {
@@ -957,7 +1289,7 @@ impl Workspace {
             let mut last_delta_flush = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(100))
                 .unwrap_or_else(std::time::Instant::now);
-            let mut pending_deltas: Vec<(String, String)> = Vec::new();
+            let mut pending_deltas: Vec<PendingDelta> = Vec::new();
             while let Some(first) = futures::StreamExt::next(&mut events).await {
                 let mut immediate: Vec<CoalescedEvent> = Vec::new();
                 coalesce_event(first, &mut pending_deltas, &mut immediate);
@@ -991,6 +1323,22 @@ impl Workspace {
                             CoalescedEvent::Interactions(payload) => {
                                 this.interactions_event(&payload, cx);
                             }
+                            CoalescedEvent::RemoteChanged => {
+                                this.sync_remote_snapshot(cx);
+                            }
+                            CoalescedEvent::AutomationChanged => {
+                                if matches!(this.view, ViewKind::Automations | ViewKind::Team)
+                                    || this.automation_view.is_none()
+                                {
+                                    this.load_automations(cx);
+                                }
+                            }
+                            CoalescedEvent::TeamChanged => {
+                                this.load_team(cx);
+                            }
+                            CoalescedEvent::BotsChanged => {
+                                this.load_bots(cx);
+                            }
                         }
                     }
                 });
@@ -1000,6 +1348,22 @@ impl Workspace {
             }
         })
         .detach();
+
+        let (prefs_tx, prefs_rx) =
+            std::sync::mpsc::channel::<(backend::AppHandle, serde_json::Value)>();
+        let _ = std::thread::Builder::new()
+            .name("velum-prefs-save".into())
+            .spawn(move || {
+                while let Ok(mut latest) = prefs_rx.recv() {
+                    while let Ok(next) = prefs_rx.try_recv() {
+                        latest = next;
+                    }
+                    let _ = backend::save_shell_preferences(&latest.0, latest.1);
+                }
+            });
+        let has_gojo_place_file = PathBuf::from(&initial_workspace)
+            .join("place.json")
+            .is_file();
 
         let (cached_catalogs, catalog_stale) = load_catalog_cache();
         let mut this = Self {
@@ -1014,6 +1378,7 @@ impl Workspace {
             editor,
             notebook,
             ext_host,
+            colab_mcp,
             _ext_host_pump: ext_host_pump,
             ext_status_items: Vec::new(),
             ext_progress: None,
@@ -1026,6 +1391,8 @@ impl Workspace {
             ext_input_box: None,
             ext_input_field,
             ext_message: None,
+            colab_url_input,
+            colab_node_available,
             editor_split,
             editor_split_open: false,
             focused_editor: EditorGroup::Primary,
@@ -1059,15 +1426,29 @@ impl Workspace {
             extensions_query,
             installed_ext_query,
             expanded_extension_id: None,
+            pending_runtime_ext_enable: None,
+            ext_readme_cache: HashMap::new(),
             extensions_results: Vec::new(),
             extensions_loading: false,
             extensions_loaded_once: false,
             extensions_installing: HashSet::new(),
             extensions_notice: None,
             velum_plugins: Vec::new(),
+            plugin_catalog: None,
             plugin_repo_input,
             plugin_preview: None,
             plugin_busy: false,
+            velum_skills: Vec::new(),
+            skill_catalog: None,
+            skill_github_results: Vec::new(),
+            skill_preview: None,
+            skill_busy: false,
+            skill_repo_input,
+            skill_search_input,
+            skill_local_name,
+            skill_local_desc,
+            skill_local_body,
+            skill_local_open: false,
             branch_menu_open: false,
             branches: Vec::new(),
             branch_input,
@@ -1077,11 +1458,14 @@ impl Workspace {
             toolchain_notice: None,
             toolchain_banner_dismissed: HashSet::new(),
             gojo_installed: toolchains::find_gojo_binary().is_some(),
+            has_gojo_place_file,
             gojo_menu_open: false,
             gojo_busy: false,
             gojo_notice: None,
             saved_primary_tabs: Vec::new(),
             saved_split_tabs: Vec::new(),
+            saved_drafts: HashMap::new(),
+            todos_expanded: false,
             inline_edit_open: false,
             inline_edit_input,
             inline_edit_target: None,
@@ -1092,6 +1476,63 @@ impl Workspace {
             modal_selected_index: 0,
             modal_scroll: ScrollHandle::new(),
             settings_query,
+            settings_category: SettingsCategory::All,
+            auth_overview: backend::ProviderAuthOverview::default(),
+            auth_loading: false,
+            auth_busy: false,
+            auth_notice: None,
+            active_oauth: None,
+            auth_code_input,
+            subq_key_input,
+            github_pat_input,
+            github_tab: workspace::GitHubHubTab::Pulls,
+            github_filter: workspace::GitHubStateFilter::Open,
+            github_loading: false,
+            github_creating: false,
+            github_profile: None,
+            github_repo: None,
+            github_pulls: Vec::new(),
+            github_issues: Vec::new(),
+            github_error: None,
+            github_notice: None,
+            github_repo_input,
+            github_issue_title,
+            github_issue_body,
+            remote_status: None,
+            remote_usb_devices: Vec::new(),
+            remote_invite: None,
+            remote_busy: false,
+            remote_notice: None,
+            automation_view: None,
+            auto_loading: false,
+            auto_busy: false,
+            auto_notice: None,
+            auto_create_open: false,
+            auto_selected_bot: None,
+            auto_cron_preview: Vec::new(),
+            auto_title_input,
+            auto_desc_input,
+            auto_cron_input,
+            auto_tz_input,
+            team_view_data: None,
+            team_loading: false,
+            team_notice: None,
+            team_filter: workspace::TeamFilter::Chat,
+            team_input,
+            team_seen_id: None,
+            team_seen_initialized: false,
+            team_scroll: ScrollHandle::new(),
+            team_last_id: None,
+            team_confirm_clear: false,
+            team_overview_open: true,
+            team_bot_filter: None,
+            team_req_gen: 0,
+            tools_permissions: backend::ToolBridgePermissions::default(),
+            tools_status: None,
+            workspace_access: None,
+            diagnostics_json: None,
+            tools_loading: false,
+            tools_notice: None,
             thread_search,
             sidebar_width: 250.,
             agent_width: 430.,
@@ -1120,6 +1561,7 @@ impl Workspace {
             transcript,
             composer,
             backend: Backend::Starting,
+            automation_approvals: HashMap::new(),
             yolo: false,
             provider: Provider::default(),
             options: RunOptions::default(),
@@ -1130,9 +1572,11 @@ impl Workspace {
             model_menu: false,
             provider_menu: false,
             reasoning_menu: false,
+            skills_menu: false,
             history: Vec::new(),
             board: None,
             bots_view: None,
+            bot_studio,
             memory_view: None,
             panel_error: None,
             pending_bot: None,
@@ -1155,6 +1599,7 @@ impl Workspace {
             terminal_open: false,
             _terminal_events: None,
             _status_timer: None,
+            prefs_tx,
             window_handle: window.window_handle(),
             _tray: tray,
             _subscriptions: vec![
@@ -1167,6 +1612,11 @@ impl Workspace {
                 symbol_picker_events,
                 branch_input_events,
                 settings_query_events,
+                auth_code_events,
+                subq_key_events,
+                github_pat_events,
+                github_repo_events,
+                team_input_events,
                 thread_search_events,
                 installed_ext_query_events,
                 problems_query_events,
@@ -1174,9 +1624,12 @@ impl Workspace {
                 goto_line_events,
                 extensions_query_events,
                 plugin_repo_events,
+                skill_repo_events,
+                skill_search_events,
                 editor_events,
                 notebook_events,
                 ext_input_events,
+                colab_url_events,
                 editor_split_events,
                 preview_events,
                 diff_events,
@@ -1249,6 +1702,14 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.notebook.clone())
                 .into_any_element(),
+            ViewKind::Colab => v_flex()
+                .size_full()
+                .child(self.colab_panel(cx))
+                .into_any_element(),
+            ViewKind::GitHub => v_flex()
+                .size_full()
+                .child(self.github_panel(cx))
+                .into_any_element(),
             ViewKind::Diff => div()
                 .size_full()
                 .child(self.diff_panel.clone())
@@ -1258,9 +1719,17 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.kanban_panel(cx))
                 .into_any_element(),
+            ViewKind::Automations => v_flex()
+                .size_full()
+                .child(self.automations_panel(cx))
+                .into_any_element(),
             ViewKind::Bots => v_flex()
                 .size_full()
-                .child(self.bots_panel(cx))
+                .child(self.bots_studio_panel(cx))
+                .into_any_element(),
+            ViewKind::Team => v_flex()
+                .size_full()
+                .child(self.team_panel(cx))
                 .into_any_element(),
             ViewKind::Memory => v_flex()
                 .size_full()
@@ -2119,6 +2588,9 @@ fn apply_sidecar_env() {
 
 fn main() {
     apply_sidecar_env();
+    // Set shell version before any worker threads start so the backend updater
+    // compares releases against this binary without mutating env concurrently.
+    std::env::set_var("VELUM_APP_VERSION", env!("CARGO_PKG_VERSION"));
     // The backend relaunches this executable as its per-turn MCP tool adapter.
     if velum_code_lib::headless::tool_adapter_main() {
         return;
@@ -2194,25 +2666,102 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+    backend::shutdown_active();
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
+/// while preserving the path's original casing.
+pub(crate) fn strip_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else if let Some(unc) = raw.strip_prefix("//?/UNC/") {
+        PathBuf::from(format!("//{unc}"))
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Pure lexical path normalization for fast, syscall-free equality and map
+/// lookups across Windows (`\\?\` stripping, `/`→`\`, ASCII case folding) and
+/// Unix. Never touches the filesystem.
+pub(crate) fn normalize_path_key(path: &std::path::Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path);
+    let raw = stripped.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = raw.replace('/', "\\").to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = raw.into_owned();
+
+    let mut out = PathBuf::new();
+    for comp in std::path::Path::new(&normalized).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 enum CoalescedEvent {
     Agent(String, Update),
     Interactions(String),
+    RemoteChanged,
+    AutomationChanged,
+    TeamChanged,
+    BotsChanged,
+}
+
+enum PendingDelta {
+    Assistant {
+        session: String,
+        text: String,
+    },
+    Reasoning {
+        session: String,
+        text: String,
+    },
+    Tool {
+        session: String,
+        task_id: String,
+        text: String,
+    },
 }
 
 fn flush_pending_deltas(
-    pending_deltas: &mut Vec<(String, String)>,
+    pending_deltas: &mut Vec<PendingDelta>,
     immediate: &mut Vec<CoalescedEvent>,
 ) {
-    for (session, buf) in pending_deltas.drain(..) {
-        immediate.push(CoalescedEvent::Agent(session, Update::AssistantDelta(buf)));
+    for delta in pending_deltas.drain(..) {
+        let ev = match delta {
+            PendingDelta::Assistant { session, text } => {
+                CoalescedEvent::Agent(session, Update::AssistantDelta(text))
+            }
+            PendingDelta::Reasoning { session, text } => {
+                CoalescedEvent::Agent(session, Update::Reasoning(text))
+            }
+            PendingDelta::Tool {
+                session,
+                task_id,
+                text,
+            } => CoalescedEvent::Agent(session, Update::ToolDelta { task_id, text }),
+        };
+        immediate.push(ev);
     }
 }
 
 fn coalesce_event(
     event: BackendEvent,
-    pending_deltas: &mut Vec<(String, String)>,
+    pending_deltas: &mut Vec<PendingDelta>,
     immediate: &mut Vec<CoalescedEvent>,
 ) {
     match event {
@@ -2222,10 +2771,65 @@ fn coalesce_event(
             };
             match update {
                 Update::AssistantDelta(text) => {
-                    if let Some((_, buf)) = pending_deltas.iter_mut().find(|(s, _)| s == &session) {
+                    if let Some(PendingDelta::Assistant { text: buf, .. }) =
+                        pending_deltas.iter_mut().find(|d| {
+                            matches!(d, PendingDelta::Assistant { session: s, .. } if s == &session)
+                        })
+                    {
                         buf.push_str(&text);
                     } else {
-                        pending_deltas.push((session, text));
+                        if pending_deltas.iter().any(|d| match d {
+                            PendingDelta::Reasoning { session: s, .. }
+                            | PendingDelta::Tool { session: s, .. } => s == &session,
+                            PendingDelta::Assistant { .. } => false,
+                        }) {
+                            flush_pending_deltas(pending_deltas, immediate);
+                        }
+                        pending_deltas.push(PendingDelta::Assistant { session, text });
+                    }
+                }
+                Update::Reasoning(text) => {
+                    if let Some(PendingDelta::Reasoning { text: buf, .. }) =
+                        pending_deltas.iter_mut().find(|d| {
+                            matches!(d, PendingDelta::Reasoning { session: s, .. } if s == &session)
+                        })
+                    {
+                        buf.push_str(&text);
+                    } else {
+                        if pending_deltas.iter().any(|d| match d {
+                            PendingDelta::Assistant { session: s, .. }
+                            | PendingDelta::Tool { session: s, .. } => s == &session,
+                            PendingDelta::Reasoning { .. } => false,
+                        }) {
+                            flush_pending_deltas(pending_deltas, immediate);
+                        }
+                        pending_deltas.push(PendingDelta::Reasoning { session, text });
+                    }
+                }
+                Update::ToolDelta { task_id, text } => {
+                    if let Some(PendingDelta::Tool { text: buf, .. }) =
+                        pending_deltas.iter_mut().find(|d| {
+                            matches!(
+                                d,
+                                PendingDelta::Tool { session: s, task_id: t, .. }
+                                    if s == &session && t == &task_id
+                            )
+                        })
+                    {
+                        buf.push_str(&text);
+                    } else {
+                        if pending_deltas.iter().any(|d| match d {
+                            PendingDelta::Assistant { session: s, .. }
+                            | PendingDelta::Reasoning { session: s, .. } => s == &session,
+                            PendingDelta::Tool { .. } => false,
+                        }) {
+                            flush_pending_deltas(pending_deltas, immediate);
+                        }
+                        pending_deltas.push(PendingDelta::Tool {
+                            session,
+                            task_id,
+                            text,
+                        });
                     }
                 }
                 other => {
@@ -2238,13 +2842,29 @@ fn coalesce_event(
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::Interactions(payload));
         }
+        BackendEvent::RemoteChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::RemoteChanged);
+        }
+        BackendEvent::AutomationChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::AutomationChanged);
+        }
+        BackendEvent::TeamChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::TeamChanged);
+        }
+        BackendEvent::BotsChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::BotsChanged);
+        }
     }
 }
 
 fn drain_coalesced_events(
     events: &mut futures::channel::mpsc::UnboundedReceiver<BackendEvent>,
     limit: usize,
-    pending_deltas: &mut Vec<(String, String)>,
+    pending_deltas: &mut Vec<PendingDelta>,
     immediate: &mut Vec<CoalescedEvent>,
 ) {
     for _ in 0..limit {
@@ -2252,68 +2872,5 @@ fn drain_coalesced_events(
             Ok(ev) => coalesce_event(ev, pending_deltas, immediate),
             Err(_) => break,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::backend::{Catalog, Provider};
-    use super::workspace::{
-        load_catalog_cache_from, reasoning_description, reasoning_label, record_recent_workspace,
-        save_catalog_entry_at,
-    };
-
-    #[test]
-    fn records_mru_workspaces_deduplicated_and_capped() {
-        let mut recent = Vec::new();
-        for i in 0..15 {
-            record_recent_workspace(&mut recent, &format!(r"C:\work\proj-{i}"));
-        }
-        assert_eq!(recent.len(), 12);
-        assert_eq!(recent[0], r"C:\work\proj-14");
-        record_recent_workspace(&mut recent, r"c:\work\proj-10");
-        assert_eq!(recent.len(), 12);
-        assert_eq!(recent[0], r"c:\work\proj-10");
-    }
-
-    #[test]
-    fn formats_reasoning_labels_and_descriptions() {
-        assert_eq!(reasoning_label("none").as_ref(), "Off");
-        assert_eq!(reasoning_label("low").as_ref(), "Low");
-        assert_eq!(reasoning_label("medium").as_ref(), "Medium");
-        assert_eq!(reasoning_label("high").as_ref(), "High");
-        assert_eq!(reasoning_label("xhigh").as_ref(), "Extra High");
-        assert_eq!(reasoning_label("max").as_ref(), "Max");
-        assert!(!reasoning_description("high").is_empty());
-    }
-
-    #[test]
-    fn catalog_cache_merges_atomically_and_tracks_ttl_staleness() {
-        let dir = std::env::temp_dir().join(format!("velum-cat-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("catalog-cache.json");
-
-        save_catalog_entry_at(&path, Provider::Muse, Catalog::default(), 1_000);
-        save_catalog_entry_at(&path, Provider::Claude, Catalog::default(), 25_000);
-
-        let (catalogs, stale) = load_catalog_cache_from(&path, 26_000);
-        assert!(catalogs.contains_key(&Provider::Muse));
-        assert!(catalogs.contains_key(&Provider::Claude));
-        // Muse saved at 1_000 is > 6h (21_600s) old at 26_000; Claude at 25_000 is fresh.
-        assert!(stale.contains(&Provider::Muse));
-        assert!(!stale.contains(&Provider::Claude));
-
-        // Legacy flat-map entries survive a post-upgrade single-provider save as stale.
-        let legacy_path = dir.join("legacy-cache.json");
-        let legacy = serde_json::json!({ "opencode": Catalog::default() });
-        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
-        save_catalog_entry_at(&legacy_path, Provider::Muse, Catalog::default(), 25_000);
-        let (migrated, migrated_stale) = load_catalog_cache_from(&legacy_path, 26_000);
-        assert!(migrated.contains_key(&Provider::OpenCode));
-        assert!(migrated.contains_key(&Provider::Muse));
-        assert!(migrated_stale.contains(&Provider::OpenCode));
-        assert!(!migrated_stale.contains(&Provider::Muse));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

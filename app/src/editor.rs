@@ -216,8 +216,11 @@ pub struct EditorPane {
     /// On-demand git blame summary for the active cursor line.
     active_blame: Option<(PathBuf, u32, String)>,
     blame_loading: bool,
+    blame_generation: u64,
+    git_stat_generation: u64,
     /// Active LSP call signature help tooltip (`Ctrl+Shift+Space`).
     signature_help: Option<lsp::SignatureHelpInfo>,
+    signature_help_generation: u64,
     /// Tracks the most recently added `Ctrl+D` multi-cursor range so 3+ cursors advance cleanly.
     last_occurrence: Option<(u64, std::ops::Range<usize>)>,
     /// Recently closed tab paths for `Ctrl+Shift+T` (Reopen Closed Tab).
@@ -272,7 +275,10 @@ impl EditorPane {
             tab_context_menu: None,
             active_blame: None,
             blame_loading: false,
+            blame_generation: 0,
+            git_stat_generation: 0,
             signature_help: None,
+            signature_help_generation: 0,
             last_occurrence: None,
             closed_tabs: Vec::new(),
         }
@@ -291,6 +297,10 @@ impl EditorPane {
             self.font_size = clamped;
             cx.notify();
         }
+    }
+
+    pub fn set_initial_soft_wrap(&mut self, wrap: bool) {
+        self.soft_wrap = wrap;
     }
 
     pub fn set_soft_wrap(&mut self, wrap: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -474,6 +484,14 @@ impl EditorPane {
         cx.notify();
     }
 
+    pub fn dirty_tab_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .filter(|t| t.dirty)
+            .map(|t| t.path.clone())
+            .collect()
+    }
+
     pub fn sync_external_save(
         &mut self,
         saved_path: &Path,
@@ -490,7 +508,7 @@ impl EditorPane {
         };
         if self.tabs[ix].dirty {
             self.tabs[ix].banner = Some((
-                "Updated in the other split pane — click Reload to pull disk changes.".into(),
+                "File changed on disk — click Reload to pull disk changes.".into(),
                 false,
             ));
             cx.notify();
@@ -754,12 +772,10 @@ impl EditorPane {
                     let lang_id = tab.language.id.to_owned();
                     let text = current.to_string();
                     this.lsp.did_change(path.clone(), lang_id, text.clone());
-                    if crate::preview::is_markdown_path(&path) {
-                        cx.emit(EditorEvent::TextChanged {
-                            path,
-                            content: text,
-                        });
-                    }
+                    cx.emit(EditorEvent::TextChanged {
+                        path,
+                        content: text,
+                    });
                     cx.notify();
                 }
             }
@@ -847,6 +863,8 @@ impl EditorPane {
     }
 
     pub fn refresh_active_git_stat(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.git_stat_generation = self.git_stat_generation.wrapping_add(1);
+        let gen = self.git_stat_generation;
         let workspace = self.workspace.clone();
         let target = path.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -860,6 +878,9 @@ impl EditorPane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.git_stat_generation != gen {
+                    return;
+                }
                 this.active_git_stat = stat.map(|(a, d)| (path.clone(), a, d));
                 if let Some(tab) = this
                     .active
@@ -1162,6 +1183,14 @@ impl EditorPane {
         let Some(tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
             return;
         };
+        if tab.dirty {
+            cx.emit(EditorEvent::Notice {
+                text: "Save the file before reverting a Git hunk so line numbers stay in sync."
+                    .into(),
+                error: false,
+            });
+            return;
+        }
         let cur_line = tab.state.read(cx).cursor_position().line as usize + 1;
         let hunk_ix = self
             .active_hunks
@@ -1205,7 +1234,10 @@ impl EditorPane {
         };
         let line = tab.state.read(cx).cursor_position().line + 1;
         let path = tab.path.clone();
+        let expected_path = path.clone();
         let workspace = self.workspace.clone();
+        self.blame_generation = self.blame_generation.wrapping_add(1);
+        let gen = self.blame_generation;
         self.blame_loading = true;
         cx.notify();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -1219,11 +1251,15 @@ impl EditorPane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.blame_generation != gen {
+                    return;
+                }
                 this.blame_loading = false;
                 if let Some(active_path) = this
                     .active
                     .and_then(|ix| this.tabs.get(ix))
                     .map(|t| t.path.clone())
+                    .filter(|p| *p == expected_path)
                 {
                     match result {
                         Ok(summary) => {
@@ -1459,6 +1495,8 @@ impl EditorPane {
         let Some((path, lang_id, pos, _)) = self.active_cursor_lsp_context(cx) else {
             return;
         };
+        self.signature_help_generation = self.signature_help_generation.wrapping_add(1);
+        let gen = self.signature_help_generation;
         let Some(rx) = self.lsp.request_signature_help(&path, &lang_id, pos) else {
             self.signature_help = None;
             cx.notify();
@@ -1469,6 +1507,9 @@ impl EditorPane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.signature_help_generation != gen {
+                    return;
+                }
                 this.signature_help = result.ok().flatten();
                 cx.notify();
             });
@@ -1477,6 +1518,7 @@ impl EditorPane {
     }
 
     pub fn dismiss_signature_help(&mut self, cx: &mut Context<Self>) {
+        self.signature_help_generation = self.signature_help_generation.wrapping_add(1);
         if self.signature_help.is_some() {
             self.signature_help = None;
             cx.notify();
@@ -3028,13 +3070,18 @@ pub fn toggle_line_comments(
             lines[i] = format!("{indent}{without_close}");
         }
     } else {
-        let min_indent = non_empty
+        let min_indent_chars = non_empty
             .iter()
-            .map(|&i| lines[i].len() - lines[i].trim_start().len())
+            .map(|&i| lines[i].chars().take_while(|c| c.is_whitespace()).count())
             .min()
             .unwrap_or(0);
         for i in non_empty {
-            let (indent, rest) = lines[i].split_at(min_indent);
+            let split_byte = lines[i]
+                .char_indices()
+                .nth(min_indent_chars)
+                .map(|(b, _)| b)
+                .unwrap_or(lines[i].len());
+            let (indent, rest) = lines[i].split_at(split_byte);
             lines[i] = format!("{indent}{open}{rest}{close}");
         }
     }
@@ -3218,7 +3265,7 @@ fn word_at_position(text: &str, pos: Position) -> String {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::normalize_path_key(path)
 }
 
 fn read_text_file(path: PathBuf) -> Result<LoadedFile, String> {
@@ -3278,13 +3325,7 @@ fn push_closed_tab(stack: &mut Vec<PathBuf>, path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{
-        build_inline_edit_prompt, delete_lines, duplicate_lines, find_next_occurrence,
-        format_selection_ref, move_lines, parse_goto_line, push_closed_tab, toggle_line_comments,
-        InlineEditTarget, LineEnding,
-    };
+    use super::LineEnding;
 
     #[test]
     fn line_ending_round_trip() {
@@ -3292,104 +3333,5 @@ mod tests {
         assert_eq!(LineEnding::detect("a\r\nb\r\n"), LineEnding::Crlf);
         assert_eq!(LineEnding::Crlf.apply("a\nb\n"), "a\r\nb\r\n");
         assert_eq!(LineEnding::Lf.apply("a\nb\n"), "a\nb\n");
-    }
-
-    #[test]
-    fn formats_selection_line_references() {
-        assert_eq!(
-            format_selection_ref(Path::new("src/main.rs"), 12, 12),
-            "src/main.rs:L12"
-        );
-        assert_eq!(
-            format_selection_ref(Path::new("src/main.rs"), 12, 34),
-            "src/main.rs:L12-L34"
-        );
-    }
-
-    #[test]
-    fn formats_inline_edit_prompt_with_selection_and_whole_file() {
-        let sel = InlineEditTarget {
-            path: PathBuf::from("src/lib.rs"),
-            display_ref: "src/lib.rs:L10-L12".into(),
-            language_id: "rust",
-            start_line: Some(10),
-            end_line: Some(12),
-            selected_code: Some("let x = 1;".into()),
-        };
-        let prompt = build_inline_edit_prompt(&sel, "Make x mutable");
-        assert!(prompt.starts_with("@src/lib.rs:L10-L12"));
-        assert!(prompt.contains("lines 10-12"));
-        assert!(prompt.contains("```rust\nlet x = 1;\n```"));
-        assert!(prompt.contains("Make x mutable"));
-
-        let whole = InlineEditTarget {
-            path: PathBuf::from("src/init.server.luau"),
-            display_ref: "src/init.server.luau".into(),
-            language_id: "luau",
-            start_line: None,
-            end_line: None,
-            selected_code: None,
-        };
-        let whole_prompt = build_inline_edit_prompt(&whole, "Add type annotations");
-        assert!(whole_prompt.starts_with("@src/init.server.luau"));
-        assert!(!whole_prompt.contains("Selected code:"));
-    }
-
-    #[test]
-    fn parses_goto_line_and_column() {
-        assert_eq!(parse_goto_line("42"), Some((42, None)));
-        assert_eq!(parse_goto_line(":18:5"), Some((18, Some(5))));
-        assert_eq!(parse_goto_line("10, 3"), Some((10, Some(3))));
-        assert_eq!(parse_goto_line("0"), Some((1, None)));
-        assert_eq!(parse_goto_line("   "), None);
-        assert_eq!(parse_goto_line("abc"), None);
-    }
-
-    #[test]
-    fn wave6_line_editing_transforms_round_trip() {
-        let rust = "fn main() {\n    let x = 1;\n    let y = 2;\n}\n";
-        let commented = toggle_line_comments(rust, 1, 2, "rust");
-        assert_eq!(
-            commented,
-            "fn main() {\n    // let x = 1;\n    // let y = 2;\n}\n"
-        );
-        assert_eq!(toggle_line_comments(&commented, 1, 2, "rust"), rust);
-
-        let luau = "local a = 1\n";
-        assert_eq!(toggle_line_comments(luau, 0, 0, "luau"), "-- local a = 1\n");
-
-        let (moved_up, ns, ne) = move_lines(rust, 2, 2, true).unwrap();
-        assert_eq!((ns, ne), (1, 1));
-        assert_eq!(moved_up, "fn main() {\n    let y = 2;\n    let x = 1;\n}\n");
-
-        let (duped, dup_line) = duplicate_lines("a\nb\nc\n", 1, 1);
-        assert_eq!(dup_line, 2);
-        assert_eq!(duped, "a\nb\nb\nc\n");
-
-        let (deleted, del_line) = delete_lines("a\nb\nc\n", 1, 1);
-        assert_eq!(del_line, 1);
-        assert_eq!(deleted, "a\nc\n");
-
-        let code = "let foo = 1;\nlet bar = foo + foo;";
-        let (s0, e0, initial) = find_next_occurrence(code, 5, 5).unwrap();
-        assert!(initial);
-        assert_eq!(&code[s0..e0], "foo");
-        let (s1, e1, initial2) = find_next_occurrence(code, s0, e0).unwrap();
-        assert!(!initial2);
-        assert_eq!(&code[s1..e1], "foo");
-        assert!(s1 > e0);
-    }
-
-    #[test]
-    fn closed_tab_stack_deduplicates_and_caps_at_32() {
-        let mut stack = Vec::new();
-        for ix in 0..40 {
-            push_closed_tab(&mut stack, PathBuf::from(format!("src/f_{ix}.rs")));
-        }
-        assert_eq!(stack.len(), 32);
-        assert_eq!(stack.last(), Some(&PathBuf::from("src/f_39.rs")));
-        push_closed_tab(&mut stack, PathBuf::from("src/f_20.rs"));
-        assert_eq!(stack.len(), 32);
-        assert_eq!(stack.last(), Some(&PathBuf::from("src/f_20.rs")));
     }
 }

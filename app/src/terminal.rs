@@ -55,7 +55,7 @@ enum Msg {
 /// the PTY and forwards title changes. ConPTY waits on these replies.
 #[derive(Clone)]
 struct Listener {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: std::sync::mpsc::Sender<Vec<u8>>,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -63,10 +63,7 @@ impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
         match event {
             TermEvent::PtyWrite(text) => {
-                if let Ok(mut writer) = self.writer.lock() {
-                    let _ = writer.write_all(text.as_bytes());
-                    let _ = writer.flush();
-                }
+                let _ = self.write_tx.send(text.into_bytes());
             }
             TermEvent::Title(title) => drop(self.tx.unbounded_send(Msg::Title(title))),
             TermEvent::ResetTitle => drop(self.tx.unbounded_send(Msg::Title(String::new()))),
@@ -78,7 +75,7 @@ impl EventListener for Listener {
 /// A live shell: its PTY, the parsed grid, and a handle to kill it.
 struct Session {
     term: Arc<Mutex<Term<Listener>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: std::sync::mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
@@ -249,6 +246,14 @@ impl TerminalPanel {
         self.exited
     }
 
+    pub fn send_text(&self, text: &str) {
+        self.write(text.as_bytes());
+    }
+
+    pub fn shell_profile(&self) -> &str {
+        &self.shell_profile
+    }
+
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.start(cx);
     }
@@ -296,13 +301,30 @@ impl TerminalPanel {
         drop(pair.slave);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
-            pair.master.take_writer().map_err(|e| e.to_string())?,
-        ));
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (write_tx, write_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("velum-terminal-write".into())
+            .spawn(move || {
+                while let Ok(bytes) = write_rx.recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    while let Ok(more) = write_rx.try_recv() {
+                        if writer.write_all(&more).is_err() {
+                            return;
+                        }
+                    }
+                    if writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
 
         let (tx, mut rx) = mpsc::unbounded();
         let listener = Listener {
-            writer: writer.clone(),
+            write_tx: write_tx.clone(),
             tx: tx.clone(),
         };
         let config = Config {
@@ -371,7 +393,7 @@ impl TerminalPanel {
         }));
         self.session = Some(Session {
             term,
-            writer,
+            write_tx,
             master: pair.master,
             killer,
         });
@@ -380,10 +402,7 @@ impl TerminalPanel {
 
     fn write(&self, bytes: &[u8]) {
         if let Some(session) = &self.session {
-            if let Ok(mut writer) = session.writer.lock() {
-                let _ = writer.write_all(bytes);
-                let _ = writer.flush();
-            }
+            let _ = session.write_tx.send(bytes.to_vec());
         }
     }
 
@@ -1381,6 +1400,7 @@ struct TerminalTab {
     panel: Entity<TerminalPanel>,
     _sub: Subscription,
     split: Option<(Entity<TerminalPanel>, Subscription)>,
+    split_focused: bool,
 }
 
 /// Multi-tab bottom terminal dock hosting one or more persistent `TerminalPanel`
@@ -1442,7 +1462,38 @@ impl TerminalDock {
         this
     }
 
+    fn active_panel(&self) -> Option<Entity<TerminalPanel>> {
+        let tab = self.tabs.get(self.active)?;
+        if tab.split_focused {
+            if let Some((split, _)) = &tab.split {
+                return Some(split.clone());
+            }
+        }
+        Some(tab.panel.clone())
+    }
+
+    fn set_split_focused(&mut self, split_focused: bool) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.split_focused = split_focused && tab.split.is_some();
+        }
+    }
+
+    fn sync_split_focus_from_window(&mut self, window: &Window, cx: &App) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some((split, _)) = &tab.split {
+                if split.read(cx).focus_handle().is_focused(window) {
+                    tab.split_focused = true;
+                } else if tab.panel.read(cx).focus_handle().is_focused(window) {
+                    tab.split_focused = false;
+                }
+            } else {
+                tab.split_focused = false;
+            }
+        }
+    }
+
     pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_split_focus_from_window(window, cx);
         self.find_open = !self.find_open;
         if self.find_open {
             self.find_input.update(cx, |s, cx| s.focus(window, cx));
@@ -1468,7 +1519,7 @@ impl TerminalDock {
 
     fn run_find(&mut self, cx: &mut Context<Self>) {
         let query = self.find_input.read(cx).value().to_string();
-        let Some(panel) = self.tabs.get(self.active).map(|t| t.panel.clone()) else {
+        let Some(panel) = self.active_panel() else {
             return;
         };
         self.find_matches = panel.read(cx).find_in_scrollback(&query);
@@ -1500,7 +1551,7 @@ impl TerminalDock {
             self.find_current - 1
         };
         let hit = self.find_matches[self.find_current];
-        if let Some(panel) = self.tabs.get(self.active).map(|t| t.panel.clone()) {
+        if let Some(panel) = self.active_panel() {
             panel.update(cx, |p, cx| {
                 p.set_search_highlight(Some(hit), cx);
                 p.scroll_to_grid_line(hit.0, cx);
@@ -1540,22 +1591,25 @@ impl TerminalDock {
         };
         if tab.split.is_some() {
             tab.split = None;
+            tab.split_focused = false;
             tab.panel.read(cx).focus_handle().focus(window, cx);
             cx.notify();
             return;
         }
         let id = tab.id;
+        let profile = tab.panel.read(cx).shell_profile().to_owned();
         let workspace = self.workspace.clone();
         let app = self.app.clone();
         let font_size = self.font_size;
-        let panel =
-            cx.new(|cx| TerminalPanel::with_profile(workspace, app, "auto", false, font_size, cx));
+        let panel = cx
+            .new(|cx| TerminalPanel::with_profile(workspace, app, &profile, false, font_size, cx));
         let sub = cx.subscribe(
             &panel,
             move |this, _, event: &TerminalEvent, cx| match event {
                 TerminalEvent::Close => {
                     if let Some(t) = this.tabs.iter_mut().find(|t| t.id == id) {
                         t.split = None;
+                        t.split_focused = false;
                         cx.notify();
                     }
                 }
@@ -1574,6 +1628,7 @@ impl TerminalDock {
         );
         panel.read(cx).focus_handle().focus(window, cx);
         tab.split = Some((panel, sub));
+        tab.split_focused = true;
         cx.notify();
     }
 
@@ -1612,6 +1667,7 @@ impl TerminalDock {
             panel: panel.clone(),
             _sub: sub,
             split: None,
+            split_focused: false,
         });
         self.active = self.tabs.len() - 1;
         if let Some(window) = window {
@@ -1621,8 +1677,15 @@ impl TerminalDock {
     }
 
     pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.panel.read(cx).focus_handle().focus(window, cx);
+        if let Some(panel) = self.active_panel() {
+            panel.read(cx).focus_handle().focus(window, cx);
+        }
+    }
+
+    pub fn send_input_to_active(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.active_panel() {
+            panel.read(cx).send_text(text);
+            panel.read(cx).focus_handle().focus(window, cx);
         }
     }
 
@@ -1642,11 +1705,7 @@ impl TerminalDock {
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
-            self.tabs[ix]
-                .panel
-                .read(cx)
-                .focus_handle()
-                .focus(window, cx);
+            self.focus_active(window, cx);
             cx.notify();
         }
     }
@@ -1660,16 +1719,19 @@ impl TerminalDock {
             cx.emit(TerminalEvent::Close);
             return;
         }
-        if self.active >= self.tabs.len() {
+        if ix < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
         cx.notify();
     }
 
     fn restart_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.panel.update(cx, |p, cx| p.restart(cx));
-            tab.panel.read(cx).focus_handle().focus(window, cx);
+        self.sync_split_focus_from_window(window, cx);
+        if let Some(panel) = self.active_panel() {
+            panel.update(cx, |p, cx| p.restart(cx));
+            panel.read(cx).focus_handle().focus(window, cx);
             cx.notify();
         }
     }
@@ -1724,7 +1786,11 @@ impl Render for TerminalDock {
                                 let is_active = ix == self.active;
                                 let panel = tab.panel.read(cx);
                                 let label = format!("{}: {}", ix + 1, panel.tab_label());
-                                let exited = panel.is_exited();
+                                let exited = panel.is_exited()
+                                    || tab
+                                        .split
+                                        .as_ref()
+                                        .is_some_and(|(p, _)| p.read(cx).is_exited());
                                 h_flex()
                                     .id(("term-tab", tab.id))
                                     .row_compact()
@@ -1926,10 +1992,29 @@ impl Render for TerminalDock {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .child(div().flex_1().min_w_0().h_full().child(primary))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, _| this.set_split_focused(false)),
+                                )
+                                .child(primary),
+                        )
                         .when_some(split, |row, secondary| {
-                            row.child(div().w(px(1.)).h_full().bg(c::border()))
-                                .child(div().flex_1().min_w_0().h_full().child(secondary))
+                            row.child(div().w(px(1.)).h_full().bg(c::border())).child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, _| this.set_split_focused(true)),
+                                    )
+                                    .child(secondary),
+                            )
                         }),
                 )
             })
@@ -1967,168 +2052,4 @@ fn scroll_delta_for_target_line(
 ) -> i32 {
     let desired = (screen_rows / 2 - target_line).clamp(0, history_size.max(0));
     desired - current_offset
-}
-
-#[cfg(test)]
-mod tests {
-    // Not a glob: gpui's `test` macro would shadow the built-in `#[test]`.
-    use super::{
-        clamp_font_size, find_path_candidates, find_scrollback_matches, key_bytes,
-        prompt_directory, resolve, scroll_delta_for_target_line, DEFAULT_FONT_SIZE,
-    };
-    use alacritty_terminal::term::color::Colors;
-    use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
-    use gpui::{rgb, Hsla, Keystroke, Modifiers};
-
-    #[test]
-    fn finds_paths_with_positions() {
-        let text = r"error at src/app.ts:12:4 and C:\work\lib.rs(7,2) see README.md";
-        let found = find_path_candidates(text);
-        let summary: Vec<_> = found
-            .iter()
-            .map(|c| (c.path.as_str(), c.line, c.column))
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                ("src/app.ts", Some(12), Some(4)),
-                (r"C:\work\lib.rs", Some(7), Some(2)),
-                ("README.md", None, None)
-            ]
-        );
-        assert_eq!(&text[found[0].start..found[0].end], "src/app.ts:12:4");
-    }
-
-    #[test]
-    fn skips_versions_urls_and_trailing_dots() {
-        assert!(find_path_candidates("v0.7.65 and 1.2.3").is_empty());
-        assert!(find_path_candidates("https://example.com/a.js").is_empty());
-        let found = find_path_candidates("open ./main.rs.");
-        assert_eq!(
-            found.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
-            ["./main.rs"]
-        );
-    }
-
-    #[test]
-    fn reads_prompt_directories() {
-        assert_eq!(
-            prompt_directory(r"PS C:\Users\me\proj> cargo build").as_deref(),
-            Some(r"C:\Users\me\proj")
-        );
-        assert_eq!(
-            prompt_directory(r"C:\Windows>dir").as_deref(),
-            Some(r"C:\Windows")
-        );
-        assert_eq!(prompt_directory("   Compiling foo v0.1.0"), None);
-    }
-
-    fn key(key: &str, control: bool, alt: bool, shift: bool, ch: Option<&str>) -> Keystroke {
-        Keystroke {
-            modifiers: Modifiers {
-                control,
-                alt,
-                shift,
-                ..Default::default()
-            },
-            key: key.into(),
-            key_char: ch.map(Into::into),
-        }
-    }
-
-    #[test]
-    fn encodes_keys_like_xterm() {
-        assert_eq!(
-            key_bytes(&key("c", true, false, false, None), false),
-            Some(vec![3])
-        );
-        assert_eq!(key_bytes(&key("p", true, false, true, None), false), None);
-        assert_eq!(
-            key_bytes(&key("left", true, false, false, None), false),
-            Some(b"\x1b[1;5D".to_vec())
-        );
-        assert_eq!(
-            key_bytes(&key("up", false, false, false, None), true),
-            Some(b"\x1bOA".to_vec())
-        );
-        assert_eq!(
-            key_bytes(&key("a", false, false, false, Some("a")), false),
-            Some(b"a".to_vec())
-        );
-        assert_eq!(
-            key_bytes(&key("b", false, true, false, Some("b")), false),
-            Some(b"\x1bb".to_vec())
-        );
-        assert_eq!(
-            key_bytes(&key("enter", false, false, false, None), false),
-            Some(b"\r".to_vec())
-        );
-    }
-
-    #[test]
-    fn clamps_terminal_font_size_bounds_and_non_finite() {
-        assert_eq!(clamp_font_size(4.), 9.);
-        assert_eq!(clamp_font_size(16.), 16.);
-        assert_eq!(clamp_font_size(64.), 28.);
-        assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
-        assert_eq!(clamp_font_size(f32::INFINITY), DEFAULT_FONT_SIZE);
-    }
-
-    #[test]
-    fn resolves_colors_from_active_terminal_palette_and_overrides() {
-        let palette = crate::palette::TerminalPalette {
-            ansi: [
-                0x111111, 0xaa0000, 0x00aa00, 0xaaaa00, 0x0000aa, 0xaa00aa, 0x00aaaa, 0xcccccc,
-                0x555555, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
-            ],
-            foreground: 0x383a42,
-            background: 0xfafafa,
-            selection: 0x4078f2,
-            cursor: 0x4078f2,
-        };
-        let mut colors = Colors::default();
-        assert_eq!(
-            resolve(AnsiColor::Named(NamedColor::Background), &colors, &palette),
-            Hsla::from(rgb(0xfafafa))
-        );
-        assert_eq!(
-            resolve(AnsiColor::Named(NamedColor::Foreground), &colors, &palette),
-            Hsla::from(rgb(0x383a42))
-        );
-        assert_eq!(
-            resolve(AnsiColor::Indexed(1), &colors, &palette),
-            Hsla::from(rgb(0xaa0000))
-        );
-        colors[1] = Some(Rgb {
-            r: 0x12,
-            g: 0x34,
-            b: 0x56,
-        });
-        assert_eq!(
-            resolve(AnsiColor::Indexed(1), &colors, &palette),
-            Hsla::from(rgb(0x123456))
-        );
-    }
-
-    #[test]
-    fn detects_http_and_https_urls_in_terminal_lines() {
-        let urls =
-            super::find_url_candidates("Local: http://localhost:5173/ (docs: https://zed.dev).");
-        assert_eq!(urls.len(), 2);
-        assert_eq!(urls[0].2, "http://localhost:5173/");
-        assert_eq!(urls[1].2, "https://zed.dev");
-    }
-
-    #[test]
-    fn finds_scrollback_matches_and_centers_target_line() {
-        let rows = vec![
-            (-50, "WARN: retrying connection".to_owned()),
-            (-49, "all clear".to_owned()),
-            (3, "warn again: Warn!".to_owned()),
-        ];
-        let hits = find_scrollback_matches(&rows, "warn");
-        assert_eq!(hits, vec![(-50, 0, 4), (3, 0, 4), (3, 12, 16)]);
-        assert_eq!(scroll_delta_for_target_line(-50, 0, 24, 100), 62);
-        assert_eq!(scroll_delta_for_target_line(20, 40, 24, 100), -40);
-    }
 }

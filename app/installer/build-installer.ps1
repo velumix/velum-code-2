@@ -5,11 +5,73 @@
    Version is read automatically from app\Cargo.toml and stamped into the
    installer assembly metadata, Windows manifest, and Add/Remove Programs.
 
-   .\installer\build-installer.ps1
+   When -CertPath (or $env:WINDOWS_SIGNING_CERT_PATH) is provided, signs
+   payload.exe, uninstall.exe, and VelumCodeGPUI-Setup.exe with Authenticode
+   (SHA-256 + RFC 3161 timestamp) and verifies each signature with signtool
+   before computing the final .sha256 digest.
+
+   .\app\installer\build-installer.ps1 [-CertPath <pfx>] [-CertPassword <pw>] [-RequireSigning]
 #>
+param(
+    [string]$CertPath = $env:WINDOWS_SIGNING_CERT_PATH,
+    [string]$CertPassword = $env:WINDOWS_SIGNING_CERT_PASSWORD,
+    [string]$TimestampUrl = $(if ($env:WINDOWS_SIGNING_TIMESTAMP_URL) { $env:WINDOWS_SIGNING_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }),
+    [switch]$RequireSigning
+)
 $ErrorActionPreference = 'Stop'
+
+function Find-SignTool {
+    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    if (Test-Path $kitsRoot) {
+        $found = Get-ChildItem -Path $kitsRoot -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    throw "signtool.exe not found in PATH or Windows Kits 10 SDK."
+}
+
+$shouldSign = -not [string]::IsNullOrWhiteSpace($CertPath)
+if ($RequireSigning -and -not $shouldSign) {
+    throw "Authenticode signing is required (-RequireSigning) but no certificate path was provided (set WINDOWS_SIGNING_CERT_PATH or pass -CertPath)."
+}
+$signTool = $null
+if ($shouldSign) {
+    if (-not (Test-Path $CertPath)) {
+        throw "Authenticode certificate not found at: $CertPath"
+    }
+    if ([string]::IsNullOrWhiteSpace($CertPassword)) {
+        throw "Authenticode certificate password is required (set WINDOWS_SIGNING_CERT_PASSWORD or pass -CertPassword)."
+    }
+    $signTool = Find-SignTool
+}
+
+function Invoke-AuthenticodeSign([string]$FilePath) {
+    if (-not $shouldSign) { return }
+    & $signTool sign /fd SHA256 /tr $TimestampUrl /td SHA256 /f $CertPath /p $CertPassword $FilePath
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool sign failed for $FilePath (exit code $LASTEXITCODE)"
+    }
+    & $signTool verify /pa /v $FilePath | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool verify /pa failed for $FilePath (exit code $LASTEXITCODE)"
+    }
+    $sig = Get-AuthenticodeSignature -FilePath $FilePath
+    if ($sig.Status -ne 'Valid') {
+        throw "Get-AuthenticodeSignature returned '$($sig.Status)' for $FilePath ($($sig.StatusMessage))"
+    }
+    Write-Host "Authenticode signed & verified: $(Split-Path $FilePath -Leaf) ($($sig.SignerCertificate.Subject))"
+}
 $root = Split-Path $PSScriptRoot -Parent
-$payload = Join-Path $root 'target\release\velum-code-2.exe'
+$workspaceRoot = Split-Path $root -Parent
+$payload = Join-Path $workspaceRoot 'target\release\velum-code-2.exe'
+if (-not (Test-Path $payload)) {
+    $fallback = Join-Path $root 'target\release\velum-code-2.exe'
+    if (Test-Path $fallback) { $payload = $fallback }
+}
 if (-not (Test-Path $payload)) { throw "Release build not found: $payload (run cargo build --release first)" }
 
 # Read package version from app\Cargo.toml so installer version never drifts.
@@ -25,7 +87,9 @@ $winVer = ($verParts[0..3] -join '.')
 $obj = Join-Path $PSScriptRoot 'obj'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $obj, $dist | Out-Null
-Copy-Item $payload (Join-Path $obj 'payload.exe') -Force
+$payloadObj = Join-Path $obj 'payload.exe'
+Copy-Item $payload $payloadObj -Force
+Invoke-AuthenticodeSign $payloadObj
 
 # Stamp assembly metadata and manifest with the Cargo.toml version.
 $versionInfoCs = Join-Path $obj 'VersionInfo.cs'
@@ -74,10 +138,11 @@ $common = @(
 $slim = Join-Path $obj 'uninstall.exe'
 & $csc @common "/out:$slim" (Join-Path $PSScriptRoot 'Setup.cs') $versionInfoCs
 if ($LASTEXITCODE -ne 0) { throw "csc (uninstaller) failed with exit code $LASTEXITCODE" }
+Invoke-AuthenticodeSign $slim
 
 $out = Join-Path $dist 'VelumCodeGPUI-Setup.exe'
 & $csc @common `
-    "/resource:$(Join-Path $obj 'payload.exe'),payload.exe" `
+    "/resource:$payloadObj,payload.exe" `
     "/resource:$(Join-Path $root 'assets\velum.png'),logo.png" `
     "/resource:$slim,uninstall.exe" `
     "/out:$out" `
@@ -131,9 +196,12 @@ public static class VelumSxsCheck {
 }
 [VelumSxsCheck]::VerifyExeManifest($slim)
 [VelumSxsCheck]::VerifyExeManifest($out)
+Invoke-AuthenticodeSign $out
 
+# Compute SHA-256 AFTER Authenticode signing so the published digest matches the signed binary.
 $sha = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLowerInvariant()
 $shaFile = "$out.sha256"
 "$sha  VelumCodeGPUI-Setup.exe" | Set-Content -Path $shaFile -Encoding Ascii
 
-"Built $out v$version ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB) sha256=$sha"
+$signNote = if ($shouldSign) { "signed=true" } else { "signed=false" }
+"Built $out v$version ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB) $signNote sha256=$sha"

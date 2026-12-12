@@ -1,4 +1,4 @@
-//! Kanban board, Bots directory, and Memory vault panels.
+//! Kanban board and Memory vault panels, plus board/bots/memory loaders.
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -8,7 +8,7 @@ use gpui_component::{
     v_flex, IconName, Sizable as _, StyledExt as _,
 };
 
-use super::{bot_color, excerpt, COLUMNS};
+use super::{excerpt, COLUMNS};
 use crate::backend::{self, KanbanRequest, MemoryRequest};
 use crate::ui::UiStyled as _;
 use crate::{markdown_style, palette as c, Workspace};
@@ -137,6 +137,7 @@ impl Workspace {
                     Ok(view) => {
                         this.bots_view = Some(view);
                         this.panel_error = None;
+                        this.on_bots_loaded(cx);
                     }
                     Err(error) => this.panel_error = Some(error),
                 }
@@ -144,37 +145,6 @@ impl Workspace {
             });
         })
         .detach();
-    }
-
-    /// Starts a conversation as one of the bots.
-    fn bot_chat(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        let Some(profile) = self
-            .bots_view
-            .as_ref()
-            .and_then(|view| view.profiles.iter().find(|p| p.id == bot_id).cloned())
-        else {
-            return;
-        };
-        if !profile.enabled {
-            self.panel_error = Some(format!(
-                "{} is disabled. Enable it in the WebView Bots panel first.",
-                profile.name
-            ));
-            cx.notify();
-            return;
-        }
-        self.pending_bot = Some(profile);
-        self.new_thread(cx);
-    }
-
-    /// Opens a bot's profile folder or memory vault in Explorer.
-    fn bot_open(&mut self, bot_id: String, memory: bool, cx: &mut Context<Self>) {
-        if let Some(app) = self.app_handle() {
-            if let Err(error) = backend::bots_open(&app, &bot_id, memory) {
-                self.panel_error = Some(error);
-                cx.notify();
-            }
-        }
     }
 
     pub(crate) fn load_memory(&mut self, cx: &mut Context<Self>) {
@@ -487,129 +457,6 @@ impl Workspace {
                     ),
             )
             .into_any_element()
-    }
-
-    /// Bot profiles with "New chat" and folder shortcuts.
-    pub(crate) fn bots_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let list: AnyElement = match &self.bots_view {
-            None => div()
-                .p_4()
-                .text_body()
-                .text_color(c::text_muted())
-                .child("Loading bots…")
-                .into_any_element(),
-            Some(view) if view.profiles.is_empty() => div()
-                .p_4()
-                .text_body()
-                .text_color(c::text_muted())
-                .child("No bots yet. Create one in the WebView Bots panel.")
-                .into_any_element(),
-            Some(view) => v_flex()
-                .id("bots-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_3()
-                .gap_2()
-                .children(view.profiles.iter().enumerate().map(|(ix, bot)| {
-                    let chat_id = bot.id.clone();
-                    let files_id = bot.id.clone();
-                    let vault_id = bot.id.clone();
-                    let model = if bot.options.model.is_empty() {
-                        "Default model".into()
-                    } else {
-                        bot.options.model.clone()
-                    };
-                    let meta = format!(
-                        "{} · {} · {}",
-                        bot.provider.label(),
-                        model,
-                        if bot.enabled { "enabled" } else { "disabled" }
-                    );
-                    h_flex()
-                        .gap_3()
-                        .p_3()
-                        .radius_surface()
-                        .border_1()
-                        .border_color(c::border())
-                        .bg(c::surface())
-                        .child(
-                            div()
-                                .size(px(34.))
-                                .rounded_full()
-                                .bg(bot_color(&bot.color))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_body()
-                                .child(bot.avatar.clone()),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(div().text_body().font_semibold().child(bot.name.clone()))
-                                .when(!bot.role.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .text_meta()
-                                            .text_color(c::text_muted())
-                                            .child(bot.role.clone()),
-                                    )
-                                })
-                                .child(div().text_meta().text_color(c::text_subtle()).child(meta)),
-                        )
-                        .child(
-                            Button::new(("bot-chat", ix))
-                                .primary()
-                                .small()
-                                .label("New chat")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bot_chat(chat_id.clone(), cx)
-                                })),
-                        )
-                        .child(
-                            Button::new(("bot-files", ix))
-                                .small()
-                                .label("Files")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bot_open(files_id.clone(), false, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new(("bot-vault", ix))
-                                .small()
-                                .label("Memory")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bot_open(vault_id.clone(), true, cx)
-                                })),
-                        )
-                        .into_any_element()
-                }))
-                .into_any_element(),
-        };
-        let content = v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .flex_none()
-                    .child(div().flex_1().text_meta().text_color(c::text_muted()).child("Starting a chat runs the conversation as that bot, on its own provider and model."))
-                    .child(
-                        Button::new("bots-refresh")
-                            .small()
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| this.load_bots(cx))),
-                    ),
-            )
-            .child(list)
-            .into_any_element();
-        self.panel_frame("Bots", content, cx)
     }
 
     /// Vault notes for the workspace: search, expand, add, delete.

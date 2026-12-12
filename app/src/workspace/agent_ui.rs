@@ -9,7 +9,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as KitIcon;
 
-use crate::backend::Request;
+use crate::backend::{QueueRequest, Request};
 use crate::explorer;
 use crate::motion;
 use crate::palette as c;
@@ -20,7 +20,7 @@ use crate::workspace::{
     dot, format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description,
     reasoning_label, request_button, spinner,
 };
-use crate::{SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
+use crate::{ExtensionsTab, SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 pub(crate) fn phase_color(phase: ModelPhase) -> Hsla {
     match phase {
@@ -82,9 +82,11 @@ impl Workspace {
                 phase_color(t.monitor.phase),
             )
         });
-        let queued = thread.map_or(0, |t| t.queued_count);
+        let queued = thread.map_or(0, |t| t.queue.items.len());
+        let queue_paused = thread.is_some_and(|t| t.queue.paused);
         let usage_badge = thread.and_then(|t| {
             let used = t.context_used?;
+            let prefix = if t.context_estimated { "~" } else { "" };
             let (label, color) = match t.context_window {
                 Some(win) if win > 0 => {
                     let pct = (used as f64 / win as f64) * 100.0;
@@ -96,13 +98,38 @@ impl Workspace {
                         c::text_subtle()
                     };
                     (
-                        format!("{} / {}", format_tokens(used), format_tokens(win)),
+                        format!("{prefix}{} / {}", format_tokens(used), format_tokens(win)),
                         color,
                     )
                 }
-                _ => (format!("{} tok", format_tokens(used)), c::text_subtle()),
+                _ => (
+                    format!("{prefix}{} tok", format_tokens(used)),
+                    c::text_subtle(),
+                ),
             };
             Some((label, color))
+        });
+        let rate_limit_badge = thread.and_then(|t| {
+            let hottest = t
+                .rate_limits
+                .iter()
+                .filter_map(|w| w.utilization.map(|u| (w, u)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))?;
+            if hottest.1 < 0.80 {
+                return None;
+            }
+            let pct = (hottest.1 * 100.0).round() as u64;
+            let color = if hottest.1 >= 0.95 {
+                c::red()
+            } else {
+                c::yellow()
+            };
+            let name = if hottest.0.name.is_empty() {
+                "Limit".to_owned()
+            } else {
+                hottest.0.name.clone()
+            };
+            Some((format!("{name} {pct}%"), color))
         });
         h_flex()
             .row_tall()
@@ -132,6 +159,19 @@ impl Workspace {
                         .child(label),
                 )
             })
+            .when_some(rate_limit_badge, |d, (label, color)| {
+                d.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(c::element())
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(color)
+                        .child(label),
+                )
+            })
             .when(queued > 0, |d| {
                 d.child(
                     div()
@@ -141,7 +181,11 @@ impl Workspace {
                         .bg(c::element())
                         .text_meta()
                         .text_color(c::yellow())
-                        .child(format!("+{queued} queued")),
+                        .child(if queue_paused {
+                            format!("+{queued} paused")
+                        } else {
+                            format!("+{queued} queued")
+                        }),
                 )
             })
             .when_some(running_badge, |d, (phase, label, color)| {
@@ -234,6 +278,126 @@ impl Workspace {
                     },
                 )),
             )
+    }
+
+    /// Active-conversation skills popover, shown above the composer while open.
+    pub(crate) fn skills_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.skills_menu {
+            return div().into_any_element();
+        }
+        let selected_ids: Vec<String> = self
+            .threads
+            .get(self.active)
+            .map(|t| t.skill_ids.clone())
+            .unwrap_or_default();
+        let enabled_skills: Vec<_> = self
+            .velum_skills
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+        let mut rows: Vec<AnyElement> = vec![menu_note(
+            "Skills apply on the next turn for this conversation.".into(),
+        )];
+        if enabled_skills.is_empty() {
+            rows.push(menu_note(
+                "No enabled skills yet — install or create one in Extensions → Skills.".into(),
+            ));
+        } else {
+            for (ix, skill) in enabled_skills.into_iter().enumerate() {
+                let id = skill.manifest.id.clone();
+                let active = selected_ids.iter().any(|s| s == &id);
+                rows.push(
+                    h_flex()
+                        .id(("skill-choice", ix))
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(c::element_selected()))
+                        .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                        .child(
+                            Icon::new(if active {
+                                IconName::Check
+                            } else {
+                                IconName::BookOpen
+                            })
+                            .xsmall()
+                            .text_color(if active {
+                                c::accent()
+                            } else {
+                                c::text_placeholder()
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(c::text())
+                                        .child(skill.manifest.name),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(c::text_placeholder())
+                                        .child(skill.manifest.description),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_thread_skill(id.clone(), cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        rows.push(
+            h_flex()
+                .pt_1()
+                .border_t_1()
+                .border_color(c::border())
+                .child(
+                    Button::new("skills-menu-manage")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Settings)
+                        .label("Manage Skills & Catalog…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.skills_menu = false;
+                            this.extensions_tab = ExtensionsTab::Skills;
+                            this.open_view(ViewKind::Extensions, cx);
+                        })),
+                )
+                .into_any_element(),
+        );
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_2()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .id("skills-menu-scroll")
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .p_1p5()
+                    .gap_0p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::surface())
+                    .shadow_lg()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     /// The provider list, shown above the composer while open.
@@ -627,8 +791,9 @@ impl Workspace {
             card = card.child(h_flex().flex_wrap().gap_2().children(
                 request.choices.iter().enumerate().map(|(ci, choice)| {
                     let id = choice.id.clone();
-                    let primary =
-                        choice.rule.is_none() && matches!(choice.scope.as_str(), "once" | "turn");
+                    let primary = choice.rule.is_none()
+                        && matches!(choice.scope.as_str(), "once" | "turn")
+                        && (choice.decision.starts_with("approved") || choice.decision == "allow");
                     request_button(("choice", ix * 100 + ci), choice.label.clone(), primary)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.respond_choice(ix, id.clone(), cx)
@@ -705,7 +870,7 @@ impl Workspace {
     }
 
     /// Live agent plan/todo checklist strip shown above the composer when reported.
-    pub(crate) fn todos_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn todos_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(thread) = self.threads.get(self.active) else {
             return div().into_any_element();
         };
@@ -718,6 +883,46 @@ impl Workspace {
             .filter(|t| matches!(t.status.as_str(), "done" | "completed"))
             .count();
         let total = thread.todos.len();
+        let expanded = self.todos_expanded;
+        let visible = if expanded { total } else { 6 };
+        let items: Vec<AnyElement> = thread
+            .todos
+            .iter()
+            .take(visible)
+            .enumerate()
+            .map(|(ix, item)| {
+                let is_done = matches!(item.status.as_str(), "done" | "completed");
+                let is_active = item.status == "in_progress";
+                h_flex()
+                    .id(("agent-todo", ix))
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(if is_done {
+                        c::text_placeholder()
+                    } else if is_active {
+                        c::text()
+                    } else {
+                        c::text_muted()
+                    })
+                    .child(if is_done {
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(c::green())
+                            .into_any_element()
+                    } else if is_active {
+                        spinner(("todo-spin", ix), c::accent()).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .mx_1()
+                            .rounded_full()
+                            .bg(c::border_strong())
+                            .into_any_element()
+                    })
+                    .child(div().flex_1().truncate().child(item.text.clone()))
+                    .into_any_element()
+            })
+            .collect();
         div()
             .flex_none()
             .bg(c::bg())
@@ -743,39 +948,201 @@ impl Workspace {
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(Icon::new(IconName::Check).xsmall().text_color(c::accent()))
-                            .child(format!("AGENT PLAN ({done}/{total})")),
+                            .child(div().flex_1().child(format!("AGENT PLAN ({done}/{total})")))
+                            .when(total > 6, |row| {
+                                row.child(
+                                    Button::new("todos-toggle-expand")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if expanded {
+                                            "Collapse".to_owned()
+                                        } else {
+                                            format!("Show all ({total})")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.todos_expanded = !this.todos_expanded;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
-                    .children(thread.todos.iter().take(6).enumerate().map(|(ix, item)| {
-                        let is_done = matches!(item.status.as_str(), "done" | "completed");
-                        let is_active = item.status == "in_progress";
+                    .child(
+                        v_flex()
+                            .id("todos-list-scroll")
+                            .gap_1()
+                            .when(expanded && total > 8, |list| {
+                                list.max_h(px(200.)).overflow_y_scroll()
+                            })
+                            .children(items),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Interactive queued messages strip shown directly above the composer when
+    /// follow-up prompts are waiting or the queue is paused.
+    pub(crate) fn queue_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(thread) = self.threads.get(self.active) else {
+            return div().into_any_element();
+        };
+        let queue = &thread.queue;
+        if queue.items.is_empty() && !queue.paused {
+            return div().into_any_element();
+        }
+        let count = queue.items.len();
+        let paused = queue.paused;
+        let reason = queue.reason.clone();
+        let rows: Vec<AnyElement> = queue
+            .items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let message_id = item.id.clone();
+                let preview: String = item
+                    .prompt
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or(&item.prompt)
+                    .chars()
+                    .take(120)
+                    .collect();
+                h_flex()
+                    .id(("queue-item", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(c::editor_dark())
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_color(c::text_placeholder())
+                            .child(format!("{}.", ix + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(c::text())
+                            .child(preview),
+                    )
+                    .when(item.remote, |row| {
+                        row.child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(c::element())
+                                .text_color(c::accent())
+                                .child("Remote"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("queue-remove", ix))
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(c::text_placeholder())
+                            .hover(|s| s.bg(c::element_hover()).text_color(c::red()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.queue_action(
+                                    QueueRequest::Remove {
+                                        message_id: message_id.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(KitIcon::X).xsmall()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_6()
+            .pb_1p5()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if paused { c::yellow() } else { c::border() })
+                    .bg(c::surface())
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1p5()
+                    .child(
                         h_flex()
-                            .id(("agent-todo", ix))
-                            .gap_1p5()
+                            .gap_2()
                             .text_meta()
-                            .text_color(if is_done {
-                                c::text_subtle()
-                            } else if is_active {
-                                c::text()
-                            } else {
-                                c::text_muted()
-                            })
-                            .child(if is_done {
-                                Icon::new(IconName::Check)
-                                    .xsmall()
-                                    .text_color(c::green())
-                                    .into_any_element()
-                            } else if is_active {
-                                spinner(("todo-spin", ix), c::accent()).into_any_element()
-                            } else {
+                            .child(
                                 div()
-                                    .size(px(6.))
-                                    .mx_1()
-                                    .rounded_full()
-                                    .bg(c::border_strong())
-                                    .into_any_element()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child(format!("QUEUED MESSAGES ({count})")),
+                            )
+                            .when(paused, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(c::element())
+                                        .font_semibold()
+                                        .text_color(c::yellow())
+                                        .child("Paused"),
+                                )
                             })
-                            .child(div().flex_1().truncate().child(item.text.clone()))
-                    })),
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("queue-pause-resume")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if paused { "Resume" } else { "Pause" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.queue_action(
+                                            if paused {
+                                                QueueRequest::Resume {}
+                                            } else {
+                                                QueueRequest::Pause {}
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(count > 0, |row| {
+                                row.child(
+                                    Button::new("queue-clear-all")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.queue_action(QueueRequest::Clear {}, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when_some(reason.filter(|r| !r.is_empty()), |card, reason| {
+                        card.child(div().text_xs().text_color(c::yellow()).child(reason))
+                    })
+                    .when(!rows.is_empty(), |card| {
+                        card.child(
+                            v_flex()
+                                .id("queue-items-scroll")
+                                .gap_1()
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .children(rows),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -857,6 +1224,7 @@ impl Workspace {
         let failed_tools = monitor.failed_tools;
         let output_tokens = monitor.output_tokens;
         let reasoning_tokens = monitor.reasoning_tokens;
+        let cached_input_tokens = monitor.cached_input_tokens;
         let streamed_chars = monitor.streamed_chars;
         let quiet_secs = monitor.quiet_seconds();
         let provider_label = thread.provider.label();
@@ -990,6 +1358,9 @@ impl Workspace {
                         if let Some(rtok) = reasoning_tokens.filter(|n| *n > 0) {
                             stats.push(format!("Reasoning {} tok", format_tokens(rtok)));
                         }
+                        if let Some(cached) = cached_input_tokens.filter(|n| *n >= 1000) {
+                            stats.push(format!("Cached {} tok", format_tokens(cached)));
+                        }
                         if let Some(quiet) = quiet_secs {
                             let hb = if quiet < 2 {
                                 "Updated just now".to_owned()
@@ -1063,12 +1434,13 @@ impl Workspace {
         let trimmed = raw.trim_start();
         if trimmed.starts_with('/') && !trimmed.contains(' ') {
             let needle = trimmed.to_ascii_lowercase();
-            let cmds: [(&str, &str); 7] = [
+            let cmds: [(&str, &str); 8] = [
                 ("/new", "Start a new agent thread"),
                 ("/diff", "Open Source Control & Git Diff"),
                 ("/terminal", "Toggle docked terminal"),
                 ("/search", "Open workspace search"),
-                ("/colab", "Open Google Colab / Jupyter Kernel Picker"),
+                ("/colab", "Open Built-in Google Colab Hub"),
+                ("/kernel", "Select Notebook Kernel (Google Colab / Jupyter)"),
                 ("/stop", "Stop the active agent turn"),
                 ("/checkpoint", "Restore the latest agent checkpoint"),
             ];
@@ -1177,11 +1549,23 @@ impl Workspace {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.attach_context_path(full.clone());
                                 let cur = this.composer.read(cx).value().to_string();
-                                let next = cur
+                                let next = if let Some(last) = cur
+                                    .split_whitespace()
+                                    .last()
+                                    .filter(|tok| tok.starts_with('@'))
+                                {
+                                    cur.strip_suffix(last)
+                                        .map(|prefix| prefix.trim_end().to_owned())
+                                        .unwrap_or_else(|| cur.clone())
+                                } else if let Some(end) = cur
                                     .len()
                                     .checked_sub(token_len)
-                                    .map(|end| cur[..end].trim_end().to_owned())
-                                    .unwrap_or_default();
+                                    .filter(|&end| cur.is_char_boundary(end))
+                                {
+                                    cur[..end].trim_end().to_owned()
+                                } else {
+                                    cur
+                                };
                                 this.composer.update(cx, |s, cx| {
                                     s.set_value(next, window, cx);
                                     s.focus(window, cx);
@@ -1314,7 +1698,8 @@ impl Workspace {
                                     }
                                 }),
                             ))
-                            .child(
+                            .child({
+                                let yolo = self.active_yolo();
                                 h_flex()
                                     .id("approval-mode")
                                     .gap_1()
@@ -1323,21 +1708,61 @@ impl Workspace {
                                     .radius_control()
                                     .text_meta()
                                     .cursor_pointer()
-                                    .text_color(if self.yolo {
-                                        c::yellow()
-                                    } else {
-                                        c::text_muted()
-                                    })
+                                    .text_color(if yolo { c::yellow() } else { c::text_muted() })
                                     .hover(|s| s.bg(c::element_hover()))
                                     .child(Icon::new(IconName::Settings2).xsmall())
-                                    .child(if self.yolo {
+                                    .child(if yolo {
                                         "Auto-approve tools"
                                     } else {
                                         "Ask before tools"
                                     })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_approval_mode(!yolo, cx);
+                                    }))
+                            })
+                            .child(
+                                h_flex()
+                                    .id("skills-picker")
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color({
+                                        let count = self
+                                            .threads
+                                            .get(self.active)
+                                            .map_or(0, |t| t.skill_ids.len());
+                                        if count > 0 {
+                                            c::accent()
+                                        } else if self.skills_menu {
+                                            c::text()
+                                        } else {
+                                            c::text_muted()
+                                        }
+                                    })
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .child(Icon::new(IconName::BookOpen).xsmall())
+                                    .child({
+                                        let count = self
+                                            .threads
+                                            .get(self.active)
+                                            .map_or(0, |t| t.skill_ids.len());
+                                        if count > 0 {
+                                            format!("Skills ({count})")
+                                        } else {
+                                            "Skills".into()
+                                        }
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.yolo = !this.yolo;
-                                        this.save_shell_preferences();
+                                        this.skills_menu = !this.skills_menu;
+                                        this.provider_menu = false;
+                                        this.model_menu = false;
+                                        this.reasoning_menu = false;
+                                        if this.skills_menu {
+                                            this.load_velum_skills(cx);
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -1364,6 +1789,7 @@ impl Workspace {
                                         this.provider_menu = !this.provider_menu;
                                         this.model_menu = false;
                                         this.reasoning_menu = false;
+                                        this.skills_menu = false;
                                         cx.notify();
                                     })),
                             )
@@ -1389,6 +1815,7 @@ impl Workspace {
                                         this.model_menu = !this.model_menu;
                                         this.provider_menu = false;
                                         this.reasoning_menu = false;
+                                        this.skills_menu = false;
                                         cx.notify();
                                     })),
                             )
@@ -1596,7 +2023,9 @@ impl Workspace {
             .child(self.approval_panel(cx))
             .child(self.todos_panel(cx))
             .child(self.status_monitor_panel(cx))
+            .child(self.queue_panel(cx))
             .child(self.composer_suggestions(cx))
+            .child(self.skills_menu(cx))
             .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
             .child(self.reasoning_menu(cx))

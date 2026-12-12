@@ -24,12 +24,21 @@ impl Workspace {
         };
         self.panel_error = None;
         match self.view {
+            ViewKind::Colab => self.refresh_colab_hub(cx),
+            ViewKind::GitHub => self.load_github_hub(cx),
             ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
             ViewKind::Kanban => self.load_board(cx),
+            ViewKind::Automations => self.load_automations(cx),
             ViewKind::Bots => self.load_bots(cx),
+            ViewKind::Team => self.open_team(cx),
             ViewKind::Memory => self.load_memory(cx),
             ViewKind::Extensions => self.refresh_extensions_view(cx),
-            ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook | ViewKind::Settings => {}
+            ViewKind::Settings => {
+                self.refresh_provider_auth(cx);
+                self.refresh_agent_tools(cx);
+                self.refresh_remote_status(cx);
+            }
+            ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook => {}
         }
         cx.notify();
     }
@@ -58,6 +67,16 @@ impl Workspace {
             .get(self.active)
             .map(|t| t.provider)
             .unwrap_or(self.provider)
+    }
+
+    /// Effective tool auto-approval mode (`yolo`) for the active conversation.
+    /// Bot conversations carry their own per-thread setting initialized from
+    /// the bot profile's `auto_approve_tools`.
+    pub(crate) fn active_yolo(&self) -> bool {
+        self.threads
+            .get(self.active)
+            .and_then(|t| t.yolo)
+            .unwrap_or(self.yolo)
     }
 
     /// Pre-warms installed core providers (Muse, Antigravity, Claude, Codex,
@@ -143,6 +162,7 @@ impl Workspace {
 
     /// Opens a live thread on the backend; falls back to a notice on failure.
     pub(crate) fn new_thread(&mut self, cx: &mut Context<Self>) {
+        self.persist_active_draft(cx);
         let Backend::Ready { app, sessions } = &mut self.backend else {
             return;
         };
@@ -163,6 +183,8 @@ impl Workspace {
         if let Some(profile) = &bot {
             thread.bot = profile.name.clone().into();
             thread.bot_id = Some(profile.id.clone());
+            thread.skill_ids = profile.skill_ids.clone();
+            thread.yolo = Some(profile.auto_approve_tools);
         }
         match backend::new_session(app, &id, workspace, provider, options, bot_id) {
             Ok(info) => {
@@ -180,12 +202,18 @@ impl Workspace {
             }
         }
         self.threads.insert(0, thread);
+        if self.threads.len() > 1 {
+            self.active += 1;
+        }
         self.select(0, cx);
     }
 
     /// Permanently deletes a saved conversation from history.
     pub(crate) fn forget_history(&mut self, tab: String, cx: &mut Context<Self>) {
         self.history.retain(|s| s.tab != tab);
+        if self.saved_drafts.remove(&tab).is_some() {
+            self.save_shell_preferences();
+        }
         if let Some(app) = self.app_handle() {
             let tab_id = tab.clone();
             std::thread::spawn(move || {
@@ -301,6 +329,7 @@ impl Workspace {
         let Some(summary) = self.history.iter().find(|s| s.tab == tab).cloned() else {
             return;
         };
+        self.persist_active_draft(cx);
         let Backend::Ready { app, sessions } = &mut self.backend else {
             return;
         };
@@ -332,10 +361,20 @@ impl Workspace {
                 if let Some(bot) = &info.bot {
                     thread.bot = bot.name.clone().into();
                     thread.bot_id = Some(bot.id.clone());
+                    let bot_yolo = info.live.as_ref().map(|live| live.yolo).or_else(|| {
+                        self.bots_view
+                            .as_ref()
+                            .and_then(|v| v.profiles.iter().find(|p| p.id == bot.id))
+                            .map(|p| p.auto_approve_tools)
+                    });
+                    thread.yolo = bot_yolo;
                 }
                 thread.title = summary.title.clone().into();
                 thread.when = relative_time(summary.modified).into();
                 thread.entries = restored_entries(&info.restored);
+                if let Some(draft) = self.saved_drafts.get(&summary.tab) {
+                    thread.draft = draft.clone();
+                }
                 if thread.entries.is_empty() {
                     thread.entries.push(Entry::Notice {
                         text: "The saved transcript is empty. Send a message to continue this conversation.".into(),
@@ -343,6 +382,9 @@ impl Workspace {
                     });
                 }
                 self.threads.insert(0, thread);
+                if self.threads.len() > 1 {
+                    self.active += 1;
+                }
                 self.select(0, cx);
             }
             Err(error) => {
@@ -386,7 +428,11 @@ impl Workspace {
                 self.open_workspace_search(window, cx);
                 true
             }
-            "/colab" | "/kernel" => {
+            "/colab" => {
+                self.show_view(ViewKind::Colab, cx);
+                true
+            }
+            "/kernel" => {
                 self.open_kernel_picker(window, cx);
                 true
             }
@@ -420,7 +466,9 @@ impl Workspace {
         if (text.is_empty() && !has_context) || self.threads.is_empty() {
             return;
         }
-        let thread = &self.threads[self.active];
+        let Some(thread) = self.threads.get(self.active) else {
+            return;
+        };
         let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
         else {
             let note = Entry::Notice {
@@ -448,6 +496,16 @@ impl Workspace {
         };
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
+        if let Some(active_thread) = self.threads.get_mut(self.active) {
+            active_thread.draft.clear();
+            let removed = active_thread
+                .tab
+                .as_ref()
+                .is_some_and(|tab| self.saved_drafts.remove(tab).is_some());
+            if removed {
+                self.save_shell_preferences();
+            }
+        }
         // Capture the pre-turn checkpoint and submit the prompt off the UI thread
         // so pressing Enter never stalls on git status/diff or CLI setup.
         let mut open_paths = self.editor.read(cx).open_tab_paths();
@@ -455,7 +513,8 @@ impl Workspace {
         let workspace_dir = PathBuf::from(self.workspace_path());
         let cp_label = title_from(&text);
         let app = app.clone();
-        let yolo = self.yolo;
+        let yolo = self.active_yolo();
+        let session_id = session.clone();
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
         let already_running = self.threads[active_ix].running;
@@ -480,18 +539,35 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.checkpoints.push(cp);
                 if let Err(error) = res {
-                    if let Some(thread) = this.threads.get_mut(active_ix) {
-                        thread.running = false;
-                        thread.monitor.on_turn_end("failed", Some(&error));
-                    }
-                    this.push(
-                        active_ix,
-                        Entry::Notice {
-                            text: error.into(),
+                    if let Some(target_ix) = this
+                        .threads
+                        .iter()
+                        .position(|t| t.session.as_deref() == Some(session_id.as_str()))
+                    {
+                        if !already_running {
+                            this.threads[target_ix].running = false;
+                            this.threads[target_ix]
+                                .monitor
+                                .on_turn_end("failed", Some(&error));
+                        }
+                        this.push(
+                            target_ix,
+                            Entry::Notice {
+                                text: error.into(),
+                                error: true,
+                            },
+                            cx,
+                        );
+                    } else {
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: error,
                             error: true,
-                        },
-                        cx,
-                    );
+                        });
+                        if this.notifications.len() > 50 {
+                            this.notifications.drain(..this.notifications.len() - 50);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -657,7 +733,10 @@ impl Workspace {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             tray::Command::Hide => tray::hide_main_window(),
-            tray::Command::Quit => cx.quit(),
+            tray::Command::Quit => {
+                backend::shutdown_active();
+                cx.quit();
+            }
         }
     }
 
@@ -1017,32 +1096,44 @@ impl Workspace {
             Update::Usage {
                 used_tokens,
                 window_tokens,
+                estimated,
+                cached_input_tokens,
                 output_tokens,
                 reasoning_tokens,
                 elapsed_ms,
             } => {
                 if let Some(used) = used_tokens {
                     self.threads[ix].context_used = Some(used);
+                    self.threads[ix].context_estimated = estimated;
                 }
                 if window_tokens.is_some() {
                     self.threads[ix].context_window = window_tokens;
                 }
-                self.threads[ix]
-                    .monitor
-                    .on_usage(output_tokens, reasoning_tokens, elapsed_ms);
+                self.threads[ix].monitor.on_usage(
+                    output_tokens,
+                    reasoning_tokens,
+                    cached_input_tokens,
+                    elapsed_ms,
+                );
                 cx.notify();
             }
             Update::UsageReset => {
                 self.threads[ix].context_used = None;
                 self.threads[ix].context_window = None;
+                self.threads[ix].context_estimated = false;
+                self.threads[ix].rate_limits.clear();
+                cx.notify();
+            }
+            Update::RateLimit { windows } => {
+                self.threads[ix].rate_limits = windows;
                 cx.notify();
             }
             Update::Todos(items) => {
                 self.threads[ix].todos = items;
                 cx.notify();
             }
-            Update::QueueState { queued, running } => {
-                self.threads[ix].queued_count = queued;
+            Update::QueueState { queue, running } => {
+                self.threads[ix].queue = queue;
                 self.threads[ix].running = running;
                 if running {
                     self.ensure_status_timer(cx);
@@ -1130,16 +1221,27 @@ impl Workspace {
         let Some((session, snapshot)) = backend::decode_interactions(payload) else {
             return;
         };
-        let Some(ix) = self
+        if let Some(ix) = self
             .threads
             .iter()
             .position(|t| t.session.as_deref() == Some(session.as_str()))
-        else {
+        {
+            self.threads[ix].approvals = snapshot;
+            let approvals = self.threads[ix].approvals.clone();
+            self.threads[ix].monitor.on_interactions(&approvals);
+            cx.notify();
             return;
-        };
-        self.threads[ix].approvals = snapshot;
-        let approvals = self.threads[ix].approvals.clone();
-        self.threads[ix].monitor.on_interactions(&approvals);
+        }
+        let has_live = snapshot.active
+            && snapshot
+                .requests
+                .iter()
+                .any(|r| matches!(r.status.as_str(), "pending" | "submitting"));
+        if has_live {
+            self.automation_approvals.insert(session, snapshot);
+        } else {
+            self.automation_approvals.remove(&session);
+        }
         cx.notify();
     }
 
@@ -1213,7 +1315,9 @@ impl Workspace {
         cancel: bool,
         cx: &mut Context<Self>,
     ) {
-        let thread = &self.threads[self.active];
+        let Some(thread) = self.threads.get(self.active) else {
+            return;
+        };
         let Some(request) = thread.approvals.requests.get(request) else {
             return;
         };
@@ -1232,8 +1336,10 @@ impl Workspace {
         };
         match backend::respond(app, &session, decision) {
             Ok(snapshot) => {
-                self.threads[self.active].monitor.on_interactions(&snapshot);
-                self.threads[self.active].approvals = snapshot;
+                if let Some(thread) = self.threads.get_mut(self.active) {
+                    thread.monitor.on_interactions(&snapshot);
+                    thread.approvals = snapshot;
+                }
             }
             Err(error) => {
                 let note = Entry::Notice {
@@ -1246,7 +1352,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Toggles one option of a multi-select question.
+    /// Toggles one option of a multi-select or single-select question.
     pub(crate) fn toggle_answer(
         &mut self,
         question: String,
@@ -1254,12 +1360,15 @@ impl Workspace {
         max: usize,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.threads[self.active]
-            .selections
-            .entry(question)
-            .or_default();
+        let Some(thread) = self.threads.get_mut(self.active) else {
+            return;
+        };
+        let selected = thread.selections.entry(question).or_default();
         if let Some(ix) = selected.iter().position(|label| *label == option) {
             selected.remove(ix);
+        } else if max == 1 {
+            selected.clear();
+            selected.push(option);
         } else if selected.len() < max {
             selected.push(option);
         }
@@ -1504,9 +1613,10 @@ impl Workspace {
     }
 
     pub(crate) fn push(&mut self, thread: usize, entry: Entry, cx: &mut Context<Self>) {
+        let tab = self.threads.get(thread).and_then(|t| t.tab.clone());
         if let Entry::Notice { text, error } = &entry {
             self.notifications.push(Notification {
-                tab: self.threads[thread].tab.clone(),
+                tab,
                 text: text.to_string(),
                 error: *error,
             });
@@ -1514,7 +1624,10 @@ impl Workspace {
                 self.notifications.drain(..self.notifications.len() - 50);
             }
         }
-        self.threads[thread].entries.push(entry.clone());
+        let Some(target) = self.threads.get_mut(thread) else {
+            return;
+        };
+        target.entries.push(entry.clone());
         if thread == self.active {
             self.transcript
                 .update(cx, |t, cx| t.append(vec![entry], cx));
@@ -1528,15 +1641,110 @@ impl Workspace {
         entry: Entry,
         cx: &mut Context<Self>,
     ) {
-        self.threads[thread].entries[row] = entry.clone();
+        let Some(target) = self.threads.get_mut(thread) else {
+            return;
+        };
+        let Some(slot) = target.entries.get_mut(row) else {
+            return;
+        };
+        *slot = entry.clone();
         if thread == self.active {
             self.transcript
                 .update(cx, |t, cx| t.replace(row, entry, cx));
         }
     }
 
+    /// Applies a queue control action (pause, resume, remove, clear) to the active thread.
+    pub(crate) fn queue_action(&mut self, request: backend::QueueRequest, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone())
+        else {
+            return;
+        };
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        match backend::queue_request(&app, &session, request) {
+            Ok(snapshot) => {
+                if let Some(thread) = self.threads.get_mut(self.active) {
+                    thread.queue = snapshot;
+                }
+            }
+            Err(error) => {
+                self.push(
+                    self.active,
+                    Entry::Notice {
+                        text: error.into(),
+                        error: true,
+                    },
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Saves the active thread's composer text in memory and persists it under `settings.gpui.thread_drafts`.
+    pub(crate) fn persist_active_draft(&mut self, cx: &App) {
+        let Some(thread) = self.threads.get_mut(self.active) else {
+            return;
+        };
+        let text = self.composer.read(cx).value().to_string();
+        if thread.draft == text {
+            return;
+        }
+        thread.draft = text.clone();
+        let Some(tab) = thread.tab.clone() else {
+            return;
+        };
+        let changed = if text.trim().is_empty() {
+            self.saved_drafts.remove(&tab).is_some()
+        } else if text.len() <= 16_384
+            && self.saved_drafts.get(&tab).map(String::as_str) != Some(text.as_str())
+        {
+            if !self.saved_drafts.contains_key(&tab) && self.saved_drafts.len() >= 24 {
+                let oldest = self.saved_drafts.keys().next().cloned();
+                if let Some(oldest) = oldest {
+                    self.saved_drafts.remove(&oldest);
+                }
+            }
+            self.saved_drafts.insert(tab, text);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.save_shell_preferences();
+        }
+    }
+
+    /// Restores the active thread's unsent draft into the composer textarea.
+    pub(crate) fn restore_active_draft(&mut self, cx: &mut Context<Self>) {
+        let draft = self
+            .threads
+            .get(self.active)
+            .map(|t| t.draft.clone())
+            .unwrap_or_default();
+        if self.composer.read(cx).value().as_ref() == draft.as_str() {
+            return;
+        }
+        let composer = self.composer.clone();
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            composer.update(cx, |state, cx| state.set_value(draft, window, cx));
+        });
+    }
+
     pub(crate) fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(entries) = self.threads.get(ix).map(|t| t.entries.clone()) else {
+            return;
+        };
+        if ix != self.active {
+            self.persist_active_draft(cx);
+        }
         self.active = ix;
+        self.todos_expanded = false;
         if self.view == ViewKind::Editor {
             // Keep the code editor open and surface the selected thread in the
             // docked agent panel.
@@ -1544,9 +1752,9 @@ impl Workspace {
         } else {
             self.view = ViewKind::Chat;
         }
-        let entries = self.threads[ix].entries.clone();
         self.transcript
             .update(cx, |t, cx| t.set_entries(entries, cx));
+        self.restore_active_draft(cx);
         let provider = self.active_provider();
         self.ensure_catalog(provider, cx);
         if self.workspace_path() != self.synced_workspace {
@@ -1597,7 +1805,7 @@ impl Workspace {
     /// Removes the active conversation from the shell, stopping its turn.
     pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
         self.more_menu = false;
-        if self.threads.is_empty() {
+        if self.threads.is_empty() || self.active >= self.threads.len() {
             return;
         }
         self.stop(cx);

@@ -1,7 +1,6 @@
 target/
 /app/dist/
 /app/installer/obj/
-/src-tauri/gen/schemas
 *.log
 .env
 .env.*

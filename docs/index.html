@@ -434,9 +434,19 @@
             <span class="card-badge">Full Velum Suite</span>
             <h3>9 Providers, Kanban, Bots &amp; Vault</h3>
             <p>
-              Shares the exact headless <code>velum_code_lib</code> backend with the WebView app: switch providers
+              One in-process <code>velum_code_lib</code> backend (Tauri-free since v2.24.0): switch providers
               and models, review interactive tool approvals, click <strong>Open</strong>/<strong>Diff</strong>
               directly on tool cards, and manage Kanban boards, Bot profiles, and Memory Vault notes natively.
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge">Team Room</span>
+            <h3>Bots, Automations &amp; Group Chat</h3>
+            <p>
+              Bots Studio profiles run on cron <strong>Automations</strong> over Kanban cards with teammate
+              handoffs and delegation. The <strong>Team Room</strong> is their shared War Room: runs, board
+              moves, and handoffs stream in live, bots post progress and ask each other questions, and you
+              <strong>@mention any bot</strong> to put it to work.
             </p>
           </div>
         </div>
@@ -564,7 +574,7 @@ cargo run --release</pre>
       <section id="architecture">
         <h2>Architecture &amp; Modules</h2>
         <p class="section-intro">
-          VelumCode 2.0 links the headless <code>src-tauri</code> (<code>velum_code_lib</code>) backend crate
+          VelumCode 2.0 links the Tauri-free <code>backend</code> crate (<code>velum_code_lib</code>)
           directly inside <code>app/</code> (<code>velum-code-2</code>). Every I/O operation (Git, LSP, file
           indexing, search/replace, filesystem watcher, toolchain downloads, and Gojo sync) runs off the UI
           thread with <code>CREATE_NO_WINDOW</code>.
@@ -576,16 +586,17 @@ cargo run --release</pre>
               <code>main.rs</code>, <code>editor.rs</code>, <code>languages.rs</code>, <code>lsp.rs</code>,
               <code>toolchains.rs</code>, <code>explorer.rs</code>, <code>search.rs</code>,
               <code>diff_view.rs</code>, <code>preview.rs</code>, <code>terminal.rs</code>,
-              <code>watcher.rs</code>, <code>panels.rs</code>, <code>palette.rs</code>,
+              <code>watcher.rs</code>, <code>workspace/</code> (Bots, Automations, Team Room), <code>palette.rs</code>,
               <code>transcript.rs</code>, <code>backend.rs</code>, <code>tray.rs</code>.
             </p>
           </div>
           <div class="card">
-            <h3><code>src-tauri/</code> — Headless Agent Backend</h3>
+            <h3><code>backend/</code> — Headless Agent Backend</h3>
             <p>
               Provides <code>velum_code_lib::headless</code>: session runner, 9 CLI providers, per-turn MCP stdio
               tool adapter (<code>--velum-tool-stdio</code>), interactive tool approvals, Kanban store,
-              bot profiles, and persistent memory vault.
+              bot profiles, cron automations, Team Room event log, and persistent memory vault — on a native
+              in-process handle with its own tokio runtime, no Tauri.
             </p>
           </div>
         </div>

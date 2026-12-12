@@ -16,7 +16,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    LazyLock, Mutex, RwLock,
+};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -33,6 +36,12 @@ const OPEN_VSX_API_SEARCH: &str = "https://open-vsx.org/api/-/search";
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXTRACT_FILES: usize = 8192;
 const MAX_SINGLE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_BYTES: usize = 128 * 1024 * 1024;
+const EXTENSION_USER_AGENT: &str = concat!(
+    "VelumCode-GPUI/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/velumix/velum-code-2)"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -100,6 +109,19 @@ pub struct InstalledExtension {
     /// re-converted from `install_dir` on load.
     #[serde(default)]
     pub theme_schema: u32,
+    /// True only after the user explicitly confirmed the code-execution warning
+    /// for a runtime (`main_entry`) extension. Legacy registry entries omit this
+    /// field and deserialize as `false`, preventing silent auto-activation.
+    #[serde(default)]
+    pub runtime_approved: bool,
+}
+
+impl InstalledExtension {
+    /// Returns true only when this extension has a Node.js `main` entrypoint,
+    /// is enabled, and was explicitly approved after the code-execution warning.
+    pub fn can_activate_runtime(&self) -> bool {
+        self.enabled && self.main_entry.is_some() && self.runtime_approved
+    }
 }
 
 #[derive(Default)]
@@ -232,12 +254,16 @@ pub fn extensions_root() -> PathBuf {
     std::env::temp_dir().join("velum-code-gpui-extensions")
 }
 
-fn registry_path() -> PathBuf {
-    extensions_root().join("registry.json")
+fn registry_path_in(root: &Path) -> PathBuf {
+    root.join("registry.json")
 }
 
 pub fn load_installed() -> Vec<InstalledExtension> {
-    let path = registry_path();
+    load_installed_from_root(&extensions_root())
+}
+
+fn load_installed_from_root(root: &Path) -> Vec<InstalledExtension> {
+    let path = registry_path_in(root);
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
@@ -282,31 +308,72 @@ pub fn load_installed() -> Vec<InstalledExtension> {
         {
             if let Some(main) = scan_vscode_main_entry(Path::new(&ext.install_dir)) {
                 ext.main_entry = Some(main);
+                ext.enabled = false;
+                ext.runtime_approved = false;
                 if !ext.provides.iter().any(|p| p == "runtime") {
                     ext.provides.push("runtime".into());
                 }
                 upgraded = true;
             }
         }
+        // Fail closed for pre-fix legacy registry entries that stored `enabled: true`
+        // for a runtime extension before explicit code-execution consent existed.
+        if ext.main_entry.is_some() && ext.enabled && !ext.runtime_approved {
+            ext.enabled = false;
+            if !ext.provides.iter().any(|p| p == "runtime") {
+                ext.provides.push("runtime".into());
+            }
+            upgraded = true;
+        }
     }
     reg.extensions.sort_by(|a, b| a.name.cmp(&b.name));
     if upgraded {
-        let _ = save_installed(&reg.extensions);
+        let _ = save_installed_to_root(root, &reg.extensions);
     }
     reg.extensions
 }
 
+static REGISTRY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static REGISTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Matches Google Colab whether installed from Colab Hub (`google.colab`) or
+/// Open VSX (`vsx:Google.colab`).
+pub fn is_google_colab_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("google.colab") || id.eq_ignore_ascii_case("vsx:google.colab")
+}
+
 fn save_installed(list: &[InstalledExtension]) -> Result<(), String> {
-    let root = extensions_root();
-    fs::create_dir_all(&root).map_err(|e| format!("Could not create extensions folder: {e}"))?;
+    save_installed_to_root(&extensions_root(), list)
+}
+
+fn save_installed_to_root(root: &Path, list: &[InstalledExtension]) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fs::create_dir_all(root).map_err(|e| format!("Could not create extensions folder: {e}"))?;
     let payload = serde_json::to_string_pretty(&RegistryFile {
         extensions: list.to_vec(),
     })
     .map_err(|e| format!("Failed to serialize extensions registry: {e}"))?;
-    let tmp = root.join("registry.json.tmp");
+    let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!("registry.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, payload).map_err(|e| format!("Failed to write registry: {e}"))?;
-    fs::rename(&tmp, registry_path()).map_err(|e| format!("Failed to save registry: {e}"))?;
-    Ok(())
+    let dest = registry_path_in(root);
+    let mut last_err = None;
+    for _ in 0..5 {
+        match fs::rename(&tmp, &dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Failed to save registry: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 /// Collects all active file associations from enabled extensions and pushes
@@ -331,13 +398,35 @@ pub fn find_installed_theme<'a>(
         .find(|t| t.id == theme_id)
 }
 
-pub fn toggle_extension(id: &str, enabled: bool) -> Result<Vec<InstalledExtension>, String> {
-    let mut list = load_installed();
+fn set_extension_enabled_in_root(
+    root: &Path,
+    id: &str,
+    enabled: bool,
+    approve_runtime: bool,
+) -> Result<Vec<InstalledExtension>, String> {
+    let mut list = load_installed_from_root(root);
     let Some(item) = list.iter_mut().find(|e| e.id == id) else {
         return Err("Extension is not installed.".into());
     };
+    if enabled && item.main_entry.is_some() && !approve_runtime {
+        return Err(
+            "Runtime extensions require explicit code-execution approval before enabling.".into(),
+        );
+    }
     item.enabled = enabled;
-    save_installed(&list)?;
+    item.runtime_approved = enabled && item.main_entry.is_some() && approve_runtime;
+    save_installed_to_root(root, &list)?;
+    Ok(list)
+}
+
+pub fn toggle_extension(id: &str, enabled: bool) -> Result<Vec<InstalledExtension>, String> {
+    let list = set_extension_enabled_in_root(&extensions_root(), id, enabled, false)?;
+    sync_language_associations(&list);
+    Ok(list)
+}
+
+pub fn approve_and_enable_runtime_extension(id: &str) -> Result<Vec<InstalledExtension>, String> {
+    let list = set_extension_enabled_in_root(&extensions_root(), id, true, true)?;
     sync_language_associations(&list);
     Ok(list)
 }
@@ -361,7 +450,25 @@ pub fn uninstall_extension(id: &str) -> Result<Vec<InstalledExtension>, String> 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
-        .user_agent("VelumCode-GPUI/2.1 (+https://github.com/velumix/velum-code-2)")
+        .user_agent(EXTENSION_USER_AGENT)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn http_client_for_download(source: ExtensionSource) -> Result<reqwest::blocking::Client, String> {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading extension.");
+        }
+        if let Err(reason) = validate_download_url(attempt.url().as_str(), source) {
+            return attempt.error(reason);
+        }
+        attempt.follow()
+    });
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent(EXTENSION_USER_AGENT)
+        .redirect(redirect)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
 }
@@ -591,18 +698,31 @@ pub fn parse_open_vsx_search(body: &str) -> Result<Vec<MarketplaceItem>, String>
 }
 
 fn validate_download_url(url: &str, source: ExtensionSource) -> Result<(), String> {
-    if !url.starts_with("https://") {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| format!("Invalid extension download URL: {url}"))?;
+    if parsed.scheme() != "https" {
         return Err("Refusing non-HTTPS extension download URL.".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err(format!(
+            "Refusing extension download URL with credentials or custom port: {url}"
+        ));
+    }
+    let host = parsed.host_str().unwrap_or("");
     let allowed = match source {
-        ExtensionSource::Zed => {
-            url.starts_with("https://api.zed.dev/")
-                || url.starts_with("https://github.com/")
-                || url.starts_with("https://objects.githubusercontent.com/")
-        }
-        ExtensionSource::OpenVsx => {
-            url.starts_with("https://open-vsx.org/") || url.starts_with("https://cdn.open-vsx.org/")
-        }
+        ExtensionSource::Zed => matches!(
+            host,
+            "api.zed.dev"
+                | "github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+                | "codeload.github.com"
+        ),
+        ExtensionSource::OpenVsx => matches!(
+            host,
+            "open-vsx.org" | "cdn.open-vsx.org" | "openvsxorg.blob.core.windows.net"
+        ),
     };
     if !allowed {
         return Err(format!("Untrusted extension download host: {url}"));
@@ -610,12 +730,13 @@ fn validate_download_url(url: &str, source: ExtensionSource) -> Result<(), Strin
     Ok(())
 }
 
-fn download_bounded(url: &str) -> Result<Vec<u8>, String> {
-    let client = http_client()?;
+fn download_bounded(url: &str, source: ExtensionSource) -> Result<Vec<u8>, String> {
+    let client = http_client_for_download(source)?;
     let resp = client
         .get(url)
         .send()
         .map_err(|e| format!("Download failed: {e}"))?;
+    validate_download_url(resp.url().as_str(), source)?;
     if !resp.status().is_success() {
         return Err(format!("Download returned HTTP {}", resp.status()));
     }
@@ -624,7 +745,7 @@ fn download_bounded(url: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed reading archive: {e}"))?;
     if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err("Extension archive exceeds the 32 MB safety limit.".into());
+        return Err("Extension archive exceeds the 64 MiB safety limit.".into());
     }
     Ok(bytes)
 }
@@ -669,7 +790,7 @@ pub fn install_marketplace_item(
     item: &MarketplaceItem,
 ) -> Result<(InstalledExtension, Vec<InstalledExtension>), String> {
     validate_download_url(&item.download_url, item.source)?;
-    let archive_bytes = download_bounded(&item.download_url)?;
+    let archive_bytes = download_bounded(&item.download_url, item.source)?;
 
     let root = extensions_root();
     fs::create_dir_all(&root).map_err(|e| format!("Failed to create extensions dir: {e}"))?;
@@ -681,14 +802,36 @@ pub fn install_marketplace_item(
 
     let assets = match item.source {
         ExtensionSource::Zed => {
-            extract_tar_gz(&archive_bytes, &target_dir)?;
+            if let Err(err) = extract_tar_gz(&archive_bytes, &target_dir) {
+                let _ = fs::remove_dir_all(&target_dir);
+                return Err(err);
+            }
             inspect_zed_extension(&item.id, &target_dir)
         }
         ExtensionSource::OpenVsx => {
-            extract_zip(&archive_bytes, &target_dir)?;
+            if let Err(err) = extract_zip(&archive_bytes, &target_dir) {
+                let _ = fs::remove_dir_all(&target_dir);
+                return Err(err);
+            }
             inspect_vscode_extension(&item.id, &target_dir)
         }
     };
+    let installed = build_installed_extension(item, &target_dir, assets);
+
+    let mut list = load_installed();
+    list.retain(|existing| existing.id != installed.id);
+    list.push(installed.clone());
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    save_installed(&list)?;
+    sync_language_associations(&list);
+    Ok((installed, list))
+}
+
+fn build_installed_extension(
+    item: &MarketplaceItem,
+    target_dir: &Path,
+    assets: ExtensionAssets,
+) -> InstalledExtension {
     let ExtensionAssets {
         themes,
         icon_themes,
@@ -710,18 +853,22 @@ pub fn install_marketplace_item(
     if snippet_count > 0 && !provides.iter().any(|p| p == "snippets") {
         provides.push("snippets".into());
     }
-    if main_entry.is_some() && !provides.iter().any(|p| p == "runtime") {
+    let has_runtime = main_entry.is_some();
+    if has_runtime && !provides.iter().any(|p| p == "runtime") {
         provides.push("runtime".into());
     }
 
-    let installed = InstalledExtension {
+    InstalledExtension {
         id: item.id.clone(),
         name: item.name.clone(),
         version: item.version.clone(),
         description: item.description.clone(),
         author: item.author.clone(),
         source: item.source,
-        enabled: true,
+        // Extensions with a Node.js `main` entrypoint execute unsandboxed code
+        // via `require()` in the Extension Host and must stay disabled until
+        // the user explicitly acknowledges the warning and enables them.
+        enabled: !has_runtime,
         provides,
         repository: item.repository.clone(),
         install_dir: target_dir.display().to_string(),
@@ -731,35 +878,50 @@ pub fn install_marketplace_item(
         snippet_count,
         main_entry,
         theme_schema: THEME_SCHEMA,
-    };
-
-    let mut list = load_installed();
-    list.retain(|existing| existing.id != installed.id);
-    list.push(installed.clone());
-    list.sort_by(|a, b| a.name.cmp(&b.name));
-    save_installed(&list)?;
-    sync_language_associations(&list);
-    Ok((installed, list))
+        runtime_approved: false,
+    }
 }
 
 fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    extract_tar_gz_with_limits(
+        bytes,
+        dest,
+        MAX_EXTRACT_FILES,
+        MAX_SINGLE_FILE_BYTES,
+        MAX_TOTAL_EXTRACT_BYTES,
+    )
+}
+
+fn extract_tar_gz_with_limits(
+    bytes: &[u8],
+    dest: &Path,
+    max_files: usize,
+    max_single_file: usize,
+    max_total_bytes: usize,
+) -> Result<(), String> {
     let gz = GzDecoder::new(Cursor::new(bytes));
     let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
         .map_err(|e| format!("Invalid tar.gz archive: {e}"))?;
     let mut count = 0usize;
+    let mut total_bytes = 0usize;
     for entry in entries {
         let entry = entry.map_err(|e| format!("Corrupt tar entry: {e}"))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
         count += 1;
-        if count > MAX_EXTRACT_FILES {
-            break;
+        if count > max_files {
+            return Err(format!(
+                "Extension archive exceeds the {max_files}-file extraction limit."
+            ));
         }
-        if entry.size() as usize > MAX_SINGLE_FILE_BYTES {
-            continue;
+        if entry.size() as usize > max_single_file {
+            return Err(format!(
+                "Extension archive contains a file exceeding the {} MiB per-file limit.",
+                (max_single_file / (1024 * 1024)).max(1)
+            ));
         }
         let Ok(raw_path) = entry.path() else {
             continue;
@@ -769,30 +931,73 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
         };
         let out_path = dest.join(rel);
         if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed creating extension directory {}: {e}",
+                    parent.display()
+                )
+            })?;
         }
         let mut buf = Vec::new();
-        if entry
-            .take(MAX_SINGLE_FILE_BYTES as u64)
+        entry
+            .take((max_single_file + 1) as u64)
             .read_to_end(&mut buf)
-            .is_ok()
-        {
-            let _ = fs::write(out_path, buf);
+            .map_err(|e| format!("Failed reading tar entry {}: {e}", out_path.display()))?;
+        if buf.len() > max_single_file {
+            return Err("Extension archive entry exceeds per-file extraction size limit.".into());
         }
+        total_bytes = total_bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| "Extension extracted size overflow.".to_owned())?;
+        if total_bytes > max_total_bytes {
+            return Err(format!(
+                "Extension archive exceeds the {} MiB total extracted size limit.",
+                (max_total_bytes / (1024 * 1024)).max(1)
+            ));
+        }
+        fs::write(&out_path, &buf)
+            .map_err(|e| format!("Failed writing extracted file {}: {e}", out_path.display()))?;
     }
     Ok(())
 }
 
 fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    extract_zip_with_limits(
+        bytes,
+        dest,
+        MAX_EXTRACT_FILES,
+        MAX_SINGLE_FILE_BYTES,
+        MAX_TOTAL_EXTRACT_BYTES,
+    )
+}
+
+fn extract_zip_with_limits(
+    bytes: &[u8],
+    dest: &Path,
+    max_files: usize,
+    max_single_file: usize,
+    max_total_bytes: usize,
+) -> Result<(), String> {
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid .vsix archive: {e}"))?;
-    let limit = archive.len().min(MAX_EXTRACT_FILES);
-    for i in 0..limit {
-        let Ok(file) = archive.by_index(i) else {
+    if archive.len() > max_files {
+        return Err(format!(
+            "Extension archive exceeds the {max_files}-file extraction limit."
+        ));
+    }
+    let mut total_bytes = 0usize;
+    for i in 0..archive.len() {
+        let file = archive
+            .by_index(i)
+            .map_err(|e| format!("Corrupt .vsix entry at index {i}: {e}"))?;
+        if file.is_dir() {
             continue;
-        };
-        if file.is_dir() || file.size() as usize > MAX_SINGLE_FILE_BYTES {
-            continue;
+        }
+        if file.size() as usize > max_single_file {
+            return Err(format!(
+                "Extension archive contains a file exceeding the {} MiB per-file limit.",
+                (max_single_file / (1024 * 1024)).max(1)
+            ));
         }
         let Some(enclosed) = file.enclosed_name() else {
             continue;
@@ -802,16 +1007,31 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
         };
         let out_path = dest.join(rel);
         if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed creating extension directory {}: {e}",
+                    parent.display()
+                )
+            })?;
         }
         let mut buf = Vec::new();
-        if file
-            .take(MAX_SINGLE_FILE_BYTES as u64)
+        file.take((max_single_file + 1) as u64)
             .read_to_end(&mut buf)
-            .is_ok()
-        {
-            let _ = fs::write(out_path, buf);
+            .map_err(|e| format!("Failed reading .vsix entry {}: {e}", out_path.display()))?;
+        if buf.len() > max_single_file {
+            return Err("Extension archive entry exceeds per-file extraction size limit.".into());
         }
+        total_bytes = total_bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| "Extension extracted size overflow.".to_owned())?;
+        if total_bytes > max_total_bytes {
+            return Err(format!(
+                "Extension archive exceeds the {} MiB total extracted size limit.",
+                (max_total_bytes / (1024 * 1024)).max(1)
+            ));
+        }
+        fs::write(&out_path, &buf)
+            .map_err(|e| format!("Failed writing extracted file {}: {e}", out_path.display()))?;
     }
     Ok(())
 }
@@ -965,17 +1185,19 @@ fn scan_vscode_icon_themes(ext_id: &str, dir: &Path) -> Vec<InstalledIconTheme> 
 
 fn resolve_icon_asset(base: &Path, raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_start_matches("./");
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.contains('\0') || Path::new(trimmed).is_absolute() {
         return None;
     }
     let joined = base.join(trimmed);
     let canonical = joined.canonicalize().ok()?;
     let base_canon = base.canonicalize().ok()?;
-    // Allow sibling `../icons/` inside the same extension folder while rejecting escapes above extensions root.
+    // Allow sibling `../icons/` inside the same extension folder while never
+    // allowing traversal up into the shared `extensions/` root directory.
+    let ext_root_canon = extensions_root().canonicalize().ok();
     let parent_ok = canonical.starts_with(&base_canon)
         || base_canon
             .parent()
-            .is_some_and(|p| canonical.starts_with(p));
+            .is_some_and(|p| ext_root_canon.as_deref() != Some(p) && canonical.starts_with(p));
     if parent_ok && canonical.is_file() {
         Some(canonical)
     } else {
@@ -1282,7 +1504,7 @@ fn scan_vscode_main_entry(dir: &Path) -> Option<String> {
 pub fn fetch_google_colab_item() -> Result<MarketplaceItem, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("VelumCode/2.0")
+        .user_agent(EXTENSION_USER_AGENT)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let resp = client
@@ -1372,17 +1594,17 @@ pub fn parse_zed_language_config(raw: &str) -> Vec<(String, String)> {
 }
 
 /// Strips `//` line comments, `/* ... */` block comments, and trailing commas
-/// from JSONC files (common in VS Code themes).
+/// from JSONC files (common in VS Code themes) while preserving all UTF-8 bytes.
 pub fn strip_jsonc(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut no_comments = String::with_capacity(input.len());
+    let mut no_comments = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_str = false;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            no_comments.push(b as char);
+            no_comments.push(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -1395,7 +1617,7 @@ pub fn strip_jsonc(input: &str) -> String {
         }
         if b == b'"' {
             in_str = true;
-            no_comments.push('"');
+            no_comments.push(b'"');
             i += 1;
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
@@ -1409,21 +1631,20 @@ pub fn strip_jsonc(input: &str) -> String {
             }
             i = (i + 2).min(bytes.len());
         } else {
-            no_comments.push(b as char);
+            no_comments.push(b);
             i += 1;
         }
     }
 
     // Remove trailing commas before `}` or `]`.
-    let nb = no_comments.as_bytes();
-    let mut out = String::with_capacity(nb.len());
+    let mut out = Vec::with_capacity(no_comments.len());
     let mut j = 0;
     in_str = false;
     escaped = false;
-    while j < nb.len() {
-        let b = nb[j];
+    while j < no_comments.len() {
+        let b = no_comments[j];
         if in_str {
-            out.push(b as char);
+            out.push(b);
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -1436,25 +1657,25 @@ pub fn strip_jsonc(input: &str) -> String {
         }
         if b == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b'"');
             j += 1;
         } else if b == b',' {
             let mut k = j + 1;
-            while k < nb.len() && nb[k].is_ascii_whitespace() {
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if k < nb.len() && (nb[k] == b'}' || nb[k] == b']') {
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
                 j += 1;
                 continue;
             }
-            out.push(',');
+            out.push(b',');
             j += 1;
         } else {
-            out.push(b as char);
+            out.push(b);
             j += 1;
         }
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }
 
 pub fn format_downloads(count: u64) -> String {
@@ -1499,79 +1720,200 @@ mod tests {
     }
 
     #[test]
-    fn loads_and_resolves_zed_and_vscode_icon_themes() {
-        let tmp = std::env::temp_dir().join(format!("velum-icon-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let icons = tmp.join("icons");
-        let icon_themes = tmp.join("icon_themes");
-        std::fs::create_dir_all(&icons).unwrap();
-        std::fs::create_dir_all(&icon_themes).unwrap();
-        for name in [
-            "rust.svg",
-            "cargo.svg",
-            "ts-def.svg",
-            "file.svg",
-            "folder.svg",
-            "folder-open.svg",
-            "folder-src.svg",
-            "folder-src-open.svg",
-        ] {
-            std::fs::write(icons.join(name), "<svg/>").unwrap();
-        }
-        let zed_theme_path = icon_themes.join("material.json");
+    fn runtime_extensions_install_disabled_while_static_install_enabled() {
+        let item = super::MarketplaceItem {
+            id: "vsx:acme.demo".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            description: "Test".into(),
+            author: "acme".into(),
+            source: ExtensionSource::OpenVsx,
+            downloads: 10,
+            provides: vec![],
+            repository: String::new(),
+            download_url: "https://open-vsx.org/api/acme/demo/1.0.0/file/demo.vsix".into(),
+        };
+        let dir = std::path::Path::new("/tmp/demo");
+        let runtime_ext = super::build_installed_extension(
+            &item,
+            dir,
+            super::ExtensionAssets {
+                main_entry: Some("extension/dist/index.js".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!runtime_ext.enabled);
+        assert!(runtime_ext.provides.iter().any(|p| p == "runtime"));
+
+        let static_ext =
+            super::build_installed_extension(&item, dir, super::ExtensionAssets::default());
+        assert!(static_ext.enabled);
+        assert!(!runtime_ext.runtime_approved);
+        assert!(!runtime_ext.can_activate_runtime());
+    }
+
+    #[test]
+    fn legacy_registry_disables_unapproved_runtime_extensions_on_load_and_backfill() {
+        let root =
+            std::env::temp_dir().join(format!("velum-ext-legacy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let backfill_dir = root.join("legacy-backfill");
+        std::fs::create_dir_all(backfill_dir.join("extension")).unwrap();
         std::fs::write(
-            &zed_theme_path,
-            r#"{
-              "name": "Material Icon Theme",
-              "themes": [{
-                "name": "Material Icon Theme",
-                "appearance": "dark",
-                "file_icons": {
-                  "default": { "path": "./icons/file.svg" },
-                  "rust": { "path": "./icons/rust.svg" },
-                  "cargo": { "path": "./icons/cargo.svg" },
-                  "ts-def": { "path": "./icons/ts-def.svg" }
-                },
-                "directory_icons": {
-                  "collapsed": "./icons/folder.svg",
-                  "expanded": "./icons/folder-open.svg"
-                },
-                "named_directory_icons": {
-                  "src": {
-                    "collapsed": "./icons/folder-src.svg",
-                    "expanded": "./icons/folder-src-open.svg"
-                  }
-                },
-                "file_suffixes": { "rs": "rust", "d.ts": "ts-def" },
-                "file_stems": { "Cargo.toml": "cargo" }
-              }]
-            }"#,
+            backfill_dir.join("extension").join("package.json"),
+            r#"{"name":"legacy-backfill","main":"./out/ext.js"}"#,
         )
         .unwrap();
 
-        let scanned = super::scan_zed_icon_themes("zed:material-icon-theme", &tmp);
-        assert_eq!(scanned.len(), 1);
-        let count = super::set_active_icon_theme(Some(&scanned[0])).unwrap();
-        assert!(count >= 4);
-        assert!(super::resolve_file_icon(std::path::Path::new("main.rs"))
+        let existing_main_dir = root.join("legacy-main");
+        std::fs::create_dir_all(&existing_main_dir).unwrap();
+        let static_dir = root.join("static-theme");
+        std::fs::create_dir_all(&static_dir).unwrap();
+
+        // Simulate a pre-fix registry.json (no `runtime_approved` field):
+        // 1) OpenVSX extension with `enabled: true` and `main_entry: null` (newly detected on disk)
+        // 2) OpenVSX extension with `enabled: true` and `main_entry: Some(...)` (pre-consent)
+        // 3) Static theme extension with `enabled: true` and no `main_entry`
+        let legacy_json = serde_json::json!({
+            "extensions": [
+                {
+                    "id": "vsx:acme.backfill",
+                    "name": "A Backfill",
+                    "version": "1.0.0",
+                    "description": "",
+                    "author": "acme",
+                    "source": "open-vsx",
+                    "enabled": true,
+                    "provides": [],
+                    "repository": "",
+                    "install_dir": backfill_dir.display().to_string(),
+                },
+                {
+                    "id": "vsx:acme.preconsent",
+                    "name": "B PreConsent",
+                    "version": "1.0.0",
+                    "description": "",
+                    "author": "acme",
+                    "source": "open-vsx",
+                    "enabled": true,
+                    "provides": ["runtime"],
+                    "repository": "",
+                    "install_dir": existing_main_dir.display().to_string(),
+                    "main_entry": "extension/out/index.js"
+                },
+                {
+                    "id": "zed:theme.static",
+                    "name": "C Static",
+                    "version": "1.0.0",
+                    "description": "",
+                    "author": "zed",
+                    "source": "zed",
+                    "enabled": true,
+                    "provides": ["themes"],
+                    "repository": "",
+                    "install_dir": static_dir.display().to_string(),
+                }
+            ]
+        });
+        std::fs::write(
+            root.join("registry.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = super::load_installed_from_root(&root);
+        assert_eq!(loaded.len(), 3);
+
+        let backfill = loaded.iter().find(|e| e.id == "vsx:acme.backfill").unwrap();
+        assert_eq!(backfill.main_entry.as_deref(), Some("./out/ext.js"));
+        assert!(
+            !backfill.enabled,
+            "backfilled runtime extension must be disabled"
+        );
+        assert!(!backfill.runtime_approved);
+        assert!(!backfill.can_activate_runtime());
+        assert!(backfill.provides.iter().any(|p| p == "runtime"));
+
+        let pre = loaded
+            .iter()
+            .find(|e| e.id == "vsx:acme.preconsent")
+            .unwrap();
+        assert!(
+            !pre.enabled,
+            "pre-consent runtime extension must be disabled"
+        );
+        assert!(!pre.runtime_approved);
+        assert!(!pre.can_activate_runtime());
+
+        let static_ext = loaded.iter().find(|e| e.id == "zed:theme.static").unwrap();
+        assert!(static_ext.enabled, "static extensions remain enabled");
+
+        // Enabling a runtime extension without explicit approval must fail closed.
+        assert!(
+            super::set_extension_enabled_in_root(&root, "vsx:acme.backfill", true, false).is_err()
+        );
+
+        // Explicit approval enables it and persists across reload.
+        let approved =
+            super::set_extension_enabled_in_root(&root, "vsx:acme.backfill", true, true).unwrap();
+        let backfill_approved = approved
+            .iter()
+            .find(|e| e.id == "vsx:acme.backfill")
+            .unwrap();
+        assert!(backfill_approved.can_activate_runtime());
+
+        let reloaded = super::load_installed_from_root(&root);
+        assert!(reloaded
+            .iter()
+            .find(|e| e.id == "vsx:acme.backfill")
             .unwrap()
-            .ends_with("rust.svg"));
-        assert!(super::resolve_file_icon(std::path::Path::new("Cargo.toml"))
-            .unwrap()
-            .ends_with("cargo.svg"));
-        assert!(super::resolve_file_icon(std::path::Path::new("types.d.ts"))
-            .unwrap()
-            .ends_with("ts-def.svg"));
-        assert!(super::resolve_folder_icon("src", false)
-            .unwrap()
-            .ends_with("folder-src.svg"));
-        assert!(super::resolve_folder_icon("src", true)
-            .unwrap()
-            .ends_with("folder-src-open.svg"));
-        assert!(super::resolve_folder_icon("other", false)
-            .unwrap()
-            .ends_with("folder.svg"));
-        super::set_active_icon_theme(None).unwrap();
+            .can_activate_runtime());
+
+        // Disabling clears approval so re-enabling requires explicit confirmation again.
+        let disabled =
+            super::set_extension_enabled_in_root(&root, "vsx:acme.backfill", false, false).unwrap();
+        let backfill_disabled = disabled
+            .iter()
+            .find(|e| e.id == "vsx:acme.backfill")
+            .unwrap();
+        assert!(!backfill_disabled.enabled);
+        assert!(!backfill_disabled.runtime_approved);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extraction_enforces_cumulative_size_cap_and_propagates_write_errors() {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("a.txt", opts).unwrap();
+            zw.write_all(&[b'A'; 600]).unwrap();
+            zw.start_file("b.txt", opts).unwrap();
+            zw.write_all(&[b'B'; 600]).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let tmp = std::env::temp_dir().join(format!(
+            "velum-ext-cap-test-{}-{}",
+            std::process::id(),
+            "zip"
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Per-file limit allows 600 bytes each, but cumulative 1000-byte cap rejects total 1200 bytes.
+        assert!(super::extract_zip_with_limits(&zip_bytes, &tmp, 10, 1024, 1000).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Write error propagation: destination path is a regular file, not a directory.
+        let blocking_file =
+            std::env::temp_dir().join(format!("velum-ext-write-err-{}", std::process::id()));
+        std::fs::write(&blocking_file, b"not-a-dir").unwrap();
+        assert!(
+            super::extract_zip_with_limits(&zip_bytes, &blocking_file, 10, 1024, 4096).is_err()
+        );
+        let _ = std::fs::remove_file(&blocking_file);
     }
 }

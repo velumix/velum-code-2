@@ -1,9 +1,9 @@
 # Architecture Overview
 
-VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-code-2.exe`):
+VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-code-2.exe`). Since v2.24.0 the whole stack is GPUI-only: the Tauri runtime, WebView shell, and IPC command layer were removed, and the backend runs in-process on a native handle (`backend/src/app_handle.rs` — Arc store registry, JSON event bus, per-user paths, single-instance lock) with its own tokio runtime (`backend/src/async_runtime.rs`).
 
 1. **`app/` (`velum-code-2`)** — GPU-accelerated desktop shell built on `gpui` (`0.3.15`) and `gpui-component` (`0.12`).
-2. **`src-tauri/` (`velum_code_lib`)** — Headless Velum agent runtime (`velum_code_lib::headless`) managing sessions, 9 CLI providers, tool approvals, MCP adapters, Kanban boards, bot profiles, and the memory vault.
+2. **`backend/` (`velum_code_lib`)** — Velum agent runtime (`velum_code_lib::headless`) managing sessions, 9 CLI providers, tool approvals, MCP adapters, Kanban boards, bot profiles, cron automations, the Team Room event log, the memory vault, and the remote companion API.
 
 ## 4-Dock Resizable Workspace
 
@@ -20,8 +20,8 @@ VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-
 | Collapsible     |  |  LSP)          |                |  | - Provider / Model    |
 | Symbol Outline  |  +----------------+----------------+  | - Composer (@context) |
 |                 +---------------------------------------+                       |
-| Kanban / Bots / | Bottom Dock (Ctrl+`): Multi-Tab ConPTY Terminal (+PS/+Bash)   |
-| Memory / Setts  |                                                               |
+| Kanban / Auto / | Bottom Dock (Ctrl+`): Multi-Tab ConPTY Terminal (+PS/+Bash)   |
+| Team/Bots/Mem.  |                                                               |
 +-----------------+---------------------------------------------------------------+
 | Status Bar: [Problems] [Terminal]   [Ln:Col] [Wrap] [LF] [Language] [Agent]     |
 +---------------------------------------------------------------------------------+
@@ -42,10 +42,24 @@ VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-
 | `preview.rs` | Native Image/SVG viewer, live Markdown preview, and child `wry` WebView2 host synced to GPUI bounds with overlay obscuring |
 | `terminal.rs` | Multi-tab `TerminalDock` over ConPTY + `alacritty_terminal` (`PowerShell`, `Git Bash`, `CMD`) with `Ctrl+click` editor jumps |
 | `watcher.rs` | Debounced `notify` 9 OS filesystem watcher filtering caches while watching source files, `.git/HEAD`, and `.git/index` |
-| `panels.rs` | Kanban, Bots, Memory, Settings (Themes + Toolchains), Command Palette, Quick Open, Go-to-Line, Go-to-Symbol, Inline AI Edit, Recent Workspaces, Branch & Gojo popovers |
+| `workspace/`, `panels/` | Kanban, Bots Studio, Automations, Team Room (War Room + bot group chat), Colab & GitHub hubs, Memory, Settings (Themes + Toolchains), Command Palette, Quick Open, Go-to-Line, Go-to-Symbol, Inline AI Edit, Recent Workspaces, Branch & Gojo popovers |
 | `palette.rs` | Dynamic atomic palette backing `One Dark`, `One Light`, `Tokyo Night`, and `Catppuccin Mocha` |
 | `transcript.rs` | Cached virtualized agent transcript with clickable `Open` / `Diff` chips on tool cards |
-| `backend.rs`, `tray.rs` | Headless Tauri backend IPC bridge, system tray show/hide/quit, and single-instance sidecar mode |
+| `backend.rs`, `tray.rs` | In-process backend bridge and event decoding, system tray show/hide/quit, and side-by-side isolated-config mode |
+
+## Module Map (`backend/src/`)
+
+| Module | Responsibility |
+| --- | --- |
+| `lib.rs`, `app_handle.rs`, `async_runtime.rs` | `build_backend()` wiring; native `AppHandle` (managed-state registry, JSON event bus, per-user paths, named-mutex single-instance lock); process-wide tokio runtime |
+| `headless.rs` | Plain-Rust API surface the shell calls (sessions, bots, kanban, automations, team, memory, catalogs, auth, remote) + event subscriptions |
+| `runner/` | Provider CLI session engine: turn dispatch, supervision, prompt assembly, interaction approvals, message queue |
+| `bot_actions.rs`, `bots.rs`, `automation/`, `team.rs` | Bot profiles; `velum-action` board protocol (update/create/delete, `handoff`/`delegate`, Team Room `say`/`ask`); cron scheduler over Kanban assignments; per-workspace Team Room event log |
+| `kanban.rs`, `memory/` + `memory_v2/`, `history.rs` | Workspace boards, Markdown vault + SQLite index, conversation history |
+| `tool_bridge/`, `tool_control.rs` | Per-turn MCP stdio tool adapter (workspace tools, browser/native control, Colab, swarm) and permission scoping |
+| `remote/`, `remote_auth.rs`, `lan.rs`, `tunnel.rs`, `tailscale.rs`, `usb.rs` | Phone companion HTTP API over Tailscale/LAN/tunnel/USB with paired-device auth |
+| `provider_*`, `providers.rs`, `claude_control.rs`, `codex_control.rs`, `muse_*` | 9 provider CLIs: model catalogs, auth flows, event folding, usage accounting |
+| `desktop.rs`, `windows_notifications.rs`, `updates.rs`, `opener.rs` | Windows toast notifications, `latest.json` release updates (remote-triggered; the shell owns startup checks), OS open-path |
 
 ## Demand-Driven Vsync Patch (0.0% Idle CPU)
 

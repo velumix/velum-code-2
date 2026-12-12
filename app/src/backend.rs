@@ -9,14 +9,22 @@ use serde_json::Value;
 use velum_code_lib::headless;
 
 pub use velum_code_lib::headless::{
-    AgentEvent, Answer, BotProfile, BotsView, Catalog, Decision, KanbanBoard, KanbanCard,
-    KanbanRequest, MemoryRequest, MemoryView, NewInfo, PluginInstalled, PluginPreview, Provider,
-    ProviderInfo, Request, RunOptions, Snapshot, Summary,
+    AgentEvent, Answer, AuthSnapshot, AutomationAssignment, AutomationRequest, AutomationView,
+    BotProfile, BotsView, Catalog, ClaudeAuthStatus, CodexAuthStatus, Decision, GitHubIssue,
+    GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile, KanbanBoard, KanbanCard,
+    KanbanRequest, LimitWindow, MemoryRequest, MemoryView, NewInfo, PluginCatalogView,
+    PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
+    ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot, RemoteInvitation, RemoteStatus,
+    Request, RunOptions, SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft,
+    SkillPreview, Snapshot, SubqKeyStatus, Summary, TeamMessage, TeamRequest, TeamView,
+    ToolBridgePermissions, UsbDevice, WorkspaceAccess,
 };
 
-pub use velum_code_lib::headless::{open_terminal_path, resolve_terminal_path, user_shell};
+pub use velum_code_lib::headless::{
+    open_terminal_path, register_colab_handler, resolve_terminal_path, user_shell, ColabHandler,
+};
 
-pub type AppHandle = tauri::AppHandle;
+pub type AppHandle = velum_code_lib::AppHandle;
 
 /// One message from the backend thread.
 pub enum Event {
@@ -24,6 +32,45 @@ pub enum Event {
     Agent(String),
     /// A change to a conversation's pending approvals/questions.
     Interactions(String),
+    /// Remote companion access status changed (LAN/Tailscale/Tunnel/USB/pairing).
+    RemoteChanged,
+    /// Scheduled automation jobs or runs changed.
+    AutomationChanged,
+    /// A Team Room message was posted or the room was cleared.
+    TeamChanged,
+    /// Bot profiles were saved or deleted.
+    BotsChanged,
+}
+
+static ACTIVE_APP: std::sync::OnceLock<std::sync::Mutex<Option<AppHandle>>> =
+    std::sync::OnceLock::new();
+
+fn active_app_slot() -> &'static std::sync::Mutex<Option<AppHandle>> {
+    ACTIVE_APP.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Runs backend teardown (flushes buffered history, stops tunnels/processes,
+/// clears notifications) at most once during app quit or update restart.
+pub fn shutdown_active() {
+    let app = active_app_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(app) = app {
+        headless::shutdown(&app);
+    }
+}
+
+pub fn begin_update(app: &AppHandle) -> Result<(), String> {
+    headless::begin_update(app)
+}
+
+pub fn cancel_update(app: &AppHandle) {
+    headless::cancel_update(app);
+}
+
+pub fn flush_history(app: &AppHandle) -> Result<(), String> {
+    headless::flush_history(app)
 }
 
 /// Starts the backend thread. Resolves to its handle once setup finishes;
@@ -35,9 +82,28 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
         .name("velum-backend".into())
         .spawn(move || {
             headless::run(move |app| {
+                *active_app_slot()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(app.clone());
                 let events = event_tx.clone();
                 headless::on_agent_event(&app, move |payload| {
                     let _ = events.unbounded_send(Event::Agent(payload.to_owned()));
+                });
+                let remote_events = event_tx.clone();
+                headless::on_remote_status(&app, move || {
+                    let _ = remote_events.unbounded_send(Event::RemoteChanged);
+                });
+                let auto_events = event_tx.clone();
+                headless::on_automation_changed(&app, move || {
+                    let _ = auto_events.unbounded_send(Event::AutomationChanged);
+                });
+                let team_events = event_tx.clone();
+                headless::on_team_changed(&app, move || {
+                    let _ = team_events.unbounded_send(Event::TeamChanged);
+                });
+                let bots_events = event_tx.clone();
+                headless::on_bots_changed(&app, move || {
+                    let _ = bots_events.unbounded_send(Event::BotsChanged);
                 });
                 headless::on_agent_interactions(&app, move |payload| {
                     let _ = event_tx.unbounded_send(Event::Interactions(payload.to_owned()));
@@ -127,9 +193,78 @@ pub fn kanban_create(app: &AppHandle, workspace: &str, title: &str) -> Result<Ka
     headless::kanban_create(app, workspace, title)
 }
 
+pub fn kanban_create_scheduled(
+    app: &AppHandle,
+    workspace: &str,
+    title: &str,
+    description: &str,
+    assignment: AutomationAssignment,
+) -> Result<KanbanBoard, String> {
+    headless::kanban_create_scheduled(app, workspace, title, description, assignment)
+}
+
+pub fn automation_view(
+    app: &AppHandle,
+    request: AutomationRequest,
+) -> Result<AutomationView, String> {
+    headless::automation_view(app, request)
+}
+
+/// One Team Room request (list, post, clear); blocking file IO, worker only.
+pub fn team_view(app: &AppHandle, request: TeamRequest) -> Result<TeamView, String> {
+    headless::team_view(app, request)
+}
+
+pub fn automation_preview(app: &AppHandle, cron: &str, timezone: &str) -> Result<Vec<u64>, String> {
+    headless::automation_preview(app, cron, timezone)
+}
+
+/// Generates a valid UUID v4 identifier for a new bot profile.
+pub fn new_bot_id() -> String {
+    headless::new_bot_id()
+}
+
 /// Every bot profile; blocking file IO, so call it from a worker.
 pub fn bots(app: &AppHandle) -> Result<BotsView, String> {
     headless::bots(app)
+}
+
+/// Creates or updates a bot profile; blocking file IO, so call it from a worker.
+pub fn bots_save(app: &AppHandle, profile: BotProfile) -> Result<BotsView, String> {
+    headless::bots_save(app, profile)
+}
+
+/// Removes a bot registration; blocking file IO, so call it from a worker.
+pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView, String> {
+    headless::bots_delete(app, id, revision)
+}
+
+/// Queries or mutates one bot's private memory vault; blocking file IO.
+pub fn bots_memory(
+    app: &AppHandle,
+    id: &str,
+    workspace: &str,
+    request: MemoryRequest,
+) -> Result<MemoryView, String> {
+    headless::bots_memory(app, id, workspace, request)
+}
+
+/// Renders the exact `<velum-bot>` identity prompt injected for a bot profile.
+pub fn bots_context(app: &AppHandle, profile: &BotProfile) -> Result<String, String> {
+    headless::bots_context(app, profile)
+}
+
+/// Returns `(soul.md, agent.md)` paths on disk so Velum can open them in the code editor.
+pub fn bots_files(
+    app: &AppHandle,
+    id: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    headless::bots_files(app, id)
+}
+
+/// Validates a bot cron schedule + IANA timezone, returning next due Unix seconds.
+pub fn bots_next_due(cron: &str, timezone: &str) -> Result<u64, String> {
+    headless::bots_next_due(cron, timezone)
 }
 
 /// Opens a bot's files (or memory vault) in Explorer.
@@ -194,6 +329,301 @@ pub fn plugins_remove(app: &AppHandle, id: &str) -> Result<(), String> {
     headless::plugins_remove(app, id)
 }
 
+pub fn plugins_catalog(app: &AppHandle, refresh: bool) -> PluginCatalogView {
+    headless::plugins_catalog(app, refresh)
+}
+
+pub fn skills_list(app: &AppHandle) -> Vec<SkillInstalled> {
+    headless::skills_list(app)
+}
+
+pub fn skills_catalog(app: &AppHandle, refresh: bool) -> SkillCatalogView {
+    headless::skills_catalog(app, refresh)
+}
+
+pub fn skills_search_github(query: &str) -> Result<Vec<SkillGitHubRepo>, String> {
+    headless::skills_search_github(query)
+}
+
+pub fn skills_preview(
+    app: &AppHandle,
+    repository: &str,
+    commit: Option<&str>,
+) -> Result<SkillPreview, String> {
+    headless::skills_preview(app, repository, commit)
+}
+
+pub fn skills_install(
+    app: &AppHandle,
+    repository: &str,
+    reviewed_digest: &str,
+) -> Result<(), String> {
+    headless::skills_install(app, repository, reviewed_digest)
+}
+
+pub fn skills_enable(app: &AppHandle, id: &str, enabled: bool) -> Result<(), String> {
+    headless::skills_enable(app, id, enabled)
+}
+
+pub fn skills_remove(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::skills_remove(app, id)
+}
+
+pub fn skills_save_local(
+    app: &AppHandle,
+    draft: SkillLocalDraft,
+) -> Result<SkillInstalled, String> {
+    headless::skills_save_local(app, draft)
+}
+
+pub fn configure_skills(
+    app: &AppHandle,
+    tab_id: &str,
+    skill_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    headless::configure_skills(app, tab_id, skill_ids)
+}
+
+pub fn remote_status(app: &AppHandle) -> RemoteStatus {
+    headless::remote_status(app)
+}
+
+pub fn remote_lan_check(app: &AppHandle) -> RemoteStatus {
+    headless::remote_lan_check(app)
+}
+
+pub fn remote_lan_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    headless::remote_lan_enable(app, enabled)
+}
+
+pub fn remote_lan_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    headless::remote_lan_pair(app)
+}
+
+pub fn remote_check_tailscale(app: &AppHandle) -> RemoteStatus {
+    headless::remote_check_tailscale(app)
+}
+
+pub fn remote_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    headless::remote_enable(app, enabled)
+}
+
+pub fn remote_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    headless::remote_pair(app)
+}
+
+pub fn remote_tunnel_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
+    headless::remote_tunnel_enable(app, enabled)
+}
+
+pub fn remote_tunnel_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
+    headless::remote_tunnel_pair(app)
+}
+
+pub fn remote_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    headless::remote_usb_devices()
+}
+
+pub fn remote_usb_connect(app: &AppHandle, serial: &str) -> Result<RemoteStatus, String> {
+    headless::remote_usb_connect(app, serial)
+}
+
+pub fn remote_usb_disconnect(app: &AppHandle) -> RemoteStatus {
+    headless::remote_usb_disconnect(app)
+}
+
+pub fn remote_approve(app: &AppHandle, code: &str, control: bool) -> Result<(), String> {
+    headless::remote_approve(app, code, control)
+}
+
+pub fn remote_cancel_pairing(app: &AppHandle) {
+    headless::remote_cancel_pairing(app);
+}
+
+pub fn remote_revoke(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::remote_revoke(app, id)
+}
+
+pub fn agent_tools_status(app: &AppHandle) -> Value {
+    headless::agent_tools_status(app)
+}
+
+pub fn agent_tools_configure(
+    app: &AppHandle,
+    permissions: ToolBridgePermissions,
+) -> Result<Value, String> {
+    headless::agent_tools_configure(app, permissions)
+}
+
+pub fn agent_tools_disconnect(app: &AppHandle, provider: Provider) -> Result<Value, String> {
+    headless::agent_tools_disconnect(app, provider)
+}
+
+pub fn workspace_check(
+    app: &AppHandle,
+    workspace: &str,
+    write: bool,
+    session_id: Option<&str>,
+) -> WorkspaceAccess {
+    headless::workspace_check(app, workspace, write, session_id)
+}
+
+pub fn app_diagnostics(app: &AppHandle, workspace: &str, session_id: Option<&str>) -> Value {
+    headless::app_diagnostics(app, workspace, session_id)
+}
+
+pub fn set_permissions(app: &AppHandle, session_id: &str, yolo: bool) -> Result<Value, String> {
+    headless::set_permissions(app, session_id, yolo)
+}
+
+pub fn check_access(app: &AppHandle, session_id: &str, yolo: bool) -> Result<(), String> {
+    headless::check_access(app, session_id, yolo)
+}
+
+pub fn queue_request(
+    app: &AppHandle,
+    session_id: &str,
+    request: QueueRequest,
+) -> Result<QueueSnapshot, String> {
+    headless::queue_request(app, session_id, request)
+}
+
+pub fn new_auth_session_id() -> String {
+    headless::new_auth_session_id()
+}
+
+pub fn provider_auth_overview(app: &AppHandle) -> ProviderAuthOverview {
+    headless::provider_auth_overview(app)
+}
+
+pub fn claude_auth_logout() -> Result<ClaudeAuthStatus, String> {
+    headless::claude_auth_logout()
+}
+
+pub fn claude_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    headless::claude_login_start(app, id, mode)
+}
+
+pub fn claude_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    headless::claude_login_status(app, id)
+}
+
+pub fn claude_login_cancel(app: &AppHandle, id: &str) {
+    headless::claude_login_cancel(app, id);
+}
+
+pub fn antigravity_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::antigravity_login_start(app, id)
+}
+
+pub fn antigravity_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    headless::antigravity_login_status(app, id)
+}
+
+pub fn antigravity_login_submit(app: &AppHandle, id: &str, code: &str) -> Result<(), String> {
+    headless::antigravity_login_submit(app, id, code)
+}
+
+pub fn antigravity_login_cancel(app: &AppHandle, id: &str) {
+    headless::antigravity_login_cancel(app, id);
+}
+
+pub fn codex_login_start(app: &AppHandle, id: &str, mode: Option<&str>) -> Result<(), String> {
+    headless::codex_login_start(app, id, mode)
+}
+
+pub fn codex_auth_logout() -> Result<CodexAuthStatus, String> {
+    headless::codex_auth_logout()
+}
+
+pub fn muse_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::muse_login_start(app, id)
+}
+
+pub fn muse_auth_logout() -> Result<ProviderAccountStatus, String> {
+    headless::muse_auth_logout()
+}
+
+pub fn mimo_login_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::mimo_login_start(app, id)
+}
+
+pub fn mimo_auth_logout() -> Result<ProviderAccountStatus, String> {
+    headless::mimo_auth_logout()
+}
+
+pub fn github_oauth_start(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::github_oauth_start(app, id)
+}
+
+pub fn github_cli_logout() -> Result<(), String> {
+    headless::github_cli_logout()
+}
+
+pub fn oauth_login_status(app: &AppHandle, id: &str) -> Result<AuthSnapshot, String> {
+    headless::oauth_login_status(app, id)
+}
+
+pub fn oauth_login_cancel(app: &AppHandle, id: &str) {
+    headless::oauth_login_cancel(app, id);
+}
+
+pub fn subq_key_save(app: &AppHandle, key: &str) -> Result<SubqKeyStatus, String> {
+    headless::subq_key_save(app, key)
+}
+
+pub fn subq_key_clear(app: &AppHandle) -> Result<SubqKeyStatus, String> {
+    headless::subq_key_clear(app)
+}
+
+pub fn github_save_pat(app: &AppHandle, token: &str) -> Result<GitHubUserProfile, String> {
+    headless::github_save_pat(app, token)
+}
+
+pub fn github_clear_pat(app: &AppHandle) -> Result<(), String> {
+    headless::github_clear_pat(app)
+}
+
+pub fn github_user_profile(app: &AppHandle) -> Result<GitHubUserProfile, String> {
+    headless::github_user_profile(app)
+}
+
+pub fn github_repo_details(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+) -> Result<GitHubRepoDetails, String> {
+    headless::github_repo_details(app, workspace, repo)
+}
+
+pub fn github_repo_pulls(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubPullRequest>, String> {
+    headless::github_repo_pulls(app, workspace, repo, state_filter)
+}
+
+pub fn github_repo_issues(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+) -> Result<Vec<GitHubIssue>, String> {
+    headless::github_repo_issues(app, workspace, repo, state_filter)
+}
+
+pub fn github_create_issue(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    title: &str,
+    body: &str,
+) -> Result<GitHubIssue, String> {
+    headless::github_create_issue(app, workspace, repo, title, body)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TodoItem {
     pub text: String,
@@ -233,11 +663,16 @@ pub enum Update {
     Usage {
         used_tokens: Option<u64>,
         window_tokens: Option<u64>,
+        estimated: bool,
+        cached_input_tokens: Option<u64>,
         output_tokens: Option<u64>,
         reasoning_tokens: Option<u64>,
         elapsed_ms: Option<u64>,
     },
     UsageReset,
+    RateLimit {
+        windows: Vec<LimitWindow>,
+    },
     ProviderProgress {
         phase: String,
         attempt: Option<u64>,
@@ -247,7 +682,7 @@ pub enum Update {
     },
     Todos(Vec<TodoItem>),
     QueueState {
-        queued: usize,
+        queue: QueueSnapshot,
         running: bool,
     },
     TurnEnd {
@@ -317,6 +752,13 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             let window_tokens = ctx
                 .and_then(|c| c.get("window_tokens"))
                 .and_then(Value::as_u64);
+            let estimated = ctx
+                .and_then(|c| c.get("estimated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cached_input_tokens = turn
+                .and_then(|t| t.get("cached_input_tokens"))
+                .and_then(Value::as_u64);
             let output_tokens = turn
                 .and_then(|t| t.get("output_tokens"))
                 .and_then(Value::as_u64);
@@ -336,12 +778,21 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             Update::Usage {
                 used_tokens,
                 window_tokens,
+                estimated,
+                cached_input_tokens,
                 output_tokens,
                 reasoning_tokens,
                 elapsed_ms,
             }
         }
         "usage_reset" => Update::UsageReset,
+        "rate_limit" => {
+            let windows: Vec<LimitWindow> = event
+                .get("windows")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            Update::RateLimit { windows }
+        }
         "provider_progress" => {
             let progress = event.get("progress")?;
             let phase = progress.get("phase")?.as_str()?.to_owned();
@@ -375,16 +826,58 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
             Update::Todos(items)
         }
         "queue_state" => {
-            let queued = event
+            let queue = event
                 .get("queue")
-                .and_then(|q| q.get("items"))
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+                .and_then(|q| serde_json::from_value::<QueueSnapshot>(q.clone()).ok())
+                .unwrap_or_else(|| {
+                    let items = event
+                        .get("queue")
+                        .and_then(|q| q.get("items"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    Some(QueueMessage {
+                                        id: item.get("id")?.as_str()?.to_owned(),
+                                        prompt: item
+                                            .get("prompt")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        yolo: item
+                                            .get("yolo")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                        remote: item
+                                            .get("remote")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let paused = event
+                        .get("queue")
+                        .and_then(|q| q.get("paused"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reason = event
+                        .get("queue")
+                        .and_then(|q| q.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    QueueSnapshot {
+                        items,
+                        paused,
+                        reason,
+                    }
+                });
             let running = event
                 .get("running")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Update::QueueState { queued, running }
+            Update::QueueState { queue, running }
         }
         "turn_end" => {
             // completed | cancelled | failed; a stop is not an error.
@@ -446,7 +939,7 @@ mod tests {
         assert!(matches!(r, Update::Reasoning(t) if t == "checking files"));
 
         let (_, u) = decode(
-            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"measured_at":1},"turn":{"output_tokens":420,"reasoning_output_tokens":110,"elapsed_ms":3500}}}"#,
+            r#"{"id":"s1","event":{"kind":"usage","context":{"used_tokens":12500,"window_tokens":200000,"estimated":true,"measured_at":1},"turn":{"cached_input_tokens":4000,"output_tokens":420,"reasoning_output_tokens":110,"elapsed_ms":3500}}}"#,
         )
         .expect("usage");
         assert!(matches!(
@@ -454,6 +947,8 @@ mod tests {
             Update::Usage {
                 used_tokens: Some(12500),
                 window_tokens: Some(200000),
+                estimated: true,
+                cached_input_tokens: Some(4000),
                 output_tokens: Some(420),
                 reasoning_tokens: Some(110),
                 elapsed_ms: Some(3500),
@@ -489,15 +984,31 @@ mod tests {
         }
 
         let (_, q) = decode(
-            r#"{"id":"s1","event":{"kind":"queue_state","queue":{"items":[{"id":"1"}]},"running":true}}"#,
+            r#"{"id":"s1","event":{"kind":"queue_state","queue":{"items":[{"id":"1","prompt":"Follow up","yolo":false,"remote":false}],"paused":true,"reason":"Waiting"},"running":true}}"#,
         )
         .expect("queue_state");
-        assert!(matches!(
-            q,
-            Update::QueueState {
-                queued: 1,
-                running: true
+        match q {
+            Update::QueueState { queue, running } => {
+                assert!(running);
+                assert!(queue.paused);
+                assert_eq!(queue.reason.as_deref(), Some("Waiting"));
+                assert_eq!(queue.items.len(), 1);
+                assert_eq!(queue.items[0].prompt, "Follow up");
             }
-        ));
+            _ => panic!("expected QueueState"),
+        }
+
+        let (_, rl) = decode(
+            r#"{"id":"s1","event":{"kind":"rate_limit","windows":[{"name":"5h","utilization":0.87,"resets_at":1700000000}]}}"#,
+        )
+        .expect("rate_limit");
+        match rl {
+            Update::RateLimit { windows } => {
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].name, "5h");
+                assert_eq!(windows[0].utilization, Some(0.87));
+            }
+            _ => panic!("expected RateLimit"),
+        }
     }
 }

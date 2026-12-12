@@ -45,7 +45,7 @@ pub(super) fn folder_name(path: &str) -> String {
 }
 
 /// Parses a bot profile's `#rrggbb` color, falling back to the accent.
-pub(super) fn bot_color(color: &str) -> Hsla {
+pub(crate) fn bot_color(color: &str) -> Hsla {
     let hex = color.trim_start_matches('#');
     u32::from_str_radix(hex, 16)
         .map(|value| rgb(value).into())
@@ -59,19 +59,28 @@ impl Workspace {
             self.view = kind;
             self.panel_error = None;
             match kind {
+                ViewKind::Colab => self.refresh_colab_hub(cx),
+                ViewKind::GitHub => self.load_github_hub(cx),
                 ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
                 ViewKind::Kanban => self.load_board(cx),
+                ViewKind::Automations => self.load_automations(cx),
                 ViewKind::Bots => self.load_bots(cx),
+                ViewKind::Team => self.open_team(cx),
                 ViewKind::Memory => self.load_memory(cx),
                 ViewKind::Extensions => self.refresh_extensions_view(cx),
-                ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook | ViewKind::Settings => {}
+                ViewKind::Settings => {
+                    self.refresh_provider_auth(cx);
+                    self.refresh_agent_tools(cx);
+                    self.refresh_remote_status(cx);
+                }
+                ViewKind::Chat | ViewKind::Editor | ViewKind::Notebook => {}
             }
         }
         cx.notify();
     }
 
     /// Panel chrome: header with title, folder context and a way back.
-    pub(super) fn panel_frame(
+    pub(crate) fn panel_frame(
         &self,
         title: &'static str,
         content: AnyElement,

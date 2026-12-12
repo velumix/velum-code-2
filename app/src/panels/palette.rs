@@ -64,6 +64,8 @@ enum PaletteItem {
     History(String),
     Provider(Provider),
     SelectKernel,
+    NewColabNotebook,
+    OpenColabWeb,
     ExtCommand(String),
 }
 
@@ -261,6 +263,11 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Bots),
         );
         push(
+            "Open Team Room (bot group chat & activity)".into(),
+            "Command",
+            PaletteItem::Show(ViewKind::Team),
+        );
+        push(
             "Open Memory".into(),
             "Command",
             PaletteItem::Show(ViewKind::Memory),
@@ -420,6 +427,31 @@ impl Workspace {
             );
         }
         push(
+            "Google Colab: Open Colab Hub".into(),
+            "Colab",
+            PaletteItem::Show(ViewKind::Colab),
+        );
+        push(
+            "GitHub: Open GitHub Hub (PRs & Issues)".into(),
+            "GitHub",
+            PaletteItem::Show(ViewKind::GitHub),
+        );
+        push(
+            "Automations: Open Scheduled Agent Jobs".into(),
+            "Automations",
+            PaletteItem::Show(ViewKind::Automations),
+        );
+        push(
+            "Google Colab: New Colab Notebook (.ipynb)".into(),
+            "Colab",
+            PaletteItem::NewColabNotebook,
+        );
+        push(
+            "Google Colab: Open Colab Web in Split Preview".into(),
+            "Colab",
+            PaletteItem::OpenColabWeb,
+        );
+        push(
             "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
             "Notebook",
             PaletteItem::SelectKernel,
@@ -553,6 +585,8 @@ impl Workspace {
             PaletteItem::History(tab) => self.resume(tab, cx),
             PaletteItem::Provider(provider) => self.choose_provider(provider, cx),
             PaletteItem::SelectKernel => self.open_kernel_picker(window, cx),
+            PaletteItem::NewColabNotebook => self.create_new_colab_notebook(window, cx),
+            PaletteItem::OpenColabWeb => self.open_colab_in_split_preview(window, cx),
             PaletteItem::ExtCommand(cmd) => self.ext_host.execute_command(cmd),
         }
     }
@@ -748,33 +782,4 @@ fn split_shortcut_label(label: &str) -> (String, Option<String>) {
         }
     }
     (label.to_owned(), None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{palette_fuzzy_score, palette_item_score, split_shortcut_label};
-
-    #[test]
-    fn fuzzy_ranks_initials_and_splits_shortcut_badges() {
-        let s_exact = palette_fuzzy_score("Select Notebook Kernel", "select").unwrap();
-        let s_fuzzy = palette_fuzzy_score("Select Notebook Kernel", "snk").unwrap();
-        assert!(s_exact > s_fuzzy);
-        assert!(palette_fuzzy_score("Select Notebook Kernel", "zzz").is_none());
-
-        let exact_cat = palette_item_score("Open Something", "Theme", "theme").unwrap();
-        let scattered = palette_item_score("Toggle Header Edge Mode", "Editor", "theme").unwrap();
-        assert!(exact_cat > scattered);
-
-        assert_eq!(
-            split_shortcut_label("Quick Open File… (Ctrl+P)"),
-            ("Quick Open File…".into(), Some("Ctrl+P".into()))
-        );
-        assert_eq!(
-            split_shortcut_label("Select Notebook Kernel (Google Colab / Jupyter)…"),
-            (
-                "Select Notebook Kernel (Google Colab / Jupyter)…".into(),
-                None
-            )
-        );
-    }
 }

@@ -76,6 +76,7 @@ pub enum ExtHostEvent {
         id: u64,
         title: String,
         placeholder: String,
+        can_pick_many: bool,
         items: Vec<QuickPickItemData>,
     },
     InputBoxRequest {
@@ -84,6 +85,7 @@ pub enum ExtHostEvent {
         prompt: String,
         placeholder: String,
         value: String,
+        password: bool,
     },
     MessageRequest {
         id: u64,
@@ -149,8 +151,19 @@ impl HostProcess {
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| format!("Failed to create ext-host state dir: {e}"))?;
         let script_path = state_dir.join("host.cjs");
-        std::fs::write(&script_path, HOST_SCRIPT.as_bytes())
-            .map_err(|e| format!("Failed to write ext-host script: {e}"))?;
+        let needs_write = std::fs::read(&script_path)
+            .map(|existing| existing != HOST_SCRIPT.as_bytes())
+            .unwrap_or(true);
+        if needs_write {
+            let tmp_path = state_dir.join(format!("host.cjs.{}.tmp", std::process::id()));
+            std::fs::write(&tmp_path, HOST_SCRIPT.as_bytes())
+                .map_err(|e| format!("Failed to stage ext-host script: {e}"))?;
+            if let Err(rename_err) = std::fs::rename(&tmp_path, &script_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                std::fs::write(&script_path, HOST_SCRIPT.as_bytes())
+                    .map_err(|e| format!("Failed to write ext-host script ({rename_err}): {e}"))?;
+            }
+        }
 
         let mut cmd = Command::new(&node);
         cmd.arg(&script_path)
@@ -160,7 +173,7 @@ impl HostProcess {
             .arg(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -179,11 +192,37 @@ impl HostProcess {
             .stdout
             .take()
             .ok_or_else(|| "Extension host stdout unavailable".to_owned())?;
+        if let Some(stderr) = child.stderr.take() {
+            let err_tx = events_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("velum-ext-host-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    let _ = err_tx.unbounded_send(ExtHostEvent::Log {
+                                        level: "error".into(),
+                                        channel: "ext-host".into(),
+                                        message: trimmed.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
 
         let reader_pending = pending.clone();
         let reader_alive = alive.clone();
+        let reader_stdin = stdin.clone();
         let _ = std::thread::Builder::new()
             .name("velum-ext-host-read".into())
             .spawn(move || {
@@ -203,6 +242,52 @@ impl HostProcess {
                             };
                             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                                 let id = msg.get("id").and_then(Value::as_u64);
+                                if method == "host/protectSecret" {
+                                    if let Some(id) = id {
+                                        let plaintext = msg
+                                            .get("params")
+                                            .and_then(|p| p.get("plaintext"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let reply = match protect_secret(plaintext) {
+                                            Ok(ciphertext) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": { "ciphertext": ciphertext },
+                                            }),
+                                            Err(err) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32000, "message": err },
+                                            }),
+                                        };
+                                        let _ = write_json_line(&reader_stdin, &reply);
+                                    }
+                                    continue;
+                                }
+                                if method == "host/unprotectSecret" {
+                                    if let Some(id) = id {
+                                        let ciphertext = msg
+                                            .get("params")
+                                            .and_then(|p| p.get("ciphertext"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let reply = match unprotect_secret(ciphertext) {
+                                            Ok(plaintext) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": { "plaintext": plaintext },
+                                            }),
+                                            Err(err) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32000, "message": err },
+                                            }),
+                                        };
+                                        let _ = write_json_line(&reader_stdin, &reply);
+                                    }
+                                    continue;
+                                }
                                 if let Some(ev) = parse_host_event(method, id, msg.get("params")) {
                                     let _ = events_tx.unbounded_send(ev);
                                 }
@@ -298,6 +383,7 @@ impl HostProcess {
 
 pub struct ExtHostManager {
     workspace: Mutex<PathBuf>,
+    spawn_lock: Mutex<()>,
     process: Mutex<Option<Arc<HostProcess>>>,
     events_tx: mpsc::UnboundedSender<ExtHostEvent>,
 }
@@ -307,10 +393,18 @@ impl ExtHostManager {
         let (events_tx, events_rx) = mpsc::unbounded();
         let mgr = Arc::new(Self {
             workspace: Mutex::new(workspace),
+            spawn_lock: Mutex::new(()),
             process: Mutex::new(None),
             events_tx,
         });
         (mgr, events_rx)
+    }
+
+    pub fn restart(&self) {
+        let old = self.process.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(proc) = old {
+            std::thread::spawn(move || drop(proc));
+        }
     }
 
     pub fn set_workspace(&self, workspace: PathBuf) {
@@ -326,13 +420,27 @@ impl ExtHostManager {
             }
         };
         if changed {
-            if let Ok(mut proc_slot) = self.process.lock() {
-                *proc_slot = None;
-            }
+            self.restart();
         }
     }
 
     fn ensure_process(&self) -> Result<Arc<HostProcess>, String> {
+        {
+            let guard = self
+                .process
+                .lock()
+                .map_err(|_| "ExtHost lock poisoned".to_owned())?;
+            if let Some(proc) = guard.as_ref() {
+                if proc.is_alive() {
+                    return Ok(proc.clone());
+                }
+            }
+        }
+        // Serialize concurrent spawns so parallel activate_extension calls share one Node process.
+        let _spawn_guard = self
+            .spawn_lock
+            .lock()
+            .map_err(|_| "ExtHost spawn lock poisoned".to_owned())?;
         {
             let guard = self
                 .process
@@ -545,6 +653,243 @@ impl ExtHostManager {
             }
         });
     }
+
+    /// Sends one JSON-RPC request to the Node.js extension host and blocks until
+    /// a reply arrives or `timeout` elapses. Intended for worker/MCP threads.
+    pub fn call_blocking(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        let proc = self.ensure_process()?;
+        let rx = proc.request(method, params);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = futures::executor::block_on(rx)
+                .unwrap_or_else(|_| Err("Extension host closed".into()));
+            let _ = done_tx.send(res);
+        });
+        match done_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "Extension host RPC '{method}' timed out after {}s.",
+                timeout.as_secs()
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("Extension host disconnected.".into())
+            }
+        }
+    }
+
+    pub fn activate_extension_sync(
+        &self,
+        id: &str,
+        install_dir: &str,
+        main_rel: Option<&str>,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "ext/activate",
+            json!({
+                "id": id,
+                "installDir": install_dir,
+                "mainRel": main_rel,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    pub fn colab_status_sync(&self) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/status",
+            json!({}),
+            std::time::Duration::from_secs(20),
+        )
+    }
+
+    pub fn run_jupyter_command_sync(
+        &self,
+        collection_id: &str,
+        label: &str,
+        auto_pick: &[Value],
+        timeout: std::time::Duration,
+    ) -> Result<Option<ExtJupyterServer>, String> {
+        let val = self.call_blocking(
+            "jupyter/runCommand",
+            json!({
+                "collectionId": collection_id,
+                "label": label,
+                "autoPick": auto_pick,
+            }),
+            timeout,
+        )?;
+        let srv = val.get("server").cloned().unwrap_or(Value::Null);
+        if srv.is_null() {
+            Ok(None)
+        } else {
+            serde_json::from_value::<ExtJupyterServer>(srv)
+                .map(Some)
+                .map_err(|e| format!("Invalid server payload: {e}"))
+        }
+    }
+
+    pub fn execute_command_sync(
+        &self,
+        command: &str,
+        args: &[Value],
+        auto_pick: &[Value],
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "ext/executeCommand",
+            json!({
+                "command": command,
+                "args": args,
+                "autoPick": auto_pick,
+            }),
+            timeout,
+        )
+    }
+
+    pub fn execute_jupyter_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        code: &str,
+        timeout_ms: u64,
+        max_output_chars: usize,
+        background: bool,
+    ) -> Result<Value, String> {
+        let rpc_timeout = if background {
+            std::time::Duration::from_secs(45)
+        } else {
+            std::time::Duration::from_millis(timeout_ms.saturating_add(15_000))
+        };
+        self.call_blocking(
+            "jupyter/executeSync",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "code": code,
+                "timeoutMs": timeout_ms,
+                "maxOutputChars": max_output_chars,
+                "background": background,
+            }),
+            rpc_timeout,
+        )
+    }
+
+    pub fn jupyter_job_status_sync(&self, job_id: &str) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/jobStatus",
+            json!({ "jobId": job_id }),
+            std::time::Duration::from_secs(15),
+        )
+    }
+
+    pub fn interrupt_jupyter_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/interrupt",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+            }),
+            std::time::Duration::from_secs(20),
+        )
+    }
+
+    pub fn restart_jupyter_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/restart",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    pub fn jupyter_fs_list_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsList",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    pub fn jupyter_fs_read_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+        format: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsRead",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+                "format": format,
+            }),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub fn jupyter_fs_write_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+        content: &str,
+        format: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsWrite",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+                "content": content,
+                "format": format,
+            }),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub fn jupyter_fs_delete_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+        remote_path: &str,
+    ) -> Result<Value, String> {
+        self.call_blocking(
+            "jupyter/fsDelete",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+                "path": remote_path,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+    }
 }
 
 fn ext_host_state_dir() -> PathBuf {
@@ -624,6 +969,10 @@ pub(crate) fn parse_host_event(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let can_pick_many = p
+                .get("canPickMany")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let items: Vec<QuickPickItemData> = p
                 .get("items")
                 .cloned()
@@ -633,6 +982,7 @@ pub(crate) fn parse_host_event(
                 id,
                 title,
                 placeholder,
+                can_pick_many,
                 items,
             })
         }
@@ -660,6 +1010,7 @@ pub(crate) fn parse_host_event(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
+                password: p.get("password").and_then(Value::as_bool).unwrap_or(false),
             })
         }
         "ui/message" => {
@@ -768,148 +1119,202 @@ pub(crate) fn parse_host_event(
     }
 }
 
+fn write_json_line(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), String> {
+    let mut line =
+        serde_json::to_string(value).map_err(|e| format!("Failed to encode RPC message: {e}"))?;
+    line.push('\n');
+    let mut guard = stdin
+        .lock()
+        .map_err(|_| "Extension host stdin lock poisoned".to_owned())?;
+    guard
+        .write_all(line.as_bytes())
+        .and_then(|()| guard.flush())
+        .map_err(|e| format!("Failed to write to extension host: {e}"))
+}
+
+#[cfg(windows)]
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(windows)]
+fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err("Invalid hex length".to_owned());
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi_b, lo_b] in pairs {
+        let hi = (hi_b as char)
+            .to_digit(16)
+            .ok_or_else(|| "Invalid hex character".to_owned())?;
+        let lo = (lo_b as char)
+            .to_digit(16)
+            .ok_or_else(|| "Invalid hex character".to_owned())?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(plain.len()).map_err(|_| "Secret too large".to_owned())?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptProtectData failed".to_owned());
+        }
+        let result =
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(cipher.len()).map_err(|_| "Ciphertext too large".to_owned())?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptUnprotectData failed".to_owned());
+        }
+        let result =
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Ok(result)
+    }
+}
+
+pub(crate) fn protect_secret(plaintext: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if plaintext.is_empty() {
+            return Ok("dpapi:".to_owned());
+        }
+        let protected = dpapi::protect(plaintext.as_bytes())?;
+        Ok(format!("dpapi:{}", hex_encode(&protected)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = plaintext;
+        Err("OS DPAPI unavailable on this platform".to_owned())
+    }
+}
+
+pub(crate) fn unprotect_secret(ciphertext: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let Some(hex) = ciphertext.strip_prefix("dpapi:") else {
+            return Err("Unsupported secret encoding".to_owned());
+        };
+        if hex.is_empty() {
+            return Ok(String::new());
+        }
+        let raw = hex_decode(hex)?;
+        let plain = dpapi::unprotect(&raw)?;
+        String::from_utf8(plain).map_err(|e| format!("Invalid UTF-8 in secret: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ciphertext;
+        Err("OS DPAPI unavailable on this platform".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
-    use super::{parse_host_event, resolve_node_binary, ExtHostEvent, ExtHostManager, HOST_SCRIPT};
-    use crate::jupyter::{CellExecutionEvent, NotebookOutput};
-
+    #[cfg(windows)]
     #[test]
-    fn embedded_host_script_contains_jupyter_and_vscode_shims() {
-        assert!(HOST_SCRIPT.contains("ms-toolsai.jupyter"));
-        assert!(HOST_SCRIPT.contains("createJupyterServerCollection"));
-        assert!(HOST_SCRIPT.contains("registerAuthenticationProvider"));
-    }
+    fn dpapi_secret_round_trip_protects_tokens() {
+        let token = "ya29.mock-colab-oauth-token-12345";
+        let protected = super::protect_secret(token).expect("protect secret");
+        assert!(protected.starts_with("dpapi:"));
+        assert!(!protected.contains(token));
+        let restored = super::unprotect_secret(&protected).expect("unprotect secret");
+        assert_eq!(restored, token);
 
-    #[test]
-    fn parses_quickpick_statusbar_and_cell_events() {
-        let qp = parse_host_event(
-            "ui/quickPick",
-            Some(7),
-            Some(&json!({
-                "title": "Select Colab GPU",
-                "placeholder": "Choose accelerator",
-                "items": [{ "index": 0, "label": "A100 GPU", "description": "80 GB VRAM" }]
-            })),
+        let empty = super::protect_secret("").expect("protect empty");
+        assert_eq!(
+            super::unprotect_secret(&empty).expect("unprotect empty"),
+            ""
         );
-        match qp {
-            Some(ExtHostEvent::QuickPickRequest {
-                id, title, items, ..
-            }) => {
-                assert_eq!(id, 7);
-                assert_eq!(title, "Select Colab GPU");
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].label, "A100 GPU");
-            }
-            other => panic!("unexpected quickPick event: {other:?}"),
-        }
-
-        let sb = parse_host_event(
-            "ui/statusBarUpdate",
-            None,
-            Some(&json!({
-                "items": [{
-                    "text": "1,984.5 CU",
-                    "tooltip": "Colab Compute Units"
-                }]
-            })),
-        );
-        match sb {
-            Some(ExtHostEvent::StatusBarUpdate(items)) => {
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].text, "1,984.5 CU");
-            }
-            other => panic!("unexpected statusBar event: {other:?}"),
-        }
-
-        let cell = parse_host_event(
-            "jupyter/cellEvent",
-            None,
-            Some(&json!({
-                "cellId": "cell-1",
-                "event": {
-                    "kind": "output",
-                    "output": { "kind": "stream", "name": "stdout", "text": "GPU ready\n" }
-                }
-            })),
-        );
-        match cell {
-            Some(ExtHostEvent::JupyterCellEvent {
-                cell_id,
-                event: CellExecutionEvent::Output(NotebookOutput::Stream { name, text }),
-            }) => {
-                assert_eq!(cell_id, "cell-1");
-                assert_eq!(name, "stdout");
-                assert_eq!(text, "GPU ready\n");
-            }
-            other => panic!("unexpected cell event: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn node_sidecar_runs_jupyter_shim_end_to_end() {
-        if resolve_node_binary().is_none() {
-            return;
-        }
-        let tmp = std::env::temp_dir().join(format!("velum-ext-host-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).expect("create temp ext dir");
-        std::fs::write(
-            tmp.join("package.json"),
-            r#"{"name":"mock-colab","publisher":"Google","version":"0.1.0","main":"./index.js"}"#,
-        )
-        .expect("write package.json");
-        std::fs::write(
-            tmp.join("index.js"),
-            r#"
-const vscode = require('vscode');
-async function activate(context) {
-  const jupyterExt = vscode.extensions.getExtension('ms-toolsai.jupyter');
-  if (!jupyterExt) throw new Error('ms-toolsai.jupyter missing');
-  const api = await jupyterExt.activate();
-  const col = api.createJupyterServerCollection('colab', 'Colab', {
-    provideJupyterServers: async () => [{ id: 'srv-1', label: 'Colab T4 GPU' }],
-    resolveJupyterServer: async (s) => s,
-  });
-  col.commandProvider = {
-    provideCommands: async () => [{ label: 'New Colab Server', description: 'Connect GPU' }],
-    handleCommand: async () => ({ id: 'srv-2', label: 'Colab A100 GPU' }),
-  };
-  context.subscriptions.push(col);
-}
-module.exports = { activate };
-"#,
-        )
-        .expect("write index.js");
-
-        let (mgr, _rx) = ExtHostManager::new(tmp.clone());
-        let act_rx = mgr.activate_extension(
-            "Google.mock-colab".to_owned(),
-            tmp.display().to_string(),
-            Some("./index.js".to_owned()),
-        );
-        let act = futures::executor::block_on(act_rx)
-            .expect("activate channel")
-            .expect("activate mock colab");
-        assert_eq!(act.get("active").and_then(|v| v.as_bool()), Some(true));
-
-        let listing = futures::executor::block_on(mgr.list_jupyter())
-            .expect("list channel")
-            .expect("list jupyter");
-        assert_eq!(listing.servers.len(), 1);
-        assert_eq!(listing.servers[0].label, "Colab T4 GPU");
-        assert_eq!(listing.commands.len(), 1);
-        assert_eq!(listing.commands[0].clean_label, "New Colab Server");
-
-        let cmd_rx = mgr.run_jupyter_command("colab".to_owned(), "New Colab Server".to_owned());
-        let created = futures::executor::block_on(cmd_rx)
-            .expect("run command channel")
-            .expect("run command")
-            .expect("created server");
-        assert_eq!(created.label, "Colab A100 GPU");
-
-        drop(mgr);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

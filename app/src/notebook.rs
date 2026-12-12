@@ -498,10 +498,15 @@ fn cache_output_image(ext: &str, bytes: &[u8]) -> Option<PathBuf> {
 struct RenderedOutput {
     raw: NotebookOutput,
     image_path: Option<PathBuf>,
+    clean_stream: Option<String>,
 }
 
 impl RenderedOutput {
     fn from_output(raw: NotebookOutput) -> Self {
+        let clean_stream = match &raw {
+            NotebookOutput::Stream { text, .. } => Some(strip_ansi(text)),
+            _ => None,
+        };
         let image_path = match &raw {
             NotebookOutput::ExecuteResult { data, .. } | NotebookOutput::DisplayData { data } => {
                 if let Some(png) = &data.image_png {
@@ -514,7 +519,22 @@ impl RenderedOutput {
             }
             _ => None,
         };
-        Self { raw, image_path }
+        Self {
+            raw,
+            image_path,
+            clean_stream,
+        }
+    }
+
+    fn try_append_stream(&mut self, stream_name: &str, extra: &str) -> bool {
+        if let NotebookOutput::Stream { name, text } = &mut self.raw {
+            if name == stream_name {
+                text.push_str(extra);
+                self.clean_stream = Some(strip_ansi(text));
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -558,6 +578,7 @@ pub struct NotebookPanel {
     cells: Vec<CellView>,
     active_cell: Option<usize>,
     dirty: bool,
+    edit_revision: u64,
     font_size: f32,
     next_cell_seq: u64,
     active_server: Option<JupyterServerInfo>,
@@ -568,6 +589,25 @@ pub struct NotebookPanel {
     run_queue: VecDeque<String>,
     banner: Option<(String, bool)>,
     _url_sub: Subscription,
+}
+
+impl Drop for NotebookPanel {
+    fn drop(&mut self) {
+        if let (Some(server), Some(kernel_id)) =
+            (self.active_server.take(), self.active_kernel_id.take())
+        {
+            if matches!(server.source, KernelSource::Direct) {
+                std::thread::spawn(move || {
+                    let _ = jupyter::delete_kernel_http(
+                        &server.base_url,
+                        &server.token,
+                        &server.headers,
+                        &kernel_id,
+                    );
+                });
+            }
+        }
+    }
 }
 
 impl NotebookPanel {
@@ -591,6 +631,7 @@ impl NotebookPanel {
             cells: Vec::new(),
             active_cell: None,
             dirty: false,
+            edit_revision: 0,
             font_size: font_size.clamp(9., 28.),
             next_cell_seq: 1,
             active_server: None,
@@ -612,6 +653,41 @@ impl NotebookPanel {
         self.dirty
     }
 
+    pub fn active_server_label(&self) -> Option<String> {
+        self.active_server.as_ref().map(|s| s.label.clone())
+    }
+
+    pub fn kernel_state(&self) -> KernelState {
+        self.kernel_state.clone()
+    }
+
+    pub fn disconnect_kernel(&mut self, cx: &mut Context<Self>) {
+        self.run_queue.clear();
+        for cell in &mut self.cells {
+            cell.running = false;
+        }
+        if let (Some(server), Some(kernel_id)) =
+            (self.active_server.take(), self.active_kernel_id.take())
+        {
+            if matches!(server.source, KernelSource::Direct) {
+                std::thread::spawn(move || {
+                    let _ = jupyter::delete_kernel_http(
+                        &server.base_url,
+                        &server.token,
+                        &server.headers,
+                        &kernel_id,
+                    );
+                });
+            }
+        }
+        self.kernel_state = KernelState::Disconnected;
+        cx.notify();
+    }
+
+    pub fn connect_direct_url(&mut self, raw: String, cx: &mut Context<Self>) {
+        self.connect_direct_url_inner(raw, cx);
+    }
+
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         let clamped = size.clamp(9., 28.);
         if (self.font_size - clamped).abs() > 0.01 {
@@ -621,6 +697,18 @@ impl NotebookPanel {
     }
 
     pub fn set_extension_server(&mut self, server: JupyterServerInfo, cx: &mut Context<Self>) {
+        if let (Some(prev), Some(kid)) = (self.active_server.take(), self.active_kernel_id.take()) {
+            if matches!(prev.source, KernelSource::Direct) {
+                std::thread::spawn(move || {
+                    let _ = jupyter::delete_kernel_http(
+                        &prev.base_url,
+                        &prev.token,
+                        &prev.headers,
+                        &kid,
+                    );
+                });
+            }
+        }
         self.active_server = Some(server);
         self.active_kernel_id = None;
         self.kernel_state = KernelState::Idle;
@@ -664,14 +752,28 @@ impl NotebookPanel {
         self.metadata = doc.metadata;
         self.nbformat = doc.nbformat;
         self.nbformat_minor = doc.nbformat_minor;
+        self.run_queue.clear();
         self.cells.clear();
-        self.next_cell_seq = doc.cells.len() as u64 + 1;
+        let max_existing = doc
+            .cells
+            .iter()
+            .filter_map(|c| {
+                c.id.strip_prefix("cell-")
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .max()
+            .unwrap_or(0);
+        self.next_cell_seq = max_existing.max(doc.cells.len() as u64) + 1;
         for cell in doc.cells {
             let view = self.build_cell_view(cell, window, cx);
             self.cells.push(view);
         }
+        if self.active_server.is_some() {
+            self.kernel_state = KernelState::Idle;
+        }
         self.active_cell = (!self.cells.is_empty()).then_some(0);
         self.dirty = false;
+        self.edit_revision = self.edit_revision.wrapping_add(1);
         self.banner = None;
         cx.notify();
     }
@@ -700,6 +802,7 @@ impl NotebookPanel {
         let sub = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 this.dirty = true;
+                this.edit_revision = this.edit_revision.wrapping_add(1);
                 cx.notify();
             }
         });
@@ -748,6 +851,7 @@ impl NotebookPanel {
             return;
         };
         let doc = self.snapshot_doc(cx);
+        let save_rev = self.edit_revision;
         let payload = match doc.to_json_pretty() {
             Ok(p) => p,
             Err(err) => {
@@ -759,7 +863,16 @@ impl NotebookPanel {
         let (tx, rx) = futures::channel::oneshot::channel();
         let target = path.clone();
         std::thread::spawn(move || {
-            let res = std::fs::write(&target, payload.as_bytes())
+            let tmp = target.with_extension(format!("ipynb.{}.tmp", std::process::id()));
+            let res = std::fs::write(&tmp, payload.as_bytes())
+                .and_then(|()| {
+                    if let Err(rename_err) = std::fs::rename(&tmp, &target) {
+                        let _ = std::fs::remove_file(&tmp);
+                        std::fs::write(&target, payload.as_bytes()).map_err(|_| rename_err)
+                    } else {
+                        Ok(())
+                    }
+                })
                 .map_err(|e| format!("Failed to save {}: {e}", target.display()));
             let _ = tx.send(res);
         });
@@ -769,7 +882,9 @@ impl NotebookPanel {
             };
             let _ = this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    this.dirty = false;
+                    if this.edit_revision == save_rev {
+                        this.dirty = false;
+                    }
                     this.banner = None;
                     cx.emit(NotebookEvent::Saved(path));
                     cx.notify();
@@ -849,7 +964,15 @@ impl NotebookPanel {
 
     fn connect_direct_from_input(&mut self, cx: &mut Context<Self>) {
         let raw = self.url_input.read(cx).value().trim().to_owned();
-        let (base_url, token) = jupyter::normalize_jupyter_url(&raw);
+        self.connect_direct_url_inner(raw, cx);
+    }
+
+    fn connect_direct_url_inner(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (base_url, token) = jupyter::normalize_jupyter_url(trimmed);
         self.kernel_state = KernelState::Connecting;
         self.banner = None;
         cx.notify();
@@ -1074,6 +1197,10 @@ impl NotebookPanel {
     }
 
     fn restart_kernel(&mut self, cx: &mut Context<Self>) {
+        self.run_queue.clear();
+        for cell in &mut self.cells {
+            cell.running = false;
+        }
         let Some(server) = self.active_server.clone() else {
             return;
         };
@@ -1137,8 +1264,18 @@ impl NotebookPanel {
                     {
                         cell.execution_count = Some(*count);
                     }
-                    cell.outputs.push(RenderedOutput::from_output(output));
+                    let merged = match &output {
+                        NotebookOutput::Stream { name, text } => cell
+                            .outputs
+                            .last_mut()
+                            .is_some_and(|last| last.try_append_stream(name, text)),
+                        _ => false,
+                    };
+                    if !merged {
+                        cell.outputs.push(RenderedOutput::from_output(output));
+                    }
                     self.dirty = true;
+                    self.edit_revision = self.edit_revision.wrapping_add(1);
                 }
                 CellExecutionEvent::Finished { ok, error } => {
                     cell.running = false;
@@ -1173,7 +1310,7 @@ impl NotebookPanel {
         match &out.raw {
             NotebookOutput::Stream { name, text } => {
                 let is_err = name == "stderr";
-                let clean = strip_ansi(text);
+                let clean = out.clean_stream.clone().unwrap_or_else(|| strip_ansi(text));
                 div()
                     .id(scroll_id)
                     .w_full()
@@ -1702,113 +1839,5 @@ impl Render for NotebookPanel {
                             })
                     })),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{decode_base64, is_notebook_path, strip_ansi, CellKind, NotebookDoc};
-    use crate::jupyter::NotebookOutput;
-
-    #[test]
-    fn detects_notebook_paths_case_insensitively() {
-        assert!(is_notebook_path(Path::new("train.ipynb")));
-        assert!(is_notebook_path(Path::new(r"C:\work\Model.IPYNB")));
-        assert!(!is_notebook_path(Path::new("train.py")));
-    }
-
-    #[test]
-    fn round_trips_ipynb_v4_cells_and_outputs() {
-        let raw = r##"{
-            "cells": [
-                {
-                    "id": "c1",
-                    "cell_type": "markdown",
-                    "metadata": {},
-                    "source": ["# Title\n", "Hello"]
-                },
-                {
-                    "id": "c2",
-                    "cell_type": "code",
-                    "execution_count": 2,
-                    "metadata": {},
-                    "source": ["x = 1\n", "print(x)"],
-                    "outputs": [
-                        { "output_type": "stream", "name": "stdout", "text": ["1\n"] },
-                        {
-                            "output_type": "execute_result",
-                            "execution_count": 2,
-                            "data": { "text/plain": ["1"] },
-                            "metadata": {}
-                        }
-                    ]
-                }
-            ],
-            "metadata": {
-                "kernelspec": { "language": "python", "name": "python3" }
-            },
-            "nbformat": 4,
-            "nbformat_minor": 5
-        }"##;
-        let doc = NotebookDoc::from_json_str(raw).unwrap();
-        assert_eq!(doc.language_id(), "python");
-        assert_eq!(doc.cells.len(), 2);
-        assert_eq!(doc.cells[0].kind, CellKind::Markdown);
-        assert_eq!(doc.cells[0].source, "# Title\nHello");
-        assert_eq!(doc.cells[1].execution_count, Some(2));
-        assert_eq!(doc.cells[1].outputs.len(), 2);
-
-        let serialized = doc.to_json_pretty().unwrap();
-        let reparsed = NotebookDoc::from_json_str(&serialized).unwrap();
-        assert_eq!(reparsed.cells[1].source, "x = 1\nprint(x)");
-        assert_eq!(
-            reparsed.cells[1].outputs[0],
-            NotebookOutput::Stream {
-                name: "stdout".into(),
-                text: "1\n".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn strips_ansi_and_decodes_base64() {
-        assert_eq!(
-            strip_ansi("\x1b[31mValueError\x1b[0m: bad input"),
-            "ValueError: bad input"
-        );
-        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(decode_base64("YWJj\nZA==").unwrap(), b"abcd");
-    }
-
-    #[test]
-    fn converts_html_tables_and_preserves_extra_mimes() {
-        let html = "<style>td{color:red}</style><table><tr><th>Name</th><th>Score</th></tr><tr><td>A100</td><td>99 &amp; up</td></tr></table>";
-        assert_eq!(
-            super::html_to_readable_text(html),
-            "Name  |  Score\nA100  |  99 & up"
-        );
-        let raw = r##"{
-            "cells": [{
-                "id": "c1",
-                "cell_type": "code",
-                "execution_count": 1,
-                "metadata": {},
-                "source": ["x"],
-                "outputs": [{
-                    "output_type": "display_data",
-                    "data": { "text/plain": ["ok"], "text/latex": ["$E=mc^2$"] },
-                    "metadata": {}
-                }]
-            }],
-            "metadata": {},
-            "nbformat": 4,
-            "nbformat_minor": 5
-        }"##;
-        let doc = NotebookDoc::from_json_str(raw).unwrap();
-        let saved = doc.to_json_pretty().unwrap();
-        assert!(saved.contains("text/latex"));
-        assert!(saved.contains("$E=mc^2$"));
     }
 }

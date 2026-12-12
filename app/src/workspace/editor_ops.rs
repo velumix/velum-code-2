@@ -281,7 +281,30 @@ impl Workspace {
             self.fs_tx.clone(),
         ));
         self.lsp.set_workspace(PathBuf::from(&ws));
+        self.colab_mcp.clear_active_server();
         self.ext_host.set_workspace(PathBuf::from(&ws));
+        self.ext_status_items.clear();
+        self.ext_progress = None;
+        self.ext_commands.clear();
+        self.kernel_listing = crate::ext_host::JupyterListing::default();
+        self.activate_runtime_extensions(cx);
+        // Reset workspace-scoped Team Room, Board, and bot private memory state
+        // so switching repos never leaks messages, badges, or notes across workspaces.
+        self.team_view_data = None;
+        self.team_last_id = None;
+        self.team_seen_id = None;
+        self.team_seen_initialized = false;
+        self.team_bot_filter = None;
+        self.team_notice = None;
+        self.team_confirm_clear = false;
+        self.team_req_gen = self.team_req_gen.wrapping_add(1);
+        self.board = None;
+        self.bot_studio.private_memory = None;
+        if self.view == ViewKind::Team {
+            self.open_team(cx);
+        } else if self.view == ViewKind::Kanban {
+            self.load_board(cx);
+        }
         if let Some(dock) = &self.terminal {
             dock.update(cx, |d, _| d.set_workspace(ws.clone()));
         }
@@ -305,18 +328,24 @@ impl Workspace {
     }
 
     pub(crate) fn scan_toolchains(&mut self, cx: &mut Context<Self>) {
-        let workspace = PathBuf::from(self.workspace_path());
+        let expected_ws = self.workspace_path();
+        let workspace = PathBuf::from(&expected_ws);
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(toolchains::scan_workspace(&workspace));
+            let has_place = workspace.join("place.json").is_file();
+            let list = toolchains::scan_workspace(&workspace);
+            let _ = tx.send((has_place, list));
         });
         cx.spawn(async move |this, cx| {
-            let Ok(list) = rx.await else {
+            let Ok((has_place, list)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.toolchains = list;
-                cx.notify();
+                if this.workspace_path() == expected_ws {
+                    this.has_gojo_place_file = has_place;
+                    this.toolchains = list;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -384,6 +413,19 @@ impl Workspace {
             updater::UpdateState::Available(info) => info.clone(),
             _ => return,
         };
+        let app = self.app_handle();
+        if let Some(ref handle) = app {
+            if let Err(err) = backend::begin_update(handle) {
+                self.update_state = updater::UpdateState::Error(err.clone());
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: err,
+                    error: true,
+                });
+                cx.notify();
+                return;
+            }
+        }
         let version = info.version.clone();
         self.update_state = updater::UpdateState::Downloading {
             version: version.clone(),
@@ -391,8 +433,20 @@ impl Workspace {
         cx.notify();
 
         let (tx, rx) = futures::channel::oneshot::channel();
+        let app_for_worker = app;
         std::thread::spawn(move || {
-            let _ = tx.send(updater::download_and_launch_installer(&info));
+            let outcome = (|| -> anyhow::Result<PathBuf> {
+                if let Some(ref handle) = app_for_worker {
+                    backend::flush_history(handle).map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                updater::download_and_launch_installer(&info)
+            })();
+            if outcome.is_err() {
+                if let Some(ref handle) = app_for_worker {
+                    backend::cancel_update(handle);
+                }
+            }
+            let _ = tx.send(outcome);
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -431,6 +485,7 @@ impl Workspace {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(350))
                     .await;
+                backend::shutdown_active();
                 cx.update(|cx| cx.quit());
             }
         })
@@ -658,7 +713,7 @@ impl Workspace {
         let workspace_dir = PathBuf::from(self.workspace_path());
         let cp_label = format!("Inline Edit: {}", target.display_ref);
         let app = app.clone();
-        let yolo = self.yolo;
+        let yolo = self.active_yolo();
         let active_ix = self.active;
         let provider_label = self.threads[active_ix].provider.label();
         let already_running = self.threads[active_ix].running;

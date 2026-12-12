@@ -1,0 +1,651 @@
+//! Agent Tools / MCP Bridge permissions, provider MCP registrations, workspace
+//! read/write access checks, and sanitized diagnostics inside Settings.
+use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex, Disableable as _, IconName, Sizable as _, StyledExt as _,
+};
+
+use crate::backend::{self, Provider, ToolBridgePermissions};
+use crate::{palette as c, ViewKind, Workspace, MONO};
+
+impl Workspace {
+    /// Updates the approval mode (`yolo`) for the active thread (or global default
+    /// when not in a bot conversation) and synchronizes the active backend session when idle.
+    pub(crate) fn set_approval_mode(&mut self, yolo: bool, cx: &mut Context<Self>) {
+        let per_thread = self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| t.yolo.is_some());
+        if per_thread {
+            if let Some(thread) = self.threads.get_mut(self.active) {
+                thread.yolo = Some(yolo);
+            }
+        } else {
+            self.yolo = yolo;
+            self.save_shell_preferences();
+        }
+        if let (Some(app), Some(session_id)) = (
+            self.app_handle(),
+            self.threads
+                .get(self.active)
+                .and_then(|t| t.session.clone()),
+        ) {
+            if let Err(err) = backend::set_permissions(&app, &session_id, yolo) {
+                self.tools_notice = Some((
+                    format!("Saved preference; active turn keeps prior mode ({err})."),
+                    false,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Updates the global default tool approval mode from Settings and syncs
+    /// the active thread when it does not carry a per-bot override.
+    pub(crate) fn set_global_approval_mode(&mut self, yolo: bool, cx: &mut Context<Self>) {
+        self.yolo = yolo;
+        self.save_shell_preferences();
+        let uses_global = self
+            .threads
+            .get(self.active)
+            .is_some_and(|t| t.yolo.is_none());
+        if uses_global {
+            if let (Some(app), Some(session_id)) = (
+                self.app_handle(),
+                self.threads
+                    .get(self.active)
+                    .and_then(|t| t.session.clone()),
+            ) {
+                if let Err(err) = backend::set_permissions(&app, &session_id, yolo) {
+                    self.tools_notice = Some((
+                        format!("Saved preference; active turn keeps prior mode ({err})."),
+                        false,
+                    ));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Loads MCP / Agent Tools status and runs a lightweight read-only workspace access probe.
+    pub(crate) fn refresh_agent_tools(&mut self, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let workspace = self.workspace_path();
+        let session_id = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone());
+        self.tools_loading = true;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let status = backend::agent_tools_status(&app);
+            let access = backend::workspace_check(&app, &workspace, false, session_id.as_deref());
+            let _ = tx.send((status, access));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, access)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.tools_loading = false;
+                if let Ok(perms) =
+                    serde_json::from_value::<ToolBridgePermissions>(status["permissions"].clone())
+                {
+                    this.tools_permissions = perms;
+                }
+                this.tools_status = Some(status);
+                this.workspace_access = Some(access);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn update_tool_permissions(
+        &mut self,
+        next: ToolBridgePermissions,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        match backend::agent_tools_configure(&app, next.clone()) {
+            Ok(status) => {
+                self.tools_permissions = next;
+                self.tools_status = Some(status);
+                self.tools_notice = Some(("Saved Agent Tools / MCP permissions.".into(), false));
+            }
+            Err(err) => {
+                self.tools_notice = Some((err, true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn disconnect_mcp_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        match backend::agent_tools_disconnect(&app, provider) {
+            Ok(status) => {
+                self.tools_status = Some(status);
+                self.tools_notice = Some((
+                    format!("Removed Velum MCP entry for {}.", provider.label()),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.tools_notice = Some((err, true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_workspace_write_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let workspace = self.workspace_path();
+        let session_id = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone());
+        self.tools_loading = true;
+        self.tools_notice = Some(("Probing workspace read/write access…".into(), false));
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::workspace_check(
+                &app,
+                &workspace,
+                true,
+                session_id.as_deref(),
+            ));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(access) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.tools_loading = false;
+                let ok_msg = format!(
+                    "Workspace probe complete: readable={}, writable={}",
+                    access.readable,
+                    access
+                        .writable
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "skipped".into())
+                );
+                this.workspace_access = Some(access);
+                this.tools_notice = Some((ok_msg, false));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_agent_access_check(&mut self, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let Some(session_id) = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone())
+        else {
+            self.tools_notice = Some((
+                "Start or open a conversation first to test live agent workspace access.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        match backend::check_access(&app, &session_id, self.active_yolo()) {
+            Ok(()) => {
+                self.tools_notice = Some((
+                    "Started live agent workspace access diagnostic turn in the Agent panel."
+                        .into(),
+                    false,
+                ));
+                if self.view != ViewKind::Chat {
+                    self.agent_dock_open = true;
+                }
+            }
+            Err(err) => {
+                self.tools_notice = Some((err, true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn generate_diagnostics_report(&mut self, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let workspace = self.workspace_path();
+        let session_id = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.session.clone());
+        self.tools_loading = true;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let val = backend::app_diagnostics(&app, &workspace, session_id.as_deref());
+            let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+            let _ = tx.send(pretty);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(pretty) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.tools_loading = false;
+                this.diagnostics_json = Some(pretty);
+                this.tools_notice = Some((
+                    "Generated sanitized diagnostics report (credentials & prompts excluded)."
+                        .into(),
+                    false,
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn tools_mcp_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let perms = self.tools_permissions.clone();
+        let status = self.tools_status.clone();
+        let ready = status
+            .as_ref()
+            .and_then(|s| s["ready"].as_bool())
+            .unwrap_or(false);
+        let browser_ok = status
+            .as_ref()
+            .and_then(|s| s["browser_available"].as_bool())
+            .unwrap_or(false);
+        let native_ok = status
+            .as_ref()
+            .and_then(|s| s["native_available"].as_bool())
+            .unwrap_or(false);
+        let colab_ok = status
+            .as_ref()
+            .and_then(|s| s["colab_available"].as_bool())
+            .unwrap_or(false);
+
+        let toggle_chip =
+            |id: &'static str, label: &'static str, on: bool, next: ToolBridgePermissions| {
+                let btn = Button::new(id)
+                    .small()
+                    .label(format!("{label}: {}", if on { "On" } else { "Off" }));
+                let btn = if on { btn.primary() } else { btn };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_tool_permissions(next.clone(), cx);
+                }))
+            };
+
+        let mut root = v_flex().gap_2().child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(c::text_placeholder())
+                        .child("Control Velum's local MCP tool bridge capabilities, inspect provider registrations, probe workspace access, and export sanitized diagnostics."),
+                )
+                .child(
+                    Button::new("tools-refresh")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .disabled(self.tools_loading)
+                        .label(if self.tools_loading {
+                            "Checking…"
+                        } else {
+                            "Refresh"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_agent_tools(cx))),
+                ),
+        );
+
+        if let Some((msg, is_err)) = self.tools_notice.clone() {
+            root = root.child(
+                h_flex()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(if is_err { c::red() } else { c::green() })
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(if is_err { c::red() } else { c::green() })
+                            .child(msg),
+                    )
+                    .child(
+                        Button::new("tools-notice-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tools_notice = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        // Card 1: MCP Bridge Capabilities
+        let mut p_enabled = perms.clone();
+        p_enabled.enabled = !perms.enabled;
+        let mut p_delete = perms.clone();
+        p_delete.file_delete = !perms.file_delete;
+        let mut p_vault = perms.clone();
+        p_vault.vault_search = !perms.vault_search;
+        let mut p_browser = perms.clone();
+        p_browser.browser = !perms.browser;
+        let mut p_shot = perms.clone();
+        p_shot.native_screenshot = !perms.native_screenshot;
+        let mut p_ctrl = perms.clone();
+        p_ctrl.native_control = !perms.native_control;
+        let mut p_swarm = perms.clone();
+        p_swarm.swarm = !perms.swarm;
+        let mut p_colab = perms.clone();
+        p_colab.colab = !perms.colab;
+
+        root =
+            root.child(
+                v_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(c::text())
+                                    .child("MCP Tool Bridge Capabilities"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(c::bg())
+                                    .text_xs()
+                                    .text_color(if ready { c::green() } else { c::yellow() })
+                                    .child(if ready { "Bridge Ready" } else { "Bridge Off" }),
+                            )
+                            .child(div().text_xs().text_color(c::text_placeholder()).child(
+                                format!(
+                                    "Browser: {} · Native OS: {} · Google Colab MCP: {}",
+                                    if browser_ok {
+                                        "available"
+                                    } else {
+                                        "unavailable"
+                                    },
+                                    if native_ok {
+                                        "available"
+                                    } else {
+                                        "unavailable"
+                                    },
+                                    if colab_ok { "available" } else { "unavailable" }
+                                ),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(toggle_chip(
+                                "mcp-enabled",
+                                "MCP Bridge",
+                                perms.enabled,
+                                p_enabled,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-file-del",
+                                "File Delete",
+                                perms.file_delete,
+                                p_delete,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-vault",
+                                "Vault Search",
+                                perms.vault_search,
+                                p_vault,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-browser",
+                                "Browser",
+                                perms.browser,
+                                p_browser,
+                            ))
+                            .child(toggle_chip("mcp-swarm", "Swarm", perms.swarm, p_swarm))
+                            .child(toggle_chip(
+                                "mcp-colab",
+                                "Google Colab",
+                                perms.colab,
+                                p_colab,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-shot",
+                                "Screenshots",
+                                perms.native_screenshot,
+                                p_shot,
+                            ))
+                            .child(toggle_chip(
+                                "mcp-ctrl",
+                                "Desktop Control",
+                                perms.native_control,
+                                p_ctrl,
+                            )),
+                    ),
+            );
+
+        // Card 2: Provider MCP Registrations
+        if let Some(providers) = status
+            .as_ref()
+            .and_then(|s| s["providers"].as_array())
+            .cloned()
+        {
+            root = root.child(
+                v_flex()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded_md()
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child("PROVIDER MCP REGISTRATIONS"),
+                    )
+                    .children(providers.into_iter().enumerate().map(|(ix, item)| {
+                        let prov: Option<Provider> =
+                            serde_json::from_value(item["provider"].clone()).ok();
+                        let label = prov.map(|p| p.label()).unwrap_or("Provider");
+                        let installed = item["installed"].as_bool().unwrap_or(false);
+                        let reg = item["registration"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let can_disconnect = reg == "configured"
+                            && matches!(prov, Some(Provider::Muse | Provider::Antigravity));
+                        h_flex()
+                            .id(("mcp-prov", ix))
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(if installed {
+                                        c::text()
+                                    } else {
+                                        c::text_placeholder()
+                                    })
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(c::element())
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(c::text_muted())
+                                    .child(reg),
+                            )
+                            .child(div().flex_1())
+                            .when(can_disconnect, |r| {
+                                let p = prov.unwrap();
+                                r.child(
+                                    Button::new(("mcp-disconnect", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Disconnect Config")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.disconnect_mcp_provider(p, cx);
+                                        })),
+                                )
+                            })
+                    })),
+            );
+        }
+
+        // Card 3: Workspace Access & Diagnostics
+        let access_summary = match &self.workspace_access {
+            Some(a) => format!(
+                "Host probe: readable={}, writable={} ({})",
+                if a.readable { "yes" } else { "no" },
+                match a.writable {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "not tested",
+                },
+                a.path
+            ),
+            None => "Click Probe Read/Write to verify host & agent workspace access.".into(),
+        };
+        let diag_copy = self.diagnostics_json.clone();
+        root = root.child(
+            v_flex()
+                .p_2p5()
+                .gap_2()
+                .rounded_md()
+                .bg(c::surface())
+                .border_1()
+                .border_color(c::border())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(c::text())
+                        .child("Workspace Access & Sanitized Diagnostics"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c::text_muted())
+                        .child(access_summary),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            Button::new("tools-probe-write")
+                                .small()
+                                .disabled(self.tools_loading)
+                                .label("Probe Read/Write")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_workspace_write_probe(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tools-check-agent")
+                                .small()
+                                .label("Test Agent Access")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_agent_access_check(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tools-gen-diag")
+                                .primary()
+                                .small()
+                                .disabled(self.tools_loading)
+                                .label("Generate Diagnostics")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.generate_diagnostics_report(cx);
+                                })),
+                        )
+                        .when_some(diag_copy, |r, json_text| {
+                            r.child(
+                                Button::new("tools-copy-diag")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .label("Copy JSON")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            json_text.clone(),
+                                        ));
+                                        this.tools_notice = Some((
+                                            "Copied sanitized diagnostics JSON to clipboard."
+                                                .into(),
+                                            false,
+                                        ));
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .when_some(self.diagnostics_json.clone(), |d, text| {
+                    let preview: String = text.lines().take(28).collect::<Vec<_>>().join("\n");
+                    d.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(c::bg())
+                            .border_1()
+                            .border_color(c::border())
+                            .font_family(MONO)
+                            .text_xs()
+                            .text_color(c::text_muted())
+                            .child(preview),
+                    )
+                }),
+        );
+
+        root.into_any_element()
+    }
+}

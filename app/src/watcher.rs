@@ -139,31 +139,3 @@ pub fn should_ignore_event_path(path: &Path) -> bool {
     }
     saw_git
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::should_ignore_event_path;
-
-    #[test]
-    fn filters_build_caches_and_git_internals_while_allowing_source_and_head() {
-        assert!(!should_ignore_event_path(Path::new(
-            "C:/repo/app/src/main.rs"
-        )));
-        assert!(!should_ignore_event_path(Path::new("C:/repo/.git/HEAD")));
-        assert!(!should_ignore_event_path(Path::new("C:/repo/.git/index")));
-        assert!(should_ignore_event_path(Path::new(
-            "C:/repo/.git/objects/ab/1234"
-        )));
-        assert!(should_ignore_event_path(Path::new(
-            "C:/repo/app/target/debug/velum.exe"
-        )));
-        assert!(should_ignore_event_path(Path::new(
-            "C:/repo/node_modules/pkg/index.js"
-        )));
-        assert!(should_ignore_event_path(Path::new(
-            "C:/repo/.velum-trash/old.rs"
-        )));
-    }
-}

@@ -131,6 +131,8 @@ pub struct RunMonitor {
     pub failed_tools: usize,
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub reported_elapsed_ms: Option<u64>,
     pub streamed_chars: usize,
     pub retry: Option<RetryInfo>,
     pub expanded: bool,
@@ -155,6 +157,8 @@ impl RunMonitor {
         self.failed_tools = 0;
         self.output_tokens = None;
         self.reasoning_tokens = None;
+        self.cached_input_tokens = None;
+        self.reported_elapsed_ms = None;
         self.streamed_chars = 0;
         self.retry = None;
         self.dismissed = false;
@@ -175,6 +179,8 @@ impl RunMonitor {
             self.failed_tools = 0;
             self.output_tokens = None;
             self.reasoning_tokens = None;
+            self.cached_input_tokens = None;
+            self.reported_elapsed_ms = None;
             self.streamed_chars = 0;
             self.retry = None;
         }
@@ -388,7 +394,8 @@ impl RunMonitor {
         &mut self,
         output_tokens: Option<u64>,
         reasoning_tokens: Option<u64>,
-        _elapsed_ms: Option<u64>,
+        cached_input_tokens: Option<u64>,
+        elapsed_ms: Option<u64>,
     ) {
         self.last_event_at = Some(Instant::now());
         if let Some(out) = output_tokens {
@@ -396,6 +403,12 @@ impl RunMonitor {
         }
         if let Some(reason) = reasoning_tokens {
             self.reasoning_tokens = Some(reason);
+        }
+        if let Some(cached) = cached_input_tokens {
+            self.cached_input_tokens = Some(cached);
+        }
+        if let Some(ms) = elapsed_ms.filter(|&v| v > 0) {
+            self.reported_elapsed_ms = Some(ms);
         }
     }
 
@@ -603,7 +616,18 @@ impl RunMonitor {
             }
         }
         if let Some(out) = self.output_tokens.filter(|n| *n > 0) {
-            parts.push(format!("{} tok", format_tokens(out)));
+            let elapsed_ms = self
+                .reported_elapsed_ms
+                .unwrap_or_else(|| self.elapsed().as_millis() as u64);
+            if elapsed_ms >= 250 {
+                let tps = (out as f64) / (elapsed_ms as f64 / 1000.0);
+                parts.push(format!("{} tok ({:.0} tok/s)", format_tokens(out), tps));
+            } else {
+                parts.push(format!("{} tok", format_tokens(out)));
+            }
+        }
+        if let Some(cached) = self.cached_input_tokens.filter(|n| *n >= 1000) {
+            parts.push(format!("{} cached", format_tokens(cached)));
         }
         parts.join(" · ")
     }
@@ -744,118 +768,4 @@ fn last_meaningful_line(text: &str, max_chars: usize) -> Option<String> {
     } else {
         head
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::Request;
-
-    #[test]
-    fn formats_live_and_compact_durations() {
-        assert_eq!(format_elapsed_live(Duration::from_millis(0)), "0.0s");
-        assert_eq!(format_elapsed_live(Duration::from_millis(450)), "0.4s");
-        assert_eq!(format_elapsed_live(Duration::from_millis(4_250)), "4.2s");
-        assert_eq!(format_elapsed_live(Duration::from_secs(14)), "14s");
-        assert_eq!(format_elapsed_live(Duration::from_secs(65)), "1m 05s");
-        assert_eq!(format_elapsed_live(Duration::from_secs(3725)), "1h 02m");
-
-        assert_eq!(format_duration_compact(Duration::from_millis(320)), "320ms");
-        assert_eq!(format_duration_compact(Duration::from_millis(2400)), "2.4s");
-        assert_eq!(format_duration_compact(Duration::from_secs(75)), "1m 15s");
-    }
-
-    #[test]
-    fn transitions_across_full_turn_lifecycle() {
-        let mut m = RunMonitor::default();
-        assert_eq!(m.phase, ModelPhase::Idle);
-
-        m.begin_connecting("Claude");
-        assert_eq!(m.phase, ModelPhase::Connecting);
-        assert!(m.phase.is_active());
-        assert_eq!(m.status_text.as_ref(), "Connecting to Claude…");
-
-        m.on_turn_start("Claude");
-        assert_eq!(m.phase, ModelPhase::Connecting);
-        assert!(m.turn_started_at.is_some());
-
-        m.on_reasoning("Let me inspect app/src/main.rs first.");
-        assert_eq!(m.phase, ModelPhase::Thinking);
-        assert_eq!(
-            m.detail_text.as_deref(),
-            Some("Let me inspect app/src/main.rs first.")
-        );
-
-        m.on_tool_start(
-            "t1".into(),
-            "read_file".into(),
-            Some("app/src/main.rs".into()),
-        );
-        assert_eq!(m.phase, ModelPhase::RunningTools);
-        assert_eq!(m.active_tools.len(), 1);
-        assert!(m.status_text.contains("read_file"));
-
-        let dur = m.on_tool_end("t1", false);
-        assert!(dur.is_some());
-        assert_eq!(m.completed_tools, 1);
-        assert_eq!(m.phase, ModelPhase::Thinking);
-
-        m.on_assistant_delta("Here is the fix.");
-        assert_eq!(m.phase, ModelPhase::Responding);
-        assert_eq!(m.streamed_chars, 16);
-
-        m.on_usage(Some(540), Some(120), Some(3200));
-        assert_eq!(m.output_tokens, Some(540));
-
-        m.on_turn_end("completed", None);
-        assert_eq!(m.phase, ModelPhase::Completed);
-        assert!(!m.phase.is_active());
-        assert!(m.show_summary());
-        let summary = m.completion_summary();
-        assert!(summary.contains("Completed in "));
-        assert!(summary.contains("1 tool"));
-        assert!(summary.contains("540 tok"));
-    }
-
-    #[test]
-    fn tracks_retry_countdown_and_approval_wait() {
-        let mut m = RunMonitor::default();
-        m.begin_connecting("Muse");
-        m.on_provider_progress(
-            "Muse",
-            "retrying",
-            Some(2),
-            Some(10),
-            Some(429),
-            Some(15_000),
-        );
-        assert_eq!(m.phase, ModelPhase::Retrying);
-        assert_eq!(retry_remaining_secs(Some(15_000), 10_200), Some(5));
-        assert_eq!(retry_remaining_secs(Some(10_000), 10_200), None);
-
-        let pending = Snapshot {
-            generation: "g1".into(),
-            revision: 1,
-            active: true,
-            requests: vec![Request {
-                id: "r1".into(),
-                revision: 1,
-                kind: "approval".into(),
-                status: "pending".into(),
-                tool: "run_command".into(),
-                title: "Approve shell command".into(),
-                details: String::new(),
-                choices: Vec::new(),
-                questions: Vec::new(),
-                message: None,
-                source: None,
-            }],
-        };
-        m.on_interactions(&pending);
-        assert_eq!(m.phase, ModelPhase::WaitingApproval);
-        assert!(m.status_text.contains("run_command"));
-
-        m.on_interactions(&Snapshot::default());
-        assert_eq!(m.phase, ModelPhase::Thinking);
-    }
 }

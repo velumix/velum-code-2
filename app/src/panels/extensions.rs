@@ -55,6 +55,11 @@ impl Workspace {
                 format!("Velum Plugins ({})", self.velum_plugins.len()),
                 ExtensionsTab::VelumPlugins,
             ))
+            .child(tab_btn(
+                "ext-tab-skills",
+                format!("Skills ({})", self.velum_skills.len()),
+                ExtensionsTab::Skills,
+            ))
             .child(div().flex_1())
             .child(
                 Button::new("ext-open-folder")
@@ -262,7 +267,7 @@ impl Workspace {
                                                     let swatch = rgb(theme.palette.accent);
                                                     let bg_dot = rgb(theme.palette.editor_dark);
                                                     h_flex()
-                                                        .id(("ext-apply-theme", ix * 32 + tix))
+                                                        .id(("ext-apply-theme", ix * 1024 + tix))
                                                         .gap_1()
                                                         .items_center()
                                                         .px_2()
@@ -330,7 +335,7 @@ impl Workspace {
                                                         h_flex()
                                                             .id((
                                                                 "ext-apply-icon",
-                                                                ix * 32 + iix,
+                                                                ix * 1024 + iix,
                                                             ))
                                                             .gap_1()
                                                             .items_center()
@@ -576,12 +581,22 @@ impl Workspace {
                         })
                         .children(filtered_installed.into_iter().enumerate().map(|(ix, ext)| {
                             let id_details = ext.id.clone();
+                            let dir_details = ext.install_dir.clone();
                             let id_toggle = ext.id.clone();
+                            let id_confirm = ext.id.clone();
                             let id_remove = ext.id.clone();
                             let next_enabled = !ext.enabled;
                             let is_expanded =
                                 self.expanded_extension_id.as_deref() == Some(ext.id.as_str());
-                            let runtime_badge = if !ext.enabled {
+                            let awaiting_runtime_confirm =
+                                self.pending_runtime_ext_enable.as_deref() == Some(ext.id.as_str())
+                                    && !ext.enabled
+                                    && ext.main_entry.is_some();
+                            let confirm_name = ext.name.clone();
+                            let confirm_entry = ext.main_entry.clone().unwrap_or_default();
+                            let runtime_badge = if !ext.enabled && ext.main_entry.is_some() {
+                                ("JS Host (Disabled)", c::yellow())
+                            } else if !ext.enabled {
                                 ("Disabled", c::text_placeholder())
                             } else if ext.main_entry.is_some() {
                                 ("JS Host Runtime", c::green())
@@ -589,7 +604,10 @@ impl Workspace {
                                 ("Static", c::text_muted())
                             };
                             let readme_preview = if is_expanded {
-                                read_extension_readme_excerpt(&ext.install_dir)
+                                self.ext_readme_cache
+                                    .get(&ext.id)
+                                    .and_then(|v| v.as_ref())
+                                    .cloned()
                             } else {
                                 None
                             };
@@ -674,6 +692,39 @@ impl Workspace {
                                                     } else {
                                                         this.expanded_extension_id =
                                                             Some(id_details.clone());
+                                                        if !this
+                                                            .ext_readme_cache
+                                                            .contains_key(&id_details)
+                                                        {
+                                                            let ext_id = id_details.clone();
+                                                            let install_dir = dir_details.clone();
+                                                            let (tx, rx) =
+                                                                futures::channel::oneshot::channel(
+                                                                );
+                                                            std::thread::spawn(move || {
+                                                                let _ = tx.send(
+                                                                    read_extension_readme_excerpt(
+                                                                        &install_dir,
+                                                                    ),
+                                                                );
+                                                            });
+                                                            cx.spawn(async move |this, cx| {
+                                                                let Ok(excerpt) = rx.await else {
+                                                                    return;
+                                                                };
+                                                                let _ = this.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.ext_readme_cache
+                                                                            .insert(
+                                                                                ext_id, excerpt,
+                                                                            );
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
+                                                            .detach();
+                                                        }
                                                     }
                                                     cx.notify();
                                                 })),
@@ -684,7 +735,7 @@ impl Workspace {
                                                 .xsmall()
                                                 .label(if ext.enabled { "Disable" } else { "Enable" })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_extension_enabled(
+                                                    this.request_toggle_extension_enabled(
                                                         id_toggle.clone(),
                                                         next_enabled,
                                                         cx,
@@ -701,6 +752,64 @@ impl Workspace {
                                                 })),
                                         ),
                                 )
+                                .when(awaiting_runtime_confirm, |card| {
+                                    card.child(
+                                        v_flex()
+                                            .mt_1()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .rounded_md()
+                                            .bg(c::bg())
+                                            .border_1()
+                                            .border_color(c::yellow())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(c::yellow())
+                                                    .child("Security Warning — Unsandboxed Code Execution"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c::text_muted())
+                                                    .child(format!(
+                                                        "Enabling \"{confirm_name}\" runs its JavaScript entrypoint ({confirm_entry}) in the Node.js Extension Host with your user account's full filesystem and network access. Only enable runtime extensions from publishers you trust."
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new(("ext-confirm-runtime", ix))
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Trust & Enable Runtime")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_enable_runtime_extension(
+                                                                        id_confirm.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("ext-cancel-runtime", ix))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.pending_runtime_ext_enable =
+                                                                        None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .when(is_expanded, |card| {
                                     let mut summary = Vec::new();
                                     if !ext.themes.is_empty() {
@@ -792,7 +901,7 @@ impl Workspace {
                                                     let swatch = rgb(theme.palette.accent);
                                                     let bg_dot = rgb(theme.palette.editor_dark);
                                                     h_flex()
-                                                        .id(("ext-inst-theme", ix * 32 + tix))
+                                                        .id(("ext-inst-theme", ix * 1024 + tix))
                                                         .gap_1()
                                                         .items_center()
                                                         .px_2()
@@ -857,7 +966,7 @@ impl Workspace {
                                                     let active = self.icon_theme_id.as_deref()
                                                         == Some(tid.as_str());
                                                     h_flex()
-                                                        .id(("ext-inst-icon", ix * 32 + iix))
+                                                        .id(("ext-inst-icon", ix * 1024 + iix))
                                                         .gap_1()
                                                         .items_center()
                                                         .px_2()
@@ -1091,7 +1200,530 @@ impl Workspace {
                                 })),
                         )
                 }))
+                .child(
+                    h_flex()
+                        .pt_3()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(c::text_muted())
+                                .child("CURATED VELUM PLUGIN CATALOG"),
+                        )
+                        .child(
+                            Button::new("vplugin-catalog-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("Refresh Catalog")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_plugin_catalog(true, cx);
+                                })),
+                        ),
+                )
+                .when_some(self.plugin_catalog.clone(), |d, view| {
+                    let installed_plugin_ids: std::collections::HashSet<&str> = self
+                        .velum_plugins
+                        .iter()
+                        .map(|p| p.manifest.id.as_str())
+                        .collect();
+                    d.when_some(view.notice, |d, n| {
+                        d.child(div().text_xs().text_color(c::yellow()).child(n))
+                    })
+                    .children(view.catalog.plugins.into_iter().enumerate().map(|(ix, entry)| {
+                        let already = installed_plugin_ids.contains(entry.manifest.id.as_str());
+                        let repo = entry.repository.clone();
+                        let commit = Some(entry.commit.clone());
+                        h_flex()
+                            .id(("vplugin-cat", ix))
+                            .p_2p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_lg()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(c::border())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(c::text())
+                                                    .child(format!(
+                                                        "{} v{}",
+                                                        entry.manifest.name, entry.manifest.version
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c::text_placeholder())
+                                                    .child(entry.repository),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c::text_muted())
+                                            .truncate()
+                                            .child(entry.manifest.description),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("vplugin-cat-review", ix))
+                                    .small()
+                                    .disabled(self.plugin_busy)
+                                    .label(if already { "Update / Review" } else { "Review" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.preview_velum_plugin_repo(
+                                            repo.clone(),
+                                            commit.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                    }))
+                })
                 .into_any_element(),
+            ExtensionsTab::Skills => {
+                let installed_skill_ids: std::collections::HashSet<&str> = self
+                    .velum_skills
+                    .iter()
+                    .map(|s| s.manifest.id.as_str())
+                    .collect();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(c::text_placeholder())
+                                    .child("Reusable Markdown instruction packs for the Velum agent. Attach enabled skills per conversation from the composer's Skills menu."),
+                            )
+                            .child(
+                                Button::new("skill-new-local")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label(if self.skill_local_open {
+                                        "Close Editor"
+                                    } else {
+                                        "New Local Skill"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.skill_local_open = !this.skill_local_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("skill-catalog-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Refresh Catalog")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_skill_catalog(true, cx);
+                                    })),
+                            ),
+                    )
+                    .when(self.skill_local_open, |d| {
+                        d.child(
+                            v_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded_lg()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::accent())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(c::text_muted())
+                                        .child("CREATE LOCAL SKILL"),
+                                )
+                                .child(Textarea::new(&self.skill_local_name).appearance(true))
+                                .child(Textarea::new(&self.skill_local_desc).appearance(true))
+                                .child(
+                                    div()
+                                        .min_h(px(110.))
+                                        .child(Textarea::new(&self.skill_local_body).appearance(true)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("skill-local-save")
+                                                .primary()
+                                                .small()
+                                                .label("Save Local Skill")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_local_skill(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("skill-local-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.skill_local_open = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Textarea::new(&self.skill_repo_input).appearance(true)),
+                            )
+                            .child(
+                                Button::new("skill-repo-review")
+                                    .small()
+                                    .disabled(self.skill_busy)
+                                    .label(if self.skill_busy { "Checking…" } else { "Review Repo" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview_velum_skill(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Textarea::new(&self.skill_search_input).appearance(true)),
+                            )
+                            .child(
+                                Button::new("skill-gh-search")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Search)
+                                    .disabled(self.skill_busy)
+                                    .label("Search GitHub")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_github_skills(cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.skill_preview.clone(), |d, preview| {
+                        let body_excerpt = super::excerpt(&preview.body, 320);
+                        d.child(
+                            v_flex()
+                                .p_2p5()
+                                .gap_1p5()
+                                .rounded_lg()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::accent())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(format!(
+                                            "{} v{} by {} ({} bytes)",
+                                            preview.manifest.name,
+                                            preview.manifest.version,
+                                            preview.manifest.author,
+                                            preview.bytes
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .child(preview.manifest.description),
+                                )
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(c::bg())
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .text_xs()
+                                        .text_color(c::text_muted())
+                                        .child(body_excerpt),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("skill-install-confirm")
+                                                .primary()
+                                                .small()
+                                                .disabled(self.skill_busy)
+                                                .label("Install Skill")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.install_velum_skill(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("skill-install-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.skill_preview = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(!self.skill_github_results.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .pt_2()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(c::text_muted())
+                                .child("GITHUB SEARCH RESULTS"),
+                        )
+                        .children(self.skill_github_results.iter().enumerate().map(|(ix, item)| {
+                            let repo = item.repository.clone();
+                            h_flex()
+                                .id(("skill-gh-res", ix))
+                                .p_2()
+                                .gap_2()
+                                .items_center()
+                                .rounded_md()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::border())
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(c::text())
+                                                .child(format!(
+                                                    "{}  ★ {}",
+                                                    item.repository, item.stars
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c::text_muted())
+                                                .truncate()
+                                                .child(item.description.clone()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("skill-gh-review", ix))
+                                        .small()
+                                        .disabled(self.skill_busy)
+                                        .label("Review")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preview_velum_skill_repo(repo.clone(), None, cx);
+                                        })),
+                                )
+                        }))
+                    })
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child("INSTALLED SKILLS"),
+                    )
+                    .when(self.velum_skills.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py_2()
+                                .text_xs()
+                                .text_color(c::text_placeholder())
+                                .child("No skills installed yet — install one from the catalog below or create a local skill."),
+                        )
+                    })
+                    .children(self.velum_skills.iter().enumerate().map(|(ix, skill)| {
+                        let id_toggle = skill.manifest.id.clone();
+                        let id_remove = skill.manifest.id.clone();
+                        let next_enabled = !skill.enabled;
+                        let origin_label = match &skill.origin {
+                            Some(o) => o.repository.clone(),
+                            None => "Local".into(),
+                        };
+                        h_flex()
+                            .id(("vskill-row", ix))
+                            .p_2p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_lg()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(c::border())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(if skill.enabled {
+                                                        c::text()
+                                                    } else {
+                                                        c::text_placeholder()
+                                                    })
+                                                    .child(format!(
+                                                        "{} v{}",
+                                                        skill.manifest.name, skill.manifest.version
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(c::element())
+                                                    .text_xs()
+                                                    .text_color(c::text_muted())
+                                                    .child(origin_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c::text_muted())
+                                            .truncate()
+                                            .child(skill.manifest.description.clone()),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("vskill-toggle", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if skill.enabled { "Disable" } else { "Enable" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_velum_skill(id_toggle.clone(), next_enabled, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("vskill-remove", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_velum_skill(id_remove.clone(), cx);
+                                    })),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .pt_3()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child("CURATED SKILL CATALOG"),
+                    )
+                    .when_some(self.skill_catalog.clone(), |d, view| {
+                        d.when_some(view.notice, |d, n| {
+                            d.child(div().text_xs().text_color(c::yellow()).child(n))
+                        })
+                        .children(view.catalog.skills.into_iter().enumerate().map(|(ix, entry)| {
+                            let already = installed_skill_ids.contains(entry.manifest.id.as_str());
+                            let repo = entry.repository.clone();
+                            let commit = Some(entry.commit.clone());
+                            h_flex()
+                                .id(("vskill-cat", ix))
+                                .p_2p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded_lg()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::border())
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(c::text())
+                                                        .child(format!(
+                                                            "{} v{}",
+                                                            entry.manifest.name,
+                                                            entry.manifest.version
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c::text_placeholder())
+                                                        .child(entry.repository),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c::text_muted())
+                                                .truncate()
+                                                .child(entry.manifest.description),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("vskill-cat-review", ix))
+                                        .small()
+                                        .disabled(self.skill_busy)
+                                        .label(if already { "Update / Review" } else { "Review" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preview_velum_skill_repo(
+                                                repo.clone(),
+                                                commit.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }))
+                    })
+                    .into_any_element()
+            }
         };
 
         let content = v_flex()

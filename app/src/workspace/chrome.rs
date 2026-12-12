@@ -21,7 +21,15 @@ use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
     pub(crate) fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = if self.view == ViewKind::Notebook {
+        let title: SharedString = if self.view == ViewKind::Colab {
+            "Google Colab".into()
+        } else if self.view == ViewKind::GitHub {
+            "GitHub Hub".into()
+        } else if self.view == ViewKind::Automations {
+            "Automations".into()
+        } else if self.view == ViewKind::Team {
+            "Team Room".into()
+        } else if self.view == ViewKind::Notebook {
             let nb = self.notebook.read(cx);
             let name = nb
                 .current_path()
@@ -386,6 +394,26 @@ impl Workspace {
             .child(div().mx_2p5().my_1().h(px(1.)).bg(c::border()))
             .child(
                 activity_item(
+                    "activity-colab",
+                    IconName::Cpu,
+                    "Google Colab",
+                    self.view == ViewKind::Colab,
+                    self.colab_badge(cx),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Colab, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-github",
+                    IconName::Github,
+                    "GitHub Hub",
+                    self.view == ViewKind::GitHub,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::GitHub, cx))),
+            )
+            .child(
+                activity_item(
                     "activity-git",
                     IconName::Replace,
                     "Source Control (Ctrl+Shift+G)",
@@ -406,6 +434,16 @@ impl Workspace {
             )
             .child(
                 activity_item(
+                    "activity-automations",
+                    IconName::Settings2,
+                    "Automations",
+                    self.view == ViewKind::Automations,
+                    self.automations_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Automations, cx))),
+            )
+            .child(
+                activity_item(
                     "activity-bots",
                     IconName::Bot,
                     "Bots",
@@ -413,6 +451,16 @@ impl Workspace {
                     self.bots_badge(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-team",
+                    IconName::User,
+                    "Team Room",
+                    self.view == ViewKind::Team,
+                    self.team_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Team, cx))),
             )
             .child(
                 activity_item(
@@ -833,6 +881,52 @@ impl Workspace {
                     }))
             })
             .child(div().flex_1())
+            .when_some(self.remote_active_badge(), |d, label| {
+                d.child(
+                    h_flex()
+                        .id("status-remote-active")
+                        .gap_1()
+                        .px_1p5()
+                        .h(px(20.))
+                        .rounded_sm()
+                        .bg(c::element())
+                        .cursor_pointer()
+                        .text_color(c::green())
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_category = crate::SettingsCategory::RemoteAccess;
+                            this.open_view(ViewKind::Settings, cx);
+                        }))
+                        .child(dot(c::green()))
+                        .child(label),
+                )
+            })
+            .when_some(self.notebook.read(cx).active_server_label(), |d, label| {
+                let state = self.notebook.read(cx).kernel_state();
+                let color = match state {
+                    crate::jupyter::KernelState::Busy => c::accent(),
+                    crate::jupyter::KernelState::Error => c::red(),
+                    crate::jupyter::KernelState::Connecting => c::yellow(),
+                    _ => c::green(),
+                };
+                d.child(
+                    h_flex()
+                        .id("status-colab-kernel")
+                        .gap_1()
+                        .px_1p5()
+                        .h(px(20.))
+                        .rounded_sm()
+                        .bg(c::element())
+                        .cursor_pointer()
+                        .text_color(c::text())
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_view(ViewKind::Colab, cx);
+                        }))
+                        .child(dot(color))
+                        .child(div().max_w(px(180.)).truncate().child(label)),
+                )
+            })
             .when_some(self.ext_progress.clone(), |d, label| {
                 d.child(
                     h_flex()

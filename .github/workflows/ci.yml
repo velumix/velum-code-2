@@ -4,20 +4,30 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "app/**"
-      - "src-tauri/**"
+      - "backend/**"
       - ".github/workflows/ci.yml"
   pull_request:
     branches: ["main"]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "app/**"
-      - "src-tauri/**"
+      - "backend/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 concurrency:
   group: "ci-${{ github.ref }}"
   cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   check-windows:
@@ -31,9 +41,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain from app/rust-toolchain.toml
+      - name: Exclude workspace & Cargo home from Windows Defender
         shell: pwsh
-        working-directory: app
+        run: |
+          try {
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $cargoHome -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: pwsh
         run: |
           rustup show
           rustup component add rustfmt clippy
@@ -41,45 +58,15 @@ jobs:
 
       - name: Cache Cargo dependencies and target
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            app -> target
-            src-tauri -> target
 
-      - name: Prepare frontendDist placeholder
+      - name: Check formatting (workspace)
         shell: pwsh
-        run: |
-          if (-not (Test-Path "dist/index.html")) {
-            New-Item -ItemType Directory -Force "dist" | Out-Null
-            Set-Content -Path "dist/index.html" -Value "<!doctype html><title>VelumCode 2.0</title>" -Encoding UTF8
-          }
+        run: cargo fmt --all -- --check
 
-      - name: Check formatting (app)
+      - name: Lint with Clippy (-D warnings, workspace)
         shell: pwsh
-        working-directory: app
-        run: cargo fmt --check
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Check formatting (src-tauri)
+      - name: Run unit tests (workspace)
         shell: pwsh
-        working-directory: app
-        run: cargo fmt --manifest-path ../src-tauri/Cargo.toml --check
-
-      - name: Lint with Clippy (-D warnings, app)
-        shell: pwsh
-        working-directory: app
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Lint with Clippy (-D warnings, src-tauri)
-        shell: pwsh
-        working-directory: app
-        run: cargo clippy --manifest-path ../src-tauri/Cargo.toml --all-targets -- -D warnings
-
-      - name: Run GPUI unit tests (app)
-        shell: pwsh
-        working-directory: app
-        run: cargo test
-
-      - name: Run backend harness tests (src-tauri)
-        shell: pwsh
-        working-directory: app
-        run: cargo test --manifest-path ../src-tauri/Cargo.toml
+        run: cargo test --workspace

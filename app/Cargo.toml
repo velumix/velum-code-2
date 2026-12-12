@@ -1,9 +1,13 @@
 [package]
 name = "velum-code-2"
-version = "2.12.0"
+version = "2.27.1"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
+
+[features]
+default = []
+devtools = ["wry/devtools"]
 
 # GPUI shell prototype for Velum's desktop UI (Zed-style).
 [dependencies]
@@ -21,9 +25,10 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 futures = "0.3"
-tauri = "2"
+# Local-time day separators in the Team Room (already in the lock via backend).
+chrono = "0.4"
 # The agent backend (runner, providers, tools, memory, bots), run headless.
-velum-code = { path = "../src-tauri" }
+velum-code = { path = "../backend" }
 # Embedded terminal: the same VT parser and grid Zed builds on, fed by a
 # ConPTY session from portable-pty (as the backend's own terminals use).
 alacritty_terminal = "0.26.0"
@@ -31,13 +36,13 @@ portable-pty = "0.8"
 regex = "1"
 anyhow = "1"
 lsp-types = "0.97"
-wry = { version = "0.55", features = ["devtools"] }
+wry = "0.55"
 notify = "9"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
 
 # The tray icon lives beside the window; its Win32 message loop needs the
-# same tray-icon/muda versions the Tauri app already links.
+# pinned tray-icon/muda versions for the Win32 tray loop.
 [target.'cfg(windows)'.dependencies]
 tray-icon = "=0.24.2"
 muda = "=0.19.3"
@@ -50,11 +55,3 @@ windows = { version = "0.61", features = [
 
 [build-dependencies]
 embed-resource = "=3.0.11"
-
-[profile.release]
-debug = false
-
-# VELUM PATCH: demand-driven vsync on Windows (see vendor/gpui-pre-windows,
-# grep "VELUM PATCH"). Idle windows no longer wake at the display refresh rate.
-[patch.crates-io]
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

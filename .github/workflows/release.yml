@@ -4,8 +4,11 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "app/**"
-      - "src-tauri/**"
+      - "backend/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
@@ -20,6 +23,11 @@ on:
           - minor
           - major
           - none
+      allow_unsigned:
+        description: "Allow publishing an unsigned installer when signing secrets are absent (auto-update will refuse unsigned releases)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -27,6 +35,9 @@ permissions:
 concurrency:
   group: "release-main"
   cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
 
 jobs:
   release-windows:
@@ -42,6 +53,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Exclude workspace & Cargo home from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $cargoHome -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      # Restore cache BEFORE bumping app/Cargo.toml + Cargo.lock so the cache key
+      # hits the committed workspace lockfile instead of busting on every release.
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-release"
 
       - name: Compute next semver version
         id: version
@@ -139,75 +172,149 @@ jobs:
           "bumped=$($bumped.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Release target: $tag (current=$current, lastTag=$lastTag, bump=$bump, bumped=$bumped)"
 
-      - name: Install Rust toolchain from app/rust-toolchain.toml
-        shell: pwsh
-        working-directory: app
-        run: |
-          rustup show
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo dependencies and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            app -> target
-            src-tauri -> target
-
       - name: Sync Cargo.lock version if bumped
         if: steps.version.outputs.bumped == 'true'
         shell: pwsh
-        working-directory: app
-        run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo check --tests }
+        run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo metadata --format-version 1 | Out-Null }
 
-      - name: Prepare frontendDist placeholder for headless velum-code backend build
+      - name: Prepare release signing (Authenticode & Ed25519)
+        id: signing
         shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          VELUM_RELEASE_SIGNING_KEY: ${{ secrets.VELUM_RELEASE_SIGNING_KEY }}
+          ALLOW_UNSIGNED_VAR: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
+          ALLOW_UNSIGNED_INPUT: ${{ inputs.allow_unsigned }}
         run: |
-          if (-not (Test-Path "dist/index.html")) {
-            New-Item -ItemType Directory -Force "dist" | Out-Null
-            Set-Content -Path "dist/index.html" -Value "<!doctype html><title>VelumCode 2.0</title>" -Encoding UTF8
+          $ErrorActionPreference = 'Stop'
+          $authSigned = $false
+          $edSigned = $false
+
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64)) {
+            if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
+              throw "WINDOWS_SIGNING_CERT_BASE64 is set but WINDOWS_SIGNING_CERT_PASSWORD secret is missing."
+            }
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'velum-signing.pfx'
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64.Trim()))
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+              $pfxPath,
+              $env:WINDOWS_SIGNING_CERT_PASSWORD
+            )
+            try {
+              $subject = $cert.Subject
+              if ([string]::IsNullOrWhiteSpace($subject)) {
+                throw "Signing certificate has an empty Subject DN."
+              }
+              "WINDOWS_SIGNING_CERT_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+              "VELUM_AUTHENTICODE_SUBJECT=$subject" | Out-File -FilePath $env:GITHUB_ENV -Append
+              $authSigned = $true
+              Write-Host "Loaded Authenticode signing certificate: $subject (NotAfter: $($cert.NotAfter.ToUniversalTime().ToString('u')))"
+            } finally {
+              $cert.Dispose()
+            }
           }
 
-      - name: Run GPUI unit tests
-        shell: pwsh
-        working-directory: app
-        run: cargo test
+          if (-not [string]::IsNullOrWhiteSpace($env:VELUM_RELEASE_SIGNING_KEY)) {
+            $pubHex = (& node app/installer/sign-ed25519.cjs verify-key).Trim()
+            if ($LASTEXITCODE -ne 0 -or $pubHex.Length -ne 64) {
+              throw "Failed validating VELUM_RELEASE_SIGNING_KEY"
+            }
+            $edSigned = $true
+            Write-Host "Verified Ed25519 release signing key (pubkey=$pubHex)"
+          }
 
-      - name: Run backend harness tests (src-tauri)
+          if (-not $authSigned -and -not $edSigned) {
+            if ($env:ALLOW_UNSIGNED_INPUT -eq 'true' -or $env:ALLOW_UNSIGNED_VAR -eq 'true') {
+              Write-Warning "Publishing an UNSIGNED installer (explicitly allowed). Auto-update will refuse unsigned builds until VELUM_RELEASE_SIGNING_KEY or WINDOWS_SIGNING_CERT_BASE64 is configured."
+            } else {
+              $msg = @(
+                "No release signing secrets are configured, and auto-update fails closed on unsigned installers.",
+                "Configure either:",
+                "  - VELUM_RELEASE_SIGNING_KEY (base64 PKCS#8 DER Ed25519 private key matching RELEASE_ED25519_PUBLIC_KEY_HEX)",
+                "  - WINDOWS_SIGNING_CERT_BASE64 + WINDOWS_SIGNING_CERT_PASSWORD (Windows Authenticode .pfx)",
+                "Or, to explicitly publish an unsigned manual-download release, set repository variable ALLOW_UNSIGNED_RELEASE=true or run workflow_dispatch with allow_unsigned=true."
+              ) -join "`n"
+              throw $msg
+            }
+          }
+
+          "signed=$($authSigned.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ed25519_signed=$($edSigned.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      # Run tests in --release mode so release.yml reuses the exact same release
+      # dependency artifacts as `cargo build --release` instead of compiling a
+      # separate debug build of GPUI + 36 Tree-sitter grammars + SQLite.
+      - name: Run workspace release tests
         shell: pwsh
-        working-directory: app
-        run: cargo test --manifest-path ../src-tauri/Cargo.toml
+        run: cargo test --workspace --release
 
       - name: Build release binary & Windows installer
         shell: pwsh
-        working-directory: app
+        env:
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release
-          .\installer\build-installer.ps1
+          cargo build --release -p velum-code-2
+          if ($env:IS_SIGNED -eq 'true') {
+            .\app\installer\build-installer.ps1 -RequireSigning
+          } else {
+            .\app\installer\build-installer.ps1
+          }
 
-      - name: Generate latest.json auto-updater manifest
+      - name: Remove temporary signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'velum-signing.pfx'
+          if (Test-Path $pfxPath) {
+            Remove-Item -Path $pfxPath -Force
+          }
+
+      - name: Generate latest.json auto-updater manifest & Ed25519 signature
         shell: pwsh
         env:
           REL_VERSION: ${{ steps.version.outputs.version }}
           REL_TAG: ${{ steps.version.outputs.tag }}
           REPO: ${{ github.repository }}
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
+          ED25519_SIGNED: ${{ steps.signing.outputs.ed25519_signed }}
+          VELUM_RELEASE_SIGNING_KEY: ${{ secrets.VELUM_RELEASE_SIGNING_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Get-Item "app/dist/VelumCodeGPUI-Setup.exe"
           $sha = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $notes = (Get-Content "app/dist/release-notes.md" -Raw).Trim()
+
+          $edSig = $null
+          if ($env:ED25519_SIGNED -eq 'true') {
+            $edSig = (& node app/installer/sign-ed25519.cjs sign $env:REL_VERSION $sha "app/dist/VelumCodeGPUI-Setup.exe.sig").Trim()
+            if ($LASTEXITCODE -ne 0 -or $edSig.Length -ne 128) {
+              throw "Failed generating Ed25519 release signature"
+            }
+            Write-Host "Ed25519 signed & verified: VelumCodeGPUI-Setup.exe (sig=$($edSig.Substring(0, 16))...)"
+          }
+
+          $winAsset = [ordered]@{
+            installer_url       = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
+            sha256              = $sha
+            size_bytes          = [int64]$installer.Length
+            authenticode_signed = ($env:IS_SIGNED -eq 'true')
+            ed25519_signed      = ($env:ED25519_SIGNED -eq 'true')
+          }
+          if ($edSig) {
+            $winAsset["ed25519_sig"] = $edSig
+          }
+
           $manifest = [ordered]@{
             version      = $env:REL_VERSION
             tag          = $env:REL_TAG
             published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             notes        = $notes
             release_url  = "https://github.com/$($env:REPO)/releases/tag/$($env:REL_TAG)"
-            windows_x64  = [ordered]@{
-              installer_url = "https://github.com/$($env:REPO)/releases/download/$($env:REL_TAG)/VelumCodeGPUI-Setup.exe"
-              sha256        = $sha
-              size_bytes    = [int64]$installer.Length
-            }
+            windows_x64  = $winAsset
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "app/dist/latest.json" -Encoding UTF8
           Get-Content "app/dist/latest.json"
@@ -221,7 +328,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add app/Cargo.toml app/Cargo.lock app/installer/setup.manifest
+          git add app/Cargo.toml Cargo.lock app/installer/setup.manifest
           $staged = git diff --cached --name-only
           if ($staged) {
             git commit -m "chore(release): bump version to $env:REL_TAG [skip ci]"
@@ -242,6 +349,9 @@ jobs:
             "app/dist/VelumCodeGPUI-Setup.exe.sha256",
             "app/dist/latest.json"
           )
+          if (Test-Path "app/dist/VelumCodeGPUI-Setup.exe.sig") {
+            $assets += "app/dist/VelumCodeGPUI-Setup.exe.sig"
+          }
 
           $exists = $false
           gh release view $env:REL_TAG *> $null

@@ -26,15 +26,24 @@ impl Workspace {
         let font_size = self.editor_font_size;
         let tab_size = self.tab_size;
         let auto_save = self.auto_save;
+        let soft_wrap = self.soft_wrap;
         self.editor.update(cx, |e, cx| {
             e.set_font_size(font_size, cx);
             e.set_tab_size(tab_size);
             e.set_auto_save(auto_save);
+            e.set_initial_soft_wrap(soft_wrap);
         });
         self.editor_split.update(cx, |e, cx| {
             e.set_font_size(font_size, cx);
             e.set_tab_size(tab_size);
             e.set_auto_save(auto_save);
+            e.set_initial_soft_wrap(soft_wrap);
+        });
+        let editor_wrap = self.editor.clone();
+        let split_wrap = self.editor_split.clone();
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            editor_wrap.update(cx, |e, cx| e.set_soft_wrap(soft_wrap, window, cx));
+            split_wrap.update(cx, |e, cx| e.set_soft_wrap(soft_wrap, window, cx));
         });
         self.notebook
             .update(cx, |n, cx| n.set_font_size(font_size, cx));
@@ -49,6 +58,10 @@ impl Workspace {
         // Sidebar badges come from the real board and bot list.
         self.load_board(cx);
         self.load_bots(cx);
+        self.load_automations(cx);
+        self.load_velum_skills(cx);
+        self.sync_remote_snapshot(cx);
+        self.refresh_provider_auth(cx);
         if self.auto_check_updates {
             self.check_for_updates(false, cx);
         }
@@ -184,6 +197,22 @@ impl Workspace {
                 .map(str::to_owned)
                 .collect();
         }
+        if let Some(drafts) = gpui
+            .get("thread_drafts")
+            .and_then(serde_json::Value::as_object)
+        {
+            self.saved_drafts = drafts
+                .iter()
+                .filter_map(|(k, v)| {
+                    let text = v.as_str()?;
+                    if text.trim().is_empty() || text.len() > 16_384 {
+                        return None;
+                    }
+                    Some((k.clone(), text.to_owned()))
+                })
+                .take(24)
+                .collect();
+        }
         if let Some(recent) = gpui
             .get("recent_workspaces")
             .and_then(serde_json::Value::as_array)
@@ -237,6 +266,7 @@ impl Workspace {
             "auto_check_updates": self.auto_check_updates,
             "open_tabs": self.saved_primary_tabs,
             "split_tabs": self.saved_split_tabs,
+            "thread_drafts": self.saved_drafts,
             "recent_workspaces": self.recent_workspaces,
             "sidebar_mode": match self.sidebar_mode {
                 SidebarMode::Files => "files",
@@ -245,9 +275,7 @@ impl Workspace {
             },
             "workspace": self.workspace_override,
         });
-        std::thread::spawn(move || {
-            let _ = backend::save_shell_preferences(&app, gpui);
-        });
+        let _ = self.prefs_tx.send((app, gpui));
     }
 
     pub(crate) fn sync_session_tabs_and_save(&mut self, cx: &App) {
@@ -328,8 +356,7 @@ impl Workspace {
     }
 
     pub(crate) fn has_gojo_support(&self) -> bool {
-        let ws = PathBuf::from(self.workspace_path());
-        ws.join("place.json").is_file()
+        self.has_gojo_place_file
             || (self.gojo_installed
                 && self
                     .toolchains
