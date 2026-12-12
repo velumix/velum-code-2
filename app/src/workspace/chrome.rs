@@ -10,9 +10,13 @@ use gpui_component::{
 
 use crate::palette as c;
 use crate::sample::Entry;
+use crate::ui::UiStyled as _;
 use crate::updater;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
-use crate::workspace::{chip, chip_button, dot, icon_button, nav_row, pulse_dot, relative_time};
+use crate::workspace::{
+    activity_item, chip, chip_button, dot, icon_button, pulse_dot, relative_time,
+    ACTIVITY_BAR_WIDTH,
+};
 use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
@@ -70,13 +74,14 @@ impl Workspace {
             .to_owned();
         let errors = self.notifications.iter().filter(|note| note.error).count();
         TitleBar::new()
-            .bg(c::surface())
+            .bg(c::title_bar())
+            .text_color(c::title_bar_fg())
             .border_b_1()
             .border_color(c::border())
             .child(
                 h_flex()
                     .gap_1()
-                    .text_sm()
+                    .text_label()
                     .child(
                         chip(
                             "velum-mark",
@@ -89,7 +94,7 @@ impl Workspace {
                             cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
                         ),
                     )
-                    .child(div().text_color(c::text_placeholder()).child("/"))
+                    .child(div().text_color(c::text_subtle()).child("/"))
                     .child(
                         chip_button("project", project)
                             .cursor_pointer()
@@ -171,7 +176,7 @@ impl Workspace {
                             .pl_3()
                             .max_w(px(260.))
                             .truncate()
-                            .text_color(c::text_placeholder())
+                            .text_color(c::text_subtle())
                             .child(title),
                     ),
             )
@@ -205,9 +210,10 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
+                    .child(group_divider())
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .when(self.editor_split_open, |d| d.bg(c::element_selected()))
                             .child(
                                 icon_button(
@@ -224,7 +230,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .when(self.preview_open, |d| d.bg(c::element_selected()))
                             .child(
                                 icon_button(
@@ -241,7 +247,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .when(self.agent_dock_open, |d| d.bg(c::element_selected()))
                             .child(
                                 icon_button(
@@ -252,6 +258,7 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
                             ),
                     )
+                    .child(group_divider())
                     .child(
                         div()
                             .relative()
@@ -295,7 +302,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::bg())
                             .cursor_pointer()
@@ -312,88 +319,236 @@ impl Workspace {
             )
     }
 
+    /// VS Code-style activity bar: the far-left icon column. The first three
+    /// items switch the sidebar (clicking the active one collapses it); the
+    /// rest open their view in the main area (clicking again returns to the
+    /// editor). Colors come from the theme's `activityBar.*` keys.
+    pub(crate) fn activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.sidebar_mode;
+        let sidebar_on = |m: SidebarMode| self.sidebar_open && mode == m;
+        v_flex()
+            .w(ACTIVITY_BAR_WIDTH)
+            .h_full()
+            .flex_none()
+            .py_1()
+            .bg(c::activity_bar())
+            .border_r_1()
+            .border_color(c::border())
+            .child(
+                activity_item(
+                    "activity-explorer",
+                    IconName::Folder,
+                    "Explorer (Ctrl+B)",
+                    sidebar_on(SidebarMode::Files),
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let in_panel = !matches!(
+                        this.view,
+                        ViewKind::Editor | ViewKind::Notebook | ViewKind::Chat
+                    );
+                    if in_panel {
+                        // Explorer means "files and the editor".
+                        this.show_view(ViewKind::Editor, cx);
+                        this.sidebar_open = true;
+                    } else {
+                        this.toggle_sidebar_mode(SidebarMode::Files);
+                    }
+                    this.sidebar_mode = SidebarMode::Files;
+                    this.save_shell_preferences();
+                    cx.notify();
+                })),
+            )
+            .child(
+                activity_item(
+                    "activity-search",
+                    IconName::Search,
+                    "Search (Ctrl+Shift+F)",
+                    sidebar_on(SidebarMode::Search),
+                    None,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.sidebar_open && this.sidebar_mode == SidebarMode::Search {
+                        this.sidebar_open = false;
+                        this.save_shell_preferences();
+                        cx.notify();
+                    } else {
+                        this.open_workspace_search(window, cx);
+                    }
+                })),
+            )
+            .child(
+                activity_item(
+                    "activity-threads",
+                    IconName::Inbox,
+                    "Agent Threads",
+                    sidebar_on(SidebarMode::Threads),
+                    self.running_threads_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_sidebar_mode(SidebarMode::Threads);
+                    this.save_shell_preferences();
+                    cx.notify();
+                })),
+            )
+            .child(div().mx_2p5().my_1().h(px(1.)).bg(c::border()))
+            .child(
+                activity_item(
+                    "activity-colab",
+                    IconName::Cpu,
+                    "Google Colab",
+                    self.view == ViewKind::Colab,
+                    self.colab_badge(cx),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Colab, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-github",
+                    IconName::Github,
+                    "GitHub Hub",
+                    self.view == ViewKind::GitHub,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::GitHub, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-git",
+                    IconName::Replace,
+                    "Source Control (Ctrl+Shift+G)",
+                    self.view == ViewKind::Diff,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Diff, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-kanban",
+                    IconName::LayoutDashboard,
+                    "Kanban Board",
+                    self.view == ViewKind::Kanban,
+                    self.board_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Kanban, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-automations",
+                    IconName::Settings2,
+                    "Automations",
+                    self.view == ViewKind::Automations,
+                    self.automations_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Automations, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-bots",
+                    IconName::Bot,
+                    "Bots",
+                    self.view == ViewKind::Bots,
+                    self.bots_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-team",
+                    IconName::User,
+                    "Team Room",
+                    self.view == ViewKind::Team,
+                    self.team_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Team, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-memory",
+                    IconName::BookOpen,
+                    "Memory",
+                    self.view == ViewKind::Memory,
+                    self.memory_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Memory, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-extensions",
+                    IconName::Globe,
+                    "Extensions (Ctrl+Shift+X)",
+                    self.view == ViewKind::Extensions,
+                    self.extensions_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Extensions, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                activity_item(
+                    "activity-settings",
+                    IconName::Settings,
+                    "Settings (Ctrl+,)",
+                    self.view == ViewKind::Settings,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Settings, cx))),
+            )
+    }
+
+    /// Opens the sidebar on `mode`, or collapses it if it already shows it.
+    fn toggle_sidebar_mode(&mut self, mode: SidebarMode) {
+        if self.sidebar_open && self.sidebar_mode == mode {
+            self.sidebar_open = false;
+        } else {
+            self.sidebar_open = true;
+            self.sidebar_mode = mode;
+        }
+    }
+
+    fn running_threads_badge(&self) -> Option<String> {
+        let running = self.threads.iter().filter(|t| t.running).count();
+        (running > 0).then(|| running.to_string())
+    }
+
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.sidebar_mode;
-        let tab_btn = |id: &'static str, icon: IconName, label: &'static str, active: bool| {
-            h_flex()
-                .id(id)
-                .flex_1()
-                .h(px(24.))
-                .justify_center()
-                .gap_1()
-                .rounded_md()
-                .text_xs()
-                .font_semibold()
-                .cursor_pointer()
-                .when(active, |d| {
-                    d.bg(c::element_selected()).text_color(c::text())
-                })
-                .when(!active, |d| {
-                    d.text_color(c::text_muted())
-                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
-                })
-                .child(Icon::new(icon).xsmall())
-                .child(label)
+        let title = match mode {
+            SidebarMode::Files => "EXPLORER",
+            SidebarMode::Search => "SEARCH",
+            SidebarMode::Threads => "AGENT THREADS",
         };
         v_flex()
             .size_full()
-            .bg(c::surface())
+            .bg(c::panel())
+            .text_color(c::panel_fg())
             .child(
                 h_flex()
-                    .h(px(34.))
-                    .px_1p5()
+                    .row_tall()
+                    .pl_3()
+                    .pr_1p5()
                     .gap_1()
                     .flex_none()
-                    .border_b_1()
-                    .border_color(c::border())
                     .child(
-                        tab_btn(
-                            "sidebar-tab-files",
-                            IconName::Folder,
-                            "Files",
-                            mode == SidebarMode::Files,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_mode = SidebarMode::Files;
-                            this.save_shell_preferences();
-                            cx.notify();
-                        })),
+                        div()
+                            .flex_1()
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::text_muted())
+                            .child(title),
                     )
-                    .child(
-                        tab_btn(
-                            "sidebar-tab-search",
-                            IconName::Search,
-                            "Search",
-                            mode == SidebarMode::Search,
+                    .when(mode == SidebarMode::Threads, |d| {
+                        d.child(
+                            icon_button("new-thread", IconName::Plus, "New agent thread").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    if this.view != ViewKind::Chat {
+                                        this.agent_dock_open = true;
+                                    }
+                                    this.new_thread(cx);
+                                    this.composer.update(cx, |s, cx| s.focus(window, cx));
+                                }),
+                            ),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_workspace_search(window, cx);
-                        })),
-                    )
-                    .child(
-                        tab_btn(
-                            "sidebar-tab-threads",
-                            IconName::Bot,
-                            "Threads",
-                            mode == SidebarMode::Threads,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_mode = SidebarMode::Threads;
-                            this.save_shell_preferences();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        icon_button("new-thread", IconName::Plus, "New agent thread").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                if this.view != ViewKind::Chat {
-                                    this.agent_dock_open = true;
-                                }
-                                this.new_thread(cx);
-                                this.composer.update(cx, |s, cx| s.focus(window, cx));
-                            }),
-                        ),
-                    ),
+                    }),
             )
             .child(match mode {
                 SidebarMode::Files => div()
@@ -425,14 +580,14 @@ impl Workspace {
                                     .flex_1()
                                     .gap_1()
                                     .px_1p5()
-                                    .rounded_md()
+                                    .radius_control()
                                     .border_1()
                                     .border_color(c::border())
                                     .bg(c::bg())
                                     .child(
                                         Icon::new(IconName::Search)
                                             .xsmall()
-                                            .text_color(c::text_placeholder()),
+                                            .text_color(c::text_subtle()),
                                     )
                                     .child(
                                         div().flex_1().min_w_0().child(
@@ -446,7 +601,7 @@ impl Workspace {
                                             div()
                                                 .id("thread-search-clear")
                                                 .cursor_pointer()
-                                                .text_color(c::text_placeholder())
+                                                .text_color(c::text_subtle())
                                                 .hover(|s| s.text_color(c::text()))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.thread_search.update(cx, |s, cx| {
@@ -481,7 +636,7 @@ impl Workspace {
                                             .px_2()
                                             .py_1p5()
                                             .gap_0p5()
-                                            .rounded_md()
+                                            .radius_control()
                                             .cursor_pointer()
                                             .when(active, |d| d.bg(c::element_selected()))
                                             .when(!active, |d| {
@@ -500,14 +655,13 @@ impl Workspace {
                                                         )
                                                         .into_any_element()
                                                     } else {
-                                                        dot(c::text_placeholder())
-                                                            .into_any_element()
+                                                        dot(c::text_subtle()).into_any_element()
                                                     })
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .truncate()
-                                                            .text_sm()
+                                                            .text_body()
                                                             .text_color(if active {
                                                                 c::text()
                                                             } else {
@@ -520,11 +674,11 @@ impl Workspace {
                                                 h_flex()
                                                     .pl(px(15.))
                                                     .gap_1()
-                                                    .text_xs()
+                                                    .text_meta()
                                                     .text_color(if t.running {
                                                         phase_color(t.monitor.phase)
                                                     } else {
-                                                        c::text_placeholder()
+                                                        c::text_subtle()
                                                     })
                                                     .child(t.bot.clone())
                                                     .child("·")
@@ -541,140 +695,6 @@ impl Workspace {
                         .into_any_element()
                 }
             })
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .p_1p5()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(c::border())
-                    .child(
-                        nav_row(
-                            "nav-editor",
-                            IconName::FileText,
-                            "Editor",
-                            None,
-                            matches!(self.view, ViewKind::Editor | ViewKind::Notebook),
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "nav-colab",
-                            IconName::Cpu,
-                            "Colab",
-                            self.colab_badge(cx),
-                            self.view == ViewKind::Colab,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Colab, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "nav-github",
-                            IconName::Github,
-                            "GitHub",
-                            None,
-                            self.view == ViewKind::GitHub,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::GitHub, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "nav-diff",
-                            IconName::Replace,
-                            "Git",
-                            None,
-                            self.view == ViewKind::Diff,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Diff, cx))),
-                    )
-                    .child(
-                        nav_row(
-                            "kanban",
-                            IconName::LayoutDashboard,
-                            "Board",
-                            self.board_badge(),
-                            self.view == ViewKind::Kanban,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Kanban, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "automations",
-                            IconName::Settings2,
-                            "Auto",
-                            self.automations_badge(),
-                            self.view == ViewKind::Automations,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Automations, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "bots",
-                            IconName::Bot,
-                            "Bots",
-                            self.bots_badge(),
-                            self.view == ViewKind::Bots,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
-                    )
-                    .child(
-                        nav_row(
-                            "team",
-                            IconName::User,
-                            "Team",
-                            self.team_badge(),
-                            self.view == ViewKind::Team,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Team, cx))),
-                    )
-                    .child(
-                        nav_row(
-                            "memory",
-                            IconName::BookOpen,
-                            "Memory",
-                            self.memory_badge(),
-                            self.view == ViewKind::Memory,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Memory, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "extensions",
-                            IconName::Globe,
-                            "Ext",
-                            self.extensions_badge(),
-                            self.view == ViewKind::Extensions,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Extensions, cx)),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "settings",
-                            IconName::Settings,
-                            "Settings",
-                            None,
-                            self.view == ViewKind::Settings,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.open_view(ViewKind::Settings, cx)),
-                        ),
-                    ),
-            )
     }
 
     /// Saved conversations from earlier sessions, below the live threads.
@@ -709,7 +729,7 @@ impl Workspace {
                     .px_2()
                     .py_1p5()
                     .gap_0p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
@@ -719,13 +739,13 @@ impl Workspace {
                             .child(
                                 Icon::new(IconName::Inbox)
                                     .xsmall()
-                                    .text_color(c::text_placeholder()),
+                                    .text_color(c::text_subtle()),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .text_sm()
+                                    .text_label()
                                     .text_color(c::text_muted())
                                     .child(saved.title.clone()),
                             )
@@ -733,8 +753,8 @@ impl Workspace {
                                 div()
                                     .id((ElementId::from("history-forget"), forget_tab.clone()))
                                     .p_0p5()
-                                    .rounded_sm()
-                                    .text_color(c::text_placeholder())
+                                    .radius_control()
+                                    .text_color(c::text_subtle())
                                     .hover(|s| s.bg(c::element()).text_color(c::red()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -747,8 +767,8 @@ impl Workspace {
                         h_flex()
                             .pl(px(22.))
                             .gap_1()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(folder)
                             .child("·")
                             .child(relative_time(saved.modified)),
@@ -765,9 +785,9 @@ impl Workspace {
             .px_2()
             .child(
                 div()
-                    .text_xs()
+                    .text_caption()
                     .font_semibold()
-                    .text_color(c::text_placeholder())
+                    .text_color(c::text_subtle())
                     .child("HISTORY"),
             )
             .into_any_element()];
@@ -778,15 +798,15 @@ impl Workspace {
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editor_status = self.active_editor().read(cx).active_status(cx);
         h_flex()
-            .h(px(26.))
+            .row()
             .flex_none()
             .px_2()
             .gap_3()
-            .bg(c::surface())
+            .bg(c::status_bar())
             .border_t_1()
             .border_color(c::border())
-            .text_xs()
-            .text_color(c::text_muted())
+            .text_meta()
+            .text_color(c::status_bar_fg())
             .child(
                 icon_button(
                     "toggle-sidebar",
@@ -821,11 +841,15 @@ impl Workspace {
                 let errors = thread_errors + self.lsp_errors;
                 let warnings = self.lsp_warnings;
                 let (icon, color, label) = if errors == 0 && warnings == 0 {
-                    (IconName::CircleCheck, c::green(), "No problems".to_string())
+                    (
+                        IconName::CircleCheck,
+                        c::success(),
+                        "No problems".to_string(),
+                    )
                 } else if errors > 0 && warnings > 0 {
                     (
                         IconName::CircleX,
-                        c::red(),
+                        c::error(),
                         format!(
                             "{errors} err{} · {warnings} warn{}",
                             if errors == 1 { "" } else { "s" },
@@ -835,13 +859,13 @@ impl Workspace {
                 } else if errors > 0 {
                     (
                         IconName::CircleX,
-                        c::red(),
+                        c::error(),
                         format!("{errors} error{}", if errors == 1 { "" } else { "s" }),
                     )
                 } else {
                     (
                         IconName::TriangleAlert,
-                        c::yellow(),
+                        c::warning(),
                         format!("{warnings} warning{}", if warnings == 1 { "" } else { "s" }),
                     )
                 };
@@ -849,8 +873,8 @@ impl Workspace {
                     .id("problems")
                     .gap_1()
                     .cursor_pointer()
-                    .hover(|s| s.text_color(c::text()))
-                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .hover(|s| s.opacity(0.8))
+                    .child(Icon::new(icon).xsmall().text_color(c::on_status_bar(color)))
                     .child(label)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_problems_panel(window, cx);
@@ -907,8 +931,8 @@ impl Workspace {
                 d.child(
                     h_flex()
                         .gap_1()
-                        .text_color(c::accent())
-                        .child(pulse_dot("ext-progress-dot", c::accent()))
+                        .text_color(c::on_status_bar(c::accent()))
+                        .child(pulse_dot("ext-progress-dot", c::on_status_bar(c::accent())))
                         .child(label),
                 )
             })
@@ -938,10 +962,9 @@ impl Workspace {
                     div()
                         .id("status-goto-line")
                         .px_1()
-                        .rounded_sm()
+                        .radius_control()
                         .cursor_pointer()
-                        .text_color(c::text_muted())
-                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_goto_line(window, cx);
                         }))
@@ -951,33 +974,25 @@ impl Workspace {
                     div()
                         .id("status-wrap")
                         .px_1()
-                        .rounded_sm()
+                        .radius_control()
                         .cursor_pointer()
-                        .text_color(if self.soft_wrap {
-                            c::accent()
-                        } else {
-                            c::text_placeholder()
-                        })
-                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .when(!self.soft_wrap, |d| d.opacity(0.7))
+                        .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)).opacity(1.))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_soft_wrap(window, cx);
                         }))
                         .child(if self.soft_wrap { "Wrap" } else { "NoWrap" }),
                 )
-                .child(
-                    div()
-                        .text_color(c::text_placeholder())
-                        .child(status.line_ending),
-                )
+                .child(div().opacity(0.7).child(status.line_ending))
                 .child(
                     h_flex()
                         .id("status-language")
                         .gap_1()
                         .px_1p5()
-                        .h(px(20.))
-                        .rounded_sm()
+                        .row_compact()
+                        .radius_control()
                         .cursor_pointer()
-                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .hover(|s| s.bg(c::status_bar_fg().opacity(0.12)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.view = ViewKind::Editor;
                             this.active_editor()
@@ -1013,12 +1028,12 @@ impl Workspace {
                             .id("status-model-monitor")
                             .gap_1p5()
                             .px_1p5()
-                            .h(px(20.))
-                            .rounded_sm()
-                            .bg(c::element())
+                            .row_compact()
+                            .radius_control()
+                            .bg(c::status_bar_fg().opacity(0.1))
                             .cursor_pointer()
-                            .text_color(color)
-                            .hover(|s| s.bg(c::element_hover()))
+                            .text_color(c::on_status_bar(color))
+                            .hover(|s| s.bg(c::status_bar_fg().opacity(0.18)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.active != ix {
                                     this.select(ix, cx);
@@ -1036,17 +1051,17 @@ impl Workspace {
             .child(match &self.backend {
                 Backend::Starting => h_flex()
                     .gap_1p5()
-                    .child(pulse_dot("backend-starting", c::accent()))
+                    .child(pulse_dot("backend-starting", c::on_status_bar(c::accent())))
                     .child("Starting agent backend…"),
                 Backend::Ready { .. } => h_flex()
                     .gap_1p5()
-                    .child(dot(c::green()))
+                    .child(dot(c::on_status_bar(c::success())))
                     .child(format!("Velum runner · {}", self.active_provider().label())),
                 Backend::Failed(error) => h_flex()
                     .gap_1p5()
                     .max_w(px(280.))
-                    .text_color(c::red())
-                    .child(dot(c::red()))
+                    .text_color(c::on_status_bar(c::error()))
+                    .child(dot(c::on_status_bar(c::error())))
                     .child(div().truncate().child(error.clone())),
             })
             .child(
@@ -1068,4 +1083,9 @@ impl Workspace {
                 )),
             )
     }
+}
+
+/// A thin vertical rule between groups of title-bar buttons.
+fn group_divider() -> Div {
+    div().w(px(1.)).h(px(16.)).mx_1().bg(c::border())
 }

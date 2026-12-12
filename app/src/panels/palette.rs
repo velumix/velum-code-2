@@ -3,6 +3,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{h_flex, input::Textarea, v_flex};
 
 use crate::backend::Provider;
+use crate::ui::UiStyled as _;
 use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
 /// One runnable command-palette row.
@@ -614,30 +615,25 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .radius_control()
                     .cursor_pointer()
                     .when(ix == selected, |d| d.bg(c::element_selected()))
                     .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                    .child(div().flex_1().truncate().text_sm().child(title))
+                    .child(div().flex_1().truncate().text_label().child(title))
                     .when_some(shortcut, |d, keys| {
                         d.child(
                             div()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .bg(c::element())
                                 .font_family(MONO)
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child(keys),
                         )
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
-                            .child(hint),
-                    )
+                    .child(div().text_meta().text_color(c::text_subtle()).child(hint))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.palette_run(item.clone(), window, cx);
                     }))
@@ -652,7 +648,7 @@ impl Workspace {
             .flex()
             .items_start()
             .justify_center()
-            .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
+            .bg(c::overlay())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
@@ -661,10 +657,10 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -672,7 +668,7 @@ impl Workspace {
                     .gap_1()
                     .child(
                         div()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
@@ -688,7 +684,7 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_2()
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text_muted())
                                 .child("Nothing matches."),
                         )
@@ -707,8 +703,8 @@ impl Workspace {
                             div()
                                 .px_2()
                                 .py_1()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .child(format!("…and {} more — keep typing", total - 40)),
                         )
                     }),

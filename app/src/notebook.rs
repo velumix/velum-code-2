@@ -27,6 +27,7 @@ use crate::jupyter::{
 };
 use crate::markdown_style;
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 use crate::MONO;
 
 /// Returns `true` when `path` is a Jupyter Notebook (`.ipynb`).
@@ -1317,14 +1318,14 @@ impl NotebookPanel {
                     .overflow_y_scroll()
                     .px_2p5()
                     .py_1()
-                    .rounded_sm()
+                    .radius_control()
                     .bg(if is_err {
                         c::red().opacity(0.08)
                     } else {
                         c::bg()
                     })
                     .font_family(MONO)
-                    .text_xs()
+                    .text_meta()
                     .text_color(if is_err { c::red() } else { c::text_muted() })
                     .child(clean)
                     .into_any_element()
@@ -1333,7 +1334,7 @@ impl NotebookPanel {
                 let mut box_el = v_flex().gap_1p5().w_full();
                 if let Some(path) = &out.image_path {
                     box_el = box_el.child(
-                        div().p_2().rounded_sm().bg(rgb(0xffffff)).child(
+                        div().p_2().radius_control().bg(rgb(0xffffff)).child(
                             img(path.clone())
                                 .max_w(px(640.))
                                 .max_h(px(420.))
@@ -1355,10 +1356,10 @@ impl NotebookPanel {
                                 .overflow_y_scroll()
                                 .px_2p5()
                                 .py_1p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .bg(c::bg())
                                 .font_family(MONO)
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text())
                                 .child(rendered_html),
                         );
@@ -1370,10 +1371,10 @@ impl NotebookPanel {
                                 .overflow_y_scroll()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_sm()
+                                .radius_control()
                                 .bg(c::bg())
                                 .font_family(MONO)
-                                .text_xs()
+                                .text_meta()
                                 .text_color(c::text())
                                 .child(strip_ansi(plain)),
                         );
@@ -1398,12 +1399,12 @@ impl NotebookPanel {
                     .overflow_y_scroll()
                     .px_2p5()
                     .py_1p5()
-                    .rounded_sm()
+                    .radius_control()
                     .border_1()
                     .border_color(c::red())
                     .bg(c::red().opacity(0.08))
                     .font_family(MONO)
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::red())
                     .child(body)
                     .into_any_element()
@@ -1430,7 +1431,7 @@ impl Render for NotebookPanel {
             KernelState::Idle => c::green(),
             KernelState::Busy | KernelState::Connecting => c::yellow(),
             KernelState::Error => c::red(),
-            KernelState::Disconnected => c::text_placeholder(),
+            KernelState::Disconnected => c::text_subtle(),
         };
         let md_style = markdown_style(cx);
         let cell_count = self.cells.len();
@@ -1441,14 +1442,14 @@ impl Render for NotebookPanel {
             .capture_key_down(cx.listener(Self::handle_key_down))
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .row_tall()
                     .flex_none()
                     .px_3()
                     .gap_1p5()
                     .bg(c::surface())
                     .border_b_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .child(
                         Icon::new(IconName::BookOpen)
                             .xsmall()
@@ -1523,9 +1524,9 @@ impl Render for NotebookPanel {
                         h_flex()
                             .id("nb-kernel-pill")
                             .px_2()
-                            .h(px(24.))
+                            .row_compact()
                             .gap_1p5()
-                            .rounded_md()
+                            .radius_control()
                             .bg(c::element())
                             .cursor_pointer()
                             .hover(|s| s.bg(c::element_hover()))
@@ -1543,7 +1544,7 @@ impl Render for NotebookPanel {
                             )
                             .child(
                                 div()
-                                    .text_color(c::text_placeholder())
+                                    .text_color(c::text_subtle())
                                     .child(self.kernel_state.label()),
                             ),
                     )
@@ -1592,7 +1593,7 @@ impl Render for NotebookPanel {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(c::accent())
-                        .text_xs()
+                        .text_meta()
                         .child(
                             div()
                                 .font_semibold()
@@ -1604,7 +1605,7 @@ impl Render for NotebookPanel {
                                 .flex_1()
                                 .px_2()
                                 .py_0p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::editor_dark())
@@ -1634,7 +1635,7 @@ impl Render for NotebookPanel {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(if is_err { c::red() } else { c::border() })
-                        .text_xs()
+                        .text_meta()
                         .text_color(if is_err { c::red() } else { c::text_muted() })
                         .child(div().flex_1().child(msg))
                         .child(
@@ -1685,7 +1686,7 @@ impl Render for NotebookPanel {
                             .id(("nb-cell", ix))
                             .w_full()
                             .max_w(px(980.))
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(if is_active { c::accent() } else { c::border() })
                             .bg(c::surface())
@@ -1699,12 +1700,12 @@ impl Render for NotebookPanel {
                             )
                             .child(
                                 h_flex()
-                                    .h(px(28.))
+                                    .row()
                                     .px_2()
                                     .gap_1p5()
                                     .border_b_1()
                                     .border_color(c::border())
-                                    .text_xs()
+                                    .text_meta()
                                     .when(cell.kind == CellKind::Code, |row| {
                                         row.child(
                                             Button::new(("nb-run-cell", ix))
@@ -1723,7 +1724,7 @@ impl Render for NotebookPanel {
                                                 .text_color(if cell.running {
                                                     c::yellow()
                                                 } else {
-                                                    c::text_placeholder()
+                                                    c::text_subtle()
                                                 })
                                                 .child(counter),
                                         )
@@ -1747,9 +1748,7 @@ impl Render for NotebookPanel {
                                         )
                                     })
                                     .child(
-                                        div()
-                                            .text_color(c::text_placeholder())
-                                            .child(cell.kind.label()),
+                                        div().text_color(c::text_subtle()).child(cell.kind.label()),
                                     )
                                     .child(div().flex_1())
                                     .when(ix > 0, |row| {
@@ -1790,7 +1789,7 @@ impl Render for NotebookPanel {
                                         .id(("nb-md-click", ix))
                                         .p_3()
                                         .bg(c::bg())
-                                        .text_sm()
+                                        .text_body()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.active_cell = Some(ix);

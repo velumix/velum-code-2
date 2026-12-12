@@ -11,6 +11,7 @@ mod extensions;
 mod jupyter;
 mod languages;
 mod lsp;
+mod motion;
 mod notebook;
 mod palette;
 mod panels;
@@ -19,9 +20,11 @@ mod sample;
 mod search;
 mod status_monitor;
 mod terminal;
+mod themes;
 mod toolchains;
 mod transcript;
 mod tray;
+mod ui;
 mod updater;
 mod watcher;
 mod workspace;
@@ -31,6 +34,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::ui::UiStyled as _;
 use backend::{
     BotProfile, BotsView, Catalog, Event as BackendEvent, KanbanBoard, MemoryView, PluginInstalled,
     PluginPreview, Provider, ProviderInfo, RunOptions, Summary, Update,
@@ -516,6 +520,15 @@ struct Workspace {
     question_input: Entity<TextareaState>,
     selected_note: Option<String>,
     notifications: Vec<Notification>,
+    /// Short-lived messages in the bottom-right corner; see `workspace::toast`.
+    toasts: Vec<workspace::Toast>,
+    next_toast_id: u64,
+    /// Holds keyboard focus when nothing inside the window does. GPUI sends
+    /// keystrokes along the focused element's path; with no focus, or focus on
+    /// an element no longer drawn, that path is only the window root, which
+    /// never reaches the `on_action` handlers on this view: every global
+    /// shortcut would be dead.
+    focus_handle: FocusHandle,
     palette_open: bool,
     notifications_open: bool,
     more_menu: bool,
@@ -567,12 +580,8 @@ impl Workspace {
                     this.show_view(ViewKind::Diff, cx);
                 }
                 TranscriptEvent::Notice(text) => {
-                    this.notifications.push(Notification {
-                        tab: None,
-                        text: text.clone(),
-                        error: false,
-                    });
-                    cx.notify();
+                    // "Copied … to clipboard": confirm it briefly, don't file it.
+                    this.toast(text.clone(), workspace::ToastKind::Success, cx);
                 }
             },
         );
@@ -1579,6 +1588,9 @@ impl Workspace {
             question_input,
             selected_note: None,
             notifications: Vec::new(),
+            toasts: Vec::new(),
+            next_toast_id: 0,
+            focus_handle: cx.focus_handle(),
             palette_open: false,
             notifications_open: false,
             more_menu: false,
@@ -1633,7 +1645,17 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Once this frame is drawn, take focus back if it sits outside the
+        // drawn tree: after launch, or when a closed dialog's input still
+        // holds it. Checked after the draw, since `contains_focused` reads
+        // the last rendered frame.
+        let focus = self.focus_handle.clone();
+        window.defer(cx, move |window, cx| {
+            if !focus.contains_focused(window, cx) {
+                window.focus(&focus, cx);
+            }
+        });
         let preview_obscured =
             !self.preview_open || self.view != ViewKind::Editor || self.has_any_overlay_open();
         self.preview
@@ -1692,7 +1714,7 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.diff_panel.clone())
                 .into_any_element(),
-            ViewKind::Chat => self.agent_panel(cx),
+            ViewKind::Chat => self.agent_panel(window, cx),
             ViewKind::Kanban => v_flex()
                 .size_full()
                 .child(self.kanban_panel(cx))
@@ -1749,7 +1771,7 @@ impl Render for Workspace {
                     .size_range(px(280.)..px(780.))
                     .fixed()
                     .visible(show_agent_dock)
-                    .child(self.agent_panel(cx)),
+                    .child(self.agent_panel(window, cx)),
             );
 
         let effective_term_height = if self.terminal_maximized {
@@ -1778,6 +1800,7 @@ impl Render for Workspace {
             .size_full()
             .bg(c::bg())
             .text_color(c::text())
+            .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_modal_capture_key))
             .on_action(
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
@@ -1989,7 +2012,28 @@ impl Render for Workspace {
                 this.open_view(ViewKind::Settings, cx);
             }))
             .child(self.title_bar(cx))
-            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(
+                h_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.activity_bar(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    // Background work (backend start, registry, installs) shows
+                    // as a sweep along the top edge, over the content.
+                    .when(self.background_busy(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .child(motion::sweep_line("global-busy", c::accent())),
+                        )
+                    })
+                    .child(self.toast_layer(cx)),
+            )
             .child(self.status_bar(cx))
             .child(self.quick_open_panel(cx))
             .child(self.symbol_picker_panel(cx))
@@ -2018,18 +2062,20 @@ pub(crate) fn render_entry(
         Entry::User(text) => {
             let copy_text = text.to_string();
             let copy_tx = transcript.clone();
+            let group = SharedString::from(format!("entry-{ix}"));
             v_flex()
+                .group(group.clone())
                 .pt_5()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     div()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .radius_surface()
                         .border_1()
                         .border_color(c::border_strong())
                         .bg(c::surface())
-                        .text_sm()
+                        .text_body()
                         .child(text.clone()),
                 )
                 .child(
@@ -2038,10 +2084,12 @@ pub(crate) fn render_entry(
                             .id(("user-copy", ix))
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .radius_control()
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                             .on_click(move |_, _, cx| {
                                 if let Some(t) = copy_tx.upgrade() {
@@ -2070,11 +2118,11 @@ pub(crate) fn render_entry(
                     h_flex()
                         .id(("thinking-toggle", ix))
                         .gap_1p5()
-                        .text_xs()
+                        .text_meta()
                         .text_color(if in_progress {
                             c::purple()
                         } else {
-                            c::text_placeholder()
+                            c::text_subtle()
                         })
                         .when(has_body, |d| {
                             d.cursor_pointer()
@@ -2096,7 +2144,18 @@ pub(crate) fn render_entry(
                             .xsmall()
                             .into_any_element()
                         })
-                        .child(label.clone()),
+                        .child(if in_progress {
+                            // The label breathes while the model is still reasoning.
+                            motion::breathe(
+                                ("thinking-label", ix),
+                                div().child(label.clone()),
+                                c::purple(),
+                                |el, col| el.text_color(col),
+                            )
+                            .into_any_element()
+                        } else {
+                            label.clone().into_any_element()
+                        }),
                 )
                 .when(has_body && expanded, |d| {
                     d.child(
@@ -2106,11 +2165,11 @@ pub(crate) fn render_entry(
                             .overflow_y_scroll()
                             .px_2p5()
                             .py_2()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text_muted())
                             .child(body.clone()),
                     )
@@ -2120,21 +2179,21 @@ pub(crate) fn render_entry(
         Entry::Notice { text, error } => h_flex()
             .pt_3()
             .gap_1p5()
-            .text_xs()
-            .text_color(if *error {
-                c::red()
-            } else {
-                c::text_placeholder()
-            })
+            .items_start()
+            .text_meta()
+            .text_color(if *error { c::red() } else { c::text_subtle() })
             .child(
                 Icon::new(if *error {
                     IconName::CircleX
                 } else {
                     IconName::Info
                 })
-                .xsmall(),
+                .xsmall()
+                .flex_none()
+                .mt(px(2.)),
             )
-            .child(text.clone())
+            // Long errors (request ids, paths) wrap inside the panel.
+            .child(div().flex_1().min_w_0().child(text.clone()))
             .into_any_element(),
         Entry::Tool {
             icon,
@@ -2154,22 +2213,36 @@ pub(crate) fn render_entry(
             } else {
                 detail.to_string()
             };
+            let tool_running = *state == ToolState::Running;
+            let group = SharedString::from(format!("entry-{ix}"));
+            let (tool_name, tool_target) = match title.split_once("  ") {
+                Some((name, target)) => (
+                    SharedString::from(name.to_owned()),
+                    Some(SharedString::from(target.trim().to_owned())),
+                ),
+                None => (title.clone(), None),
+            };
             div()
+                .group(group.clone())
                 .pt_2()
                 .child(
                     v_flex()
-                        .rounded_md()
+                        .radius_control()
                         .border_1()
-                        .border_color(c::border())
+                        .border_color(if tool_running {
+                            c::accent().opacity(0.55)
+                        } else {
+                            c::border()
+                        })
                         .overflow_hidden()
                         .child(
                             h_flex()
                                 .id(("tool-header", ix))
                                 .px_2()
-                                .h(px(28.))
+                                .row()
                                 .gap_1p5()
                                 .bg(c::surface())
-                                .text_xs()
+                                .text_meta()
                                 .when(has_body, |d| {
                                     d.cursor_pointer()
                                         .hover(|s| s.bg(c::element_hover()))
@@ -2187,16 +2260,30 @@ pub(crate) fn render_entry(
                                             IconName::ChevronRight
                                         })
                                         .xsmall()
-                                        .text_color(c::text_placeholder()),
+                                        .text_color(c::text_subtle()),
                                     )
                                 })
                                 .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
                                 .child(
-                                    div()
+                                    h_flex()
                                         .flex_1()
-                                        .truncate()
-                                        .text_color(c::text_muted())
-                                        .child(title.clone()),
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(c::text_muted())
+                                                .child(tool_name),
+                                        )
+                                        .when_some(tool_target, |row, target| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(c::text())
+                                                    .child(target),
+                                            )
+                                        }),
                                 )
                                 .when_some(target, |row, (file_path, is_edit)| {
                                     let open_tx = transcript.clone();
@@ -2207,7 +2294,7 @@ pub(crate) fn render_entry(
                                                 .id(("tool-diff", ix))
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .rounded_sm()
+                                                .radius_control()
                                                 .bg(c::element())
                                                 .text_color(c::accent())
                                                 .cursor_pointer()
@@ -2226,7 +2313,7 @@ pub(crate) fn render_entry(
                                             .id(("tool-open", ix))
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
                                             .bg(c::element())
                                             .text_color(c::text_muted())
                                             .cursor_pointer()
@@ -2250,9 +2337,11 @@ pub(crate) fn render_entry(
                                             .id(("tool-copy", ix))
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
+                                            .opacity(0.)
+                                            .group_hover(group, |s| s.opacity(1.))
                                             .bg(c::element())
-                                            .text_color(c::text_placeholder())
+                                            .text_color(c::text_subtle())
                                             .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(c::element_selected()).text_color(c::text())
@@ -2276,8 +2365,8 @@ pub(crate) fn render_entry(
                                     r.child(
                                         div()
                                             .font_family(MONO)
-                                            .text_xs()
-                                            .text_color(c::text_placeholder())
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
                                             .child(status_monitor::format_duration_ms(ms)),
                                     )
                                 })
@@ -2295,6 +2384,9 @@ pub(crate) fn render_entry(
                                     }
                                 }),
                         )
+                        .when(tool_running, |d| {
+                            d.child(motion::sweep_line(("tool-sweep", ix), c::accent()))
+                        })
                         .when(show_preview, |d| {
                             d.child(
                                 div()
@@ -2304,7 +2396,7 @@ pub(crate) fn render_entry(
                                     .border_t_1()
                                     .border_color(c::border())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(tail_lines(detail, 4)),
                             )
@@ -2322,7 +2414,7 @@ pub(crate) fn render_entry(
                                     .border_t_1()
                                     .border_color(c::border())
                                     .font_family(MONO)
-                                    .text_xs()
+                                    .text_meta()
                                     .when(!input.is_empty(), |box_el| {
                                         box_el.child(
                                             div()
@@ -2344,27 +2436,45 @@ pub(crate) fn render_entry(
             let copy_md = md.to_string();
             let copy_md_tx = transcript.clone();
             let code_block = transcript::extract_first_code_block(md);
+            let group = SharedString::from(format!("entry-{ix}"));
             v_flex()
+                .group(group.clone())
                 .pt_3()
-                .gap_1()
-                .text_sm()
-                .child(
-                    TextView::markdown(("assistant", ix), md.clone())
+                .gap_0p5()
+                .text_body()
+                .child({
+                    let shown = transcript::bracket_spaced_link_targets(md)
+                        .map_or_else(|| md.clone(), SharedString::from);
+                    let link_tx = transcript.clone();
+                    TextView::markdown(("assistant", ix), shown)
                         .style(md_style.clone())
-                        .selectable(true),
-                )
+                        .selectable(true)
+                        // File links open in the editor; web links in the browser.
+                        .on_link_click(move |url, _, _, cx| {
+                            match transcript::local_link_path(url) {
+                                Some(path) => {
+                                    if let Some(t) = link_tx.upgrade() {
+                                        t.update(cx, |t, cx| t.emit_open_file(path, cx));
+                                    }
+                                }
+                                None => cx.open_url(url),
+                            }
+                        })
+                })
                 .child(
                     h_flex()
                         .gap_1p5()
+                        .opacity(0.)
+                        .group_hover(group, |s| s.opacity(1.))
                         .child(
                             div()
                                 .id(("asst-copy", ix))
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(c::text_placeholder())
+                                .text_meta()
+                                .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                                 .on_click(move |_, _, cx| {
                                     if let Some(t) = copy_md_tx.upgrade() {
@@ -2387,9 +2497,9 @@ pub(crate) fn render_entry(
                                     .id(("asst-copy-code", ix))
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .radius_control()
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::accent())
                                     .hover(|s| s.bg(c::element_hover()))
                                     .on_click(move |_, _, cx| {
@@ -2538,7 +2648,8 @@ fn main() {
         ]);
         let initial_theme = palette::AppTheme::OneDark;
         palette::set_active(initial_theme);
-        let config: ThemeConfig = serde_json::from_str(initial_theme.json()).expect("theme json");
+        let config: ThemeConfig =
+            serde_json::from_str(initial_theme.config_json()).expect("theme json");
         Theme::change(initial_theme.mode(), None, cx);
         Theme::global_mut(cx).apply_config(&Rc::new(config));
 

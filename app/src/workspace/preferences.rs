@@ -505,7 +505,7 @@ impl Workspace {
                 extensions::find_installed_theme(&self.installed_extensions, custom_id)
             {
                 if let Ok(config) = serde_json::from_str::<ThemeConfig>(&custom.theme_config_json) {
-                    palette::set_custom_palette(Some(custom.palette.into()));
+                    palette::set_custom_colors(Some((custom.colors(), custom.name.clone())));
                     Theme::change(custom.mode(), None, cx);
                     Theme::global_mut(cx).apply_config(&Rc::new(config));
                     return;
@@ -513,7 +513,7 @@ impl Workspace {
             }
         }
         palette::set_active(self.theme);
-        if let Ok(config) = serde_json::from_str::<ThemeConfig>(self.theme.json()) {
+        if let Ok(config) = serde_json::from_str::<ThemeConfig>(self.theme.config_json()) {
             Theme::change(self.theme.mode(), None, cx);
             Theme::global_mut(cx).apply_config(&Rc::new(config));
         }

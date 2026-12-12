@@ -96,7 +96,9 @@ transcript rows.
 - `src/transcript.rs`: the transcript entity, embedded as a cached view so caret blinks and hovers don't re-render markdown rows
 - `src/sample.rs`: transcript model for threads
 - `src/tray.rs`: notification-area icon, tray menu, and window show/hide
-- `src/palette.rs`, `assets/{one-dark,one-light,tokyo-night,catppuccin-mocha}.json`: dynamic chrome palette and 4 built-in themes with full 41-token Tree-sitter syntax maps
+- `src/palette.rs`: live chrome colors — 16 base colors plus named roles (title bar, status bar, tabs, panels, popovers, focus, diagnostics, git, terminal) read by every view
+- `src/themes.rs`: one converter for Zed theme families and VS Code color themes into those colors and a gpui-component `ThemeConfig`; the role-to-key table for both formats is at the top of the file
+- `assets/themes/{one-dark,one-light,tokyo-night,catppuccin-mocha}.json`: the 4 built-in themes, in Zed's theme format and loaded through the same converter, with full 41-token Tree-sitter syntax maps
 - `app.rc`, `assets/velum.ico`, `build.rs`: the icon embedded in the executable (source: `assets/velum.svg` / `assets/velum.png`)
 - `installer/`: the one-file setup program (`Setup.cs`, `build-installer.ps1`)
 

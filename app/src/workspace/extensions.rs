@@ -3,6 +3,7 @@ use gpui::*;
 
 use crate::backend;
 use crate::extensions;
+use crate::workspace::ToastKind;
 use crate::{ExtensionsTab, Workspace};
 
 impl Workspace {
@@ -142,6 +143,11 @@ impl Workspace {
                         } else {
                             ""
                         };
+                        this.toast(
+                            format!("Installed {} v{}", installed.name, installed.version),
+                            ToastKind::Success,
+                            cx,
+                        );
                         this.extensions_notice = Some((
                             format!(
                                 "{} v{} — {detail}.{theme_hint}{runtime_disabled_note}",
@@ -151,6 +157,7 @@ impl Workspace {
                         ));
                     }
                     Err(err) => {
+                        this.toast(format!("Install failed: {err}"), ToastKind::Error, cx);
                         this.extensions_notice = Some((err, true));
                     }
                 }

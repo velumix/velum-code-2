@@ -22,6 +22,7 @@ use crate::diff_view::{GitHunk, HunkKind};
 use crate::languages::{self, LanguageSpec, ALL_LANGUAGES};
 use crate::lsp::{self, LspEditorProvider, LspManager};
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 use crate::MONO;
 
 /// Guardrail against opening multi-megabyte generated dumps or binary blobs.
@@ -1974,9 +1975,9 @@ impl EditorPane {
             *title_counts.entry(tab.title.as_ref()).or_insert(0) += 1;
         }
         h_flex()
-            .h(px(34.))
+            .row_tall()
             .flex_none()
-            .bg(c::surface())
+            .bg(c::tab_bar())
             .border_b_1()
             .border_color(c::border())
             .child(
@@ -2011,21 +2012,21 @@ impl EditorPane {
                             .border_r_1()
                             .border_color(c::border())
                             .cursor_pointer()
-                            .text_xs()
+                            .text_label()
                             .when(is_active, |d| {
-                                d.bg(c::editor_dark()).text_color(c::text()).child(
+                                d.bg(c::tab_active()).text_color(c::tab_active_fg()).child(
                                     div()
                                         .absolute()
                                         .top_0()
                                         .left_0()
                                         .right_0()
                                         .h(px(2.))
-                                        .bg(c::accent()),
+                                        .bg(c::tab_indicator()),
                                 )
                             })
                             .when(!is_active, |d| {
-                                d.bg(c::surface())
-                                    .text_color(c::text_muted())
+                                d.bg(c::tab_inactive())
+                                    .text_color(c::tab_inactive_fg())
                                     .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2065,7 +2066,7 @@ impl EditorPane {
                             )
                             .child(tab.title.clone())
                             .when_some(disambig_parent.filter(|s| !s.is_empty()), |d, parent| {
-                                d.child(div().text_color(c::text_placeholder()).child(parent))
+                                d.child(div().text_color(c::text_subtle()).child(parent))
                             })
                             .when(dirty, |d| {
                                 d.child(
@@ -2082,8 +2083,8 @@ impl EditorPane {
                                         .id(("editor-tab-unpin", tab.id))
                                         .ml_1()
                                         .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
+                                        .radius_control()
+                                        .text_meta()
                                         .text_color(c::accent())
                                         .hover(|s| s.bg(c::element()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2099,8 +2100,8 @@ impl EditorPane {
                                         .id(("editor-tab-close", tab.id))
                                         .ml_1()
                                         .p_0p5()
-                                        .rounded_sm()
-                                        .text_color(c::text_placeholder())
+                                        .radius_control()
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.bg(c::element()).text_color(c::text()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -2224,15 +2225,15 @@ impl EditorPane {
             .map(Vec::len)
             .unwrap_or(0);
         h_flex()
-            .h(px(24.))
+            .row_compact()
             .flex_none()
             .px_3()
             .gap_1()
             .bg(c::editor_dark())
             .border_b_1()
             .border_color(c::border())
-            .text_xs()
-            .text_color(c::text_placeholder())
+            .text_meta()
+            .text_color(c::text_subtle())
             .child(
                 h_flex()
                     .flex_1()
@@ -2246,7 +2247,7 @@ impl EditorPane {
                             out.push(
                                 Icon::new(IconName::ChevronRight)
                                     .xsmall()
-                                    .text_color(c::text_placeholder())
+                                    .text_color(c::text_subtle())
                                     .into_any_element(),
                             );
                         }
@@ -2265,7 +2266,7 @@ impl EditorPane {
                         .id("editor-breadcrumb-diff")
                         .gap_1()
                         .px_1p5()
-                        .rounded_sm()
+                        .radius_control()
                         .bg(c::element())
                         .cursor_pointer()
                         .hover(|s| s.bg(c::element_hover()))
@@ -2286,9 +2287,9 @@ impl EditorPane {
                             div()
                                 .id("editor-hunk-prev")
                                 .px_1()
-                                .rounded_sm()
+                                .radius_control()
                                 .cursor_pointer()
-                                .text_color(c::text_placeholder())
+                                .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.jump_hunk(false, window, cx);
@@ -2299,9 +2300,9 @@ impl EditorPane {
                             div()
                                 .id("editor-hunk-next")
                                 .px_1()
-                                .rounded_sm()
+                                .radius_control()
                                 .cursor_pointer()
-                                .text_color(c::text_placeholder())
+                                .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.jump_hunk(true, window, cx);
@@ -2312,7 +2313,7 @@ impl EditorPane {
                             div()
                                 .id("editor-hunk-revert")
                                 .px_1p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .cursor_pointer()
                                 .text_color(c::red())
                                 .hover(|s| s.bg(c::element_hover()))
@@ -2328,7 +2329,7 @@ impl EditorPane {
                     h_flex()
                         .id("editor-breadcrumb-quickfix")
                         .px_1p5()
-                        .rounded_sm()
+                        .radius_control()
                         .cursor_pointer()
                         .bg(c::element())
                         .text_color(c::yellow())
@@ -2343,9 +2344,9 @@ impl EditorPane {
                 h_flex()
                     .id("editor-breadcrumb-blame")
                     .px_1p5()
-                    .rounded_sm()
+                    .radius_control()
                     .cursor_pointer()
-                    .text_color(c::text_placeholder())
+                    .text_color(c::text_subtle())
                     .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                     .on_click(cx.listener(|this, _, _, cx| this.blame_active_line(cx)))
                     .child(if self.blame_loading {
@@ -2359,7 +2360,7 @@ impl EditorPane {
                     .id("editor-breadcrumb-lang")
                     .gap_1()
                     .px_1p5()
-                    .rounded_sm()
+                    .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_language_picker(cx)))
@@ -2389,10 +2390,10 @@ impl EditorPane {
             .top(px(62.))
             .w(px(220.))
             .max_h(px(340.))
-            .rounded_md()
+            .radius_control()
             .border_1()
             .border_color(c::border_strong())
-            .bg(c::surface())
+            .bg(c::elevated())
             .shadow_lg()
             .occlude()
             .p_1()
@@ -2407,7 +2408,7 @@ impl EditorPane {
                             .px_2()
                             .py_1()
                             .justify_between()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child("Select Language Mode")
@@ -2429,8 +2430,8 @@ impl EditorPane {
                             .px_2()
                             .py_1()
                             .gap_2()
-                            .rounded_sm()
-                            .text_xs()
+                            .radius_control()
+                            .text_meta()
                             .cursor_pointer()
                             .when(selected, |d| {
                                 d.bg(c::element_selected()).text_color(c::text())
@@ -2450,7 +2451,7 @@ impl EditorPane {
                                     .flex_none(),
                             )
                             .child(div().flex_1().child(spec.label))
-                            .child(div().text_color(c::text_placeholder()).child(spec.id))
+                            .child(div().text_color(c::text_subtle()).child(spec.id))
                     })),
             )
             .into_any_element()
@@ -2478,11 +2479,11 @@ impl EditorPane {
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(format!(
                                 "Tree-sitter syntax highlighting across 36 languages · {}",
-                                c::active().label()
+                                c::theme_name()
                             )),
                     ),
             )
@@ -2521,8 +2522,8 @@ impl EditorPane {
             .child(
                 v_flex()
                     .gap_1()
-                    .text_xs()
-                    .text_color(c::text_placeholder())
+                    .text_meta()
+                    .text_color(c::text_subtle())
                     .items_center()
                     .child("Ctrl+P  Quick Open File   ·   Ctrl+S  Save   ·   Ctrl+F  Find in File")
                     .child("Ctrl+B  Toggle Explorer   ·   Ctrl+Shift+A  Toggle Agent   ·   Ctrl+`  Terminal"),
@@ -2568,7 +2569,7 @@ impl Render for EditorPane {
                 cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Focused)),
             )
             .when(self.is_focused_group, |d| {
-                d.border_t_1().border_color(c::accent())
+                d.border_t_1().border_color(c::border_focused())
             })
             .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
             .when_some(pending_close, |d, (ix, title)| {
@@ -2580,7 +2581,7 @@ impl Render for EditorPane {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(c::yellow())
-                        .text_xs()
+                        .text_meta()
                         .child(
                             Icon::new(IconName::TriangleAlert)
                                 .xsmall()
@@ -2630,7 +2631,7 @@ impl Render for EditorPane {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(c::accent())
-                        .text_xs()
+                        .text_meta()
                         .child(
                             div()
                                 .font_semibold()
@@ -2643,7 +2644,7 @@ impl Render for EditorPane {
                                 .max_w(px(320.))
                                 .px_2()
                                 .py_0p5()
-                                .rounded_sm()
+                                .radius_control()
                                 .border_1()
                                 .border_color(c::border_strong())
                                 .bg(c::editor_dark())
@@ -2682,7 +2683,7 @@ impl Render for EditorPane {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(if is_error { c::red() } else { c::border() })
-                        .text_xs()
+                        .text_meta()
                         .text_color(if is_error { c::red() } else { c::text_muted() })
                         .child(div().flex_1().child(text))
                         .child(
@@ -2721,7 +2722,7 @@ impl Render for EditorPane {
                                 .bg(c::surface())
                                 .border_b_1()
                                 .border_color(c::accent())
-                                .text_xs()
+                                .text_meta()
                                 .child(
                                     div()
                                         .font_family(MONO)
@@ -2734,7 +2735,7 @@ impl Render for EditorPane {
                                         div()
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .radius_control()
                                             .bg(c::element_selected())
                                             .font_family(MONO)
                                             .text_color(c::accent())
@@ -2754,7 +2755,7 @@ impl Render for EditorPane {
                                     div()
                                         .id("dismiss-sig-help")
                                         .cursor_pointer()
-                                        .text_color(c::text_placeholder())
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.text_color(c::text()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dismiss_signature_help(cx);
@@ -2772,7 +2773,7 @@ impl Render for EditorPane {
                                 .bg(c::surface())
                                 .border_b_1()
                                 .border_color(c::border())
-                                .text_xs()
+                                .text_meta()
                                 .child(
                                     div()
                                         .font_semibold()
@@ -2790,7 +2791,7 @@ impl Render for EditorPane {
                                     div()
                                         .id("dismiss-blame-bar")
                                         .cursor_pointer()
-                                        .text_color(c::text_placeholder())
+                                        .text_color(c::text_subtle())
                                         .hover(|s| s.text_color(c::text()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.active_blame = None;
@@ -2849,8 +2850,8 @@ impl EditorPane {
                 .id(id)
                 .px_2()
                 .py_1()
-                .rounded_sm()
-                .text_xs()
+                .radius_control()
+                .text_meta()
                 .cursor_pointer()
                 .text_color(if danger { c::red() } else { c::text_muted() })
                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
@@ -2862,10 +2863,10 @@ impl EditorPane {
             .left_3()
             .top(px(36.))
             .w(px(195.))
-            .rounded_md()
+            .radius_control()
             .border_1()
             .border_color(c::border_strong())
-            .bg(c::surface())
+            .bg(c::elevated())
             .shadow_lg()
             .occlude()
             .p_1()
@@ -2877,7 +2878,7 @@ impl EditorPane {
                             .px_2()
                             .py_1()
                             .justify_between()
-                            .text_xs()
+                            .text_meta()
                             .font_semibold()
                             .text_color(c::text())
                             .child(div().flex_1().truncate().child(tab.title.clone()))
@@ -2885,7 +2886,7 @@ impl EditorPane {
                                 div()
                                     .id("tab-ctx-close-menu")
                                     .cursor_pointer()
-                                    .text_color(c::text_placeholder())
+                                    .text_color(c::text_subtle())
                                     .hover(|s| s.text_color(c::text()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_tab_context_menu(cx);

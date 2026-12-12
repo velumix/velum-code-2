@@ -41,6 +41,8 @@ use gpui_component::{
 use crate::backend::{AgentEvent, Catalog, Provider};
 use crate::palette as c;
 use crate::sample::{self, Entry, ToolState};
+use crate::ui::UiStyled as _;
+use crate::Workspace;
 
 pub(crate) fn icon_button(id: &'static str, icon: IconName, tip: &'static str) -> Button {
     Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
@@ -61,7 +63,7 @@ pub(crate) fn menu_note(text: String) -> AnyElement {
     div()
         .px_2()
         .py_2()
-        .text_xs()
+        .text_meta()
         .text_color(c::text_muted())
         .child(text)
         .into_any_element()
@@ -261,9 +263,9 @@ pub(crate) fn pill(id: &'static str, icon: IconName, label: &'static str) -> Sta
         .id(id)
         .gap_1()
         .px_2()
-        .h(px(24.))
-        .rounded_md()
-        .text_xs()
+        .row_compact()
+        .radius_control()
+        .text_label()
         .text_color(c::text_muted())
         .cursor_pointer()
         .hover(|s| s.bg(c::element_hover()))
@@ -276,8 +278,8 @@ pub(crate) fn chip(id: &'static str, icon: IconName, label: String, color: Hsla)
         .id(id)
         .gap_1()
         .px_1p5()
-        .h(px(22.))
-        .rounded_md()
+        .row_compact()
+        .radius_control()
         .hover(|s| s.bg(c::element_hover()))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
@@ -291,8 +293,8 @@ pub(crate) fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
         .id(id)
         .gap_0p5()
         .px_1p5()
-        .h(px(22.))
-        .rounded_md()
+        .row_compact()
+        .radius_control()
         .font_medium()
         .hover(|s| s.bg(c::element_hover()))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -306,35 +308,186 @@ pub(crate) fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
         )
 }
 
-pub(crate) fn nav_row(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+/// A short-lived message in the bottom-right corner.
+#[derive(Clone)]
+pub(crate) struct Toast {
+    pub id: u64,
+    pub text: SharedString,
+    pub kind: ToastKind,
+}
+
+/// How long a toast stays up; errors stay longer so they can be read.
+const TOAST_TTL: std::time::Duration = std::time::Duration::from_millis(3200);
+const TOAST_TTL_ERROR: std::time::Duration = std::time::Duration::from_millis(6500);
+/// At most this many toasts at once; older ones give way.
+const TOAST_MAX: usize = 3;
+
+impl Workspace {
+    /// Shows a toast and removes it again after a few seconds.
+    pub(crate) fn toast(
+        &mut self,
+        text: impl Into<SharedString>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(Toast {
+            id,
+            text: text.into(),
+            kind,
+        });
+        if self.toasts.len() > TOAST_MAX {
+            self.toasts.remove(0);
+        }
+        let ttl = if kind == ToastKind::Error {
+            TOAST_TTL_ERROR
+        } else {
+            TOAST_TTL
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = this.update(cx, |this, cx| {
+                this.toasts.retain(|t| t.id != id);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// True while something app-wide is in flight: the agent backend
+    /// starting, a registry search or catalog fetch, an extension install or
+    /// command.
+    pub(crate) fn background_busy(&self) -> bool {
+        matches!(self.backend, crate::Backend::Starting)
+            || self.ext_progress.is_some()
+            || self.extensions_loading
+            || !self.catalog_loading.is_empty()
+            || !self.extensions_installing.is_empty()
+    }
+
+    pub(crate) fn toast_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .right_3()
+            .bottom_3()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_2()
+            .children(self.toasts.iter().map(|toast| {
+                let id = toast.id;
+                let (icon, color) = match toast.kind {
+                    ToastKind::Info => (IconName::Info, c::info()),
+                    ToastKind::Success => (IconName::CircleCheck, c::success()),
+                    ToastKind::Error => (IconName::CircleX, c::error()),
+                };
+                crate::motion::appear(
+                    ("toast-in", id),
+                    h_flex()
+                        .id(("toast", id))
+                        .relative()
+                        .overflow_hidden()
+                        .max_w(px(380.))
+                        .gap_2()
+                        .pl_3()
+                        .pr_3()
+                        .py_2()
+                        .radius_surface()
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .bg(c::elevated())
+                        .shadow_lg()
+                        .text_label()
+                        .text_color(c::text())
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toasts.retain(|t| t.id != id);
+                            cx.notify();
+                        }))
+                        // A stripe in the kind's color down the left edge.
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(color),
+                        )
+                        .child(Icon::new(icon).small().text_color(color))
+                        .child(div().flex_1().min_w_0().child(toast.text.clone())),
+                )
+            }))
+    }
+}
+
+/// Width of the activity bar (the far-left icon column).
+pub(crate) const ACTIVITY_BAR_WIDTH: Pixels = px(44.);
+
+/// One activity-bar icon: an accent line on the left when active, a count
+/// badge when there is one, and a tooltip naming it.
+pub(crate) fn activity_item(
     id: &'static str,
     icon: IconName,
-    label: &'static str,
-    badge: Option<String>,
+    tip: &'static str,
     active: bool,
+    badge: Option<String>,
 ) -> Stateful<Div> {
-    h_flex()
+    div()
         .id(id)
-        .gap_1()
-        .px_2()
-        .h(px(24.))
-        .rounded_md()
-        .text_xs()
-        .text_color(if active { c::text() } else { c::text_muted() })
+        .relative()
+        .w_full()
+        .h(px(40.))
+        .flex()
+        .items_center()
+        .justify_center()
         .cursor_pointer()
-        .when(active, |d| d.bg(c::element_selected()))
-        .when(!active, |d| {
-            d.hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+        .text_color(if active {
+            c::activity_bar_fg()
+        } else {
+            c::activity_bar_inactive_fg()
         })
-        .child(Icon::new(icon).xsmall())
-        .child(label)
-        .when_some(badge, |d, b| {
+        .hover(|s| s.text_color(c::activity_bar_fg()))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+        .when(active, |d| {
             d.child(
                 div()
-                    .px_1()
+                    .absolute()
+                    .left_0()
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .w(px(2.))
                     .rounded_full()
-                    .bg(c::element())
-                    .text_xs()
+                    .bg(c::tab_indicator()),
+            )
+        })
+        .child(Icon::new(icon).size(px(20.)))
+        .when_some(badge.filter(|b| b != "0"), |d, b| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(5.))
+                    .min_w(px(15.))
+                    .h(px(15.))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(c::badge())
+                    .text_color(c::badge_fg())
+                    .text_caption()
+                    .font_semibold()
                     .child(b),
             )
         })

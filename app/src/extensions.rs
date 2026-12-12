@@ -2,7 +2,8 @@
 //!
 //! Supports three ecosystems side-by-side:
 //! - **Zed Extensions** (`api.zed.dev`): downloads `.tar.gz` packages, extracts
-//!   Zed themes (`.json`) into live `gpui-component` + chrome palettes, and
+//!   Zed themes (`.json`) into live `gpui-component` + chrome palettes (see
+//!   `crate::themes`), and
 //!   registers language file associations (`languages/*/config.toml`).
 //! - **VS Code Extensions** (`open-vsx.org`): searches Open VSX and installs
 //!   `.vsix` archives, converting VS Code JSON/JSONC color themes (colors +
@@ -22,13 +23,13 @@ use std::sync::{
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
-use gpui_component::{ThemeConfig, ThemeMode};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use tar::Archive;
 use zip::ZipArchive;
 
-use crate::palette::Palette;
+pub use crate::themes::InstalledTheme;
+use crate::themes::{convert_vscode_theme, convert_zed_theme_family, THEME_SCHEMA};
 
 const ZED_API_BASE: &str = "https://api.zed.dev/extensions";
 const OPEN_VSX_API_SEARCH: &str = "https://open-vsx.org/api/-/search";
@@ -72,68 +73,6 @@ pub struct MarketplaceItem {
     pub download_url: String,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct PaletteData {
-    pub bg: u32,
-    pub surface: u32,
-    pub editor_dark: u32,
-    pub element: u32,
-    pub element_hover: u32,
-    pub element_selected: u32,
-    pub border: u32,
-    pub border_strong: u32,
-    pub text: u32,
-    pub text_muted: u32,
-    pub text_placeholder: u32,
-    pub accent: u32,
-    pub green: u32,
-    pub purple: u32,
-    pub red: u32,
-    pub yellow: u32,
-}
-
-impl From<PaletteData> for Palette {
-    fn from(p: PaletteData) -> Self {
-        Self {
-            bg: p.bg,
-            surface: p.surface,
-            editor_dark: p.editor_dark,
-            element: p.element,
-            element_hover: p.element_hover,
-            element_selected: p.element_selected,
-            border: p.border,
-            border_strong: p.border_strong,
-            text: p.text,
-            text_muted: p.text_muted,
-            text_placeholder: p.text_placeholder,
-            accent: p.accent,
-            green: p.green,
-            purple: p.purple,
-            red: p.red,
-            yellow: p.yellow,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct InstalledTheme {
-    pub id: String,
-    pub name: String,
-    pub is_light: bool,
-    pub palette: PaletteData,
-    pub theme_config_json: String,
-}
-
-impl InstalledTheme {
-    pub fn mode(&self) -> ThemeMode {
-        if self.is_light {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledIconTheme {
     pub id: String,
@@ -166,6 +105,10 @@ pub struct InstalledExtension {
     pub snippet_count: usize,
     #[serde(default)]
     pub main_entry: Option<String>,
+    /// `themes::THEME_SCHEMA` the `themes` were converted with; older ones are
+    /// re-converted from `install_dir` on load.
+    #[serde(default)]
+    pub theme_schema: u32,
     /// True only after the user explicitly confirmed the code-execution warning
     /// for a runtime (`main_entry`) extension. Legacy registry entries omit this
     /// field and deserialize as `false`, preventing silent auto-activation.
@@ -329,6 +272,21 @@ fn load_installed_from_root(root: &Path) -> Vec<InstalledExtension> {
     };
     let mut upgraded = false;
     for ext in &mut reg.extensions {
+        if ext.theme_schema < THEME_SCHEMA {
+            let dir = Path::new(&ext.install_dir);
+            if !ext.themes.is_empty() && dir.is_dir() {
+                let fresh = match ext.source {
+                    ExtensionSource::Zed => inspect_zed_extension(&ext.id, dir).themes,
+                    ExtensionSource::OpenVsx => inspect_vscode_extension(&ext.id, dir).themes,
+                };
+                // Keep the old conversion if the files no longer convert.
+                if !fresh.is_empty() {
+                    ext.themes = fresh;
+                }
+            }
+            ext.theme_schema = THEME_SCHEMA;
+            upgraded = true;
+        }
         if ext.icon_themes.is_empty() && Path::new(&ext.install_dir).is_dir() {
             let found = match ext.source {
                 ExtensionSource::Zed => scan_zed_icon_themes(&ext.id, Path::new(&ext.install_dir)),
@@ -919,6 +877,7 @@ fn build_installed_extension(
         file_associations,
         snippet_count,
         main_entry,
+        theme_schema: THEME_SCHEMA,
         runtime_approved: false,
     }
 }
@@ -1634,10 +1593,6 @@ pub fn parse_zed_language_config(raw: &str) -> Vec<(String, String)> {
     suffixes.into_iter().map(|s| (s, name.clone())).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Theme converters: Zed Theme v0.2.0 & VS Code JSONC -> Velum Palette + ThemeConfig
-// ---------------------------------------------------------------------------
-
 /// Strips `//` line comments, `/* ... */` block comments, and trailing commas
 /// from JSONC files (common in VS Code themes) while preserving all UTF-8 bytes.
 pub fn strip_jsonc(input: &str) -> String {
@@ -1723,658 +1678,6 @@ pub fn strip_jsonc(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }
 
-fn parse_hex_rgba(raw: &str) -> Option<(u8, u8, u8, u8)> {
-    let hex = raw.trim().strip_prefix('#')?;
-    match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            Some((r, g, b, 255))
-        }
-        4 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
-            Some((r, g, b, a))
-        }
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some((r, g, b, 255))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some((r, g, b, a))
-        }
-        _ => None,
-    }
-}
-
-fn rgb_u32(r: u8, g: u8, b: u8) -> u32 {
-    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-fn fmt_hex(color: u32) -> String {
-    format!("#{:06x}", color & 0x00ff_ffff)
-}
-
-fn shift_color(color: u32, delta: i16) -> u32 {
-    let r = (((color >> 16) & 0xff) as i16 + delta).clamp(0, 255) as u8;
-    let g = (((color >> 8) & 0xff) as i16 + delta).clamp(0, 255) as u8;
-    let b = ((color & 0xff) as i16 + delta).clamp(0, 255) as u8;
-    rgb_u32(r, g, b)
-}
-
-fn pick_opaque_color(map: &Map<String, Value>, keys: &[&str], min_alpha: u8) -> Option<u32> {
-    for key in keys {
-        if let Some(s) = map.get(*key).and_then(Value::as_str) {
-            if let Some((r, g, b, a)) = parse_hex_rgba(s) {
-                if a >= min_alpha {
-                    return Some(rgb_u32(r, g, b));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn build_theme_config_json(
-    name: &str,
-    is_light: bool,
-    pal: PaletteData,
-    line_number: u32,
-    active_line_number: u32,
-    active_line_bg: u32,
-    syntax: Map<String, Value>,
-) -> Option<String> {
-    let primary_fg = if is_light { 0xffffff } else { 0x151821 };
-    let selection_hex = format!("#{:06x}3d", pal.accent);
-    let list_active_hex = format!("#{:06x}26", pal.accent);
-    let thumb_hex = if is_light { "#383a4244" } else { "#c8ccd44d" };
-    let thumb_hover_hex = if is_light { "#383a4280" } else { "#c8ccd480" };
-
-    let mut colors = Map::new();
-    for (k, v) in [
-        ("background", fmt_hex(pal.bg)),
-        ("foreground", fmt_hex(pal.text)),
-        ("border", fmt_hex(pal.border)),
-        ("input.border", fmt_hex(pal.border_strong)),
-        ("ring", fmt_hex(pal.accent)),
-        ("muted.background", fmt_hex(pal.surface)),
-        ("muted.foreground", fmt_hex(pal.text_muted)),
-        ("accent.background", fmt_hex(pal.element_hover)),
-        ("accent.foreground", fmt_hex(pal.text)),
-        ("primary.background", fmt_hex(pal.accent)),
-        ("primary.foreground", fmt_hex(primary_fg)),
-        (
-            "primary.hover.background",
-            fmt_hex(shift_color(pal.accent, if is_light { -12 } else { 14 })),
-        ),
-        (
-            "primary.active.background",
-            fmt_hex(shift_color(pal.accent, if is_light { -24 } else { -14 })),
-        ),
-        ("secondary.background", fmt_hex(pal.surface)),
-        ("secondary.foreground", fmt_hex(pal.text)),
-        ("secondary.hover.background", fmt_hex(pal.element_hover)),
-        ("secondary.active.background", fmt_hex(pal.element)),
-        ("popover.background", fmt_hex(pal.surface)),
-        ("popover.foreground", fmt_hex(pal.text)),
-        ("selection.background", selection_hex),
-        ("sidebar.background", fmt_hex(pal.surface)),
-        ("sidebar.border", fmt_hex(pal.border)),
-        ("list.active.background", list_active_hex),
-        ("list.hover.background", fmt_hex(pal.element_hover)),
-        ("title_bar.background", fmt_hex(pal.surface)),
-        ("tab_bar.background", fmt_hex(pal.surface)),
-        ("scrollbar.background", "#00000000".to_owned()),
-        ("scrollbar.thumb.background", thumb_hex.to_owned()),
-        (
-            "scrollbar.thumb.hover.background",
-            thumb_hover_hex.to_owned(),
-        ),
-        ("link", fmt_hex(pal.accent)),
-        ("link.hover", fmt_hex(shift_color(pal.accent, 18))),
-        ("table.background", fmt_hex(pal.bg)),
-        ("table.head.background", fmt_hex(pal.surface)),
-        ("table.head.foreground", fmt_hex(pal.text_muted)),
-        ("table.even.background", fmt_hex(pal.bg)),
-        ("table.hover.background", fmt_hex(pal.element_hover)),
-        ("table.row.border", fmt_hex(pal.border)),
-        ("card.background", fmt_hex(pal.surface)),
-    ] {
-        colors.insert(k.to_owned(), Value::String(v));
-    }
-
-    let cfg = json!({
-        "name": name,
-        "mode": if is_light { "light" } else { "dark" },
-        "radius": 6,
-        "font.family": "Segoe UI",
-        "font.size": 14,
-        "mono_font.family": "Cascadia Mono",
-        "mono_font.size": 13,
-        "colors": Value::Object(colors),
-        "highlight": {
-            "editor.background": fmt_hex(pal.editor_dark),
-            "editor.foreground": fmt_hex(pal.text),
-            "editor.active_line.background": fmt_hex(active_line_bg),
-            "editor.line_number": fmt_hex(line_number),
-            "editor.active_line_number": fmt_hex(active_line_number),
-            "syntax": Value::Object(syntax)
-        }
-    });
-    let text = serde_json::to_string(&cfg).ok()?;
-    // Validate strictly against gpui-component's ThemeConfig schema.
-    serde_json::from_str::<ThemeConfig>(&text).ok()?;
-    Some(text)
-}
-
-/// Converts a Zed theme family JSON (`themes/*.json`) into one or more
-/// `InstalledTheme` entries validated against `gpui_component::ThemeConfig`.
-pub fn convert_zed_theme_family(ext_id: &str, raw: &str) -> Vec<InstalledTheme> {
-    let cleaned = strip_jsonc(raw);
-    let Ok(doc) = serde_json::from_str::<Value>(&cleaned) else {
-        return Vec::new();
-    };
-    let Some(list) = doc.get("themes").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in list.iter().take(12) {
-        let Some(name) = entry.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let is_light = entry
-            .get("appearance")
-            .and_then(Value::as_str)
-            .is_some_and(|a| a.eq_ignore_ascii_case("light"));
-        let Some(style) = entry.get("style").and_then(Value::as_object) else {
-            continue;
-        };
-
-        let def_bg = if is_light { 0xfafafa } else { 0x282c33 };
-        let def_editor = if is_light { 0xffffff } else { 0x23272e };
-        let def_text = if is_light { 0x383a42 } else { 0xdce0e5 };
-
-        let editor_dark = pick_opaque_color(
-            style,
-            &["editor.background", "surface.background", "background"],
-            200,
-        )
-        .unwrap_or(def_editor);
-        let bg = pick_opaque_color(
-            style,
-            &[
-                "surface.background",
-                "background",
-                "elevated_surface.background",
-                "editor.background",
-            ],
-            200,
-        )
-        .unwrap_or_else(|| shift_color(editor_dark, if is_light { -8 } else { 6 }));
-        let surface = pick_opaque_color(
-            style,
-            &[
-                "elevated_surface.background",
-                "surface.background",
-                "panel.background",
-            ],
-            200,
-        )
-        .unwrap_or_else(|| shift_color(bg, if is_light { -6 } else { 8 }));
-        let element = pick_opaque_color(style, &["element.background"], 180)
-            .unwrap_or_else(|| shift_color(surface, if is_light { -12 } else { 14 }));
-        let element_hover =
-            pick_opaque_color(style, &["element.hover", "ghost_element.hover"], 140)
-                .unwrap_or_else(|| shift_color(surface, if is_light { -10 } else { 12 }));
-        let element_selected =
-            pick_opaque_color(style, &["element.selected", "element.active"], 160)
-                .unwrap_or_else(|| shift_color(surface, if is_light { -18 } else { 22 }));
-        let border = pick_opaque_color(style, &["border", "border.variant"], 140)
-            .unwrap_or_else(|| shift_color(surface, if is_light { -20 } else { 16 }));
-        let border_strong = pick_opaque_color(style, &["border.focused", "border"], 140)
-            .unwrap_or_else(|| shift_color(border, if is_light { -18 } else { 18 }));
-        let text =
-            pick_opaque_color(style, &["text", "editor.foreground"], 180).unwrap_or(def_text);
-        let text_muted = pick_opaque_color(style, &["text.muted"], 140)
-            .unwrap_or_else(|| shift_color(text, if is_light { 42 } else { -46 }));
-        let text_placeholder =
-            pick_opaque_color(style, &["text.placeholder", "text.disabled"], 100)
-                .unwrap_or_else(|| shift_color(text_muted, if is_light { 26 } else { -30 }));
-        let accent = pick_opaque_color(style, &["text.accent", "border.focused"], 160)
-            .or_else(|| {
-                style
-                    .get("accents")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex_rgba)
-                    .map(|(r, g, b, _)| rgb_u32(r, g, b))
-            })
-            .unwrap_or(if is_light { 0x4078f2 } else { 0x74ade8 });
-        let green = pick_opaque_color(style, &["terminal.ansi.green", "created"], 140)
-            .unwrap_or(if is_light { 0x50a14f } else { 0xa1c181 });
-        let purple = pick_opaque_color(style, &["terminal.ansi.magenta", "hint"], 140)
-            .unwrap_or(if is_light { 0xa626a4 } else { 0xb477cf });
-        let red = pick_opaque_color(style, &["terminal.ansi.red", "error", "deleted"], 140)
-            .unwrap_or(if is_light { 0xe45649 } else { 0xd07277 });
-        let yellow =
-            pick_opaque_color(style, &["terminal.ansi.yellow", "warning", "modified"], 140)
-                .unwrap_or(if is_light { 0xc18401 } else { 0xdec184 });
-
-        let line_number =
-            pick_opaque_color(style, &["editor.line_number"], 100).unwrap_or(text_placeholder);
-        let active_line_number =
-            pick_opaque_color(style, &["editor.active_line_number"], 120).unwrap_or(text);
-        let active_line_bg =
-            pick_opaque_color(style, &["editor.active_line.background"], 120).unwrap_or(surface);
-
-        let mut syntax = Map::new();
-        if let Some(raw_syntax) = style.get("syntax").and_then(Value::as_object) {
-            for (token, val) in raw_syntax {
-                let Some(obj) = val.as_object() else {
-                    continue;
-                };
-                let mut clean_tok = Map::new();
-                if let Some(color_str) = obj.get("color").and_then(Value::as_str) {
-                    if let Some((r, g, b, _)) = parse_hex_rgba(color_str) {
-                        clean_tok.insert("color".into(), Value::String(fmt_hex(rgb_u32(r, g, b))));
-                    }
-                }
-                if let Some(fs) = obj.get("font_style").and_then(Value::as_str) {
-                    if matches!(fs, "italic" | "normal" | "oblique") {
-                        clean_tok.insert("font_style".into(), Value::String(fs.to_owned()));
-                    }
-                }
-                if let Some(fw) = obj.get("font_weight").and_then(Value::as_u64) {
-                    clean_tok.insert("font_weight".into(), Value::Number(fw.into()));
-                }
-                if !clean_tok.is_empty() {
-                    syntax.insert(token.clone(), Value::Object(clean_tok));
-                }
-            }
-        }
-        if syntax.is_empty() {
-            populate_fallback_syntax(
-                &mut syntax,
-                text,
-                text_muted,
-                accent,
-                green,
-                purple,
-                red,
-                yellow,
-            );
-        }
-
-        let pal = PaletteData {
-            bg: if bg == 0 { def_bg } else { bg },
-            surface,
-            editor_dark,
-            element,
-            element_hover,
-            element_selected,
-            border,
-            border_strong,
-            text,
-            text_muted,
-            text_placeholder,
-            accent,
-            green,
-            purple,
-            red,
-            yellow,
-        };
-        if let Some(theme_config_json) = build_theme_config_json(
-            name,
-            is_light,
-            pal,
-            line_number,
-            active_line_number,
-            active_line_bg,
-            syntax,
-        ) {
-            out.push(InstalledTheme {
-                id: format!("{ext_id}::{name}"),
-                name: name.to_owned(),
-                is_light,
-                palette: pal,
-                theme_config_json,
-            });
-        }
-    }
-    out
-}
-
-/// Converts a VS Code JSON/JSONC color theme file into an `InstalledTheme`.
-pub fn convert_vscode_theme(
-    ext_id: &str,
-    label: &str,
-    ui_theme: &str,
-    raw: &str,
-) -> Option<InstalledTheme> {
-    let cleaned = strip_jsonc(raw);
-    let doc: Value = serde_json::from_str(&cleaned).ok()?;
-    let colors = doc
-        .get("colors")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let is_light = ui_theme.eq_ignore_ascii_case("vs")
-        || ui_theme.eq_ignore_ascii_case("hc-light")
-        || doc
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("light"));
-
-    let def_editor = if is_light { 0xffffff } else { 0x1e1e1e };
-    let def_text = if is_light { 0x333333 } else { 0xd4d4d4 };
-
-    let editor_dark = pick_opaque_color(&colors, &["editor.background"], 180).unwrap_or(def_editor);
-    let bg = pick_opaque_color(
-        &colors,
-        &[
-            "sideBar.background",
-            "editorGroupHeader.tabsBackground",
-            "editor.background",
-        ],
-        180,
-    )
-    .unwrap_or_else(|| shift_color(editor_dark, if is_light { -6 } else { 8 }));
-    let surface = pick_opaque_color(
-        &colors,
-        &[
-            "activityBar.background",
-            "titleBar.activeBackground",
-            "sideBar.background",
-        ],
-        180,
-    )
-    .unwrap_or_else(|| shift_color(bg, if is_light { -8 } else { 6 }));
-    let element = pick_opaque_color(&colors, &["input.background", "dropdown.background"], 160)
-        .unwrap_or_else(|| shift_color(surface, if is_light { -12 } else { 14 }));
-    let element_hover = pick_opaque_color(
-        &colors,
-        &["list.hoverBackground", "toolbar.hoverBackground"],
-        120,
-    )
-    .unwrap_or_else(|| shift_color(surface, if is_light { -10 } else { 12 }));
-    let element_selected = pick_opaque_color(
-        &colors,
-        &[
-            "list.activeSelectionBackground",
-            "editor.selectionBackground",
-        ],
-        120,
-    )
-    .unwrap_or_else(|| shift_color(surface, if is_light { -18 } else { 22 }));
-    let border = pick_opaque_color(
-        &colors,
-        &[
-            "sideBar.border",
-            "panel.border",
-            "editorGroup.border",
-            "tab.border",
-        ],
-        120,
-    )
-    .unwrap_or_else(|| shift_color(surface, if is_light { -20 } else { 16 }));
-    let border_strong = pick_opaque_color(&colors, &["input.border", "focusBorder"], 120)
-        .unwrap_or_else(|| shift_color(border, if is_light { -18 } else { 18 }));
-    let text =
-        pick_opaque_color(&colors, &["editor.foreground", "foreground"], 180).unwrap_or(def_text);
-    let text_muted = pick_opaque_color(
-        &colors,
-        &[
-            "descriptionForeground",
-            "sideBar.foreground",
-            "tab.inactiveForeground",
-        ],
-        140,
-    )
-    .unwrap_or_else(|| shift_color(text, if is_light { 42 } else { -46 }));
-    let text_placeholder = pick_opaque_color(
-        &colors,
-        &["input.placeholderForeground", "editorLineNumber.foreground"],
-        100,
-    )
-    .unwrap_or_else(|| shift_color(text_muted, if is_light { 26 } else { -30 }));
-    let accent = pick_opaque_color(
-        &colors,
-        &[
-            "focusBorder",
-            "button.background",
-            "textLink.foreground",
-            "activityBarBadge.background",
-        ],
-        160,
-    )
-    .unwrap_or(if is_light { 0x4078f2 } else { 0x74ade8 });
-    let green = pick_opaque_color(
-        &colors,
-        &[
-            "terminal.ansiGreen",
-            "gitDecoration.addedResourceForeground",
-        ],
-        140,
-    )
-    .unwrap_or(if is_light { 0x50a14f } else { 0xa1c181 });
-    let purple = pick_opaque_color(&colors, &["terminal.ansiMagenta"], 140)
-        .unwrap_or(if is_light { 0xa626a4 } else { 0xb477cf });
-    let red = pick_opaque_color(
-        &colors,
-        &[
-            "terminal.ansiRed",
-            "errorForeground",
-            "editorError.foreground",
-        ],
-        140,
-    )
-    .unwrap_or(if is_light { 0xe45649 } else { 0xd07277 });
-    let yellow = pick_opaque_color(
-        &colors,
-        &["terminal.ansiYellow", "editorWarning.foreground"],
-        140,
-    )
-    .unwrap_or(if is_light { 0xc18401 } else { 0xdec184 });
-
-    let line_number = pick_opaque_color(&colors, &["editorLineNumber.foreground"], 100)
-        .unwrap_or(text_placeholder);
-    let active_line_number =
-        pick_opaque_color(&colors, &["editorLineNumber.activeForeground"], 120).unwrap_or(text);
-    let active_line_bg =
-        pick_opaque_color(&colors, &["editor.lineHighlightBackground"], 100).unwrap_or(surface);
-
-    let mut syntax = Map::new();
-    let mut scope_colors: HashMap<&'static str, (String, Option<&'static str>)> = HashMap::new();
-    if let Some(tokens) = doc.get("tokenColors").and_then(Value::as_array) {
-        for rule in tokens {
-            let Some(settings) = rule.get("settings").and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(fg_raw) = settings.get("foreground").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some((r, g, b, _)) = parse_hex_rgba(fg_raw) else {
-                continue;
-            };
-            let fg_hex = fmt_hex(rgb_u32(r, g, b));
-            let italic = settings
-                .get("fontStyle")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.contains("italic"))
-                .then_some("italic");
-
-            let scopes: Vec<String> = match rule.get("scope") {
-                Some(Value::String(s)) => s
-                    .split(',')
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .collect(),
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .collect(),
-                _ => Vec::new(),
-            };
-
-            for sc in scopes {
-                for key in map_textmate_scope(&sc) {
-                    scope_colors
-                        .entry(key)
-                        .or_insert_with(|| (fg_hex.clone(), italic));
-                }
-            }
-        }
-    }
-
-    for (key, (hex, italic)) in scope_colors {
-        let mut obj = Map::new();
-        obj.insert("color".into(), Value::String(hex));
-        if let Some(style) = italic {
-            obj.insert("font_style".into(), Value::String(style.into()));
-        }
-        syntax.insert(key.into(), Value::Object(obj));
-    }
-    if syntax.is_empty() {
-        populate_fallback_syntax(
-            &mut syntax,
-            text,
-            text_muted,
-            accent,
-            green,
-            purple,
-            red,
-            yellow,
-        );
-    }
-
-    let pal = PaletteData {
-        bg,
-        surface,
-        editor_dark,
-        element,
-        element_hover,
-        element_selected,
-        border,
-        border_strong,
-        text,
-        text_muted,
-        text_placeholder,
-        accent,
-        green,
-        purple,
-        red,
-        yellow,
-    };
-    let theme_config_json = build_theme_config_json(
-        label,
-        is_light,
-        pal,
-        line_number,
-        active_line_number,
-        active_line_bg,
-        syntax,
-    )?;
-    Some(InstalledTheme {
-        id: format!("{ext_id}::{label}"),
-        name: label.to_owned(),
-        is_light,
-        palette: pal,
-        theme_config_json,
-    })
-}
-
-fn map_textmate_scope(scope: &str) -> &'static [&'static str] {
-    if scope.starts_with("comment") {
-        &["comment", "comment.doc"]
-    } else if scope.starts_with("keyword.operator") {
-        &["operator"]
-    } else if scope.starts_with("keyword") || scope.starts_with("storage") {
-        &["keyword"]
-    } else if scope.starts_with("string") {
-        &["string", "string.special"]
-    } else if scope.starts_with("constant.numeric") {
-        &["number"]
-    } else if scope.starts_with("constant.language") {
-        &["boolean", "constant"]
-    } else if scope.starts_with("constant") {
-        &["constant"]
-    } else if scope.starts_with("entity.name.function") || scope.starts_with("support.function") {
-        &["function", "function.method"]
-    } else if scope.starts_with("entity.name.type")
-        || scope.starts_with("entity.name.class")
-        || scope.starts_with("support.type")
-        || scope.starts_with("support.class")
-    {
-        &["type", "constructor", "enum"]
-    } else if scope.starts_with("entity.name.tag") {
-        &["tag"]
-    } else if scope.starts_with("entity.other.attribute-name") {
-        &["attribute", "property"]
-    } else if scope.starts_with("variable.parameter") {
-        &["variable.special"]
-    } else if scope.starts_with("variable.other.property")
-        || scope.starts_with("meta.object-literal.key")
-    {
-        &["property"]
-    } else if scope.starts_with("variable") {
-        &["variable"]
-    } else if scope.starts_with("punctuation") {
-        &[
-            "punctuation",
-            "punctuation.bracket",
-            "punctuation.delimiter",
-        ]
-    } else if scope.starts_with("markup.heading") {
-        &["title"]
-    } else {
-        &[]
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn populate_fallback_syntax(
-    syntax: &mut Map<String, Value>,
-    text: u32,
-    muted: u32,
-    accent: u32,
-    green: u32,
-    purple: u32,
-    red: u32,
-    yellow: u32,
-) {
-    let entries = [
-        ("comment", muted, true),
-        ("keyword", purple, false),
-        ("string", green, false),
-        ("function", accent, false),
-        ("type", yellow, false),
-        ("number", yellow, false),
-        ("constant", yellow, false),
-        ("variable", text, false),
-        ("property", red, false),
-        ("tag", red, false),
-        ("attribute", accent, false),
-    ];
-    for (k, col, italic) in entries {
-        let mut obj = Map::new();
-        obj.insert("color".into(), Value::String(fmt_hex(col)));
-        if italic {
-            obj.insert("font_style".into(), Value::String("italic".into()));
-        }
-        syntax.insert(k.into(), Value::Object(obj));
-    }
-}
-
 pub fn format_downloads(count: u64) -> String {
     if count >= 1_000_000 {
         format!("{:.1}M", count as f64 / 1_000_000.0)
@@ -2387,7 +1690,34 @@ pub fn format_downloads(count: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ExtensionSource;
+    use super::{
+        parse_open_vsx_search, parse_zed_language_config, parse_zed_search, ExtensionSource,
+    };
+
+    #[test]
+    fn parses_zed_and_openvsx_registries_and_language_toml() {
+        let zed_json = r#"{"data":[{"id":"dracula","name":"Dracula","version":"1.1.2","description":"Theme","authors":["Ben <a@b>"],"repository":"https://github.com/dracula/zed","provides":["themes"],"download_count":278510}]}"#;
+        let zed = parse_zed_search(zed_json).unwrap();
+        assert_eq!(zed.len(), 1);
+        assert_eq!(zed[0].source, ExtensionSource::Zed);
+        assert_eq!(zed[0].author, "Ben");
+
+        let vsx_json = r#"{"extensions":[{"namespace":"dracula-theme","name":"theme-dracula","displayName":"Dracula Official","version":"2.25.1","description":"Official Dracula","downloadCount":123456,"categories":["Themes"],"files":{"download":"https://open-vsx.org/api/dracula-theme/theme-dracula/2.25.1/file/dracula.vsix"}}]}"#;
+        let vsx = parse_open_vsx_search(vsx_json).unwrap();
+        assert_eq!(vsx.len(), 1);
+        assert_eq!(vsx[0].source, ExtensionSource::OpenVsx);
+        assert_eq!(vsx[0].id, "vsx:dracula-theme.theme-dracula");
+
+        let toml = "name = \"WGSL\"\npath_suffixes = [\"wgsl\", \"wesl\"]\n";
+        let pairs = parse_zed_language_config(toml);
+        assert_eq!(
+            pairs,
+            vec![
+                ("wgsl".to_owned(), "wgsl".to_owned()),
+                ("wesl".to_owned(), "wgsl".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn runtime_extensions_install_disabled_while_static_install_enabled() {

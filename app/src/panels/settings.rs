@@ -10,6 +10,7 @@ use gpui_component::{
 
 use super::excerpt;
 use crate::backend::Provider;
+use crate::ui::UiStyled as _;
 use crate::workspace::{ActiveOAuthFlow, OAuthTarget};
 use crate::{palette as c, SettingsCategory, ViewKind, Workspace, MONO};
 
@@ -190,14 +191,14 @@ impl Workspace {
                             .flex_1()
                             .gap_1p5()
                             .px_2()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border_strong())
                             .bg(c::bg())
                             .child(
                                 Icon::new(IconName::Search)
                                     .xsmall()
-                                    .text_color(c::text_placeholder()),
+                                    .text_color(c::text_subtle()),
                             )
                             .child(
                                 div().flex_1().child(
@@ -277,7 +278,7 @@ impl Workspace {
         let section = |title: &'static str| {
             div()
                 .pt_3()
-                .text_xs()
+                .text_meta()
                 .font_semibold()
                 .text_color(c::text_muted())
                 .child(title)
@@ -294,7 +295,7 @@ impl Workspace {
             body = body.child(
                 div()
                     .py_6()
-                    .text_xs()
+                    .text_meta()
                     .text_color(c::text_muted())
                     .child(format!("No settings match \"{query}\".")),
             );
@@ -1155,7 +1156,7 @@ impl Workspace {
                             .px_2p5()
                             .py_1()
                             .gap_1p5()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(if active {
                                 c::accent()
@@ -1168,7 +1169,7 @@ impl Workspace {
                                 c::surface()
                             })
                             .cursor_pointer()
-                            .text_xs()
+                            .text_meta()
                             .text_color(c::text())
                             .hover(|s| s.bg(c::element_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1204,7 +1205,7 @@ impl Workspace {
                                     .px_2p5()
                                     .py_1()
                                     .gap_1p5()
-                                    .rounded_md()
+                                    .radius_control()
                                     .border_1()
                                     .border_color(if active {
                                         c::accent()
@@ -1217,7 +1218,7 @@ impl Workspace {
                                         c::surface()
                                     })
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text())
                                     .hover(|s| s.bg(c::element_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1283,6 +1284,7 @@ impl Workspace {
                     ),
             );
         }
+
         if show_toolchains {
             body = body
                 .child(section("LANGUAGES & LSP TOOLCHAINS"))
@@ -1330,11 +1332,11 @@ impl Workspace {
                         div()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .radius_control()
                             .bg(c::surface())
                             .border_1()
                             .border_color(if is_err { c::red() } else { c::green() })
-                            .text_xs()
+                            .text_meta()
                             .text_color(if is_err { c::red() } else { c::green() })
                             .child(msg),
                     )
@@ -1355,7 +1357,7 @@ impl Workspace {
                         .gap_2()
                         .px_2()
                         .py_1p5()
-                        .rounded_md()
+                        .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(if tc.detected_in_workspace && !installed {
@@ -1374,15 +1376,15 @@ impl Workspace {
                                         .gap_1p5()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_body()
                                                 .font_medium()
                                                 .text_color(c::text())
                                                 .child(tc.spec.name),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c::text_placeholder())
+                                                .text_meta()
+                                                .text_color(c::text_subtle())
                                                 .child(tc.spec.server_name),
                                         )
                                         .when(tc.detected_in_workspace, |r| {
@@ -1391,7 +1393,7 @@ impl Workspace {
                                                     .px_1p5()
                                                     .rounded_full()
                                                     .bg(c::element_selected())
-                                                    .text_xs()
+                                                    .text_meta()
                                                     .text_color(c::accent())
                                                     .child("Detected"),
                                             )
@@ -1399,7 +1401,7 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_meta()
                                         .text_color(c::text_muted())
                                         .truncate()
                                         .child(tc.detail.clone()),
@@ -1547,11 +1549,11 @@ impl Workspace {
                     .items_center()
                     .px_2()
                     .py_0p5()
-                    .rounded_md()
+                    .radius_control()
                     .border_1()
                     .border_color(c::border())
                     .bg(c::surface())
-                    .text_xs()
+                    .text_meta()
                     .child(div().text_color(c::text_muted()).child(label))
                     .child(dec_btn)
                     .child(div().font_family(MONO).child(format!("{value}px")))
@@ -1667,14 +1669,14 @@ impl Workspace {
                 .child(section("WORKSPACE"))
                 .child(
                     div()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::text_muted())
                         .child(self.workspace_path()),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(c::text_placeholder())
+                        .text_meta()
+                        .text_color(c::text_subtle())
                         .child(branch_text),
                 )
                 .child(
@@ -1701,7 +1703,7 @@ impl Workspace {
         if show_updates {
             body = body
                 .child(section("UPDATES & VERSION"))
-                .child(div().text_xs().text_color(c::text_muted()).child(format!(
+                .child(div().text_meta().text_color(c::text_muted()).child(format!(
                     "VelumCode 2.0 · v{} · github.com/{}",
                     crate::updater::CURRENT_VERSION,
                     crate::updater::REPO_SLUG
@@ -1710,7 +1712,7 @@ impl Workspace {
                     let (status_line, status_color) = match &self.update_state {
                         crate::updater::UpdateState::Idle => (
                             "Automatic GitHub Release checks run on startup.".to_owned(),
-                            c::text_placeholder(),
+                            c::text_subtle(),
                         ),
                         crate::updater::UpdateState::Checking => (
                             "Checking GitHub Releases for updates…".to_owned(),
@@ -1774,17 +1776,22 @@ impl Workspace {
                     );
                     v_flex()
                         .gap_2()
-                        .child(div().text_xs().text_color(status_color).child(status_line))
+                        .child(
+                            div()
+                                .text_meta()
+                                .text_color(status_color)
+                                .child(status_line),
+                        )
                         .when_some(release_notes, |d, notes| {
                             d.child(
                                 div()
-                                    .rounded_md()
+                                    .radius_control()
                                     .border_1()
                                     .border_color(c::border())
                                     .bg(c::surface())
                                     .px_2p5()
                                     .py_2()
-                                    .text_xs()
+                                    .text_meta()
                                     .text_color(c::text_muted())
                                     .child(notes),
                             )
@@ -1857,16 +1864,16 @@ impl Workspace {
                             .gap_1p5()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .radius_control()
                             .border_1()
                             .border_color(c::border())
                             .bg(c::surface())
-                            .text_xs()
+                            .text_meta()
                             .child(
                                 div()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .radius_control()
                                     .bg(c::element())
                                     .font_family(MONO)
                                     .text_color(c::accent())
@@ -1879,8 +1886,8 @@ impl Workspace {
         if show_backend {
             body = body
                 .child(section("BACKEND"))
-                .child(div().text_xs().text_color(c::text_muted()).child(backend_line))
-                .child(div().text_xs().text_color(c::text_placeholder()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."));
+                .child(div().text_meta().text_color(c::text_muted()).child(backend_line))
+                .child(div().text_meta().text_color(c::text_subtle()).child("Shell settings live under settings.gpui in appearance.json, shared with the WebView app."));
         }
         let content = v_flex()
             .flex_1()

@@ -15,6 +15,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as KitIcon;
 
+use crate::ui::UiStyled as _;
 use crate::{palette as c, ViewKind, Workspace};
 
 /// Board columns in display order, with the WebView board's labels.
@@ -90,19 +91,19 @@ impl Workspace {
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .row_tall()
                     .px_3()
                     .gap_2()
                     .flex_none()
                     .border_b_1()
                     .border_color(c::border())
-                    .child(div().text_sm().font_semibold().child(title))
+                    .child(div().text_body().font_semibold().child(title))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_xs()
-                            .text_color(c::text_placeholder())
+                            .text_meta()
+                            .text_color(c::text_subtle())
                             .child(folder_name(&self.workspace_path())),
                     )
                     .child(
@@ -121,7 +122,7 @@ impl Workspace {
                     div()
                         .px_3()
                         .py_1p5()
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::red())
                         .border_b_1()
                         .border_color(c::border())

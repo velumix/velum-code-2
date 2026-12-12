@@ -15,6 +15,7 @@ use crate::editor::{self, EditorEvent, EditorPane};
 use crate::palette as c;
 use crate::sample::Entry;
 use crate::toolchains;
+use crate::ui::UiStyled as _;
 use crate::updater;
 use crate::watcher;
 use crate::workspace::record_recent_workspace;
@@ -586,14 +587,14 @@ impl Workspace {
             let installing = self.toolchain_installing.contains(tc.spec.key);
             return Some(
                 h_flex()
-                    .h(px(30.))
+                    .row_tall()
                     .flex_none()
                     .px_3()
                     .gap_2()
                     .bg(c::surface())
                     .border_b_1()
                     .border_color(c::border())
-                    .text_xs()
+                    .text_meta()
                     .child(
                         Icon::new(IconName::TriangleAlert)
                             .xsmall()
@@ -794,7 +795,7 @@ impl Workspace {
                         .px_3()
                         .py_0p5()
                         .gap_1p5()
-                        .text_xs()
+                        .text_meta()
                         .border_t_1()
                         .border_color(c::border())
                         .child(
@@ -847,10 +848,10 @@ impl Workspace {
                 .border_color(c::accent())
                 .child(
                     h_flex()
-                        .h(px(30.))
+                        .row_tall()
                         .px_3()
                         .gap_2()
-                        .text_xs()
+                        .text_meta()
                         .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
                         .child(
                             div()
@@ -1236,14 +1237,14 @@ impl Workspace {
         let target = self.inline_edit_diff_ready.clone()?;
         Some(
             h_flex()
-                .h(px(30.))
+                .row_tall()
                 .flex_none()
                 .px_3()
                 .gap_2()
                 .bg(c::surface())
                 .border_b_1()
                 .border_color(c::green())
-                .text_xs()
+                .text_meta()
                 .child(
                     Icon::new(IconName::CircleCheck)
                         .xsmall()

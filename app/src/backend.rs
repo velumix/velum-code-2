@@ -888,6 +888,7 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
                 error: failed.then(|| {
                     text("reason")
                         .or_else(|| text("text"))
+                        .map(|reason| collapse_repeat(&reason).to_owned())
                         .unwrap_or_else(|| "The turn failed.".into())
                 }),
             }
@@ -906,9 +907,30 @@ pub fn decode_interactions(payload: &str) -> Option<(String, Snapshot)> {
     Some((id, snapshot))
 }
 
+/// Runners wrap an error as "message: cause", which repeats the text when
+/// both are the same error ("X [request_id=1]: X [request_id=1]").
+fn collapse_repeat(reason: &str) -> &str {
+    let reason = reason.trim();
+    reason
+        .match_indices(": ")
+        .map(|(at, _)| (&reason[..at], &reason[at + 2..]))
+        .find(|(head, tail)| head.trim() == tail.trim())
+        .map_or(reason, |(head, _)| head.trim())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode, Update};
+    use super::{collapse_repeat, decode, Update};
+
+    #[test]
+    fn repeated_error_reasons_collapse() {
+        let once = "model `m` does not exist [request_id=1]";
+        assert_eq!(collapse_repeat(&format!("{once}: {once}")), once);
+        // Different message and cause stay as they are.
+        let pair = "Request failed: connection reset";
+        assert_eq!(collapse_repeat(pair), pair);
+        assert_eq!(collapse_repeat("plain"), "plain");
+    }
 
     #[test]
     fn decodes_reasoning_usage_todos_and_queue_events() {

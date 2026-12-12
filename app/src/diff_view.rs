@@ -22,6 +22,7 @@ use gpui_component::{
 
 use crate::languages;
 use crate::palette as c;
+use crate::ui::UiStyled as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DiffScope {
@@ -356,14 +357,14 @@ impl DiffPanel {
             .id(("discard-btn", ix))
             .px_1()
             .py_0p5()
-            .rounded_sm()
+            .radius_control()
             .when(armed, |d| {
                 d.bg(c::red().opacity(0.18))
                     .text_color(c::red())
                     .font_semibold()
             })
             .when(!armed, |d| {
-                d.text_color(c::text_placeholder())
+                d.text_color(c::text_subtle())
                     .hover(|s| s.bg(c::element()).text_color(c::red()))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -817,9 +818,9 @@ impl Render for DiffPanel {
             h_flex()
                 .id(id)
                 .px_2()
-                .h(px(22.))
-                .rounded_sm()
-                .text_xs()
+                .row_compact()
+                .radius_control()
+                .text_meta()
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(c::element_selected())
@@ -836,9 +837,14 @@ impl Render for DiffPanel {
         v_flex()
             .size_full()
             .bg(c::editor_dark())
+            .child(crate::motion::busy_line(
+                "diff-refresh",
+                self.loading,
+                c::accent(),
+            ))
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .row_tall()
                     .flex_none()
                     .px_3()
                     .gap_2()
@@ -847,7 +853,7 @@ impl Render for DiffPanel {
                     .border_color(c::border())
                     .child(
                         div()
-                            .text_xs()
+                            .text_caption()
                             .font_semibold()
                             .text_color(c::text())
                             .child("SOURCE CONTROL"),
@@ -891,7 +897,7 @@ impl Render for DiffPanel {
                         d.child(
                             h_flex()
                                 .gap_1p5()
-                                .text_xs()
+                                .text_meta()
                                 .child(div().text_color(c::text_muted()).child(format!(
                                     "{file_count} diff{}",
                                     if file_count == 1 { "" } else { "s" }
@@ -974,7 +980,7 @@ impl Render for DiffPanel {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(c::red())
-                        .text_xs()
+                        .text_meta()
                         .text_color(c::red())
                         .child(err),
                 )
@@ -988,7 +994,7 @@ impl Render for DiffPanel {
                         .bg(c::surface())
                         .border_b_1()
                         .border_color(if is_error { c::red() } else { c::green() })
-                        .text_xs()
+                        .text_meta()
                         .text_color(if is_error { c::red() } else { c::green() })
                         .child(div().flex_1().child(msg))
                         .child(
@@ -1018,7 +1024,7 @@ impl Render for DiffPanel {
                             .border_color(c::border())
                             .child(
                                 h_flex()
-                                    .h(px(28.))
+                                    .row()
                                     .flex_none()
                                     .px_1p5()
                                     .gap_1()
@@ -1028,10 +1034,10 @@ impl Render for DiffPanel {
                                         h_flex()
                                             .id("git-tab-changes")
                                             .flex_1()
-                                            .h(px(22.))
+                                            .row_compact()
                                             .justify_center()
-                                            .rounded_sm()
-                                            .text_xs()
+                                            .radius_control()
+                                            .text_meta()
                                             .cursor_pointer()
                                             .when(self.left_tab == LeftTab::Changes, |d| {
                                                 d.bg(c::element_selected())
@@ -1055,10 +1061,10 @@ impl Render for DiffPanel {
                                         h_flex()
                                             .id("git-tab-history")
                                             .flex_1()
-                                            .h(px(22.))
+                                            .row_compact()
                                             .justify_center()
-                                            .rounded_sm()
-                                            .text_xs()
+                                            .radius_control()
+                                            .text_meta()
                                             .cursor_pointer()
                                             .when(self.left_tab == LeftTab::History, |d| {
                                                 d.bg(c::element_selected())
@@ -1087,7 +1093,7 @@ impl Render for DiffPanel {
                                             .border_color(c::border())
                                             .child(
                                                 div()
-                                                    .rounded_md()
+                                                    .radius_control()
                                                     .border_1()
                                                     .border_color(c::border_strong())
                                                     .bg(c::editor_dark())
@@ -1254,8 +1260,8 @@ impl Render for DiffPanel {
                                                     .id("diff-all-files")
                                                     .px_2()
                                                     .py_1()
-                                                    .rounded_sm()
-                                                    .text_xs()
+                                                    .radius_control()
+                                                    .text_meta()
                                                     .cursor_pointer()
                                                     .when(self.selected_file.is_none(), |d| {
                                                         d.bg(c::element_selected())
@@ -1282,9 +1288,9 @@ impl Render for DiffPanel {
                                                         .child(
                                                             div()
                                                                 .flex_1()
-                                                                .text_xs()
+                                                                .text_caption()
                                                                 .font_semibold()
-                                                                .text_color(c::text_placeholder())
+                                                                .text_color(c::text_subtle())
                                                                 .child(format!(
                                                                     "STAGED ({})",
                                                                     staged.len()
@@ -1332,8 +1338,8 @@ impl Render for DiffPanel {
                                                             .px_2()
                                                             .py_1()
                                                             .gap_1()
-                                                            .rounded_sm()
-                                                            .text_xs()
+                                                            .radius_control()
+                                                            .text_label()
                                                             .cursor_pointer()
                                                             .when(is_selected, |d| {
                                                                 d.bg(c::element_selected())
@@ -1377,10 +1383,8 @@ impl Render for DiffPanel {
                                                                 div()
                                                                     .id(("unstage-btn", ix))
                                                                     .p_0p5()
-                                                                    .rounded_sm()
-                                                                    .text_color(
-                                                                        c::text_placeholder(),
-                                                                    )
+                                                                    .radius_control()
+                                                                    .text_color(c::text_subtle())
                                                                     .hover(|s| {
                                                                         s.bg(c::element())
                                                                             .text_color(c::text())
@@ -1404,10 +1408,8 @@ impl Render for DiffPanel {
                                                                 div()
                                                                     .id(("staged-open", ix))
                                                                     .p_0p5()
-                                                                    .rounded_sm()
-                                                                    .text_color(
-                                                                        c::text_placeholder(),
-                                                                    )
+                                                                    .radius_control()
+                                                                    .text_color(c::text_subtle())
                                                                     .hover(|s| {
                                                                         s.bg(c::element())
                                                                             .text_color(c::accent())
@@ -1438,9 +1440,9 @@ impl Render for DiffPanel {
                                                     div()
                                                         .px_2()
                                                         .pt_1p5()
-                                                        .text_xs()
+                                                        .text_caption()
                                                         .font_semibold()
-                                                        .text_color(c::text_placeholder())
+                                                        .text_color(c::text_subtle())
                                                         .child(format!(
                                                             "CHANGES ({})",
                                                             unstaged.len()
@@ -1481,8 +1483,8 @@ impl Render for DiffPanel {
                                                             .px_2()
                                                             .py_1()
                                                             .gap_1()
-                                                            .rounded_sm()
-                                                            .text_xs()
+                                                            .radius_control()
+                                                            .text_label()
                                                             .cursor_pointer()
                                                             .when(is_selected, |d| {
                                                                 d.bg(c::element_selected())
@@ -1533,10 +1535,8 @@ impl Render for DiffPanel {
                                                                 div()
                                                                     .id(("stage-btn", ix))
                                                                     .p_0p5()
-                                                                    .rounded_sm()
-                                                                    .text_color(
-                                                                        c::text_placeholder(),
-                                                                    )
+                                                                    .radius_control()
+                                                                    .text_color(c::text_subtle())
                                                                     .hover(|s| {
                                                                         s.bg(c::element())
                                                                             .text_color(c::green())
@@ -1559,10 +1559,8 @@ impl Render for DiffPanel {
                                                                 div()
                                                                     .id(("unstaged-open", ix))
                                                                     .p_0p5()
-                                                                    .rounded_sm()
-                                                                    .text_color(
-                                                                        c::text_placeholder(),
-                                                                    )
+                                                                    .radius_control()
+                                                                    .text_color(c::text_subtle())
                                                                     .hover(|s| {
                                                                         s.bg(c::element())
                                                                             .text_color(c::accent())
@@ -1605,8 +1603,8 @@ impl Render for DiffPanel {
                                                 div()
                                                     .px_2()
                                                     .py_3()
-                                                    .text_xs()
-                                                    .text_color(c::text_placeholder())
+                                                    .text_meta()
+                                                    .text_color(c::text_subtle())
                                                     .child("No commits yet."),
                                             )
                                         })
@@ -1620,7 +1618,7 @@ impl Render for DiffPanel {
                                                     .px_2()
                                                     .py_1p5()
                                                     .gap_0p5()
-                                                    .rounded_sm()
+                                                    .radius_control()
                                                     .cursor_pointer()
                                                     .when(active, |d| {
                                                         d.bg(c::element_selected())
@@ -1636,7 +1634,7 @@ impl Render for DiffPanel {
                                                     .child(
                                                         h_flex()
                                                             .gap_1p5()
-                                                            .text_xs()
+                                                            .text_meta()
                                                             .child(
                                                                 div()
                                                                     .font_semibold()
@@ -1646,23 +1644,21 @@ impl Render for DiffPanel {
                                                             .child(div().flex_1())
                                                             .child(
                                                                 div()
-                                                                    .text_color(
-                                                                        c::text_placeholder(),
-                                                                    )
+                                                                    .text_color(c::text_subtle())
                                                                     .child(commit.relative_time),
                                                             ),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_meta()
                                                             .text_color(c::text())
                                                             .truncate()
                                                             .child(commit.subject),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .text_color(c::text_placeholder())
+                                                            .text_label()
+                                                            .text_color(c::text_subtle())
                                                             .truncate()
                                                             .child(commit.author),
                                                     )
@@ -1678,12 +1674,12 @@ impl Render for DiffPanel {
                         {
                             div()
                                 .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_sm()
-                                .text_color(c::text_muted())
-                                .child("Loading git diff…")
+                                .p_3()
+                                .child(crate::motion::loading_rows(
+                                    "diff-loading",
+                                    "Loading git diff…",
+                                    8,
+                                ))
                                 .into_any_element()
                         } else if self.left_tab == LeftTab::Changes && self.all_files.is_empty() {
                             v_flex()
@@ -1698,7 +1694,7 @@ impl Render for DiffPanel {
                                 )
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_body()
                                         .text_color(c::text_muted())
                                         .child(format!("No diff in {}.", self.scope.label())),
                                 )
@@ -1736,7 +1732,7 @@ impl Render for DiffPanel {
                                             .bg(c::surface())
                                             .border_b_1()
                                             .border_color(c::border())
-                                            .text_xs()
+                                            .text_meta()
                                             .child(div().text_color(c::text_muted()).child(
                                                 format!("Hunk {} / {hunk_count}", active_hunk + 1),
                                             ))
