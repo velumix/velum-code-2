@@ -8,6 +8,8 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use std::time::Duration;
+
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -18,10 +20,15 @@ use gpui_component::{
 };
 use wry::{dpi, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 
+use crate::gpu_viewport::{
+    self, GpuMode, GpuStatus, GpuViewportHost, LoadedModel, ShadingMode, WgslKind,
+    COMPUTE_BUFFER_LEN, DEFAULT_COMPUTE_SHADER, DEFAULT_DEMO_SHADER,
+};
 use crate::lsp;
 use crate::markdown_style;
 use crate::palette as c;
 use crate::ui::UiStyled as _;
+use crate::MONO;
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"];
 
@@ -118,6 +125,19 @@ pub enum PreviewContent {
         url: String,
         viewport: ViewportPreset,
     },
+    Gpu {
+        mode: GpuMode,
+        title: SharedString,
+        path: Option<PathBuf>,
+        shader_source: String,
+        compute_source: String,
+        loaded_model: Option<Box<LoadedModel>>,
+        model_error: Option<String>,
+        paused: bool,
+        auto_orbit: bool,
+        shading: ShadingMode,
+        workgroups: u32,
+    },
 }
 
 pub enum PreviewEvent {
@@ -141,6 +161,9 @@ pub struct PreviewPane {
     url_input: Entity<TextareaState>,
     webview: Rc<RefCell<Option<WebViewHost>>>,
     webview_error: Rc<RefCell<Option<String>>>,
+    gpu: Rc<RefCell<Option<GpuViewportHost>>>,
+    gpu_error: Rc<RefCell<Option<String>>>,
+    gpu_poll_task: Option<Task<()>>,
     /// Set by `Workspace` whenever GPUI overlays or another view covers the preview.
     obscured: bool,
     _sub: Subscription,
@@ -173,18 +196,24 @@ impl PreviewPane {
             url_input,
             webview: Rc::new(RefCell::new(None)),
             webview_error: Rc::new(RefCell::new(None)),
+            gpu: Rc::new(RefCell::new(None)),
+            gpu_error: Rc::new(RefCell::new(None)),
+            gpu_poll_task: None,
             obscured: true,
             _sub: sub,
         }
     }
 
-    pub fn set_obscured(&mut self, obscured: bool, _cx: &mut Context<Self>) {
+    pub fn set_obscured(&mut self, obscured: bool, cx: &mut Context<Self>) {
         if self.obscured == obscured {
             return;
         }
         self.obscured = obscured;
         let show_web = !obscured && matches!(self.content, PreviewContent::Web { .. });
+        let show_gpu = !obscured && matches!(self.content, PreviewContent::Gpu { .. });
         self.sync_webview_visibility(show_web);
+        self.sync_gpu_visibility(show_gpu);
+        self.sync_gpu_poll_loop(cx);
     }
 
     fn sync_webview_visibility(&self, visible: bool) {
@@ -196,8 +225,53 @@ impl PreviewPane {
         }
     }
 
+    fn sync_gpu_visibility(&self, visible: bool) {
+        if let Some(host) = self.gpu.borrow_mut().as_mut() {
+            host.set_visible(visible);
+        }
+    }
+
+    fn sync_gpu_poll_loop(&mut self, cx: &mut Context<Self>) {
+        let active = !self.obscured && matches!(self.content, PreviewContent::Gpu { .. });
+        if !active {
+            self.gpu_poll_task = None;
+            return;
+        }
+        if self.gpu_poll_task.is_some() {
+            return;
+        }
+        self.gpu_poll_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let still_active =
+                        !this.obscured && matches!(this.content, PreviewContent::Gpu { .. });
+                    if still_active {
+                        cx.notify();
+                    }
+                    still_active
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        }));
+    }
+
+    fn gpu_status(&self) -> GpuStatus {
+        self.gpu
+            .borrow()
+            .as_ref()
+            .map(GpuViewportHost::status)
+            .unwrap_or_default()
+    }
+
     pub fn open_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.sync_webview_visibility(false);
+        self.sync_gpu_visibility(false);
+        self.gpu_poll_task = None;
         let title: SharedString = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -217,6 +291,8 @@ impl PreviewPane {
 
     pub fn open_markdown(&mut self, path: PathBuf, source: String, cx: &mut Context<Self>) {
         self.sync_webview_visibility(false);
+        self.sync_gpu_visibility(false);
+        self.gpu_poll_task = None;
         let title: SharedString = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -249,7 +325,228 @@ impl PreviewPane {
         }
     }
 
+    /// Opens a `.wgsl` file in the native `wgpu` viewport (automatically choosing
+    /// Compute mode for `@compute` kernels or live Shader mode for `@fragment`).
+    pub fn open_wgsl(&mut self, path: PathBuf, source: String, cx: &mut Context<Self>) {
+        self.sync_webview_visibility(false);
+        let title: SharedString = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Shader.wgsl")
+            .to_owned()
+            .into();
+        let kind = gpu_viewport::detect_wgsl_kind(&source);
+        let mode = match kind {
+            WgslKind::Compute => GpuMode::Compute,
+            WgslKind::Fragment => GpuMode::Shader,
+        };
+        let (shader_source, compute_source) = match kind {
+            WgslKind::Compute => (DEFAULT_DEMO_SHADER.to_owned(), source.clone()),
+            WgslKind::Fragment => (source.clone(), DEFAULT_COMPUTE_SHADER.to_owned()),
+        };
+        if let Some(host) = self.gpu.borrow_mut().as_mut() {
+            host.set_mode(mode);
+            match kind {
+                WgslKind::Compute => host.set_compute_source(source, true),
+                WgslKind::Fragment => host.set_shader_source(source),
+            }
+            if !self.obscured {
+                host.set_visible(true);
+            }
+        }
+        self.content = PreviewContent::Gpu {
+            mode,
+            title,
+            path: Some(path),
+            shader_source,
+            compute_source,
+            loaded_model: None,
+            model_error: None,
+            paused: false,
+            auto_orbit: false,
+            shading: ShadingMode::Lit,
+            workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
+        };
+        self.sync_gpu_poll_loop(cx);
+        cx.notify();
+    }
+
+    /// Hot-reloads the live WGSL shader or compute kernel as the user types.
+    pub fn update_wgsl_if_matching(
+        &mut self,
+        edited_path: &Path,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let PreviewContent::Gpu {
+            mode,
+            path: Some(open_path),
+            shader_source,
+            compute_source,
+            ..
+        } = &mut self.content
+        {
+            if paths_match(open_path, edited_path) {
+                let kind = gpu_viewport::detect_wgsl_kind(&source);
+                match kind {
+                    WgslKind::Compute => {
+                        *mode = GpuMode::Compute;
+                        *compute_source = source.clone();
+                        if let Some(host) = self.gpu.borrow().as_ref() {
+                            host.set_mode(GpuMode::Compute);
+                            host.set_compute_source(source, true);
+                        }
+                    }
+                    WgslKind::Fragment => {
+                        *mode = GpuMode::Shader;
+                        *shader_source = source.clone();
+                        if let Some(host) = self.gpu.borrow().as_ref() {
+                            host.set_mode(GpuMode::Shader);
+                            host.set_shader_source(source);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens a `.glb`, `.gltf`, or `.obj` 3D mesh natively in the `wgpu` viewport.
+    pub fn open_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.sync_webview_visibility(false);
+        let title: SharedString = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("3D Model")
+            .to_owned()
+            .into();
+        let (loaded_model, model_error) = match gpu_viewport::load_3d_model(&path) {
+            Ok(model) => (Some(Box::new(model)), None),
+            Err(err) => (None, Some(err)),
+        };
+        if let Some(host) = self.gpu.borrow_mut().as_mut() {
+            host.set_mode(GpuMode::Model);
+            if let Some(model) = loaded_model.as_deref().cloned() {
+                host.set_model(model);
+            }
+            if !self.obscured {
+                host.set_visible(true);
+            }
+        }
+        self.content = PreviewContent::Gpu {
+            mode: GpuMode::Model,
+            title,
+            path: Some(path),
+            shader_source: DEFAULT_DEMO_SHADER.to_owned(),
+            compute_source: DEFAULT_COMPUTE_SHADER.to_owned(),
+            loaded_model,
+            model_error,
+            paused: false,
+            auto_orbit: false,
+            shading: ShadingMode::Lit,
+            workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
+        };
+        self.sync_gpu_poll_loop(cx);
+        cx.notify();
+    }
+
+    /// Launches the built-in native WebGPU playground (WGSL Shader / 3D Model / Compute).
+    pub fn open_gpu_playground(&mut self, cx: &mut Context<Self>) {
+        self.sync_webview_visibility(false);
+        if let Some(host) = self.gpu.borrow_mut().as_mut() {
+            host.set_mode(GpuMode::Shader);
+            host.set_shader_source(DEFAULT_DEMO_SHADER.to_owned());
+            if !self.obscured {
+                host.set_visible(true);
+            }
+        }
+        self.content = PreviewContent::Gpu {
+            mode: GpuMode::Shader,
+            title: "WebGPU Playground".into(),
+            path: None,
+            shader_source: DEFAULT_DEMO_SHADER.to_owned(),
+            compute_source: DEFAULT_COMPUTE_SHADER.to_owned(),
+            loaded_model: None,
+            model_error: None,
+            paused: false,
+            auto_orbit: false,
+            shading: ShadingMode::Lit,
+            workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
+        };
+        self.sync_gpu_poll_loop(cx);
+        cx.notify();
+    }
+
+    fn set_gpu_mode(&mut self, next_mode: GpuMode, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { mode, .. } = &mut self.content {
+            *mode = next_mode;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_mode(next_mode);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_gpu_paused(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { paused, .. } = &mut self.content {
+            *paused = !*paused;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_paused(*paused);
+            }
+            cx.notify();
+        }
+    }
+
+    fn reset_gpu_time(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.gpu.borrow().as_ref() {
+            host.reset_time();
+        }
+        cx.notify();
+    }
+
+    fn set_gpu_shading(&mut self, next: ShadingMode, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { shading, .. } = &mut self.content {
+            *shading = next;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_shading(next);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_gpu_orbit(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { auto_orbit, .. } = &mut self.content {
+            *auto_orbit = !*auto_orbit;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_auto_orbit(*auto_orbit);
+            }
+            cx.notify();
+        }
+    }
+
+    fn reset_gpu_camera(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.gpu.borrow().as_ref() {
+            host.reset_camera();
+        }
+        cx.notify();
+    }
+
+    fn run_gpu_compute(&mut self, wg: Option<u32>, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { workgroups, .. } = &mut self.content {
+            if let Some(next_wg) = wg {
+                *workgroups = next_wg;
+            }
+            let count = *workgroups;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.trigger_compute_dispatch(count);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn open_web(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_gpu_visibility(false);
+        self.gpu_poll_task = None;
         let url = normalize_url(&url);
         let viewport = match &self.content {
             PreviewContent::Web { viewport, .. } => *viewport,
@@ -641,7 +938,339 @@ impl PreviewPane {
                                         this.set_viewport(ViewportPreset::Mobile, cx);
                                     },
                                 )),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("web-switch-gpu")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Cpu)
+                                    .label("WebGPU")
+                                    .tooltip("Open Native wgpu Viewport (WGSL / 3D / Compute)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_gpu_playground(cx);
+                                    })),
                             ),
+                    )
+                    .into_any_element()
+            }
+            PreviewContent::Gpu {
+                mode,
+                title,
+                paused,
+                auto_orbit,
+                shading,
+                workgroups,
+                ..
+            } => {
+                let status = self.gpu_status();
+                let mode_pill = |id: &'static str, target: GpuMode, active: bool| {
+                    h_flex()
+                        .id(id)
+                        .px_1p5()
+                        .row_compact()
+                        .radius_control()
+                        .text_meta()
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(c::element_selected())
+                                .text_color(c::text())
+                                .font_medium()
+                        })
+                        .when(!active, |d| {
+                            d.text_color(c::text_muted())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        })
+                        .child(target.label())
+                };
+                let shade_pill = |id: &'static str, target: ShadingMode, active: bool| {
+                    h_flex()
+                        .id(id)
+                        .px_1p5()
+                        .row_compact()
+                        .radius_control()
+                        .text_meta()
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(c::element_selected())
+                                .text_color(c::text())
+                                .font_medium()
+                        })
+                        .when(!active, |d| {
+                            d.text_color(c::text_muted())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        })
+                        .child(target.label())
+                };
+                let adapter_badge = if !status.backend.is_empty() {
+                    let short_gpu: String = status.adapter_name.chars().take(24).collect();
+                    format!("{} · {}", status.backend, short_gpu)
+                } else {
+                    "wgpu".to_owned()
+                };
+                let perf_label = if status.fps > 1.0 {
+                    format!("{:.0} FPS · {:.1} ms", status.fps, status.frame_ms)
+                } else if status.frame_ms > 0.0 {
+                    format!("{:.1} ms", status.frame_ms)
+                } else {
+                    "Idle".to_owned()
+                };
+
+                v_flex()
+                    .flex_none()
+                    .bg(c::surface())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .row_tall()
+                            .px_2p5()
+                            .gap_1p5()
+                            .text_meta()
+                            .child(Icon::new(IconName::Cpu).xsmall().text_color(c::accent()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(c::text())
+                                    .child(format!("WebGPU · {title}")),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .radius_control()
+                                    .bg(c::element())
+                                    .text_color(c::accent())
+                                    .child(adapter_badge),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c::text_subtle())
+                                    .font_family(MONO)
+                                    .child(perf_label),
+                            )
+                            .child(
+                                Button::new("gpu-switch-web")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Globe)
+                                    .label("Web")
+                                    .tooltip("Switch to Web Preview")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let url = this.current_web_url();
+                                        this.open_web(url, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("preview-close-gpu")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close split preview")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_gpu_visibility(false);
+                                        this.gpu_poll_task = None;
+                                        cx.emit(PreviewEvent::Close);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .row()
+                            .px_2()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(c::border())
+                            .child(
+                                mode_pill(
+                                    "gpu-mode-shader",
+                                    GpuMode::Shader,
+                                    *mode == GpuMode::Shader,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_gpu_mode(GpuMode::Shader, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                mode_pill(
+                                    "gpu-mode-model",
+                                    GpuMode::Model,
+                                    *mode == GpuMode::Model,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_gpu_mode(GpuMode::Model, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                mode_pill(
+                                    "gpu-mode-compute",
+                                    GpuMode::Compute,
+                                    *mode == GpuMode::Compute,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_gpu_mode(GpuMode::Compute, cx);
+                                    },
+                                )),
+                            )
+                            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(c::border()))
+                            .when(*mode == GpuMode::Shader, |row| {
+                                row.child(
+                                    Button::new("gpu-play-pause")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if *paused { "Play" } else { "Pause" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_gpu_paused(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gpu-reset-time")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Reset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_gpu_time(cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child("Live WGSL · drag to feed u.mouse"),
+                                )
+                            })
+                            .when(*mode == GpuMode::Model, |row| {
+                                let stats_text = status
+                                    .model_stats
+                                    .as_ref()
+                                    .map(|s| s.summary_line())
+                                    .unwrap_or_else(|| {
+                                        "Drag orbit · Right-drag pan · Wheel zoom".into()
+                                    });
+                                row.child(
+                                    shade_pill(
+                                        "gpu-shade-lit",
+                                        ShadingMode::Lit,
+                                        *shading == ShadingMode::Lit,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.set_gpu_shading(ShadingMode::Lit, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    shade_pill(
+                                        "gpu-shade-wire",
+                                        ShadingMode::Wireframe,
+                                        *shading == ShadingMode::Wireframe,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.set_gpu_shading(ShadingMode::Wireframe, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    shade_pill(
+                                        "gpu-shade-norm",
+                                        ShadingMode::Normals,
+                                        *shading == ShadingMode::Normals,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.set_gpu_shading(ShadingMode::Normals, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new("gpu-orbit-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if *auto_orbit { "Spin: On" } else { "Spin" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_gpu_orbit(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gpu-cam-reset")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip("Reset camera framing")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_gpu_camera(cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child(stats_text),
+                                )
+                            })
+                            .when(*mode == GpuMode::Compute, |row| {
+                                let wg_now = *workgroups;
+                                let dispatch_meta = status
+                                    .compute_readback
+                                    .as_ref()
+                                    .map(|rb| {
+                                        format!(
+                                            "#{} · {} wg · {:.2} ms",
+                                            rb.dispatch_count, rb.workgroups, rb.elapsed_ms
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "Ready".into());
+                                row.child(
+                                    Button::new("gpu-compute-run")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Run Dispatch")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_gpu_compute(None, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gpu-wg-4")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(format!("wg:{wg_now}"))
+                                        .tooltip("Cycle workgroups (1 / 4 / 16)")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = match wg_now {
+                                                1 => 4,
+                                                4 => 16,
+                                                _ => 1,
+                                            };
+                                            this.run_gpu_compute(Some(next), cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .font_family(MONO)
+                                        .child(dispatch_meta),
+                                )
+                            }),
                     )
                     .into_any_element()
             }
@@ -751,6 +1380,136 @@ impl Render for PreviewPane {
                     )
                     .into_any_element()
             }
+            PreviewContent::Gpu {
+                mode,
+                shader_source,
+                compute_source,
+                loaded_model,
+                model_error,
+                ..
+            } => {
+                let gpu_slot = self.gpu.clone();
+                let err_slot = self.gpu_error.clone();
+                let mode_val = *mode;
+                let init_shader = shader_source.clone();
+                let init_compute = compute_source.clone();
+                let init_model = loaded_model.as_deref().cloned();
+                let obscured = self.obscured;
+
+                let status = self.gpu_status();
+                let init_err = err_slot.borrow().clone().or(status.init_error.clone());
+                let active_err = model_error.clone().or(status.compile_error.clone());
+                let readback_lines = if *mode == GpuMode::Compute {
+                    status
+                        .compute_readback
+                        .as_ref()
+                        .map(|rb| rb.preview_lines())
+                } else {
+                    None
+                };
+
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(c::editor_dark())
+                    .when_some(active_err, |col, err| {
+                        col.child(
+                            div()
+                                .id("gpu-compile-error")
+                                .flex_none()
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
+                                .px_3()
+                                .py_2()
+                                .bg(c::surface())
+                                .border_b_1()
+                                .border_color(c::red())
+                                .font_family(MONO)
+                                .text_meta()
+                                .text_color(c::red())
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .bg(c::editor_dark())
+                            .when_some(init_err, |d, msg| {
+                                d.child(
+                                    v_flex()
+                                        .size_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .p_6()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .large()
+                                                .text_color(c::yellow()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_meta()
+                                                .text_color(c::text_muted())
+                                                .child(msg),
+                                        ),
+                                )
+                            })
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        sync_child_gpu_viewport(
+                                            &gpu_slot,
+                                            &err_slot,
+                                            mode_val,
+                                            &init_shader,
+                                            &init_compute,
+                                            &init_model,
+                                            bounds,
+                                            obscured,
+                                            window,
+                                        );
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                    )
+                    .when_some(readback_lines, |col, lines| {
+                        col.child(
+                            v_flex()
+                                .id("gpu-compute-readback")
+                                .flex_none()
+                                .h(px(128.))
+                                .overflow_y_scroll()
+                                .px_3()
+                                .py_2()
+                                .gap_0p5()
+                                .bg(c::surface())
+                                .border_t_1()
+                                .border_color(c::border())
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .font_semibold()
+                                        .text_color(c::accent())
+                                        .child("STORAGE BUFFER OUTPUT (first 24 × f32 / hex)"),
+                                )
+                                .children(lines.into_iter().map(|line| {
+                                    div()
+                                        .font_family(MONO)
+                                        .text_meta()
+                                        .text_color(c::text_muted())
+                                        .child(line)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
         };
 
         v_flex()
@@ -836,6 +1595,52 @@ fn sync_child_webview(
             let _ = host.webview.set_visible(should_show);
             host.visible = should_show;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_child_gpu_viewport(
+    slot: &Rc<RefCell<Option<GpuViewportHost>>>,
+    err_slot: &Rc<RefCell<Option<String>>>,
+    mode: GpuMode,
+    shader_source: &str,
+    compute_source: &str,
+    model: &Option<LoadedModel>,
+    bounds: Bounds<Pixels>,
+    obscured: bool,
+    window: &Window,
+) {
+    let w = f32::from(bounds.size.width).max(0.);
+    let h = f32::from(bounds.size.height).max(0.);
+    let should_show = !obscured && w >= 16. && h >= 16.;
+
+    let mut guard = slot.borrow_mut();
+    if guard.is_none() {
+        if !should_show || err_slot.borrow().is_some() {
+            return;
+        }
+        match GpuViewportHost::spawn(
+            window,
+            bounds,
+            mode,
+            Some(shader_source.to_owned()),
+            Some(compute_source.to_owned()),
+            model.clone(),
+        ) {
+            Ok(host) => {
+                *guard = Some(host);
+            }
+            Err(err) => {
+                *err_slot.borrow_mut() = Some(format!(
+                    "Native WebGPU (wgpu) viewport could not start: {err}"
+                ));
+            }
+        }
+        return;
+    }
+
+    if let Some(host) = guard.as_mut() {
+        host.sync_bounds(bounds, should_show, window);
     }
 }
 

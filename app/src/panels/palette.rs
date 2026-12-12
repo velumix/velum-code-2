@@ -18,6 +18,7 @@ enum PaletteItem {
     SyncDiskChanges,
     GojoSync(crate::toolchains::GojoAction),
     TogglePreview,
+    OpenGpuPlayground,
     ToggleSplitEditor,
     ToggleSoftWrap,
     SendSelectionToAgent,
@@ -142,9 +143,14 @@ impl Workspace {
             );
         }
         push(
-            "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)".into(),
+            "Toggle Split Preview — Web / Image / Markdown / GPU (Ctrl+Shift+V)".into(),
             "Preview",
             PaletteItem::TogglePreview,
+        );
+        push(
+            "Open Native WebGPU Viewport — WGSL Shader / 3D Model / Compute".into(),
+            "WebGPU",
+            PaletteItem::OpenGpuPlayground,
         );
         push(
             "Toggle Split Editor Pane (Ctrl+\\)".into(),
@@ -507,6 +513,7 @@ impl Workspace {
             PaletteItem::SyncDiskChanges => self.sync_disk_changes(Some(window), cx),
             PaletteItem::GojoSync(action) => self.run_gojo_action(action, cx),
             PaletteItem::TogglePreview => self.toggle_preview(window, cx),
+            PaletteItem::OpenGpuPlayground => self.open_gpu_playground(cx),
             PaletteItem::ToggleSplitEditor => self.toggle_split_editor(window, cx),
             PaletteItem::ToggleSoftWrap => self.toggle_soft_wrap(window, cx),
             PaletteItem::SendSelectionToAgent => self.send_selection_to_agent(window, cx),

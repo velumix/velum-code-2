@@ -8,6 +8,7 @@ mod editor;
 mod explorer;
 mod ext_host;
 mod extensions;
+mod gpu_viewport;
 mod jupyter;
 mod languages;
 mod lsp;

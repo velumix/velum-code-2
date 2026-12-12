@@ -58,8 +58,28 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if crate::gpu_viewport::is_model_path(&path) {
+            self.preview_open = true;
+            self.preview.update(cx, |p, cx| {
+                p.set_obscured(false, cx);
+                p.open_model(path, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let open_wgsl_preview = crate::gpu_viewport::is_wgsl_path(&path)
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+            .map(|src| (path.clone(), src));
         self.active_editor()
             .update(cx, |e, cx| e.open_file(path, row, col, window, cx));
+        if let Some((wgsl_path, src)) = open_wgsl_preview {
+            self.preview_open = true;
+            self.preview.update(cx, |p, cx| {
+                p.set_obscured(false, cx);
+                p.open_wgsl(wgsl_path, src, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -174,6 +194,10 @@ impl Workspace {
             p.set_obscured(false, cx);
             if preview::is_image_path(&path) {
                 p.open_image(path, cx);
+            } else if crate::gpu_viewport::is_model_path(&path) {
+                p.open_model(path, cx);
+            } else if crate::gpu_viewport::is_wgsl_path(&path) {
+                p.open_wgsl(path, content, cx);
             } else if preview::is_markdown_path(&path) {
                 p.open_markdown(path, content, cx);
             } else if preview::is_html_path(&path) {
@@ -194,7 +218,10 @@ impl Workspace {
             return;
         }
         if let Some((path, content)) = self.active_editor().read(cx).active_file_snapshot(cx) {
-            if preview::is_markdown_path(&path) || preview::is_html_path(&path) {
+            if preview::is_markdown_path(&path)
+                || preview::is_html_path(&path)
+                || crate::gpu_viewport::is_wgsl_path(&path)
+            {
                 self.open_file_preview(path, content, window, cx);
                 return;
             }
@@ -205,6 +232,26 @@ impl Workspace {
             p.set_obscured(false, cx);
             let url = p.current_web_url();
             p.open_web(url, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_gpu_playground(&mut self, cx: &mut Context<Self>) {
+        self.view = ViewKind::Editor;
+        self.preview_open = true;
+        if let Some((path, content)) = self.active_editor().read(cx).active_file_snapshot(cx) {
+            if crate::gpu_viewport::is_wgsl_path(&path) {
+                self.preview.update(cx, |p, cx| {
+                    p.set_obscured(false, cx);
+                    p.open_wgsl(path, content, cx);
+                });
+                cx.notify();
+                return;
+            }
+        }
+        self.preview.update(cx, |p, cx| {
+            p.set_obscured(false, cx);
+            p.open_gpu_playground(cx);
         });
         cx.notify();
     }

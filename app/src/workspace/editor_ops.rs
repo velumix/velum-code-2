@@ -150,6 +150,7 @@ impl Workspace {
                 if self.preview_open {
                     self.preview.update(cx, |p, cx| {
                         p.update_markdown_if_matching(path, content.clone(), cx);
+                        p.update_wgsl_if_matching(path, content.clone(), cx);
                     });
                 }
             }

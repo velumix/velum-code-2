@@ -1,0 +1,2620 @@
+//! Native WebGPU / `wgpu` (DX12 / Vulkan) viewport embedded directly inside
+//! VelumCode's GPUI Split Preview via a bounds-synced child Win32 `HWND`.
+//!
+//! Zero browser, zero WebView2 — runs on a dedicated GPU render thread and
+//! sleeps on a `Condvar` (0.0% idle CPU/GPU) whenever hidden, paused, or idle:
+//! - **Live `.wgsl` Shader Playground**: hot-reloads fragment shaders as you
+//!   type with `resolution`, `time`, `frame`, `mouse` uniforms, FPS/frame-time
+//!   HUD, and non-panicking `wgpu` validation error reporting.
+//! - **Native 3D Model Viewer (`.glb`, `.gltf`, `.obj`)**: parses meshes +
+//!   materials, auto-frames the camera, supports mouse orbit/pan/zoom, Lit /
+//!   Wireframe / Normals shading modes, optional auto-orbit, and mesh stats.
+//! - **Compute Shader Runner (`@compute`)**: dispatches WGSL compute kernels
+//!   over a 256-element `storage, read_write` buffer + uniforms, reads back the
+//!   results for live `f32`/`u32`/`hex` inspection, and visualizes the buffer
+//!   as a live GPU bar/heatmap right on the viewport.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bytemuck::{Pod, Zeroable};
+use gpui::{Bounds, Pixels, Window};
+
+/// Number of `f32` / `u32` elements in the default compute storage buffer.
+pub const COMPUTE_BUFFER_LEN: usize = 256;
+
+const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj"];
+
+pub fn is_wgsl_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wgsl"))
+}
+
+pub fn is_model_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            MODEL_EXTENSIONS
+                .iter()
+                .any(|cand| cand.eq_ignore_ascii_case(ext))
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuMode {
+    Shader,
+    Model,
+    Compute,
+}
+
+impl GpuMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shader => "Shader",
+            Self::Model => "3D Model",
+            Self::Compute => "Compute",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadingMode {
+    Lit,
+    Wireframe,
+    Normals,
+}
+
+impl ShadingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lit => "Lit",
+            Self::Wireframe => "Wireframe",
+            Self::Normals => "Normals",
+        }
+    }
+
+    pub fn shader_index(self) -> u32 {
+        match self {
+            Self::Lit => 0,
+            Self::Normals => 1,
+            Self::Wireframe => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgslKind {
+    Fragment,
+    Compute,
+}
+
+/// Inspects WGSL source to decide whether it is a `@compute` kernel or a
+/// render (`@fragment`) shader.
+pub fn detect_wgsl_kind(source: &str) -> WgslKind {
+    let has_compute = source.contains("@compute");
+    let has_fragment = source.contains("@fragment");
+    if has_compute && !has_fragment {
+        WgslKind::Compute
+    } else {
+        WgslKind::Fragment
+    }
+}
+
+/// Built-in animated spectrum plasma shader shown when opening the GPU
+/// Playground directly without a `.wgsl` file open.
+pub const DEFAULT_DEMO_SHADER: &str = r#"// VelumCode Native WebGPU (WGSL) Playground
+// Uniforms bound at @group(0) @binding(0):
+//   u.resolution: vec2<f32>, u.time: f32, u.frame: u32, u.mouse: vec4<f32>
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let res = max(u.resolution, vec2<f32>(1.0, 1.0));
+    let uv = (pos.xy - 0.5 * res) / min(res.x, res.y);
+    let m = (u.mouse.xy - 0.5 * res) / min(res.x, res.y);
+    let t = u.time * 0.85;
+
+    var p = uv;
+    if (u.mouse.z > 0.5) {
+        p = p - m * 0.35;
+    }
+
+    let r = length(p);
+    let a = atan2(p.y, p.x);
+    let wave = sin(r * 10.0 - t * 2.6 + sin(a * 3.0 + t)) * 0.5 + 0.5;
+    let ribbon = smoothstep(0.08, 0.0, abs(p.y + 0.22 * sin(p.x * 4.5 + t * 1.4)) - 0.02);
+
+    // Velum spectrum palette (cyan -> blue -> purple -> coral)
+    let c1 = vec3<f32>(0.0, 0.90, 1.0);
+    let c2 = vec3<f32>(0.45, 0.68, 0.91);
+    let c3 = vec3<f32>(0.78, 0.47, 0.87);
+    let c4 = vec3<f32>(1.0, 0.48, 0.27);
+
+    let band = fract(wave * 0.65 + p.x * 0.35 + t * 0.08);
+    var col = mix(c1, c2, smoothstep(0.0, 0.33, band));
+    col = mix(col, c3, smoothstep(0.33, 0.66, band));
+    col = mix(col, c4, smoothstep(0.66, 1.0, band));
+
+    let bg = vec3<f32>(0.09, 0.10, 0.14);
+    let glow = exp(-r * 2.2) * (0.45 + 0.55 * wave);
+    let final_rgb = mix(bg, col, clamp(glow + ribbon * 0.75, 0.0, 1.0));
+    return vec4<f32>(final_rgb, 1.0);
+}
+"#;
+
+/// Built-in WGSL `@compute` demo kernel over 256 floats.
+pub const DEFAULT_COMPUTE_SHADER: &str = r#"// VelumCode Native WebGPU Compute Runner (@compute)
+// @group(0) @binding(0): var<storage, read_write> data: array<f32>; (256 floats)
+// @group(0) @binding(1): var<uniform> u: ComputeUniforms; (time, dispatch_count, len, pad)
+
+struct ComputeUniforms {
+    time: f32,
+    dispatch_count: u32,
+    len: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> data: array<f32>;
+@group(0) @binding(1) var<uniform> u: ComputeUniforms;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u.len) {
+        return;
+    }
+    let x = f32(i) / max(f32(u.len - 1u), 1.0);
+    let phase = f32(u.dispatch_count) * 0.65 + u.time * 0.25;
+    let harmonic = 0.5 + 0.35 * sin(x * 12.56637 + phase) + 0.15 * cos(x * 31.4159 - phase * 1.7);
+    data[i] = clamp(harmonic, 0.0, 1.0);
+}
+"#;
+
+const FRAGMENT_PREAMBLE: &str = r#"struct Uniforms {
+    resolution: vec2<f32>,
+    time: f32,
+    frame: u32,
+    mouse: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>( 3.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    return vec4<f32>(pos[vi], 0.0, 1.0);
+}
+"#;
+
+const MODEL_SHADER: &str = r#"struct ModelUniforms {
+    mvp: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    mode_and_pad: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> m: ModelUniforms;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+@vertex
+fn vs_model(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.clip_pos = m.mvp * vec4<f32>(v.position, 1.0);
+    out.world_pos = v.position;
+    out.world_normal = normalize(v.normal);
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
+    let mode = m.mode_and_pad.x;
+    if (mode == 2u) {
+        return vec4<f32>(0.45, 0.72, 0.96, 1.0);
+    }
+    let n = normalize(in.world_normal);
+    if (mode == 1u) {
+        return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+    // Lit studio hemisphere + key directional + cool rim + Blinn-Phong specular
+    let key_dir = normalize(vec3<f32>(0.55, 0.80, 0.45));
+    let rim_dir = normalize(vec3<f32>(-0.70, 0.35, -0.60));
+    let view_dir = normalize(m.camera_pos.xyz - in.world_pos);
+    let half_vec = normalize(key_dir + view_dir);
+
+    let ndl = max(dot(n, key_dir), 0.0);
+    let rim = max(dot(n, rim_dir), 0.0) * 0.28;
+    let spec = pow(max(dot(n, half_vec), 0.0), 40.0) * 0.25;
+    let hemi = mix(vec3<f32>(0.14, 0.16, 0.22), vec3<f32>(0.34, 0.37, 0.45), n.y * 0.5 + 0.5);
+
+    let base = in.color.rgb;
+    let lit = base * (hemi + vec3<f32>(0.92, 0.90, 0.86) * ndl + vec3<f32>(0.45, 0.68, 0.95) * rim)
+        + vec3<f32>(spec);
+    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+const COMPUTE_VIS_SHADER: &str = r#"struct VisUniforms {
+    resolution: vec2<f32>,
+    len: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<storage, read> data: array<f32>;
+@group(0) @binding(1) var<uniform> v: VisUniforms;
+
+@vertex
+fn vs_vis(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>( 3.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    return vec4<f32>(pos[vi], 0.0, 1.0);
+}
+
+@fragment
+fn fs_vis(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let res = max(v.resolution, vec2<f32>(1.0, 1.0));
+    let uv = pos.xy / res;
+    let y = 1.0 - uv.y;
+    let n = max(v.len, 1u);
+    let idx = min(u32(uv.x * f32(n)), n - 1u);
+    let raw = data[idx];
+    let val = clamp(raw, 0.0, 1.0);
+
+    let bg = vec3<f32>(0.10, 0.11, 0.15);
+    let grid = select(0.0, 0.06, fract(y * 8.0) < 0.02 || fract(uv.x * 16.0) < 0.015);
+    let bar_mask = smoothstep(val + 0.008, val - 0.004, y);
+    let top_line = smoothstep(0.014, 0.0, abs(y - val));
+
+    let c_low = vec3<f32>(0.24, 0.56, 0.90);
+    let c_mid = vec3<f32>(0.68, 0.47, 0.87);
+    let c_hi  = vec3<f32>(0.0, 0.90, 0.78);
+    var bar_col = mix(c_low, c_mid, smoothstep(0.0, 0.6, val));
+    bar_col = mix(bar_col, c_hi, smoothstep(0.6, 1.0, val));
+
+    var col = bg + vec3<f32>(grid);
+    col = mix(col, bar_col * (0.45 + 0.55 * (y / max(val, 0.001))), bar_mask * 0.85);
+    col = mix(col, vec3<f32>(0.95, 0.98, 1.0), top_line * 0.9);
+    return vec4<f32>(col, 1.0);
+}
+"#;
+
+/// Wraps fragment-only WGSL snippets with our standard `Uniforms` struct and
+/// full-screen triangle vertex entry point. Full shaders that already define
+/// `@vertex` are returned unchanged.
+pub fn prepare_fragment_wgsl(user_source: &str) -> (String, String, String) {
+    let vs_entry = find_entry_point(user_source, "@vertex").unwrap_or_else(|| "vs_main".to_owned());
+    let fs_entry =
+        find_entry_point(user_source, "@fragment").unwrap_or_else(|| "fs_main".to_owned());
+
+    if user_source.contains("@vertex") {
+        return (user_source.to_owned(), vs_entry, fs_entry);
+    }
+
+    let mut combined = String::with_capacity(FRAGMENT_PREAMBLE.len() + user_source.len() + 2);
+    if !user_source.contains("struct Uniforms") {
+        combined.push_str(FRAGMENT_PREAMBLE);
+        combined.push('\n');
+    } else {
+        // User declared Uniforms themselves; only inject the full-screen triangle vertex shader.
+        combined.push_str(
+            "@vertex\nfn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {\n    var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(3.0, 1.0), vec2<f32>(-1.0, 1.0));\n    return vec4<f32>(pos[vi], 0.0, 1.0);\n}\n",
+        );
+    }
+    combined.push_str(user_source);
+    (combined, "vs_main".to_owned(), fs_entry)
+}
+
+/// Extracts the function name immediately following `@vertex`, `@fragment`, or `@compute`.
+pub fn find_entry_point(source: &str, attr: &str) -> Option<String> {
+    let idx = source.find(attr)?;
+    let rest = &source[idx + attr.len()..];
+    let fn_idx = rest.find("fn ")?;
+    let after_fn = rest[fn_idx + 3..].trim_start();
+    let name: String = after_fn
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShaderUniforms {
+    resolution: [f32; 2],
+    time: f32,
+    frame: u32,
+    mouse: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComputeUniforms {
+    time: f32,
+    dispatch_count: u32,
+    len: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VisUniforms {
+    resolution: [f32; 2],
+    len: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ModelUniforms {
+    mvp: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    mode_and_pad: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelStats {
+    pub name: String,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub submeshes: usize,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+}
+
+impl ModelStats {
+    pub fn dimensions(&self) -> [f32; 3] {
+        [
+            self.bbox_max[0] - self.bbox_min[0],
+            self.bbox_max[1] - self.bbox_min[1],
+            self.bbox_max[2] - self.bbox_min[2],
+        ]
+    }
+
+    pub fn summary_line(&self) -> String {
+        let d = self.dimensions();
+        format!(
+            "{} · {} tris · {} verts · {} mesh{} · {:.2}×{:.2}×{:.2} m",
+            self.name,
+            format_count(self.triangles),
+            format_count(self.vertices),
+            self.submeshes,
+            if self.submeshes == 1 { "" } else { "es" },
+            d[0],
+            d[1],
+            d[2]
+        )
+    }
+}
+
+fn format_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedModel {
+    pub vertices: Vec<ModelVertex>,
+    pub indices: Vec<u32>,
+    pub wire_indices: Vec<u32>,
+    pub stats: ModelStats,
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+/// Builds a deduplicated-ish edge line-list index buffer from triangle indices
+/// so wireframe rendering works on every GPU without `POLYGON_MODE_LINE`.
+pub fn build_wireframe_indices(tri_indices: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(tri_indices.len() * 2);
+    for &[a, b, c] in tri_indices.as_chunks::<3>().0 {
+        out.extend_from_slice(&[a, b, b, c, c, a]);
+    }
+    out
+}
+
+/// Loads a `.glb`, `.gltf`, or `.obj` 3D mesh from disk into GPU-ready vertex
+/// and index buffers with computed normals and bounding box statistics.
+pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Model")
+        .to_owned();
+
+    let (vertices, indices, submeshes) = match ext.as_str() {
+        "glb" | "gltf" => load_gltf_mesh(path)?,
+        "obj" => load_obj_mesh(path)?,
+        _ => {
+            return Err(format!(
+                "Unsupported 3D model format '.{ext}'. Supported: .glb, .gltf, .obj"
+            ))
+        }
+    };
+
+    if vertices.is_empty() || indices.len() < 3 {
+        return Err("3D model contains no renderable triangle geometry.".into());
+    }
+
+    let mut min_v = [f32::INFINITY; 3];
+    let mut max_v = [f32::NEG_INFINITY; 3];
+    for v in &vertices {
+        for i in 0..3 {
+            min_v[i] = min_v[i].min(v.position[i]);
+            max_v[i] = max_v[i].max(v.position[i]);
+        }
+    }
+    let center = [
+        (min_v[0] + max_v[0]) * 0.5,
+        (min_v[1] + max_v[1]) * 0.5,
+        (min_v[2] + max_v[2]) * 0.5,
+    ];
+    let mut radius_sq: f32 = 0.0;
+    for v in &vertices {
+        let dx = v.position[0] - center[0];
+        let dy = v.position[1] - center[1];
+        let dz = v.position[2] - center[2];
+        radius_sq = radius_sq.max(dx * dx + dy * dy + dz * dz);
+    }
+    let radius = radius_sq.sqrt().max(0.05);
+    let wire_indices = build_wireframe_indices(&indices);
+    let stats = ModelStats {
+        name,
+        vertices: vertices.len(),
+        triangles: indices.len() / 3,
+        submeshes: submeshes.max(1),
+        bbox_min: min_v,
+        bbox_max: max_v,
+    };
+
+    Ok(LoadedModel {
+        vertices,
+        indices,
+        wire_indices,
+        stats,
+        center,
+        radius,
+    })
+}
+
+fn load_gltf_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), String> {
+    let (doc, buffers, _images) =
+        gltf::import(path).map_err(|e| format!("Failed to parse glTF/GLB: {e}"))?;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut submeshes = 0usize;
+
+    let identity = mat4_identity();
+    let mut visited_scene = false;
+    for scene in doc.scenes() {
+        visited_scene = true;
+        for node in scene.nodes() {
+            collect_gltf_node(
+                &node,
+                &identity,
+                &buffers,
+                &mut vertices,
+                &mut indices,
+                &mut submeshes,
+            );
+        }
+    }
+    if !visited_scene {
+        for mesh in doc.meshes() {
+            collect_gltf_mesh(
+                &mesh,
+                &identity,
+                &buffers,
+                &mut vertices,
+                &mut indices,
+                &mut submeshes,
+            );
+        }
+    }
+
+    Ok((vertices, indices, submeshes))
+}
+
+fn collect_gltf_node(
+    node: &gltf::Node,
+    parent: &[[f32; 4]; 4],
+    buffers: &[gltf::buffer::Data],
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    submeshes: &mut usize,
+) {
+    let local = node.transform().matrix();
+    let world = mat4_mul(parent, &local);
+    if let Some(mesh) = node.mesh() {
+        collect_gltf_mesh(&mesh, &world, buffers, vertices, indices, submeshes);
+    }
+    for child in node.children() {
+        collect_gltf_node(&child, &world, buffers, vertices, indices, submeshes);
+    }
+}
+
+fn collect_gltf_mesh(
+    mesh: &gltf::Mesh,
+    world: &[[f32; 4]; 4],
+    buffers: &[gltf::buffer::Data],
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    submeshes: &mut usize,
+) {
+    for prim in mesh.primitives() {
+        if prim.mode() != gltf::mesh::Mode::Triangles {
+            continue;
+        }
+        let reader = prim.reader(|buf| Some(&buffers[buf.index()]));
+        let Some(pos_iter) = reader.read_positions() else {
+            continue;
+        };
+        let positions: Vec<[f32; 3]> = pos_iter.map(|p| transform_point(world, p)).collect();
+        if positions.is_empty() {
+            continue;
+        }
+        let base_color = prim.material().pbr_metallic_roughness().base_color_factor();
+        let prim_indices: Vec<u32> = match reader.read_indices() {
+            Some(read) => read.into_u32().collect(),
+            None => (0..positions.len() as u32).collect(),
+        };
+        let normals: Vec<[f32; 3]> = match reader.read_normals() {
+            Some(n_iter) => n_iter.map(|n| transform_normal(world, n)).collect(),
+            None => compute_smooth_normals(&positions, &prim_indices),
+        };
+        let vert_colors: Option<Vec<[f32; 4]>> =
+            reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
+
+        let base_vertex = vertices.len() as u32;
+        for (i, &pos) in positions.iter().enumerate() {
+            let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let color = vert_colors
+                .as_ref()
+                .and_then(|vc| vc.get(i).copied())
+                .map(|c| {
+                    [
+                        c[0] * base_color[0],
+                        c[1] * base_color[1],
+                        c[2] * base_color[2],
+                        c[3] * base_color[3],
+                    ]
+                })
+                .unwrap_or(base_color);
+            vertices.push(ModelVertex {
+                position: pos,
+                normal,
+                color,
+            });
+        }
+        for idx in prim_indices {
+            if (idx as usize) < positions.len() {
+                indices.push(base_vertex + idx);
+            }
+        }
+        *submeshes += 1;
+    }
+}
+
+fn load_obj_mesh(path: &Path) -> Result<(Vec<ModelVertex>, Vec<u32>, usize), String> {
+    let (models, materials_res) = tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS)
+        .map_err(|e| format!("Failed to parse OBJ: {e}"))?;
+    let materials = materials_res.unwrap_or_default();
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut submeshes = 0usize;
+
+    for model in models {
+        let mesh = model.mesh;
+        if mesh.positions.len() < 9 || mesh.indices.len() < 3 {
+            continue;
+        }
+        let positions: Vec<[f32; 3]> = mesh.positions.as_chunks::<3>().0.to_vec();
+        let normals: Vec<[f32; 3]> = if mesh.normals.len() == mesh.positions.len() {
+            mesh.normals
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&c| normalize3(c))
+                .collect()
+        } else {
+            compute_smooth_normals(&positions, &mesh.indices)
+        };
+        let color = mesh
+            .material_id
+            .and_then(|id| materials.get(id))
+            .and_then(|mat| mat.diffuse)
+            .map(|d| [d[0], d[1], d[2], 1.0])
+            .unwrap_or([0.76, 0.80, 0.86, 1.0]);
+
+        let base_vertex = vertices.len() as u32;
+        for (i, &pos) in positions.iter().enumerate() {
+            vertices.push(ModelVertex {
+                position: pos,
+                normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                color,
+            });
+        }
+        for idx in mesh.indices {
+            if (idx as usize) < positions.len() {
+                indices.push(base_vertex + idx);
+            }
+        }
+        submeshes += 1;
+    }
+
+    Ok((vertices, indices, submeshes))
+}
+
+fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut accum = vec![[0.0f32; 3]; positions.len()];
+    for &[ta, tb, tc] in indices.as_chunks::<3>().0 {
+        let (ia, ib, ic) = (ta as usize, tb as usize, tc as usize);
+        if ia >= positions.len() || ib >= positions.len() || ic >= positions.len() {
+            continue;
+        }
+        let a = positions[ia];
+        let b = positions[ib];
+        let c = positions[ic];
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = cross3(ab, ac);
+        for &idx in &[ia, ib, ic] {
+            accum[idx][0] += n[0];
+            accum[idx][1] += n[1];
+            accum[idx][2] += n[2];
+        }
+    }
+    accum.into_iter().map(normalize3).collect()
+}
+
+/// Creates a lightweight procedural fallback cube mesh so Model mode always has
+/// clean geometry even if opened without a file yet.
+pub fn demo_cube_model() -> LoadedModel {
+    type CubeFace = ([f32; 3], [[f32; 3]; 4], [f32; 4]);
+    let faces: [CubeFace; 6] = [
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [-0.6, -0.6, 0.6],
+                [0.6, -0.6, 0.6],
+                [0.6, 0.6, 0.6],
+                [-0.6, 0.6, 0.6],
+            ],
+            [0.45, 0.68, 0.91, 1.0],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [0.6, -0.6, -0.6],
+                [-0.6, -0.6, -0.6],
+                [-0.6, 0.6, -0.6],
+                [0.6, 0.6, -0.6],
+            ],
+            [0.78, 0.47, 0.87, 1.0],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [-0.6, 0.6, 0.6],
+                [0.6, 0.6, 0.6],
+                [0.6, 0.6, -0.6],
+                [-0.6, 0.6, -0.6],
+            ],
+            [0.34, 0.80, 0.82, 1.0],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-0.6, -0.6, -0.6],
+                [0.6, -0.6, -0.6],
+                [0.6, -0.6, 0.6],
+                [-0.6, -0.6, 0.6],
+            ],
+            [0.63, 0.76, 0.51, 1.0],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [0.6, -0.6, 0.6],
+                [0.6, -0.6, -0.6],
+                [0.6, 0.6, -0.6],
+                [0.6, 0.6, 0.6],
+            ],
+            [0.87, 0.76, 0.52, 1.0],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-0.6, -0.6, -0.6],
+                [-0.6, -0.6, 0.6],
+                [-0.6, 0.6, 0.6],
+                [-0.6, 0.6, -0.6],
+            ],
+            [0.82, 0.45, 0.47, 1.0],
+        ),
+    ];
+
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (normal, quad, color) in faces {
+        let base = vertices.len() as u32;
+        for pos in quad {
+            vertices.push(ModelVertex {
+                position: pos,
+                normal,
+                color,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let wire_indices = build_wireframe_indices(&indices);
+    LoadedModel {
+        vertices,
+        indices,
+        wire_indices,
+        stats: ModelStats {
+            name: "Velum Demo Cube".into(),
+            vertices: 24,
+            triangles: 12,
+            submeshes: 1,
+            bbox_min: [-0.6, -0.6, -0.6],
+            bbox_max: [0.6, 0.6, 0.6],
+        },
+        center: [0.0, 0.0, 0.0],
+        radius: 1.04,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ComputeReadback {
+    pub dispatch_count: u32,
+    pub workgroups: u32,
+    pub elapsed_ms: f32,
+    pub values: Vec<f32>,
+}
+
+impl ComputeReadback {
+    /// Formats a compact human-readable table of the first 16 values as `f32`, `u32`, and `hex`.
+    pub fn preview_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (row, chunk) in self
+            .values
+            .iter()
+            .take(24)
+            .collect::<Vec<_>>()
+            .chunks(4)
+            .enumerate()
+        {
+            let base = row * 4;
+            let cells: Vec<String> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, &&val)| {
+                    let bits = val.to_bits();
+                    format!("[{:02}] {:.4} (0x{:08x})", base + i, val, bits)
+                })
+                .collect();
+            lines.push(cells.join("   "));
+        }
+        lines
+    }
+}
+
+/// Live telemetry and diagnostics snapshot read by GPUI's `PreviewPane` header.
+#[derive(Clone, Debug, Default)]
+pub struct GpuStatus {
+    pub adapter_name: String,
+    pub backend: String,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub init_error: Option<String>,
+    pub compile_error: Option<String>,
+    pub model_stats: Option<ModelStats>,
+    pub compute_readback: Option<ComputeReadback>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrbitCamera {
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    target: [f32; 3],
+    default_target: [f32; 3],
+    default_distance: f32,
+}
+
+impl OrbitCamera {
+    fn for_bounds(center: [f32; 3], radius: f32) -> Self {
+        let distance = (radius * 2.75).max(0.25);
+        Self {
+            yaw: 0.65,
+            pitch: 0.42,
+            distance,
+            target: center,
+            default_target: center,
+            default_distance: distance,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.yaw = 0.65;
+        self.pitch = 0.42;
+        self.target = self.default_target;
+        self.distance = self.default_distance;
+    }
+
+    fn eye(&self) -> [f32; 3] {
+        let cp = self.pitch.cos();
+        [
+            self.target[0] + self.distance * cp * self.yaw.sin(),
+            self.target[1] + self.distance * self.pitch.sin(),
+            self.target[2] + self.distance * cp * self.yaw.cos(),
+        ]
+    }
+
+    fn mvp(&self, aspect: f32) -> ([[f32; 4]; 4], [f32; 3]) {
+        let eye = self.eye();
+        let view = mat4_look_at(eye, self.target, [0.0, 1.0, 0.0]);
+        let near = (self.distance * 0.01).max(0.01);
+        let far = (self.distance * 50.0).max(100.0);
+        let proj = mat4_perspective(45.0_f32.to_radians(), aspect.max(0.1), near, far);
+        (mat4_mul(&proj, &view), eye)
+    }
+}
+
+struct SharedState {
+    mode: GpuMode,
+    visible: bool,
+    paused: bool,
+    auto_orbit: bool,
+    shading: ShadingMode,
+    size: (u32, u32),
+    resize_dirty: bool,
+    redraw_dirty: bool,
+    pending_shader: Option<String>,
+    pending_compute: Option<String>,
+    dispatch_requested: bool,
+    workgroups: u32,
+    pending_model: Option<LoadedModel>,
+    reset_time: bool,
+    reset_camera: bool,
+    camera: OrbitCamera,
+    mouse_xy: [f32; 2],
+    mouse_down: bool,
+    mouse_right_down: bool,
+    last_mouse: Option<[f32; 2]>,
+    shutdown: bool,
+}
+
+struct GpuShared {
+    state: Mutex<SharedState>,
+    wake: Condvar,
+    status: Mutex<GpuStatus>,
+}
+
+impl GpuShared {
+    fn notify(&self) {
+        self.wake.notify_all();
+    }
+}
+
+static HWND_REGISTRY: LazyLock<Mutex<HashMap<isize, Arc<GpuShared>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Owns the native child Win32 `HWND` and the background `wgpu` render thread.
+pub struct GpuViewportHost {
+    shared: Arc<GpuShared>,
+    #[cfg(windows)]
+    hwnd_raw: isize,
+    last_bounds: Option<(i32, i32, i32, i32)>,
+    visible: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GpuViewportHost {
+    pub fn spawn(
+        window: &Window,
+        bounds: Bounds<Pixels>,
+        initial_mode: GpuMode,
+        initial_shader: Option<String>,
+        initial_compute: Option<String>,
+        initial_model: Option<LoadedModel>,
+    ) -> Result<Self, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                window,
+                bounds,
+                initial_mode,
+                initial_shader,
+                initial_compute,
+                initial_model,
+            );
+            Err("Native child-HWND wgpu viewport is currently implemented for Windows.".into())
+        }
+
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+            let handle = HasWindowHandle::window_handle(window)
+                .map_err(|e| format!("Could not read GPUI window handle: {e}"))?;
+            let parent_hwnd = match handle.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get(),
+                _ => return Err("GPUI window does not expose a Win32 HWND.".into()),
+            };
+
+            let scale = window.scale_factor();
+            let px_x = (f32::from(bounds.origin.x) * scale).round() as i32;
+            let px_y = (f32::from(bounds.origin.y) * scale).round() as i32;
+            let px_w = ((f32::from(bounds.size.width) * scale).round() as i32).max(16);
+            let px_h = ((f32::from(bounds.size.height) * scale).round() as i32).max(16);
+
+            let child_hwnd = create_child_hwnd(parent_hwnd, px_x, px_y, px_w, px_h)?;
+
+            let camera = initial_model
+                .as_ref()
+                .map(|m| OrbitCamera::for_bounds(m.center, m.radius))
+                .unwrap_or_else(|| OrbitCamera::for_bounds([0.0, 0.0, 0.0], 1.04));
+
+            let shared = Arc::new(GpuShared {
+                state: Mutex::new(SharedState {
+                    mode: initial_mode,
+                    visible: true,
+                    paused: false,
+                    auto_orbit: false,
+                    shading: ShadingMode::Lit,
+                    size: (px_w as u32, px_h as u32),
+                    resize_dirty: false,
+                    redraw_dirty: true,
+                    pending_shader: Some(
+                        initial_shader.unwrap_or_else(|| DEFAULT_DEMO_SHADER.to_owned()),
+                    ),
+                    pending_compute: Some(
+                        initial_compute.unwrap_or_else(|| DEFAULT_COMPUTE_SHADER.to_owned()),
+                    ),
+                    dispatch_requested: initial_mode == GpuMode::Compute,
+                    workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
+                    pending_model: initial_model,
+                    reset_time: false,
+                    reset_camera: false,
+                    camera,
+                    mouse_xy: [0.0, 0.0],
+                    mouse_down: false,
+                    mouse_right_down: false,
+                    last_mouse: None,
+                    shutdown: false,
+                }),
+                wake: Condvar::new(),
+                status: Mutex::new(GpuStatus::default()),
+            });
+
+            if let Ok(mut reg) = HWND_REGISTRY.lock() {
+                reg.insert(child_hwnd, shared.clone());
+            }
+
+            let thread_shared = shared.clone();
+            let handle = thread::Builder::new()
+                .name("velum-wgpu-viewport".into())
+                .spawn(move || {
+                    run_gpu_thread(child_hwnd, thread_shared);
+                })
+                .map_err(|e| {
+                    destroy_child_hwnd(child_hwnd);
+                    format!("Failed to spawn wgpu render thread: {e}")
+                })?;
+
+            Ok(Self {
+                shared,
+                hwnd_raw: child_hwnd,
+                last_bounds: Some((px_x, px_y, px_w, px_h)),
+                visible: true,
+                thread: Some(handle),
+            })
+        }
+    }
+
+    pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, visible: bool, window: &Window) {
+        let scale = window.scale_factor();
+        let px_x = (f32::from(bounds.origin.x) * scale).round() as i32;
+        let px_y = (f32::from(bounds.origin.y) * scale).round() as i32;
+        let px_w = (f32::from(bounds.size.width) * scale).round() as i32;
+        let px_h = (f32::from(bounds.size.height) * scale).round() as i32;
+
+        let should_show = visible && px_w >= 16 && px_h >= 16;
+        let rect_key = (px_x, px_y, px_w.max(16), px_h.max(16));
+
+        #[cfg(windows)]
+        {
+            if self.last_bounds != Some(rect_key) && px_w >= 16 && px_h >= 16 {
+                move_child_hwnd(
+                    self.hwnd_raw,
+                    rect_key.0,
+                    rect_key.1,
+                    rect_key.2,
+                    rect_key.3,
+                );
+                self.last_bounds = Some(rect_key);
+                if let Ok(mut st) = self.shared.state.lock() {
+                    st.size = (rect_key.2 as u32, rect_key.3 as u32);
+                    st.resize_dirty = true;
+                    st.redraw_dirty = true;
+                }
+                self.shared.notify();
+            }
+            if self.visible != should_show {
+                show_child_hwnd(self.hwnd_raw, should_show);
+                self.visible = should_show;
+                if let Ok(mut st) = self.shared.state.lock() {
+                    st.visible = should_show;
+                    if should_show {
+                        st.redraw_dirty = true;
+                    }
+                }
+                self.shared.notify();
+            }
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        #[cfg(windows)]
+        show_child_hwnd(self.hwnd_raw, visible);
+        self.visible = visible;
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.visible = visible;
+            if visible {
+                st.redraw_dirty = true;
+            }
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_mode(&self, mode: GpuMode) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.mode = mode;
+            st.redraw_dirty = true;
+            if mode == GpuMode::Compute {
+                st.dispatch_requested = true;
+            }
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_shader_source(&self, source: String) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pending_shader = Some(source);
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_compute_source(&self, source: String, run_now: bool) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pending_compute = Some(source);
+            if run_now {
+                st.dispatch_requested = true;
+            }
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn trigger_compute_dispatch(&self, workgroups: u32) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.workgroups = workgroups.clamp(1, 64);
+            st.dispatch_requested = true;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_model(&self, model: LoadedModel) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.camera = OrbitCamera::for_bounds(model.center, model.radius);
+            st.pending_model = Some(model);
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.paused = paused;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn reset_time(&self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.reset_time = true;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_shading(&self, shading: ShadingMode) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.shading = shading;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_auto_orbit(&self, auto_orbit: bool) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.auto_orbit = auto_orbit;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn reset_camera(&self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.reset_camera = true;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn status(&self) -> GpuStatus {
+        self.shared
+            .status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for GpuViewportHost {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.shutdown = true;
+        }
+        self.shared.notify();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(mut reg) = HWND_REGISTRY.lock() {
+                reg.remove(&self.hwnd_raw);
+            }
+            destroy_child_hwnd(self.hwnd_raw);
+        }
+    }
+}
+
+// ============================================================================
+// Dedicated wgpu Render & Compute Thread (DX12 / Vulkan)
+// ============================================================================
+
+#[cfg(windows)]
+fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
+    let mut engine = match GpuEngine::init(hwnd_raw, &shared) {
+        Ok(engine) => engine,
+        Err(err) => {
+            if let Ok(mut st) = shared.status.lock() {
+                st.init_error = Some(err);
+            }
+            return;
+        }
+    };
+
+    let mut elapsed_time: f32 = 0.0;
+    let mut frame_index: u32 = 0;
+    let mut last_tick = Instant::now();
+    let mut fps_accum: f32 = 0.0;
+    let mut fps_frames: u32 = 0;
+
+    loop {
+        // Pull commands & wait if idle/hidden (0.0% idle CPU).
+        let (
+            mode,
+            visible,
+            paused,
+            auto_orbit,
+            shading,
+            size,
+            resize_dirty,
+            pending_shader,
+            pending_compute,
+            dispatch_requested,
+            workgroups,
+            pending_model,
+            reset_time,
+            reset_camera,
+            camera,
+            mouse,
+            should_render,
+        ) = {
+            let mut st = match shared.state.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                let animating = st.visible
+                    && ((st.mode == GpuMode::Shader && !st.paused)
+                        || (st.mode == GpuMode::Model && st.auto_orbit));
+                let has_work = st.resize_dirty
+                    || st.pending_shader.is_some()
+                    || st.pending_compute.is_some()
+                    || st.pending_model.is_some()
+                    || st.dispatch_requested
+                    || st.reset_time
+                    || st.reset_camera
+                    || (st.visible && st.redraw_dirty);
+
+                if has_work || animating {
+                    break;
+                }
+                st = match shared.wake.wait(st) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+
+            if st.reset_camera {
+                st.camera.reset();
+            }
+            let out = (
+                st.mode,
+                st.visible,
+                st.paused,
+                st.auto_orbit,
+                st.shading,
+                st.size,
+                st.resize_dirty,
+                st.pending_shader.take(),
+                st.pending_compute.take(),
+                st.dispatch_requested,
+                st.workgroups,
+                st.pending_model.take(),
+                st.reset_time,
+                st.reset_camera,
+                st.camera,
+                [
+                    st.mouse_xy[0],
+                    st.mouse_xy[1],
+                    if st.mouse_down { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+                st.visible,
+            );
+            st.resize_dirty = false;
+            st.redraw_dirty = false;
+            st.dispatch_requested = false;
+            st.reset_time = false;
+            st.reset_camera = false;
+            out
+        };
+
+        let _ = reset_camera;
+        if reset_time {
+            elapsed_time = 0.0;
+            frame_index = 0;
+        }
+
+        if resize_dirty && size.0 >= 16 && size.1 >= 16 {
+            engine.resize(size.0, size.1);
+        }
+
+        if let Some(src) = pending_shader {
+            engine.compile_fragment_shader(&src, &shared);
+        }
+        if let Some(src) = pending_compute {
+            engine.compile_compute_shader(&src, &shared);
+        }
+        if let Some(model) = pending_model {
+            engine.upload_model(model, &shared);
+        }
+        if dispatch_requested {
+            engine.run_compute_dispatch(elapsed_time, workgroups, &shared);
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
+        last_tick = now;
+
+        if mode == GpuMode::Shader && !paused {
+            elapsed_time += dt;
+            frame_index = frame_index.wrapping_add(1);
+        }
+        if mode == GpuMode::Model && auto_orbit {
+            if let Ok(mut st) = shared.state.lock() {
+                st.camera.yaw += dt * 0.65;
+            }
+        }
+
+        if should_render {
+            let render_start = Instant::now();
+            let active_cam = if auto_orbit {
+                shared.state.lock().map(|s| s.camera).unwrap_or(camera)
+            } else {
+                camera
+            };
+            engine.render_frame(mode, shading, elapsed_time, frame_index, mouse, active_cam);
+            let frame_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+
+            fps_accum += dt;
+            fps_frames += 1;
+            if fps_accum >= 0.35 || !(mode == GpuMode::Shader && !paused) {
+                let fps = if fps_accum > 0.001 {
+                    fps_frames as f32 / fps_accum
+                } else {
+                    0.0
+                };
+                if let Ok(mut st) = shared.status.lock() {
+                    st.fps = fps;
+                    st.frame_ms = frame_ms;
+                }
+                fps_accum = 0.0;
+                fps_frames = 0;
+            }
+        }
+
+        // Frame pacing (~60 FPS when animating; immediately wakes on input/edits).
+        let animating = visible
+            && ((mode == GpuMode::Shader && !paused) || (mode == GpuMode::Model && auto_orbit));
+        if animating {
+            if let Ok(st) = shared.state.lock() {
+                if !st.shutdown && !st.redraw_dirty && !st.resize_dirty {
+                    let _ = shared.wake.wait_timeout(st, Duration::from_millis(16));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct GpuEngine {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    depth_view: wgpu::TextureView,
+
+    // Fragment shader playground resources
+    shader_uniform_buf: wgpu::Buffer,
+    shader_bgl: wgpu::BindGroupLayout,
+    shader_bg: wgpu::BindGroup,
+    shader_pipeline: Option<wgpu::RenderPipeline>,
+
+    // 3D model viewer resources
+    model_uniform_buf: wgpu::Buffer,
+    model_bg: wgpu::BindGroup,
+    model_lit_pipeline: wgpu::RenderPipeline,
+    model_wire_pipeline: wgpu::RenderPipeline,
+    model_vbuf: wgpu::Buffer,
+    model_ibuf: wgpu::Buffer,
+    model_wbuf: wgpu::Buffer,
+    model_index_count: u32,
+    model_wire_count: u32,
+
+    // Compute shader runner + visualizer resources
+    compute_storage_buf: wgpu::Buffer,
+    compute_readback_buf: wgpu::Buffer,
+    compute_uniform_buf: wgpu::Buffer,
+    compute_bgl: wgpu::BindGroupLayout,
+    compute_bg: wgpu::BindGroup,
+    compute_pipeline: Option<wgpu::ComputePipeline>,
+    compute_dispatch_count: u32,
+    vis_uniform_buf: wgpu::Buffer,
+    vis_bg: wgpu::BindGroup,
+    vis_pipeline: wgpu::RenderPipeline,
+}
+
+#[cfg(windows)]
+impl GpuEngine {
+    fn init(hwnd_raw: isize, shared: &Arc<GpuShared>) -> Result<Self, String> {
+        use raw_window_handle::{
+            RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
+        };
+        use std::num::NonZeroIsize;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+
+        let nz_hwnd = NonZeroIsize::new(hwnd_raw)
+            .ok_or_else(|| "Invalid child Win32 HWND (0).".to_owned())?;
+        let raw_window_handle = RawWindowHandle::Win32(Win32WindowHandle::new(nz_hwnd));
+        let raw_display_handle = RawDisplayHandle::Windows(WindowsDisplayHandle::new());
+
+        let surface = unsafe {
+            instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(raw_display_handle),
+                    raw_window_handle,
+                })
+                .map_err(|e| format!("Failed to create wgpu surface: {e}"))?
+        };
+
+        let adapter =
+            futures::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .map_err(|e| format!("No compatible WebGPU/wgpu adapter found: {e}"))?;
+
+        let info = adapter.get_info();
+        let backend_label = format!("{:?}", info.backend);
+        if let Ok(mut st) = shared.status.lock() {
+            st.adapter_name = info.name.clone();
+            st.backend = backend_label;
+        }
+
+        let (device, queue) =
+            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("velum-wgpu-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+            .map_err(|e| format!("Failed to create wgpu device: {e}"))?;
+
+        let (w, h) = shared.state.lock().map(|s| s.size).unwrap_or((640, 480));
+        let mut config = surface
+            .get_default_config(&adapter, w.max(16), h.max(16))
+            .ok_or_else(|| {
+                "wgpu surface is not supported by the selected GPU adapter.".to_owned()
+            })?;
+        let caps = surface.get_capabilities(&adapter);
+        if let Some(srgb_fmt) = caps.formats.iter().copied().find(|f| f.is_srgb()) {
+            config.format = srgb_fmt;
+        }
+        if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            config.present_mode = wgpu::PresentMode::Fifo;
+        }
+        let format = config.format;
+        surface.configure(&device, &config);
+        let depth_view = create_depth_view(&device, config.width, config.height);
+
+        // --- Fragment shader playground ---
+        let shader_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shader-uniforms"),
+            size: std::mem::size_of::<ShaderUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shader_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shader-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shader_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shader-bg"),
+            layout: &shader_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shader_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        // --- 3D model viewer ---
+        let model_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model-uniforms"),
+            size: std::mem::size_of::<ModelUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("model-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let model_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model-bg"),
+            layout: &model_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: model_uniform_buf.as_entire_binding(),
+            }],
+        });
+        let model_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("velum-model-shader"),
+            source: wgpu::ShaderSource::Wgsl(MODEL_SHADER.into()),
+        });
+        let model_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("model-layout"),
+            bind_group_layouts: &[Some(&model_bgl)],
+            immediate_size: 0,
+        });
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ModelVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let model_lit_pipeline = create_model_pipeline(
+            &device,
+            &model_layout,
+            &model_module,
+            &vertex_layout,
+            format,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let model_wire_pipeline = create_model_pipeline(
+            &device,
+            &model_layout,
+            &model_module,
+            &vertex_layout,
+            format,
+            wgpu::PrimitiveTopology::LineList,
+        );
+        let fallback_model = demo_cube_model();
+        let (model_vbuf, model_ibuf, model_wbuf, model_index_count, model_wire_count) =
+            create_model_buffers(&device, &queue, &fallback_model);
+        if let Ok(mut st) = shared.status.lock() {
+            st.model_stats = Some(fallback_model.stats);
+        }
+
+        // --- Compute runner + live buffer visualizer ---
+        let compute_bytes = (COMPUTE_BUFFER_LEN * std::mem::size_of::<f32>()) as u64;
+        let compute_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compute-storage"),
+            size: compute_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compute_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compute-readback"),
+            size: compute_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compute_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compute-uniforms"),
+            size: std::mem::size_of::<ComputeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compute-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compute-bg"),
+            layout: &compute_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: compute_storage_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: compute_uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let vis_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-uniforms"),
+            size: std::mem::size_of::<VisUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vis_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vis-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let vis_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vis-bg"),
+            layout: &vis_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: compute_storage_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: vis_uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let vis_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compute-vis-shader"),
+            source: wgpu::ShaderSource::Wgsl(COMPUTE_VIS_SHADER.into()),
+        });
+        let vis_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vis-layout"),
+            bind_group_layouts: &[Some(&vis_bgl)],
+            immediate_size: 0,
+        });
+        let vis_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compute-vis-pipeline"),
+            layout: Some(&vis_layout),
+            vertex: wgpu::VertexState {
+                module: &vis_module,
+                entry_point: Some("vs_vis"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &vis_module,
+                entry_point: Some("fs_vis"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            depth_view,
+            shader_uniform_buf,
+            shader_bgl,
+            shader_bg,
+            shader_pipeline: None,
+            model_uniform_buf,
+            model_bg,
+            model_lit_pipeline,
+            model_wire_pipeline,
+            model_vbuf,
+            model_ibuf,
+            model_wbuf,
+            model_index_count,
+            model_wire_count,
+            compute_storage_buf,
+            compute_readback_buf,
+            compute_uniform_buf,
+            compute_bgl,
+            compute_bg,
+            compute_pipeline: None,
+            compute_dispatch_count: 0,
+            vis_uniform_buf,
+            vis_bg,
+            vis_pipeline,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        self.config.width = width.max(16);
+        self.config.height = height.max(16);
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, self.config.width, self.config.height);
+    }
+
+    fn compile_fragment_shader(&mut self, user_source: &str, shared: &Arc<GpuShared>) {
+        let (wgsl, vs_entry, fs_entry) = prepare_fragment_wgsl(user_source);
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("user-wgsl-shader"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("user-shader-layout"),
+                bind_group_layouts: &[Some(&self.shader_bgl)],
+                immediate_size: 0,
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("user-shader-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(&vs_entry),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(&fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.config.format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        match futures::executor::block_on(scope.pop()) {
+            None => {
+                self.shader_pipeline = Some(pipeline);
+                if let Ok(mut st) = shared.status.lock() {
+                    st.compile_error = None;
+                }
+            }
+            Some(err) => {
+                if let Ok(mut st) = shared.status.lock() {
+                    st.compile_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    fn compile_compute_shader(&mut self, user_source: &str, shared: &Arc<GpuShared>) {
+        let cs_entry =
+            find_entry_point(user_source, "@compute").unwrap_or_else(|| "cs_main".to_owned());
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("user-compute-shader"),
+                source: wgpu::ShaderSource::Wgsl(user_source.into()),
+            });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("user-compute-layout"),
+                bind_group_layouts: &[Some(&self.compute_bgl)],
+                immediate_size: 0,
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("user-compute-pipeline"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(&cs_entry),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
+        match futures::executor::block_on(scope.pop()) {
+            None => {
+                self.compute_pipeline = Some(pipeline);
+                if let Ok(mut st) = shared.status.lock() {
+                    st.compile_error = None;
+                }
+            }
+            Some(err) => {
+                if let Ok(mut st) = shared.status.lock() {
+                    st.compile_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    fn run_compute_dispatch(&mut self, elapsed: f32, workgroups: u32, shared: &Arc<GpuShared>) {
+        let Some(pipeline) = &self.compute_pipeline else {
+            return;
+        };
+        let start = Instant::now();
+        self.compute_dispatch_count = self.compute_dispatch_count.wrapping_add(1);
+        let uniforms = ComputeUniforms {
+            time: elapsed,
+            dispatch_count: self.compute_dispatch_count,
+            len: COMPUTE_BUFFER_LEN as u32,
+            _pad: 0,
+        };
+        self.queue
+            .write_buffer(&self.compute_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("compute-dispatch-enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compute-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.compute_bg, &[]);
+            pass.dispatch_workgroups(workgroups.max(1), 1, 1);
+        }
+        let copy_bytes = (COMPUTE_BUFFER_LEN * std::mem::size_of::<f32>()) as u64;
+        encoder.copy_buffer_to_buffer(
+            &self.compute_storage_buf,
+            0,
+            &self.compute_readback_buf,
+            0,
+            copy_bytes,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        // Read back the storage buffer to CPU for live inspection.
+        let slice = self.compute_readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if let Ok(Ok(())) = rx.recv() {
+            if let Ok(data) = slice.get_mapped_range() {
+                let values: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+                drop(data);
+                self.compute_readback_buf.unmap();
+                let elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
+                if let Ok(mut st) = shared.status.lock() {
+                    st.compute_readback = Some(ComputeReadback {
+                        dispatch_count: self.compute_dispatch_count,
+                        workgroups: workgroups.max(1),
+                        elapsed_ms,
+                        values,
+                    });
+                }
+            } else {
+                self.compute_readback_buf.unmap();
+            }
+        }
+    }
+
+    fn upload_model(&mut self, model: LoadedModel, shared: &Arc<GpuShared>) {
+        let (vbuf, ibuf, wbuf, icount, wcount) =
+            create_model_buffers(&self.device, &self.queue, &model);
+        self.model_vbuf = vbuf;
+        self.model_ibuf = ibuf;
+        self.model_wbuf = wbuf;
+        self.model_index_count = icount;
+        self.model_wire_count = wcount;
+        if let Ok(mut st) = shared.status.lock() {
+            st.model_stats = Some(model.stats);
+            st.compile_error = None;
+        }
+    }
+
+    fn render_frame(
+        &mut self,
+        mode: GpuMode,
+        shading: ShadingMode,
+        elapsed: f32,
+        frame: u32,
+        mouse: [f32; 4],
+        camera: OrbitCamera,
+    ) {
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return,
+        };
+        let view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewport-render-enc"),
+            });
+
+        match mode {
+            GpuMode::Shader => {
+                let uniforms = ShaderUniforms {
+                    resolution: [self.config.width as f32, self.config.height as f32],
+                    time: elapsed,
+                    frame,
+                    mouse,
+                };
+                self.queue
+                    .write_buffer(&self.shader_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shader-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.08,
+                                g: 0.09,
+                                b: 0.12,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = &self.shader_pipeline {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.shader_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            GpuMode::Model => {
+                let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+                let (mvp, eye) = camera.mvp(aspect);
+                let uniforms = ModelUniforms {
+                    mvp,
+                    camera_pos: [eye[0], eye[1], eye[2], 1.0],
+                    mode_and_pad: [shading.shader_index(), 0, 0, 0],
+                };
+                self.queue
+                    .write_buffer(&self.model_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("model-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.09,
+                                g: 0.10,
+                                b: 0.13,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.model_bg, &[]);
+                pass.set_vertex_buffer(0, self.model_vbuf.slice(..));
+                if shading == ShadingMode::Wireframe {
+                    pass.set_pipeline(&self.model_wire_pipeline);
+                    pass.set_index_buffer(self.model_wbuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.model_wire_count, 0, 0..1);
+                } else {
+                    pass.set_pipeline(&self.model_lit_pipeline);
+                    pass.set_index_buffer(self.model_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.model_index_count, 0, 0..1);
+                }
+            }
+            GpuMode::Compute => {
+                let vis = VisUniforms {
+                    resolution: [self.config.width as f32, self.config.height as f32],
+                    len: COMPUTE_BUFFER_LEN as u32,
+                    _pad: 0,
+                };
+                self.queue
+                    .write_buffer(&self.vis_uniform_buf, 0, bytemuck::bytes_of(&vis));
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("compute-vis-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.09,
+                                g: 0.10,
+                                b: 0.14,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.vis_pipeline);
+                pass.set_bind_group(0, &self.vis_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        self.queue.present(surface_tex);
+    }
+}
+
+#[cfg(windows)]
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("model-depth"),
+        size: wgpu::Extent3d {
+            width: width.max(16),
+            height: height.max(16),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[cfg(windows)]
+fn create_model_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vertex_layout: &wgpu::VertexBufferLayout<'_>,
+    format: wgpu::TextureFormat,
+    topology: wgpu::PrimitiveTopology,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("velum-model-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_model"),
+            buffers: &[Some(vertex_layout.clone())],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_model"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(windows)]
+fn create_model_buffers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    model: &LoadedModel,
+) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u32, u32) {
+    let vbytes = bytemuck::cast_slice(&model.vertices);
+    let ibytes = bytemuck::cast_slice(&model.indices);
+    let wbytes = bytemuck::cast_slice(&model.wire_indices);
+
+    let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("model-vbuf"),
+        size: vbytes.len().max(16) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&vbuf, 0, vbytes);
+
+    let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("model-ibuf"),
+        size: ibytes.len().max(16) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&ibuf, 0, ibytes);
+
+    let wbuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("model-wbuf"),
+        size: wbytes.len().max(16) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&wbuf, 0, wbytes);
+
+    (
+        vbuf,
+        ibuf,
+        wbuf,
+        model.indices.len() as u32,
+        model.wire_indices.len() as u32,
+    )
+}
+
+// ============================================================================
+// Native Win32 Child HWND + Mouse Input (Orbit / Pan / Zoom / Shader Mouse)
+// ============================================================================
+
+#[cfg(windows)]
+fn register_viewport_class() -> Result<(), String> {
+    use std::sync::OnceLock;
+    use windows::core::w;
+    use windows::Win32::Graphics::Gdi::HBRUSH;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadCursorW, RegisterClassExW, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, IDC_ARROW, WNDCLASSEXW,
+    };
+
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| unsafe {
+            let hinst =
+                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+                lpfnWndProc: Some(viewport_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH::default(),
+                lpszClassName: w!("VelumGpuViewportClass"),
+                ..Default::default()
+            };
+            let atom = RegisterClassExW(&wc);
+            if atom == 0 {
+                return Err("RegisterClassExW(VelumGpuViewportClass) failed.".into());
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+fn create_child_hwnd(parent: isize, x: i32, y: i32, w: i32, h: i32) -> Result<isize, String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+    };
+
+    register_viewport_class()?;
+    unsafe {
+        let hinst = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("VelumGpuViewportClass"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            x,
+            y,
+            w,
+            h,
+            Some(HWND(parent as *mut _)),
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW failed for GPU viewport: {e}"))?;
+        Ok(hwnd.0 as isize)
+    }
+}
+
+#[cfg(windows)]
+fn move_child_hwnd(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
+    unsafe {
+        let _ = MoveWindow(HWND(hwnd as *mut _), x, y, w, h, false);
+    }
+}
+
+#[cfg(windows)]
+fn show_child_hwnd(hwnd: isize, show: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), if show { SW_SHOWNA } else { SW_HIDE });
+    }
+}
+
+#[cfg(windows)]
+fn destroy_child_hwnd(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    unsafe {
+        let _ = DestroyWindow(HWND(hwnd as *mut _));
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn viewport_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+
+    let key = hwnd.0 as isize;
+    let shared = HWND_REGISTRY.lock().ok().and_then(|r| r.get(&key).cloned());
+    if let Some(shared) = shared {
+        let x = (lparam.0 & 0xffff) as i16 as f32;
+        let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+
+        match msg {
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                if let Ok(mut st) = shared.state.lock() {
+                    st.mouse_down = true;
+                    st.mouse_xy = [x, y];
+                    st.last_mouse = Some([x, y]);
+                    st.redraw_dirty = true;
+                }
+                shared.notify();
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                if let Ok(mut st) = shared.state.lock() {
+                    st.mouse_down = false;
+                    st.last_mouse = None;
+                    st.redraw_dirty = true;
+                }
+                shared.notify();
+                return LRESULT(0);
+            }
+            WM_RBUTTONDOWN => {
+                SetCapture(hwnd);
+                if let Ok(mut st) = shared.state.lock() {
+                    st.mouse_right_down = true;
+                    st.last_mouse = Some([x, y]);
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let _ = ReleaseCapture();
+                if let Ok(mut st) = shared.state.lock() {
+                    st.mouse_right_down = false;
+                    st.last_mouse = None;
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                if let Ok(mut st) = shared.state.lock() {
+                    st.mouse_xy = [x, y];
+                    if let Some([lx, ly]) = st.last_mouse {
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        if st.mode == GpuMode::Model {
+                            if st.mouse_down {
+                                st.camera.yaw -= dx * 0.008;
+                                st.camera.pitch = (st.camera.pitch + dy * 0.008).clamp(-1.48, 1.48);
+                                st.redraw_dirty = true;
+                            } else if st.mouse_right_down {
+                                let pan_scale = st.camera.distance * 0.0018;
+                                let right = [st.camera.yaw.cos(), 0.0, -st.camera.yaw.sin()];
+                                st.camera.target[0] -= right[0] * dx * pan_scale;
+                                st.camera.target[2] -= right[2] * dx * pan_scale;
+                                st.camera.target[1] += dy * pan_scale;
+                                st.redraw_dirty = true;
+                            }
+                        } else if st.mouse_down {
+                            st.redraw_dirty = true;
+                        }
+                        st.last_mouse = Some([x, y]);
+                    }
+                }
+                shared.notify();
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+                if let Ok(mut st) = shared.state.lock() {
+                    if st.mode == GpuMode::Model {
+                        let factor = (1.0 - delta * 0.12).clamp(0.5, 1.8);
+                        st.camera.distance = (st.camera.distance * factor).clamp(0.1, 5000.0);
+                        st.redraw_dirty = true;
+                    }
+                }
+                shared.notify();
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// ============================================================================
+// Minimal Column-Major 3D Linear Algebra Helpers (Zero Extra Crate)
+// ============================================================================
+
+fn mat4_identity() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] =
+                a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
+        }
+    }
+    out
+}
+
+fn transform_point(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+fn transform_normal(m: &[[f32; 4]; 4], n: [f32; 3]) -> [f32; 3] {
+    normalize3([
+        m[0][0] * n[0] + m[1][0] * n[1] + m[2][0] * n[2],
+        m[0][1] * n[0] + m[1][1] * n[1] + m[2][1] * n[2],
+        m[0][2] * n[0] + m[1][2] * n[1] + m[2][2] * n[2],
+    ])
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn mat4_look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
+    let f = normalize3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+    let s = normalize3(cross3(f, up));
+    let u = cross3(s, f);
+    [
+        [s[0], u[0], -f[0], 0.0],
+        [s[1], u[1], -f[1], 0.0],
+        [s[2], u[2], -f[2], 0.0],
+        [-dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1.0],
+    ]
+}
+
+/// Right-handed perspective projection mapped to WebGPU's `[0, 1]` NDC depth range.
+fn mat4_perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+    let f = 1.0 / (fov_y_rad * 0.5).tan();
+    let nf = 1.0 / (near - far);
+    [
+        [f / aspect, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, far * nf, -1.0],
+        [0.0, 0.0, near * far * nf, 0.0],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_wgsl_and_3d_model_extensions() {
+        assert!(is_wgsl_path(Path::new("shaders/plasma.wgsl")));
+        assert!(is_wgsl_path(Path::new("COMPUTE.WGSL")));
+        assert!(!is_wgsl_path(Path::new("main.rs")));
+
+        assert!(is_model_path(Path::new("assets/chair.glb")));
+        assert!(is_model_path(Path::new("scene.gltf")));
+        assert!(is_model_path(Path::new("mesh.OBJ")));
+        assert!(!is_model_path(Path::new("texture.png")));
+    }
+
+    #[test]
+    fn classifies_fragment_vs_compute_and_wraps_fragment_snippets() {
+        assert_eq!(detect_wgsl_kind(DEFAULT_DEMO_SHADER), WgslKind::Fragment);
+        assert_eq!(detect_wgsl_kind(DEFAULT_COMPUTE_SHADER), WgslKind::Compute);
+
+        let (wrapped, vs, fs) = prepare_fragment_wgsl(DEFAULT_DEMO_SHADER);
+        assert_eq!(vs, "vs_main");
+        assert_eq!(fs, "fs_main");
+        assert!(wrapped.contains("struct Uniforms"));
+        assert!(wrapped.contains("@vertex"));
+
+        let full = "@vertex fn my_vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n@fragment fn my_fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let (unchanged, vs2, fs2) = prepare_fragment_wgsl(full);
+        assert_eq!(unchanged, full);
+        assert_eq!(vs2, "my_vs");
+        assert_eq!(fs2, "my_fs");
+    }
+
+    #[test]
+    fn loads_obj_mesh_computes_normals_bbox_and_wireframe() {
+        let tmp = std::env::temp_dir().join(format!("velum-gpu-test-{}.obj", std::process::id()));
+        let obj_src = "v 0 0 0\nv 2 0 0\nv 0 3 0\nf 1 2 3\n";
+        std::fs::write(&tmp, obj_src).unwrap();
+        let loaded = load_3d_model(&tmp).expect("OBJ should load cleanly");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded.stats.vertices, 3);
+        assert_eq!(loaded.stats.triangles, 1);
+        assert_eq!(loaded.stats.submeshes, 1);
+        assert_eq!(loaded.wire_indices.len(), 6);
+        assert!((loaded.stats.dimensions()[0] - 2.0).abs() < 1e-4);
+        assert!((loaded.stats.dimensions()[1] - 3.0).abs() < 1e-4);
+        assert!(loaded.vertices[0].normal[2] > 0.99);
+    }
+
+    #[test]
+    fn formats_compute_readback_buffer_preview() {
+        let rb = ComputeReadback {
+            dispatch_count: 1,
+            workgroups: 4,
+            elapsed_ms: 0.42,
+            values: vec![0.0, 0.5, 1.0, 0.25],
+        };
+        let lines = rb.preview_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("[00] 0.0000"));
+        assert!(lines[0].contains("[02] 1.0000 (0x3f800000)"));
+    }
+}

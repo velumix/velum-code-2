@@ -40,6 +40,12 @@ wry = "0.55"
 notify = "9"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
+# Native WebGPU / WGSL viewport (live shaders, 3D GLB/GLTF/OBJ viewer, compute runner).
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
+gltf = { version = "1", default-features = false, features = ["import", "utils", "names"] }
+tobj = "4"
 
 # The tray icon lives beside the window; its Win32 message loop needs the
 # pinned tray-icon/muda versions for the Win32 tray loop.
@@ -48,7 +54,10 @@ tray-icon = "=0.24.2"
 muda = "=0.19.3"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
