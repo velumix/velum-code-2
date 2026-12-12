@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -18,6 +19,16 @@ use crate::*;
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
+/// VELUM PATCH: grace window after `DM_POINTERHITTEST` (`SetContact`) during
+/// which demand-driven vsync keeps polling `update()` while waiting for
+/// DirectManipulation to transition from `READY` into `RUNNING`.
+const CONTACT_POLL_WINDOW: Duration = Duration::from_millis(350);
+
+/// VELUM PATCH: minimum zoom scale deviation (2.5%) before classifying a
+/// two-finger touchpad gesture as a pinch instead of a scroll. Prevents tiny
+/// natural finger-spacing drift from killing a trackpad scroll mid-swipe.
+const PINCH_START_DEADZONE: f32 = 0.025;
+
 pub(crate) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
@@ -26,6 +37,9 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// VELUM PATCH: timestamp of the last touchpad `SetContact` so vsync wakes
+    /// immediately and keeps polling until DirectManipulation starts or settles.
+    contact_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl DirectManipulationHandler {
@@ -65,12 +79,14 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let contact_at = Rc::new(Cell::new(None));
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&contact_at),
                 )
                 .into();
 
@@ -86,6 +102,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                contact_at,
             })
         }
     }
@@ -94,15 +111,40 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
-    pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    pub fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.contact_at.set(Some(Instant::now()));
+                return true;
             }
         }
+        false
+    }
+
+    /// VELUM PATCH: returns true while a touchpad gesture or its inertia is
+    /// live (or immediately after `SetContact`), so demand-driven vsync keeps
+    /// calling `update()` on every vblank until DirectManipulation settles.
+    pub fn needs_frame(&self) -> bool {
+        let status_active = unsafe {
+            matches!(
+                self.viewport.GetStatus(),
+                Ok(DIRECTMANIPULATION_RUNNING | DIRECTMANIPULATION_INERTIA)
+            )
+        };
+        if status_active {
+            return true;
+        }
+        if let Some(at) = self.contact_at.get() {
+            if at.elapsed() < CONTACT_POLL_WINDOW {
+                return true;
+            }
+            self.contact_at.set(None);
+        }
+        false
     }
 
     pub fn update(&self) {
@@ -143,6 +185,7 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    contact_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl DirectManipulationEventHandler {
@@ -150,6 +193,7 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        contact_at: Rc<Cell<Option<Instant>>>,
     ) -> Self {
         Self {
             window,
@@ -160,6 +204,7 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            contact_at,
         }
     }
 
@@ -221,6 +266,7 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         }
 
         if current == DIRECTMANIPULATION_READY {
+            self.contact_at.set(None);
             self.end_gesture();
 
             // Reset the content transform so the viewport is ready for the next gesture.
@@ -298,8 +344,10 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         // Direct Manipulation reports both translation and scale in every content update.
         // Translation values can shift during a pinch due to the zoom center shifting.
         // We classify each gesture as either scroll or pinch and only emit one type of event.
-        // We allow Scroll -> Pinch (a pinch can start with a small pan) but not the reverse.
-        if !float_equals(scale, 1.0) {
+        // VELUM PATCH: require an intentional pinch delta beyond PINCH_START_DEADZONE
+        // before switching from Scroll -> Pinch so tiny natural finger-spacing jitter
+        // during two-finger trackpad scrolling never kills scroll mid-swipe.
+        if self.gesture_kind.get() == GestureKind::Pinch || is_intentional_pinch(scale) {
             if self.gesture_kind.get() != GestureKind::Pinch {
                 self.end_gesture();
                 self.gesture_kind.set(GestureKind::Pinch);
@@ -355,7 +403,25 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
     }
 }
 
+fn is_intentional_pinch(scale: f32) -> bool {
+    (scale - 1.0).abs() >= PINCH_START_DEADZONE
+}
+
 fn float_equals(f1: f32, f2: f32) -> bool {
     const EPSILON_SCALE: f32 = 0.00001;
     (f1 - f2).abs() < EPSILON_SCALE * f1.abs().max(f2.abs()).max(EPSILON_SCALE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_intentional_pinch;
+
+    #[test]
+    fn pinch_deadzone_ignores_minor_scroll_finger_jitter() {
+        assert!(!is_intentional_pinch(1.0));
+        assert!(!is_intentional_pinch(1.005));
+        assert!(!is_intentional_pinch(0.992));
+        assert!(is_intentional_pinch(1.03));
+        assert!(is_intentional_pinch(0.96));
+    }
 }

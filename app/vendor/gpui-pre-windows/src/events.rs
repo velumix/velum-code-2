@@ -569,11 +569,21 @@ impl WindowsWindowInner {
                 .mouse_wheel_settings
                 .wheel_scroll_chars
                 .get(),
-            false => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_lines
-                .get(),
+            false => {
+                // VELUM PATCH: Windows "Scroll one screen at a time" reports
+                // `SPI_GETWHEELSCROLLLINES == u32::MAX` (WHEEL_PAGESCROLL);
+                // map it to a sensible page step instead of 4 billion lines.
+                let lines = self
+                    .system_settings()
+                    .mouse_wheel_settings
+                    .wheel_scroll_lines
+                    .get();
+                if lines == u32::MAX {
+                    12
+                } else {
+                    lines.clamp(1, 20)
+                }
+            }
         };
 
         let wheel_distance =
@@ -1378,7 +1388,15 @@ impl WindowsWindowInner {
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-        self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
+            // VELUM PATCH: demand-driven vsync sleeps while idle, so wake the
+            // vsync thread immediately when a Precision Touchpad gesture starts;
+            // otherwise `direct_manipulation.update()` in `draw_window` never runs.
+            self.state
+                .frame_wanted
+                .store(true, std::sync::atomic::Ordering::Release);
+            crate::vsync::FRAME_DEMAND.wake();
+        }
         None
     }
 
@@ -1438,6 +1456,16 @@ impl WindowsWindowInner {
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+
+        // VELUM PATCH: keep demand-driven vsync ticking while a Precision
+        // Touchpad gesture or its momentum inertia is active so DirectManipulation
+        // produces smooth per-vblank pixel scroll deltas until it returns to READY.
+        if self.state.direct_manipulation.needs_frame() {
+            self.state
+                .frame_wanted
+                .store(true, std::sync::atomic::Ordering::Release);
+            crate::vsync::FRAME_DEMAND.wake();
+        }
 
         Some(0)
     }
