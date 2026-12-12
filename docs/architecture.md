@@ -8,23 +8,24 @@ VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-
 ## 4-Dock Resizable Workspace
 
 ```text
-+---------------------------------------------------------------------------------+
-| Title Bar: [Velum] / [Project v] [Explorer] [Branch v] [Gojo]   [P] [S] [|] [V] |
-+-----------------+---------------------------------------+-----------------------+
-| Left Dock       | Center Stage                          | Right Dock            |
-| (Ctrl+B)        |  +----------------+----------------+  | (Ctrl+Shift+A)        |
-|                 |  | EditorPane #1  | Split Editor   |  |                       |
-| [Files|Search|  |  | (Tabs, Diff    | or Split       |  | Velum Agent Panel     |
-|  Threads]       |  |  Pill, Blame,  | PreviewPane    |  | - Cached Transcript   |
-|                 |  |  Tree-sitter,  | (Img/MD/Web)   |  | - Approval Cards      |
-| Collapsible     |  |  LSP)          |                |  | - Provider / Model    |
-| Symbol Outline  |  +----------------+----------------+  | - Composer (@context) |
-|                 +---------------------------------------+                       |
-| Kanban / Auto / | Bottom Dock (Ctrl+`): Multi-Tab ConPTY Terminal (+PS/+Bash)   |
-| Team/Bots/Mem.  |                                                               |
-+-----------------+---------------------------------------------------------------+
-| Status Bar: [Problems] [Terminal]   [Ln:Col] [Wrap] [LF] [Language] [Agent]     |
-+---------------------------------------------------------------------------------+
++--------------------------------------------------------------------------------------+
+| Title Bar: [Velum] / [Project v] [Explorer] [Branch v] [Gojo]        [P] [S] [|] [V] |
++----+-----------------+---------------------------------------+-----------------------+
+| A  | Left Dock       | Center Stage                          | Right Dock            |
+| c  | (Ctrl+B)        |  +----------------+----------------+  | (Ctrl+Shift+A)        |
+| t  |                 |  | EditorPane #1  | Split Editor   |  |                       |
+| i  | [Files|Search|  |  | (Tabs, Diff    | or Split       |  | Velum Agent Panel     |
+| v  |  Threads]       |  |  Pill, Blame,  | PreviewPane    |  | - Cached Transcript   |
+| i  |                 |  |  Tree-sitter,  | (Img/MD/Web)   |  | - Approval Cards      |
+| t  | Collapsible     |  |  LSP / .ipynb) |                |  | - Queue & Telemetry   |
+| y  | Symbol Outline  |  +----------------+----------------+  | - Composer (@context) |
+|    |                 +---------------------------------------+                       |
+| B  |                 | Bottom Dock (Ctrl+`): Multi-Tab ConPTY Terminal (+PS/+Bash)   |
+| a  |                 |                                                               |
+| r  |                 |                                                               |
++----+-----------------+---------------------------------------------------------------+
+| Status Bar: [Problems] [Terminal]   [Ln:Col] [Wrap] [LF] [Language] [Agent]          |
++--------------------------------------------------------------------------------------+
 ```
 
 ## Module Map (`app/src/`)
@@ -39,11 +40,12 @@ VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-
 | `explorer.rs` | Lazy workspace file tree, inline New File/Folder, Rename (`F2`), Recycle-Bin Delete, collapsible Symbol Outline, and `Ctrl+P` fuzzy index |
 | `search.rs` | Off-thread literal/regex workspace search & replace (`Ctrl+Shift+F` / `Ctrl+Shift+H`) |
 | `diff_view.rs` | Source Control panel (`git status`, Stage/Unstage/Discard/Commit, Fetch/Pull/Push, Commit History `git show`, branch listing/checkout/create, file numstat & blame) |
-| `preview.rs` | Native Image/SVG viewer, live Markdown preview, and child `wry` WebView2 host synced to GPUI bounds with overlay obscuring |
-| `terminal.rs` | Multi-tab `TerminalDock` over ConPTY + `alacritty_terminal` (`PowerShell`, `Git Bash`, `CMD`) with `Ctrl+click` editor jumps |
+| `preview.rs`, `notebook.rs` | Native Image/SVG viewer, live Markdown preview, child `wry` WebView2 host synced to GPUI bounds, and native Jupyter `.ipynb` cell editor |
+| `terminal.rs` | Multi-tab `TerminalDock` over ConPTY + `alacritty_terminal` (`PowerShell`, `Git Bash`, `CMD`) with split terminals and `Ctrl+click` editor jumps |
 | `watcher.rs` | Debounced `notify` 9 OS filesystem watcher filtering caches while watching source files, `.git/HEAD`, and `.git/index` |
-| `workspace/`, `panels/` | Kanban, Bots Studio, Automations, Team Room (War Room + bot group chat), Colab & GitHub hubs, Memory, Settings (Themes + Toolchains), Command Palette, Quick Open, Go-to-Line, Go-to-Symbol, Inline AI Edit, Recent Workspaces, Branch & Gojo popovers |
-| `palette.rs` | Dynamic atomic palette backing `One Dark`, `One Light`, `Tokyo Night`, and `Catppuccin Mocha` |
+| `extensions.rs`, `ext_host.rs` | Zed & Open VSX extension marketplace, icon theme loader, fail-closed Node.js runtime consent, and DPAPI-sealed extension secrets |
+| `themes.rs`, `palette.rs`, `ui.rs`, `motion.rs` | Zed & VS Code ~40-role theme converter (`THEME_SCHEMA = 2`), atomic palette (`One Dark`, `One Light`, `Tokyo Night`, `Catppuccin Mocha`), shared UI type/spacing scale (≥4.5:1 subtle contrast), and live sweep/breathing/toast animations |
+| `workspace/`, `panels/` | Activity Bar, Kanban, Bots Studio, Automations, Team Room (War Room + bot group chat), Colab & GitHub hubs, Memory, categorized Settings, Command Palette, Quick Open, Go-to-Line, Go-to-Symbol, Inline AI Edit, Recent Workspaces, Branch & Gojo popovers |
 | `transcript.rs` | Cached virtualized agent transcript with clickable `Open` / `Diff` chips on tool cards |
 | `backend.rs`, `tray.rs` | In-process backend bridge and event decoding, system tray show/hide/quit, and side-by-side isolated-config mode |
 
@@ -59,7 +61,7 @@ VelumCode 2.0 combines two Rust crates in one native Windows executable (`velum-
 | `tool_bridge/`, `tool_control.rs` | Per-turn MCP stdio tool adapter (workspace tools, browser/native control, Colab, swarm) and permission scoping |
 | `remote/`, `remote_auth.rs`, `lan.rs`, `tunnel.rs`, `tailscale.rs`, `usb.rs` | Phone companion HTTP API over Tailscale/LAN/tunnel/USB with paired-device auth |
 | `provider_*`, `providers.rs`, `claude_control.rs`, `codex_control.rs`, `muse_*` | 9 provider CLIs: model catalogs, auth flows, event folding, usage accounting |
-| `desktop.rs`, `windows_notifications.rs`, `updates.rs`, `opener.rs` | Windows toast notifications, `latest.json` release updates (remote-triggered; the shell owns startup checks), OS open-path |
+| `desktop.rs`, `windows_notifications.rs`, `updates.rs`, `opener.rs` | Windows toast notifications, `latest.json` release updates with Ed25519 signature + SHA-256 verification, OS open-path |
 
 ## Demand-Driven Vsync Patch (0.0% Idle CPU)
 
