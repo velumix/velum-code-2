@@ -14,7 +14,7 @@ use gpui_component::{
 use crate::backend::{self, BotProfile, MemoryRequest, MemoryView, Provider, RunOptions};
 use crate::panels::bot_color;
 use crate::ui::UiStyled as _;
-use crate::{palette as c, Workspace, MONO};
+use crate::{palette as c, ViewKind, Workspace, MONO};
 
 pub(crate) const BOT_COLORS: &[(&str, &str)] = &[
     ("#79a9ff", "Blue"),
@@ -45,11 +45,7 @@ const TIMEZONE_PRESETS: &[&str] = &[
 ];
 
 const MAX_MINUTES_PRESETS: &[u32] = &[10, 20, 30, 60, 120];
-const MEMORY_BUDGET_PRESETS: &[(usize, &str)] = &[
-    (1000, "Compact (1K)"),
-    (3000, "Balanced (3K)"),
-    (8000, "Deep (8K)"),
-];
+const MEMORY_BUDGET_PRESETS: &[(usize, &str)] = &[(1000, "1K"), (3000, "3K"), (8000, "8K")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BotRosterFilter {
@@ -182,6 +178,9 @@ pub(crate) struct BotStudioState {
     pub is_new_draft: bool,
     pub busy: bool,
     pub confirm_delete: bool,
+    pub more_menu_open: bool,
+    pub add_note_open: bool,
+    pub show_schedule_config: bool,
     pub show_prompt_preview: bool,
     pub prompt_preview: Option<String>,
     pub notice: Option<(String, bool)>,
@@ -274,6 +273,9 @@ impl BotStudioState {
             is_new_draft: false,
             busy: false,
             confirm_delete: false,
+            more_menu_open: false,
+            add_note_open: false,
+            show_schedule_config: false,
             show_prompt_preview: false,
             prompt_preview: None,
             notice: None,
@@ -688,6 +690,9 @@ impl Workspace {
         self.bot_studio.selected_id = Some(profile.id.clone());
         self.bot_studio.draft = Some(profile);
         self.bot_studio.confirm_delete = false;
+        self.bot_studio.more_menu_open = false;
+        self.bot_studio.add_note_open = false;
+        self.bot_studio.show_schedule_config = false;
         self.bot_studio.prompt_preview = None;
         self.bot_studio.show_prompt_preview = false;
         self.bot_studio.notice = None;
@@ -700,6 +705,9 @@ impl Workspace {
     pub(crate) fn open_bot_creator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bot_studio.creating = true;
         self.bot_studio.confirm_delete = false;
+        self.bot_studio.more_menu_open = false;
+        self.bot_studio.add_note_open = false;
+        self.bot_studio.show_schedule_config = false;
         self.bot_studio.notice = None;
         self.bot_studio
             .create_goal_input
@@ -734,6 +742,9 @@ impl Workspace {
         self.bot_studio.tab = BotWorkbenchTab::Identity;
         self.bot_studio.private_memory = None;
         self.bot_studio.confirm_delete = false;
+        self.bot_studio.more_menu_open = false;
+        self.bot_studio.add_note_open = false;
+        self.bot_studio.show_schedule_config = false;
         self.bot_studio.notice = Some((
             format!(
                 "Loaded \"{}\" blueprint — customize anything and click Save Bot.",
@@ -790,6 +801,9 @@ impl Workspace {
         self.bot_studio.tab = BotWorkbenchTab::Identity;
         self.bot_studio.private_memory = None;
         self.bot_studio.confirm_delete = false;
+        self.bot_studio.more_menu_open = false;
+        self.bot_studio.add_note_open = false;
+        self.bot_studio.show_schedule_config = false;
         self.bot_studio.notice = Some((
             "Drafted bot from your goal — review prompts, skills, and click Save Bot.".into(),
             false,
@@ -817,6 +831,9 @@ impl Workspace {
         self.bot_studio.draft = Some(copy);
         self.bot_studio.private_memory = None;
         self.bot_studio.confirm_delete = false;
+        self.bot_studio.more_menu_open = false;
+        self.bot_studio.add_note_open = false;
+        self.bot_studio.show_schedule_config = false;
         self.bot_studio.notice = Some((
             "Duplicated bot into a new draft — tweak anything and click Save Bot.".into(),
             false,
@@ -845,6 +862,8 @@ impl Workspace {
         let target_name = profile.name.clone();
         let win_handle = self.window_handle;
         self.bot_studio.busy = true;
+        self.bot_studio.more_menu_open = false;
+        self.bot_studio.confirm_delete = false;
         self.bot_studio.notice = None;
         cx.notify();
 
@@ -936,6 +955,7 @@ impl Workspace {
             self.bot_studio.is_new_draft = false;
             self.bot_studio.creating = true;
             self.bot_studio.confirm_delete = false;
+            self.bot_studio.more_menu_open = false;
             cx.notify();
             return;
         }
@@ -952,6 +972,7 @@ impl Workspace {
         let removed_name = saved.name.clone();
         self.bot_studio.busy = true;
         self.bot_studio.confirm_delete = false;
+        self.bot_studio.more_menu_open = false;
         cx.notify();
 
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -1188,6 +1209,7 @@ impl Workspace {
                 match res {
                     Ok(view) => {
                         this.bot_studio.private_memory = Some(view);
+                        this.bot_studio.add_note_open = false;
                         this.bot_studio.notice =
                             Some(("Saved private bot memory note.".into(), false));
                     }
@@ -1323,48 +1345,72 @@ impl Workspace {
             .cloned()
             .collect();
 
-        let filter_chip = |id: &'static str, label: &'static str, f: BotRosterFilter| {
+        let filter_seg = |id: &'static str, label: &'static str, f: BotRosterFilter| {
             let active = self.bot_studio.filter == f;
-            let btn = Button::new(id).xsmall().label(label);
-            let btn = if active { btn.primary() } else { btn.ghost() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.bot_studio.filter = f;
-                cx.notify();
-            }))
+            div()
+                .id(id)
+                .flex_1()
+                .py_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .radius_control()
+                .cursor_pointer()
+                .text_caption()
+                .when(active, |d| {
+                    d.bg(c::element_selected())
+                        .font_medium()
+                        .text_color(c::text())
+                })
+                .when(!active, |d| {
+                    d.text_color(c::text_subtle())
+                        .hover(|s| s.text_color(c::text_muted()))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bot_studio.filter = f;
+                    cx.notify();
+                }))
+                .child(label)
         };
 
         let left_rail = v_flex()
-            .w(px(292.))
+            .w(px(252.))
             .flex_none()
             .h_full()
             .border_r_1()
             .border_color(c::border())
-            .bg(c::bg())
+            .bg(c::panel())
+            // Calm rail header
             .child(
                 h_flex()
                     .px_3()
-                    .py_2()
+                    .py_2p5()
                     .gap_1p5()
                     .items_center()
                     .border_b_1()
                     .border_color(c::border())
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
-                            .text_meta()
-                            .font_semibold()
-                            .text_color(c::text_muted())
-                            .child(format!("BOTS ({})", profiles.len())),
-                    )
-                    .child(
-                        Button::new("bots-new-cta")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label("New Bot")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_bot_creator(window, cx);
-                            })),
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::text_subtle())
+                                    .child("BOTS"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(c::bg())
+                                    .text_caption()
+                                    .text_color(c::text_muted())
+                                    .child(profiles.len().to_string()),
+                            ),
                     )
                     .child(
                         Button::new("bots-studio-refresh")
@@ -1376,8 +1422,20 @@ impl Workspace {
                                 this.load_bots(cx);
                                 this.load_velum_skills(cx);
                             })),
+                    )
+                    .child(
+                        Button::new("bots-new-cta")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("New")
+                            .tooltip("Create a new specialist bot")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_bot_creator(window, cx);
+                            })),
                     ),
             )
+            // Compact search + segmented filter bar
             .child(
                 v_flex()
                     .p_2()
@@ -1392,197 +1450,192 @@ impl Workspace {
                             .items_center()
                             .radius_control()
                             .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::surface())
+                            .border_color(c::border())
+                            .bg(c::bg())
                             .child(
                                 Icon::new(IconName::Search)
                                     .xsmall()
                                     .text_color(c::text_subtle()),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Textarea::new(&self.bot_studio.search_input).appearance(false)),
-                            ),
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.bot_studio.search_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .when(!query.is_empty(), |r| {
+                                r.child(
+                                    Button::new("bots-search-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.bot_studio
+                                                .search_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(filter_chip("bf-all", "All", BotRosterFilter::All))
-                            .child(filter_chip("bf-on", "Active", BotRosterFilter::Enabled))
-                            .child(filter_chip("bf-auto", "Auto", BotRosterFilter::Automatic))
-                            .child(filter_chip("bf-off", "Paused", BotRosterFilter::Disabled)),
+                            .p_0p5()
+                            .gap_0p5()
+                            .radius_control()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::bg())
+                            .child(filter_seg("bf-all", "All", BotRosterFilter::All))
+                            .child(filter_seg("bf-on", "Active", BotRosterFilter::Enabled))
+                            .child(filter_seg("bf-auto", "Auto", BotRosterFilter::Automatic))
+                            .child(filter_seg("bf-off", "Paused", BotRosterFilter::Disabled)),
                     ),
             )
+            // Minimalist 2-line roster list
             .child(
                 v_flex()
                     .id("bots-roster-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_2()
-                    .gap_1p5()
+                    .p_1p5()
+                    .gap_0p5()
                     .when(self.bots_view.is_none(), |d| {
                         d.child(
                             div()
                                 .p_3()
                                 .text_meta()
-                                .text_color(c::text_muted())
+                                .text_color(c::text_subtle())
                                 .child("Loading bots…"),
                         )
                     })
                     .when(self.bots_view.is_some() && filtered.is_empty(), |d| {
-                        d.child(
-                            v_flex()
-                                .p_3()
-                                .gap_2()
-                                .radius_control()
-                                .border_1()
-                                .border_color(c::border())
-                                .bg(c::surface())
-                                .child(
-                                    div()
-                                        .text_meta()
-                                        .text_color(c::text_muted())
-                                        .child(if profiles.is_empty() {
-                                            "No bots created yet. Pick a blueprint or describe one on the right."
-                                        } else {
-                                            "No bots match this filter."
-                                        }),
-                                ),
-                        )
+                        d.child(div().p_3().text_meta().text_color(c::text_subtle()).child(
+                            if profiles.is_empty() {
+                                "No bots yet. Pick a blueprint or describe one on the right."
+                            } else {
+                                "No bots match this filter."
+                            },
+                        ))
                     })
                     .children(filtered.into_iter().enumerate().map(|(ix, bot)| {
                         let selected = !self.bot_studio.creating
                             && self.bot_studio.selected_id.as_deref() == Some(bot.id.as_str());
                         let click_id = bot.id.clone();
                         let chat_id = bot.id.clone();
-                        let model = if bot.options.model.is_empty() {
-                            "default".to_owned()
+                        let subtitle = if !bot.role.is_empty() {
+                            format!("{} · {}", bot.provider.label(), bot.role)
+                        } else if !bot.options.model.is_empty() {
+                            format!("{} · {}", bot.provider.label(), bot.options.model)
                         } else {
-                            bot.options.model.clone()
+                            bot.provider.label().to_owned()
                         };
                         let initials = bot_initials(&bot.name);
                         let accent = bot_color(&bot.color);
-                        v_flex()
+                        h_flex()
                             .id(("bot-roster-item", ix))
-                            .p_2()
-                            .gap_1()
+                            .px_2()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
                             .radius_control()
-                            .border_1()
-                            .border_color(if selected { c::accent() } else { c::border() })
-                            .bg(if selected { c::element() } else { c::surface() })
                             .cursor_pointer()
-                            .hover(|s| s.bg(c::element_hover()))
+                            .when(selected, |d| d.bg(c::element_selected()))
+                            .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_bot_profile(click_id.clone(), window, cx);
                             }))
+                            // Subtle active accent bar
+                            .child(div().w(px(2.)).h(px(22.)).rounded_full().bg(if selected {
+                                accent
+                            } else {
+                                gpui::transparent_black()
+                            }))
+                            // Compact color monogram
                             .child(
-                                h_flex()
-                                    .gap_2()
+                                div()
+                                    .size(px(26.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(if bot.enabled {
+                                        accent
+                                    } else {
+                                        accent.opacity(0.4)
+                                    })
+                                    .flex()
                                     .items_center()
+                                    .justify_center()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::bg())
+                                    .child(initials),
+                            )
+                            // Two-line identity & engine summary
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
                                     .child(
-                                        div()
-                                            .size(px(28.))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .bg(accent)
-                                            .flex()
+                                        h_flex()
+                                            .gap_1p5()
                                             .items_center()
-                                            .justify_center()
-                                            .text_meta()
-                                            .font_semibold()
-                                            .text_color(c::bg())
-                                            .child(initials),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.))
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .bg(if bot.enabled {
-                                                                c::green()
-                                                            } else {
-                                                                c::text_subtle()
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_meta()
-                                                            .font_semibold()
-                                                            .text_color(c::text())
-                                                            .child(bot.name.clone()),
-                                                    ),
-                                            )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .truncate()
-                                                    .text_meta()
-                                                    .text_color(c::text_subtle())
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        bot.provider.label(),
-                                                        model
-                                                    )),
-                                            ),
+                                                    .text_label()
+                                                    .when(selected, |d| d.font_medium())
+                                                    .text_color(if !bot.enabled {
+                                                        c::text_subtle()
+                                                    } else if selected {
+                                                        c::text()
+                                                    } else {
+                                                        c::text_muted()
+                                                    })
+                                                    .child(bot.name.clone()),
+                                            )
+                                            .when(bot.automatic && bot.enabled, |r| {
+                                                r.child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .flex_none()
+                                                        .rounded_full()
+                                                        .bg(c::green()),
+                                                )
+                                            }),
                                     )
                                     .child(
-                                        Button::new(("bot-quick-chat", ix))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Chat")
-                                            .disabled(!bot.enabled)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_chat_with_bot(chat_id.clone(), cx);
-                                            })),
+                                        div()
+                                            .truncate()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child(if bot.enabled {
+                                                subtitle
+                                            } else {
+                                                format!("Paused · {subtitle}")
+                                            }),
                                     ),
                             )
-                            .when(!bot.role.is_empty(), |d| {
-                                d.child(
+                            // Quiet 1-click chat launch icon
+                            .when(bot.enabled, |row| {
+                                row.child(
                                     div()
-                                        .truncate()
-                                        .text_meta()
-                                        .text_color(c::text_muted())
-                                        .child(bot.role.clone()),
+                                        .id(("bot-quick-chat", ix))
+                                        .p_1()
+                                        .radius_control()
+                                        .text_color(c::text_subtle())
+                                        .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.start_chat_with_bot(chat_id.clone(), cx);
+                                        }))
+                                        .child(Icon::new(IconName::ArrowRight).xsmall()),
                                 )
                             })
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .when(!bot.skill_ids.is_empty(), |row| {
-                                        row.child(bot_meta_pill(format!(
-                                            "{} skill{}",
-                                            bot.skill_ids.len(),
-                                            if bot.skill_ids.len() == 1 { "" } else { "s" }
-                                        )))
-                                    })
-                                    .when(bot.automatic, |row| {
-                                        row.child(bot_meta_pill(format!(
-                                            "Auto · {}",
-                                            format_cron_human(&bot.default_cron)
-                                        )))
-                                    })
-                                    .when(bot.allow_handoffs, |row| {
-                                        row.child(bot_meta_pill("Handoffs".into()))
-                                    })
-                                    .when(bot.auto_approve_tools, |row| {
-                                        row.child(bot_meta_pill("Auto-approve".into()))
-                                    }),
-                            )
                     })),
             );
 
@@ -1599,12 +1652,16 @@ impl Workspace {
             .when_some(self.bot_studio.notice.clone(), |d, (msg, is_err)| {
                 d.child(
                     h_flex()
-                        .px_3()
+                        .px_4()
                         .py_1p5()
                         .gap_2()
                         .items_center()
                         .border_b_1()
-                        .border_color(if is_err { c::red() } else { c::green() })
+                        .border_color(if is_err {
+                            c::red().opacity(0.4)
+                        } else {
+                            c::green().opacity(0.4)
+                        })
                         .bg(if is_err {
                             c::red().opacity(0.08)
                         } else {
@@ -1632,10 +1689,10 @@ impl Workspace {
             .when(!warnings.is_empty(), |d| {
                 d.child(
                     div()
-                        .px_3()
+                        .px_4()
                         .py_1p5()
                         .border_b_1()
-                        .border_color(c::yellow())
+                        .border_color(c::yellow().opacity(0.4))
                         .bg(c::yellow().opacity(0.08))
                         .text_meta()
                         .text_color(c::yellow())
@@ -1651,10 +1708,10 @@ impl Workspace {
             )
             .into_any_element();
 
-        self.panel_frame("Bots Studio", body, cx)
+        self.panel_frame("Bots", body, cx)
     }
 
-    /// Rethought Bot Creation Studio: Describe-your-bot instant drafter + 7 specialist blueprints.
+    /// Minimalist Bot Creation Studio: centered composer + clean 2-column specialist blueprint grid.
     fn render_bot_creation_studio(&self, cx: &mut Context<Self>) -> AnyElement {
         let active_provider = self.active_provider();
         let active_model = if self.options.model.is_empty() {
@@ -1663,220 +1720,294 @@ impl Workspace {
             self.options.model.clone()
         };
 
-        v_flex()
+        let blueprint_rows: Vec<AnyElement> = BOT_BLUEPRINTS
+            .chunks(2)
+            .enumerate()
+            .map(|(row_ix, pair)| {
+                let mut row = h_flex().gap_2p5().items_stretch();
+                for (col_ix, bp) in pair.iter().enumerate() {
+                    let ix = row_ix * 2 + col_ix;
+                    let accent = bot_color(bp.color);
+                    let initials = bot_initials(bp.name);
+                    let meta_line = if bp.automatic {
+                        format!(
+                            "Auto · {} · {}m cap",
+                            format_cron_human(bp.default_cron),
+                            bp.max_minutes
+                        )
+                    } else {
+                        format!("On-demand · {}m cap", bp.max_minutes)
+                    };
+                    row = row.child(
+                        v_flex()
+                            .id(("bot-bp", ix))
+                            .flex_1()
+                            .min_w_0()
+                            .p_3()
+                            .gap_2()
+                            .radius_surface()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.bot_studio.busy {
+                                    this.start_bot_from_blueprint(bp, false, window, cx);
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .size(px(30.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_caption()
+                                            .font_semibold()
+                                            .text_color(c::bg())
+                                            .child(initials),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_label()
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .child(bp.name),
+                                    )
+                                    .child(
+                                        Button::new(("bp-create-chat", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Chat")
+                                            .tooltip("Create bot and start chatting immediately")
+                                            .disabled(self.bot_studio.busy)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.start_bot_from_blueprint(bp, true, window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child(bp.tagline),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(bp.automatic, |r| {
+                                        r.child(
+                                            div()
+                                                .size(px(6.))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(c::green()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child(meta_line),
+                                    ),
+                            ),
+                    );
+                }
+                if pair.len() == 1 {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                row.into_any_element()
+            })
+            .collect();
+
+        div()
             .id("bot-creator-scroll")
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .p_4()
-            .gap_4()
+            .bg(c::bg())
             .child(
                 v_flex()
-                    .gap_1()
+                    .w_full()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .px_6()
+                    .py_5()
+                    .gap_5()
+                    // Calm page header
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::Bot).text_color(c::accent()))
+                        v_flex()
+                            .gap_1()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(c::text())
-                                    .child("Create a Specialist Bot"),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_lg()
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .child("New Specialist Bot"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(c::surface())
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .text_caption()
+                                            .text_color(c::text_muted())
+                                            .child(format!(
+                                                "{} · {}",
+                                                active_provider.label(),
+                                                active_model
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(c::surface())
-                                    .border_1()
-                                    .border_color(c::border())
                                     .text_meta()
                                     .text_color(c::text_muted())
-                                    .child(format!(
-                                        "Defaults to {} · {}",
-                                        active_provider.label(),
-                                        active_model
-                                    )),
+                                    .child("Give a bot its own identity, playbook, model, skills, private memory vault, and optional schedule."),
                             ),
                     )
+                    // Describe your bot card
                     .child(
-                        div()
-                            .text_meta()
-                            .text_color(c::text_muted())
-                            .child("Each bot carries its own identity (soul.md), working playbook (agent.md), model, default skills, private memory vault, and optional schedule — across any provider."),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3p5()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::accent().opacity(0.6))
-                    .bg(c::surface())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_meta()
-                                    .font_semibold()
-                                    .text_color(c::text())
-                                    .child("DESCRIBE YOUR BOT — INSTANT DRAFT"),
-                            )
-                            .child(
-                                div()
-                                    .text_meta()
-                                    .text_color(c::text_subtle())
-                                    .child("Auto-generates soul.md, agent.md & schedule"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::bg())
-                            .px_2()
-                            .py_1()
-                            .child(
-                                Textarea::new(&self.bot_studio.create_goal_input)
-                                    .appearance(false),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                Button::new("bot-synth-customize")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Bot)
-                                    .label("Generate Draft & Customize")
-                                    .disabled(self.bot_studio.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.synthesize_bot_from_input(false, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("bot-synth-chat")
-                                    .small()
-                                    .label("Create & Start Chat")
-                                    .disabled(self.bot_studio.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.synthesize_bot_from_input(true, window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_meta()
-                            .font_semibold()
-                            .text_color(c::text_subtle())
-                            .child("OR START FROM A SPECIALIST BLUEPRINT"),
-                    )
-                    .children(BOT_BLUEPRINTS.iter().enumerate().map(|(ix, bp)| {
-                        let accent = bot_color(bp.color);
-                        let initials = bot_initials(bp.name);
-                        h_flex()
-                            .id(("bot-bp", ix))
-                            .p_3()
-                            .gap_3()
-                            .items_center()
+                        v_flex()
                             .radius_surface()
                             .border_1()
-                            .border_color(c::border())
+                            .border_color(c::border_strong())
                             .bg(c::surface())
+                            .overflow_hidden()
                             .child(
-                                div()
-                                    .size(px(36.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .flex()
+                                h_flex()
+                                    .px_3p5()
+                                    .py_2()
+                                    .gap_2()
                                     .items_center()
-                                    .justify_center()
-                                    .text_meta()
-                                    .font_semibold()
-                                    .text_color(c::bg())
-                                    .child(initials),
+                                    .bg(c::panel())
+                                    .border_b_1()
+                                    .border_color(c::border())
+                                    .child(
+                                        Icon::new(IconName::Bot)
+                                            .xsmall()
+                                            .text_color(c::accent()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_label()
+                                            .font_medium()
+                                            .text_color(c::text())
+                                            .child("Describe your bot"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child("Auto-drafts soul.md, agent.md & schedule"),
+                                    ),
                             )
                             .child(
                                 v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
+                                    .p_3p5()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .radius_control()
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .bg(c::bg())
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .child(
+                                                Textarea::new(&self.bot_studio.create_goal_input)
+                                                    .appearance(false)
+                                                    .bordered(false),
+                                            ),
+                                    )
                                     .child(
                                         h_flex()
                                             .gap_2()
                                             .items_center()
+                                            .justify_end()
                                             .child(
-                                                div()
-                                                    .text_body()
-                                                    .font_semibold()
-                                                    .text_color(c::text())
-                                                    .child(bp.name),
+                                                Button::new("bot-synth-chat")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Create & Chat")
+                                                    .disabled(self.bot_studio.busy)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.synthesize_bot_from_input(
+                                                                true, window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
-                                            .when(bp.automatic, |row| {
-                                                row.child(bot_meta_pill(format!(
-                                                    "Auto · {}",
-                                                    format_cron_human(bp.default_cron)
-                                                )))
-                                            })
-                                            .child(bot_meta_pill(format!("{}m cap", bp.max_minutes))),
+                                            .child(
+                                                Button::new("bot-synth-customize")
+                                                    .primary()
+                                                    .small()
+                                                    .label("Generate Draft")
+                                                    .disabled(self.bot_studio.busy)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.synthesize_bot_from_input(
+                                                                false, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // 2-column specialist blueprint grid
+                    .child(
+                        v_flex()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .font_semibold()
+                                            .text_color(c::text_subtle())
+                                            .child("START FROM A BLUEPRINT"),
                                     )
                                     .child(
                                         div()
-                                            .text_meta()
-                                            .text_color(c::text_muted())
-                                            .child(bp.tagline),
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child("Click a card to customize"),
                                     ),
                             )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .flex_none()
-                                    .child(
-                                        Button::new(("bp-customize", ix))
-                                            .small()
-                                            .label("Customize")
-                                            .disabled(self.bot_studio.busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.start_bot_from_blueprint(
-                                                    bp, false, window, cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("bp-create-chat", ix))
-                                            .primary()
-                                            .small()
-                                            .label("Create & Chat")
-                                            .disabled(self.bot_studio.busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.start_bot_from_blueprint(bp, true, window, cx);
-                                            })),
-                                    ),
-                            )
-                    })),
+                            .children(blueprint_rows),
+                    ),
             )
             .into_any_element()
     }
 
-    /// Live Bot Workbench: hero actions + 3 focused tabs + sticky save footer.
+    /// Minimalist Bot Workbench: calm hero header + underline tabs + centered card column + quiet footer.
     fn render_bot_workbench(&self, all_bots: &[BotProfile], cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = self.current_bot_draft(cx) else {
             return self.render_bot_creation_studio(cx);
@@ -1891,6 +2022,20 @@ impl Workspace {
         } else {
             draft.name.clone()
         };
+        let skill_count = draft.skill_ids.len();
+        let subtitle = if draft.role.is_empty() {
+            format!(
+                "{} · {}",
+                draft.provider.label(),
+                if draft.options.model.is_empty() {
+                    "Default model"
+                } else {
+                    &draft.options.model
+                }
+            )
+        } else {
+            draft.role.clone()
+        };
 
         let tab_body = match self.bot_studio.tab {
             BotWorkbenchTab::Identity => self.render_bot_tab_identity(&draft, cx),
@@ -1898,290 +2043,514 @@ impl Workspace {
             BotWorkbenchTab::Autonomy => self.render_bot_tab_autonomy(&draft, all_bots, cx),
         };
 
-        let tab_btn = |id: &'static str, label: &'static str, tab: BotWorkbenchTab| {
+        let tab_item = |id: &'static str,
+                        label: &'static str,
+                        tab: BotWorkbenchTab,
+                        badge: Option<String>,
+                        green_dot: bool| {
             let active = self.bot_studio.tab == tab;
-            let btn = Button::new(id).small().label(label);
-            let btn = if active { btn.primary() } else { btn.ghost() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.bot_studio.tab = tab;
-                if tab == BotWorkbenchTab::SkillsMemory {
-                    this.load_selected_bot_memory(cx);
-                    if this.velum_skills.is_empty() {
-                        this.load_velum_skills(cx);
+            v_flex()
+                .id(id)
+                .cursor_pointer()
+                .gap_2()
+                .pt_1()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bot_studio.tab = tab;
+                    this.bot_studio.more_menu_open = false;
+                    if tab == BotWorkbenchTab::SkillsMemory {
+                        this.load_selected_bot_memory(cx);
+                        if this.velum_skills.is_empty() {
+                            this.load_velum_skills(cx);
+                        }
                     }
-                }
-                cx.notify();
-            }))
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_label()
+                                .when(active, |d| d.font_medium().text_color(c::text()))
+                                .when(!active, |d| {
+                                    d.text_color(c::text_muted())
+                                        .hover(|s| s.text_color(c::text()))
+                                })
+                                .child(label),
+                        )
+                        .when_some(badge, |r, text| {
+                            r.child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(c::bg())
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(text),
+                            )
+                        })
+                        .when(green_dot, |r| {
+                            r.child(div().size(px(6.)).rounded_full().bg(c::green()))
+                        }),
+                )
+                .child(div().h(px(2.)).w_full().rounded_full().bg(if active {
+                    c::accent()
+                } else {
+                    gpui::transparent_black()
+                }))
         };
 
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
+            .bg(c::bg())
+            // Calm Hero Header + Underline Tabs
             .child(
-                // Hero header bar
                 v_flex()
                     .flex_none()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
                     .border_b_1()
                     .border_color(c::border())
-                    .bg(c::surface())
+                    .bg(c::panel())
                     .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .size(px(40.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_body()
-                                    .font_semibold()
-                                    .text_color(c::bg())
-                                    .child(initials),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_semibold()
-                                                    .text_color(c::text())
-                                                    .truncate()
-                                                    .child(display_name),
-                                            )
-                                            .when(is_new, |r| r.child(bot_meta_pill("New Draft".into())))
-                                            .when(!is_new && dirty, |r| {
-                                                r.child(bot_meta_pill("Unsaved".into()))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_meta()
-                                            .text_color(c::text_muted())
-                                            .truncate()
-                                            .child(if draft.role.is_empty() {
-                                                format!(
-                                                    "{} · {}",
-                                                    draft.provider.label(),
-                                                    if draft.options.model.is_empty() {
-                                                        "Default model"
-                                                    } else {
-                                                        &draft.options.model
-                                                    }
-                                                )
-                                            } else {
-                                                draft.role.clone()
-                                            }),
-                                    ),
-                            )
+                        v_flex()
+                            .w_full()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .px_6()
+                            .pt_4()
+                            .gap_2p5()
                             .child(
                                 h_flex()
-                                    .gap_1p5()
-                                    .flex_wrap()
-                                    .child({
-                                        let chat_id = bot_id.clone();
-                                        Button::new("wb-start-chat")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Bot)
-                                            .label(if is_new { "Save & Chat" } else { "Start Chat" })
-                                            .disabled(
-                                                self.bot_studio.busy
-                                                    || (!is_new && !draft.enabled),
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .size(px(38.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(if draft.enabled {
+                                                accent
+                                            } else {
+                                                accent.opacity(0.45)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_body()
+                                            .font_semibold()
+                                            .text_color(c::bg())
+                                            .child(initials),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_base()
+                                                            .font_semibold()
+                                                            .text_color(c::text())
+                                                            .truncate()
+                                                            .child(display_name),
+                                                    )
+                                                    // Clickable Active / Paused status pill
+                                                    .child(
+                                                        h_flex()
+                                                            .id("wb-toggle-enabled")
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .rounded_full()
+                                                            .border_1()
+                                                            .border_color(if draft.enabled {
+                                                                c::green().opacity(0.35)
+                                                            } else {
+                                                                c::border()
+                                                            })
+                                                            .bg(if draft.enabled {
+                                                                c::green().opacity(0.1)
+                                                            } else {
+                                                                c::bg()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(c::element_hover()))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                if !this.bot_studio.busy {
+                                                                    this.toggle_selected_bot_enabled(
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(if draft.enabled {
+                                                                        c::green()
+                                                                    } else {
+                                                                        c::text_subtle()
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_caption()
+                                                                    .font_medium()
+                                                                    .text_color(if draft.enabled {
+                                                                        c::green()
+                                                                    } else {
+                                                                        c::text_subtle()
+                                                                    })
+                                                                    .child(if draft.enabled {
+                                                                        "Active"
+                                                                    } else {
+                                                                        "Paused"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .when(is_new || dirty, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_full()
+                                                                .bg(c::yellow().opacity(0.12))
+                                                                .text_caption()
+                                                                .text_color(c::yellow())
+                                                                .child(if is_new {
+                                                                    "Draft"
+                                                                } else {
+                                                                    "Unsaved"
+                                                                }),
+                                                        )
+                                                    }),
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.bot_studio.is_new_draft
-                                                    || this.bot_draft_is_dirty(cx)
-                                                {
-                                                    this.save_current_bot_draft(true, cx);
-                                                } else {
-                                                    this.start_chat_with_bot(chat_id.clone(), cx);
-                                                }
-                                            }))
-                                    })
-                                    .child(
-                                        Button::new("wb-toggle-enabled")
-                                            .small()
-                                            .label(if draft.enabled { "Active" } else { "Paused" })
-                                            .disabled(self.bot_studio.busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_selected_bot_enabled(cx);
-                                            })),
+                                            .child(
+                                                div()
+                                                    .text_meta()
+                                                    .text_color(c::text_muted())
+                                                    .truncate()
+                                                    .child(subtitle),
+                                            ),
                                     )
+                                    // Two crisp right-aligned actions: Start Chat + `…` overflow
                                     .child(
-                                        Button::new("wb-duplicate")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Copy)
-                                            .tooltip("Duplicate bot into a new draft")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.duplicate_selected_bot(window, cx);
-                                            })),
-                                    )
-                                    .when(!is_new, |row| {
-                                        let open_id = bot_id.clone();
-                                        row.child(
-                                            Button::new("wb-open-soul")
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_none()
+                                            .items_center()
+                                            .child({
+                                                let chat_id = bot_id.clone();
+                                                Button::new("wb-start-chat")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::Bot)
+                                                    .label(if is_new {
+                                                        "Save & Chat"
+                                                    } else {
+                                                        "Start Chat"
+                                                    })
+                                                    .disabled(
+                                                        self.bot_studio.busy
+                                                            || (!is_new && !draft.enabled),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bot_studio.more_menu_open = false;
+                                                        if this.bot_studio.is_new_draft
+                                                            || this.bot_draft_is_dirty(cx)
+                                                        {
+                                                            this.save_current_bot_draft(true, cx);
+                                                        } else {
+                                                            this.start_chat_with_bot(
+                                                                chat_id.clone(),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }))
+                                            })
+                                            .child(
+                                                Button::new("wb-more-actions")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Ellipsis)
+                                                    .tooltip("More bot actions")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.bot_studio.more_menu_open =
+                                                            !this.bot_studio.more_menu_open;
+                                                        if !this.bot_studio.more_menu_open {
+                                                            this.bot_studio.confirm_delete = false;
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            // Compact overflow actions tray (only visible when `…` toggled)
+                            .when(self.bot_studio.more_menu_open, |col| {
+                                let open_id = bot_id.clone();
+                                col.child(
+                                    h_flex()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .radius_control()
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .bg(c::surface())
+                                        .child(
+                                            Button::new("wb-duplicate")
                                                 .ghost()
-                                                .small()
-                                                .icon(IconName::FileText)
-                                                .label("soul.md")
-                                                .tooltip("Open soul.md in VelumCode editor")
+                                                .xsmall()
+                                                .icon(IconName::Copy)
+                                                .label("Duplicate")
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_bot_markdown_in_editor(
-                                                        false, window, cx,
-                                                    );
+                                                    this.duplicate_selected_bot(window, cx);
                                                 })),
                                         )
-                                        .child(
-                                            Button::new("wb-open-agent")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::FileText)
-                                                .label("agent.md")
-                                                .tooltip("Open agent.md in VelumCode editor")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_bot_markdown_in_editor(
-                                                        true, window, cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("wb-open-folder")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Folder)
-                                                .tooltip("Open bot folder in Explorer")
-                                                .on_click(cx.listener(move |this, _, _, _cx| {
-                                                    if let Some(app) = this.app_handle() {
-                                                        let _ = backend::bots_open(
-                                                            &app,
-                                                            &open_id,
-                                                            false,
+                                        .when(!is_new, |row| {
+                                            row.child(
+                                                Button::new("wb-open-soul")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FileText)
+                                                    .label("soul.md")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.bot_studio.more_menu_open = false;
+                                                        this.open_bot_markdown_in_editor(
+                                                            false, window, cx,
                                                         );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("wb-open-agent")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FileText)
+                                                    .label("agent.md")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.bot_studio.more_menu_open = false;
+                                                        this.open_bot_markdown_in_editor(
+                                                            true, window, cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("wb-open-folder")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Folder)
+                                                    .label("Open Folder")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.bot_studio.more_menu_open = false;
+                                                            if let Some(app) = this.app_handle() {
+                                                                let _ = backend::bots_open(
+                                                                    &app,
+                                                                    &open_id,
+                                                                    false,
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(div().flex_1())
+                                        .child(if self.bot_studio.confirm_delete {
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("wb-cancel-del")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.bot_studio.confirm_delete = false;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("wb-confirm-del")
+                                                        .px_2()
+                                                        .py_1()
+                                                        .radius_control()
+                                                        .bg(c::red().opacity(0.16))
+                                                        .border_1()
+                                                        .border_color(c::red().opacity(0.5))
+                                                        .cursor_pointer()
+                                                        .text_caption()
+                                                        .font_semibold()
+                                                        .text_color(c::red())
+                                                        .hover(|s| s.bg(c::red().opacity(0.24)))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.delete_selected_bot(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Confirm Delete"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id("wb-ask-del")
+                                                .px_2()
+                                                .py_1()
+                                                .radius_control()
+                                                .cursor_pointer()
+                                                .text_caption()
+                                                .text_color(c::red())
+                                                .hover(|s| s.bg(c::red().opacity(0.12)))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if this.bot_studio.is_new_draft {
+                                                        this.delete_selected_bot(window, cx);
+                                                    } else {
+                                                        this.bot_studio.confirm_delete = true;
+                                                        cx.notify();
                                                     }
-                                                })),
-                                        )
-                                    })
-                                    .child(if self.bot_studio.confirm_delete {
-                                        Button::new("wb-confirm-del")
-                                            .small()
-                                            .label("Confirm Delete")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.delete_selected_bot(window, cx);
-                                            }))
-                                    } else {
-                                        Button::new("wb-ask-del")
-                                            .ghost()
-                                            .small()
-                                            .label(if is_new { "Discard" } else { "Delete" })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if this.bot_studio.is_new_draft {
-                                                    this.delete_selected_bot(window, cx);
+                                                }))
+                                                .child(if is_new {
+                                                    "Discard Draft"
                                                 } else {
-                                                    this.bot_studio.confirm_delete = true;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                    }),
+                                                    "Delete Bot"
+                                                })
+                                                .into_any_element()
+                                        }),
+                                )
+                            })
+                            // Clean underline tab bar
+                            .child(
+                                h_flex()
+                                    .gap_5()
+                                    .items_end()
+                                    .child(tab_item(
+                                        "bt-tab-id",
+                                        "Profile & Prompts",
+                                        BotWorkbenchTab::Identity,
+                                        None,
+                                        false,
+                                    ))
+                                    .child(tab_item(
+                                        "bt-tab-mem",
+                                        "Skills & Memory",
+                                        BotWorkbenchTab::SkillsMemory,
+                                        (skill_count > 0).then(|| skill_count.to_string()),
+                                        false,
+                                    ))
+                                    .child(tab_item(
+                                        "bt-tab-auto",
+                                        "Autonomy & Schedule",
+                                        BotWorkbenchTab::Autonomy,
+                                        None,
+                                        draft.automatic,
+                                    )),
                             ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(tab_btn(
-                                "bt-tab-id",
-                                "Identity & Prompts",
-                                BotWorkbenchTab::Identity,
-                            ))
-                            .child(tab_btn(
-                                "bt-tab-mem",
-                                "Skills & Memory",
-                                BotWorkbenchTab::SkillsMemory,
-                            ))
-                            .child(tab_btn(
-                                "bt-tab-auto",
-                                "Autonomy & Team",
-                                BotWorkbenchTab::Autonomy,
-                            )),
                     ),
             )
+            // Centered scrollable workbench body
             .child(
-                v_flex()
+                div()
                     .id("bot-workbench-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_4()
-                    .gap_3()
-                    .child(tab_body),
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .px_6()
+                            .py_5()
+                            .gap_4()
+                            .child(tab_body),
+                    ),
             )
+            // Calm sticky save footer
             .child(
-                // Sticky action footer
-                h_flex()
+                div()
                     .flex_none()
-                    .px_4()
-                    .py_2p5()
-                    .gap_2()
-                    .items_center()
                     .border_t_1()
                     .border_color(c::border())
-                    .bg(c::surface())
+                    .bg(c::panel())
                     .child(
-                        div()
-                            .flex_1()
-                            .text_meta()
-                            .text_color(if dirty { c::yellow() } else { c::text_subtle() })
-                            .child(if is_new {
-                                "New bot draft — save to register it in your roster, Kanban & automations."
-                            } else if dirty {
-                                "You have unsaved changes."
-                            } else {
-                                "All changes saved to disk (soul.md, agent.md & profile.json)."
-                            }),
-                    )
-                    .when(dirty && !is_new, |row| {
-                        let revert_id = bot_id.clone();
-                        row.child(
-                            Button::new("wb-revert")
-                                .ghost()
-                                .small()
-                                .label("Discard Changes")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_bot_profile(revert_id.clone(), window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("wb-save")
-                            .primary()
-                            .small()
-                            .icon(IconName::Check)
-                            .label(if self.bot_studio.busy {
-                                "Saving…"
-                            } else if is_new {
-                                "Create Bot"
-                            } else {
-                                "Save Changes"
+                        h_flex()
+                            .w_full()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .px_6()
+                            .py_2p5()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div().size(px(6.)).rounded_full().bg(if dirty {
+                                            c::yellow()
+                                        } else {
+                                            c::green()
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(if dirty {
+                                                c::yellow()
+                                            } else {
+                                                c::text_subtle()
+                                            })
+                                            .child(if is_new {
+                                                "New draft — save to add to roster & automations"
+                                            } else if dirty {
+                                                "Unsaved changes"
+                                            } else {
+                                                "Saved to disk"
+                                            }),
+                                    ),
+                            )
+                            .when(dirty && !is_new, |row| {
+                                let revert_id = bot_id.clone();
+                                row.child(
+                                    Button::new("wb-revert")
+                                        .ghost()
+                                        .small()
+                                        .label("Discard")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_bot_profile(revert_id.clone(), window, cx);
+                                        })),
+                                )
                             })
-                            .disabled(self.bot_studio.busy || !dirty)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_current_bot_draft(false, cx);
-                            })),
+                            .child(
+                                Button::new("wb-save")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Check)
+                                    .label(if self.bot_studio.busy {
+                                        "Saving…"
+                                    } else if is_new {
+                                        "Create Bot"
+                                    } else {
+                                        "Save Changes"
+                                    })
+                                    .disabled(self.bot_studio.busy || !dirty)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_current_bot_draft(false, cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2203,96 +2572,95 @@ impl Workspace {
         let efforts = supported_efforts_for(draft.provider, selected_model_efforts.as_deref());
         let soul_bytes = draft.soul.len();
         let agent_bytes = draft.agent.len();
+        let is_new = self.bot_studio.is_new_draft;
 
-        v_flex()
-            .gap_3()
-            // Identity card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(section_label("IDENTITY"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(field_label("Name"))
-                                    .child(input_frame(&self.bot_studio.name_input)),
+        let identity_rows = vec![
+            h_flex()
+                .px_3p5()
+                .py_3()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(field_label("Name"))
+                        .child(input_frame(&self.bot_studio.name_input)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(field_label("Role / Specialty"))
+                        .child(input_frame(&self.bot_studio.role_input)),
+                )
+                .into_any_element(),
+            bot_setting_row(
+                "Accent Color",
+                "Used for avatar badge and chat indicator",
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .children(BOT_COLORS.iter().enumerate().map(|(ix, (hex, _label))| {
+                        let selected = draft.color.eq_ignore_ascii_case(hex);
+                        let hex_owned = (*hex).to_owned();
+                        div()
+                            .id(("bot-color", ix))
+                            .size(px(20.))
+                            .rounded_full()
+                            .bg(bot_color(hex))
+                            .border_2()
+                            .border_color(if selected { c::text() } else { c::surface() })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.bot_studio.draft.as_mut() {
+                                        d.color = hex_owned.clone();
+                                    }
+                                    cx.notify();
+                                }),
                             )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(field_label("Role / Specialty"))
-                                    .child(input_frame(&self.bot_studio.role_input)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(field_label("Accent Color"))
-                            .children(BOT_COLORS.iter().enumerate().map(|(ix, (hex, label))| {
-                                let selected = draft.color.eq_ignore_ascii_case(hex);
-                                let hex_owned = (*hex).to_owned();
-                                div()
-                                    .id(("bot-color", ix))
-                                    .size(px(22.))
-                                    .rounded_full()
-                                    .bg(bot_color(hex))
-                                    .border_2()
-                                    .border_color(if selected { c::text() } else { c::surface() })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(d) = this.bot_studio.draft.as_mut() {
-                                                d.color = hex_owned.clone();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(div().size_full().when(selected, |d| {
-                                        d.flex().items_center().justify_center().child(
-                                            Icon::new(IconName::Check).xsmall().text_color(c::bg()),
-                                        )
-                                    }))
-                                    .into_any_element()
-                                    .tap_ignore_label(label)
-                            })),
-                    ),
-            )
-            // Engine & Model card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(section_label("ENGINE, MODEL & REASONING"))
-                    .child(v_flex().gap_1().child(field_label("Provider")).child(
-                        h_flex().gap_1p5().flex_wrap().children(
-                            installed_providers.into_iter().enumerate().map(
-                                |(ix, (prov, installed))| {
-                                    let active = draft.provider == prov;
-                                    let label = if installed {
-                                        prov.label().to_owned()
+                            .child(div().size_full().when(selected, |d| {
+                                d.flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::Check).xsmall().text_color(c::bg()))
+                            }))
+                    }))
+                    .into_any_element(),
+            ),
+        ];
+
+        let mut engine_rows = vec![
+            v_flex()
+                .px_3p5()
+                .py_3()
+                .gap_2()
+                .child(field_label("Provider"))
+                .child(
+                    h_flex().gap_1p5().flex_wrap().children(
+                        installed_providers.into_iter().enumerate().map(
+                            |(ix, (prov, installed))| {
+                                let active = draft.provider == prov;
+                                h_flex()
+                                    .id(("bot-prov", ix))
+                                    .px_2p5()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(if active { c::accent() } else { c::border() })
+                                    .bg(if active {
+                                        c::element_selected()
                                     } else {
-                                        format!("{} (not installed)", prov.label())
-                                    };
-                                    let btn = Button::new(("bot-prov", ix)).xsmall().label(label);
-                                    let btn = if active { btn.primary() } else { btn };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        c::bg()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(d) = this.bot_studio.draft.as_mut() {
                                             if d.provider != prov {
                                                 d.provider = prov;
@@ -2303,215 +2671,361 @@ impl Workspace {
                                         this.ensure_catalog(prov, cx);
                                         cx.notify();
                                     }))
-                                },
-                            ),
-                        ),
-                    ))
-                    .child(
-                        v_flex().gap_1().child(field_label("Model")).child(
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .child({
-                                    let is_def = draft.options.model.is_empty();
-                                    let btn = Button::new("bot-model-default")
-                                        .xsmall()
-                                        .label("Provider Default");
-                                    let btn = if is_def { btn.primary() } else { btn };
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(d) = this.bot_studio.draft.as_mut() {
-                                            d.options.model.clear();
-                                            d.options.reasoning.clear();
-                                        }
-                                        cx.notify();
-                                    }))
-                                })
-                                .children(
-                                    catalog
-                                        .as_ref()
-                                        .map(|c| c.models.clone())
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .take(12)
-                                        .enumerate()
-                                        .map(|(ix, m)| {
-                                            let active = draft.options.model == m.id;
-                                            let mid = m.id.clone();
-                                            let efforts_for_m = m.efforts.clone();
-                                            let btn = Button::new(("bot-model", ix))
-                                                .xsmall()
-                                                .label(m.label.clone());
-                                            let btn = if active { btn.primary() } else { btn };
-                                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(d) = this.bot_studio.draft.as_mut() {
-                                                    d.options.model = mid.clone();
-                                                    if !d.options.reasoning.is_empty()
-                                                        && !efforts_for_m
-                                                            .contains(&d.options.reasoning)
-                                                    {
-                                                        d.options.reasoning.clear();
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }))
-                                        }),
-                                ),
-                        ),
-                    )
-                    .when(!efforts.is_empty(), |card| {
-                        card.child(
-                            v_flex()
-                                .gap_1()
-                                .child(field_label("Reasoning Effort"))
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .flex_wrap()
-                                        .child({
-                                            let active = draft.options.reasoning.is_empty();
-                                            let btn = Button::new("bot-eff-def")
-                                                .xsmall()
-                                                .label("Default");
-                                            let btn = if active { btn.primary() } else { btn };
-                                            btn.on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(d) = this.bot_studio.draft.as_mut() {
-                                                    d.options.reasoning.clear();
-                                                }
-                                                cx.notify();
-                                            }))
-                                        })
-                                        .children(efforts.into_iter().enumerate().map(
-                                            |(ix, eff)| {
-                                                let active = draft.options.reasoning == eff;
-                                                let eff_val = eff.clone();
-                                                let btn = Button::new(("bot-eff", ix))
-                                                    .xsmall()
-                                                    .label(eff);
-                                                let btn = if active { btn.primary() } else { btn };
-                                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(d) = this.bot_studio.draft.as_mut()
-                                                    {
-                                                        d.options.reasoning = eff_val.clone();
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                            },
-                                        )),
-                                ),
-                        )
-                    }),
-            )
-            // Prompts card (`soul.md` + `agent.md`)
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(section_label("PERSONALITY & PLAYBOOK")),
-                            )
-                            .child(
-                                Button::new("bot-preview-prompt")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::BookOpen)
-                                    .label(if self.bot_studio.show_prompt_preview {
-                                        "Hide Injected Prompt"
+                                    .child(div().size(px(6.)).rounded_full().bg(if installed {
+                                        c::green()
                                     } else {
-                                        "Preview Injected Prompt"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.bot_studio.show_prompt_preview {
-                                            this.bot_studio.show_prompt_preview = false;
-                                            cx.notify();
-                                        } else {
-                                            this.refresh_bot_prompt_preview(cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .child(div().flex_1().child(field_label(
-                                        "soul.md — Personality, voice & values",
-                                    )))
+                                        c::text_subtle()
+                                    }))
                                     .child(
                                         div()
                                             .text_meta()
-                                            .text_color(if soul_bytes > 11_000 {
-                                                c::red()
+                                            .when(active, |d| d.font_medium())
+                                            .text_color(if active {
+                                                c::text()
+                                            } else if installed {
+                                                c::text_muted()
                                             } else {
                                                 c::text_subtle()
                                             })
-                                            .child(format!("{soul_bytes} / 12,000 B")),
-                                    ),
-                            )
-                            .child(input_frame(&self.bot_studio.soul_input)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .child(div().flex_1().child(field_label(
-                                        "agent.md — Working playbook, verification & rules",
-                                    )))
-                                    .child(
-                                        div()
-                                            .text_meta()
-                                            .text_color(if agent_bytes > 11_000 {
-                                                c::red()
-                                            } else {
-                                                c::text_subtle()
-                                            })
-                                            .child(format!("{agent_bytes} / 12,000 B")),
-                                    ),
-                            )
-                            .child(input_frame(&self.bot_studio.agent_input)),
-                    )
-                    .when(self.bot_studio.show_prompt_preview, |card| {
-                        let text = self
-                            .bot_studio
-                            .prompt_preview
-                            .clone()
-                            .unwrap_or_else(|| "Rendering prompt preview…".into());
-                        card.child(
-                            v_flex()
-                                .p_2p5()
-                                .gap_1()
+                                            .child(prov.label()),
+                                    )
+                            },
+                        ),
+                    ),
+                )
+                .into_any_element(),
+            v_flex()
+                .px_3p5()
+                .py_3()
+                .gap_2()
+                .child(field_label("Model"))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child({
+                            let is_def = draft.options.model.is_empty();
+                            div()
+                                .id("bot-model-default")
+                                .px_2p5()
+                                .py_1()
                                 .radius_control()
                                 .border_1()
-                                .border_color(c::border_strong())
-                                .bg(c::bg())
-                                .child(
+                                .border_color(if is_def { c::accent() } else { c::border() })
+                                .bg(if is_def {
+                                    c::element_selected()
+                                } else {
+                                    c::bg()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover()))
+                                .text_meta()
+                                .when(is_def, |d| d.font_medium())
+                                .text_color(if is_def { c::text() } else { c::text_muted() })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.bot_studio.draft.as_mut() {
+                                        d.options.model.clear();
+                                        d.options.reasoning.clear();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Provider Default")
+                        })
+                        .children(
+                            catalog
+                                .as_ref()
+                                .map(|c| c.models.clone())
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(12)
+                                .enumerate()
+                                .map(|(ix, m)| {
+                                    let active = draft.options.model == m.id;
+                                    let mid = m.id.clone();
+                                    let efforts_for_m = m.efforts.clone();
                                     div()
+                                        .id(("bot-model", ix))
+                                        .px_2p5()
+                                        .py_1()
+                                        .radius_control()
+                                        .border_1()
+                                        .border_color(if active {
+                                            c::accent()
+                                        } else {
+                                            c::border()
+                                        })
+                                        .bg(if active {
+                                            c::element_selected()
+                                        } else {
+                                            c::bg()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c::element_hover()))
                                         .text_meta()
-                                        .font_semibold()
-                                        .text_color(c::text_muted())
-                                        .child("EXACT <velum-bot> BLOCK INJECTED ON TURN 1"),
-                                )
+                                        .when(active, |d| d.font_medium())
+                                        .text_color(if active {
+                                            c::text()
+                                        } else {
+                                            c::text_muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(d) = this.bot_studio.draft.as_mut() {
+                                                d.options.model = mid.clone();
+                                                if !d.options.reasoning.is_empty()
+                                                    && !efforts_for_m.contains(&d.options.reasoning)
+                                                {
+                                                    d.options.reasoning.clear();
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(m.label)
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        ];
+
+        if !efforts.is_empty() {
+            engine_rows.push(bot_setting_row(
+                "Reasoning Effort",
+                "Thinking depth requested from this model",
+                h_flex()
+                    .p_0p5()
+                    .gap_0p5()
+                    .radius_control()
+                    .border_1()
+                    .border_color(c::border())
+                    .bg(c::bg())
+                    .child({
+                        let active = draft.options.reasoning.is_empty();
+                        div()
+                            .id("bot-eff-def")
+                            .px_2()
+                            .py_0p5()
+                            .radius_control()
+                            .cursor_pointer()
+                            .text_caption()
+                            .when(active, |d| {
+                                d.bg(c::element_selected())
+                                    .font_medium()
+                                    .text_color(c::text())
+                            })
+                            .when(!active, |d| {
+                                d.text_color(c::text_subtle())
+                                    .hover(|s| s.text_color(c::text_muted()))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(d) = this.bot_studio.draft.as_mut() {
+                                    d.options.reasoning.clear();
+                                }
+                                cx.notify();
+                            }))
+                            .child("Default")
+                    })
+                    .children(efforts.into_iter().enumerate().map(|(ix, eff)| {
+                        let active = draft.options.reasoning == eff;
+                        let eff_val = eff.clone();
+                        div()
+                            .id(("bot-eff", ix))
+                            .px_2()
+                            .py_0p5()
+                            .radius_control()
+                            .cursor_pointer()
+                            .text_caption()
+                            .when(active, |d| {
+                                d.bg(c::element_selected())
+                                    .font_medium()
+                                    .text_color(c::text())
+                            })
+                            .when(!active, |d| {
+                                d.text_color(c::text_subtle())
+                                    .hover(|s| s.text_color(c::text_muted()))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.bot_studio.draft.as_mut() {
+                                    d.options.reasoning = eff_val.clone();
+                                }
+                                cx.notify();
+                            }))
+                            .child(eff)
+                    }))
+                    .into_any_element(),
+            ));
+        }
+
+        let mut prompt_rows = vec![
+            v_flex()
+                .px_3p5()
+                .py_3()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
                                 .child(
                                     div()
                                         .font_family(MONO)
                                         .text_meta()
-                                        .text_color(c::text_muted())
-                                        .child(text),
+                                        .font_medium()
+                                        .text_color(c::text())
+                                        .child("soul.md"),
+                                )
+                                .child(
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::text_subtle())
+                                        .child("Personality, voice & values"),
                                 ),
                         )
-                    }),
-            )
+                        .child(
+                            div()
+                                .text_caption()
+                                .font_family(MONO)
+                                .text_color(if soul_bytes > 11_000 {
+                                    c::red()
+                                } else {
+                                    c::text_subtle()
+                                })
+                                .child(format!("{soul_bytes} / 12,000 B")),
+                        )
+                        .when(!is_new, |r| {
+                            r.child(
+                                Button::new("bot-inline-open-soul")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FileText)
+                                    .tooltip("Open soul.md in editor")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_bot_markdown_in_editor(false, window, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(input_frame(&self.bot_studio.soul_input))
+                .into_any_element(),
+            v_flex()
+                .px_3p5()
+                .py_3()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_meta()
+                                        .font_medium()
+                                        .text_color(c::text())
+                                        .child("agent.md"),
+                                )
+                                .child(
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::text_subtle())
+                                        .child("Working playbook, verification & rules"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_caption()
+                                .font_family(MONO)
+                                .text_color(if agent_bytes > 11_000 {
+                                    c::red()
+                                } else {
+                                    c::text_subtle()
+                                })
+                                .child(format!("{agent_bytes} / 12,000 B")),
+                        )
+                        .when(!is_new, |r| {
+                            r.child(
+                                Button::new("bot-inline-open-agent")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FileText)
+                                    .tooltip("Open agent.md in editor")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_bot_markdown_in_editor(true, window, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(input_frame(&self.bot_studio.agent_input))
+                .into_any_element(),
+        ];
+
+        if self.bot_studio.show_prompt_preview {
+            let text = self
+                .bot_studio
+                .prompt_preview
+                .clone()
+                .unwrap_or_else(|| "Rendering prompt preview…".into());
+            prompt_rows.push(
+                v_flex()
+                    .px_3p5()
+                    .py_3()
+                    .gap_1p5()
+                    .bg(c::bg())
+                    .child(
+                        div()
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::text_subtle())
+                            .child("EXACT <velum-bot> BLOCK INJECTED ON TURN 1"),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_meta()
+                            .text_color(c::text_muted())
+                            .child(text),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .gap_4()
+            .child(bot_card("Identity", None, None, identity_rows))
+            .child(bot_card("Engine & Model", None, None, engine_rows))
+            .child(bot_card(
+                "Personality & Playbook",
+                Some("Supports {{name}} and {{role}} template placeholders."),
+                Some(
+                    Button::new("bot-preview-prompt")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::BookOpen)
+                        .label(if self.bot_studio.show_prompt_preview {
+                            "Hide Preview"
+                        } else {
+                            "Preview Prompt"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.bot_studio.show_prompt_preview {
+                                this.bot_studio.show_prompt_preview = false;
+                                cx.notify();
+                            } else {
+                                this.refresh_bot_prompt_preview(cx);
+                            }
+                        }))
+                        .into_any_element(),
+                ),
+                prompt_rows,
+            ))
             .into_any_element()
     }
 
@@ -2530,243 +3044,323 @@ impl Workspace {
             .unwrap_or_default();
         let bot_id = draft.id.clone();
 
-        v_flex()
-            .gap_3()
-            // Default skills card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(section_label("DEFAULT SKILLS (AUTO-ATTACHED ON NEW CHAT)")),
-                            )
-                            .child(bot_meta_pill(format!("{selected_count} / 8 selected"))),
-                    )
-                    .when(skills.is_empty(), |card| {
-                        card.child(
+        let skills_body = if skills.is_empty() {
+            h_flex()
+                .px_3p5()
+                .py_3()
+                .gap_3()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_meta()
+                        .text_color(c::text_muted())
+                        .child("No Velum skills installed yet. Install skills in Extensions to attach them."),
+                )
+                .child(
+                    Button::new("bot-open-extensions-skills")
+                        .ghost()
+                        .xsmall()
+                        .label("Open Extensions")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_view(ViewKind::Extensions, cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .px_3p5()
+                .py_3()
+                .gap_1p5()
+                .flex_wrap()
+                .children(skills.into_iter().enumerate().map(|(ix, sk)| {
+                    let active = draft.skill_ids.contains(&sk.manifest.id);
+                    let at_cap = !active && selected_count >= 8;
+                    let sid = sk.manifest.id.clone();
+                    h_flex()
+                        .id(("bot-skill", ix))
+                        .px_2p5()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
+                        .radius_control()
+                        .border_1()
+                        .border_color(if active { c::accent() } else { c::border() })
+                        .bg(if active {
+                            c::element_selected()
+                        } else {
+                            c::bg()
+                        })
+                        .when(!at_cap, |d| {
+                            d.cursor_pointer().hover(|s| s.bg(c::element_hover()))
+                        })
+                        .when(at_cap, |d| d.opacity(0.45))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if at_cap {
+                                return;
+                            }
+                            if let Some(d) = this.bot_studio.draft.as_mut() {
+                                if let Some(pos) = d.skill_ids.iter().position(|x| x == &sid) {
+                                    d.skill_ids.remove(pos);
+                                } else if d.skill_ids.len() < 8 {
+                                    d.skill_ids.push(sid.clone());
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .when(active, |r| {
+                            r.child(Icon::new(IconName::Check).xsmall().text_color(c::accent()))
+                        })
+                        .child(
                             div()
                                 .text_meta()
-                                .text_color(c::text_muted())
-                                .child("No Velum skills installed yet. Install skills in Extensions > Skills to attach them to bots."),
+                                .when(active, |d| d.font_medium())
+                                .text_color(if active { c::text() } else { c::text_muted() })
+                                .child(sk.manifest.name),
                         )
-                    })
-                    .when(!skills.is_empty(), |card| {
-                        card.child(
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .children(skills.into_iter().enumerate().map(|(ix, sk)| {
-                                    let active = draft.skill_ids.contains(&sk.manifest.id);
-                                    let at_cap = !active && selected_count >= 8;
-                                    let sid = sk.manifest.id.clone();
-                                    let btn = Button::new(("bot-skill", ix))
-                                        .xsmall()
-                                        .label(sk.manifest.name.clone())
-                                        .disabled(at_cap);
-                                    let btn = if active { btn.primary() } else { btn };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(d) = this.bot_studio.draft.as_mut() {
-                                            if let Some(pos) =
-                                                d.skill_ids.iter().position(|x| x == &sid)
-                                            {
-                                                d.skill_ids.remove(pos);
-                                            } else if d.skill_ids.len() < 8 {
-                                                d.skill_ids.push(sid.clone());
-                                            }
-                                        }
-                                        cx.notify();
-                                    }))
-                                })),
-                        )
+                }))
+                .into_any_element()
+        };
+
+        let memory_config_rows = vec![
+            bot_setting_row(
+                "Shared Workspace Vault",
+                "Allow this bot to read shared project memory alongside its private notes",
+                bot_toggle_pill(
+                    "bot-shared-mem",
+                    draft.shared_memory,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.bot_studio.draft.as_mut() {
+                            d.shared_memory = !d.shared_memory;
+                        }
+                        cx.notify();
                     }),
-            )
-            // Memory configuration card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
+                ),
+            ),
+            bot_setting_row(
+                "Context Budget",
+                "Maximum memory characters injected into each conversation",
+                h_flex()
+                    .p_0p5()
+                    .gap_0p5()
+                    .radius_control()
                     .border_1()
                     .border_color(c::border())
-                    .bg(c::surface())
-                    .child(section_label("MEMORY ACCESS & CONTEXT BUDGET"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child({
-                                let btn = Button::new("bot-shared-mem").small().label(
-                                    if draft.shared_memory {
-                                        "Shared Workspace Vault: On"
-                                    } else {
-                                        "Shared Workspace Vault: Off (Private Only)"
-                                    },
-                                );
-                                let btn = if draft.shared_memory {
-                                    btn.primary()
-                                } else {
-                                    btn
-                                };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
+                    .bg(c::bg())
+                    .children(MEMORY_BUDGET_PRESETS.iter().enumerate().map(
+                        |(ix, (budget, label))| {
+                            let active = draft.memory_budget == *budget;
+                            let bval = *budget;
+                            div()
+                                .id(("bot-mem-budget", ix))
+                                .px_2p5()
+                                .py_0p5()
+                                .radius_control()
+                                .cursor_pointer()
+                                .text_caption()
+                                .when(active, |d| {
+                                    d.bg(c::element_selected())
+                                        .font_medium()
+                                        .text_color(c::text())
+                                })
+                                .when(!active, |d| {
+                                    d.text_color(c::text_subtle())
+                                        .hover(|s| s.text_color(c::text_muted()))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(d) = this.bot_studio.draft.as_mut() {
-                                        d.shared_memory = !d.shared_memory;
+                                        d.memory_budget = bval;
                                     }
                                     cx.notify();
                                 }))
-                            })
-                            .children(MEMORY_BUDGET_PRESETS.iter().enumerate().map(
-                                |(ix, (budget, label))| {
-                                    let active = draft.memory_budget == *budget;
-                                    let bval = *budget;
-                                    let btn = Button::new(("bot-mem-budget", ix))
-                                        .small()
-                                        .label(*label);
-                                    let btn = if active { btn.primary() } else { btn };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(d) = this.bot_studio.draft.as_mut() {
-                                            d.memory_budget = bval;
-                                        }
-                                        cx.notify();
-                                    }))
-                                },
-                            )),
-                    ),
-            )
-            // Live Private Bot Memory Vault
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().flex_1().child(section_label(&format!(
-                                    "BOT PRIVATE MEMORY VAULT ({})",
-                                    notes.len()
-                                ))),
-                            )
-                            .when(!self.bot_studio.is_new_draft, |row| {
-                                let open_id = bot_id.clone();
-                                row.child(
-                                    Button::new("bot-open-vault")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Folder)
-                                        .label("Open Folder")
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            if let Some(app) = this.app_handle() {
-                                                let _ = backend::bots_open(&app, &open_id, true);
-                                            }
-                                        })),
-                                )
-                            }),
-                    )
-                    .when(self.bot_studio.is_new_draft, |card| {
-                        card.child(
-                            div()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("Save this bot first to view and add private memory notes isolated to this bot."),
-                        )
-                    })
-                    .when(!self.bot_studio.is_new_draft, |card| {
-                        card.when(notes.is_empty(), |c2| {
-                            c2.child(
-                                div()
-                                    .text_meta()
-                                    .text_color(c::text_muted())
-                                    .child("No private notes yet. Add rules, conventions, or domain facts that only this bot recalls."),
-                            )
-                        })
-                        .children(notes.into_iter().enumerate().map(|(ix, note)| {
-                            let nid = note.meta.id.clone();
-                            let rev = note.revision.clone();
-                            h_flex()
-                                .id(("bot-priv-note", ix))
-                                .p_2()
-                                .gap_2()
-                                .items_start()
-                                .radius_control()
-                                .border_1()
-                                .border_color(c::border())
-                                .bg(c::bg())
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_meta()
-                                                .font_semibold()
-                                                .text_color(c::text())
-                                                .child(note.meta.title.clone()),
-                                        )
-                                        .when(!note.body.trim().is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .text_meta()
-                                                    .text_color(c::text_muted())
-                                                    .child(note.body.clone()),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    Button::new(("bot-priv-note-del", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Close)
-                                        .tooltip("Delete private note")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_bot_private_note(
-                                                nid.clone(),
-                                                rev.clone(),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                        }))
+                                .child(*label)
+                        },
+                    ))
+                    .into_any_element(),
+            ),
+        ];
+
+        let mut vault_rows: Vec<AnyElement> = Vec::new();
+        if self.bot_studio.is_new_draft {
+            vault_rows.push(
+                div()
+                    .px_3p5()
+                    .py_3()
+                    .text_meta()
+                    .text_color(c::text_subtle())
+                    .child("Save this bot first to add private memory notes isolated to this bot.")
+                    .into_any_element(),
+            );
+        } else {
+            if self.bot_studio.add_note_open {
+                vault_rows.push(
+                    v_flex()
+                        .px_3p5()
+                        .py_3()
+                        .gap_2()
+                        .bg(c::bg())
+                        .child(input_frame(&self.bot_studio.mem_title_input))
+                        .child(input_frame(&self.bot_studio.mem_body_input))
                         .child(
-                            v_flex()
-                                .pt_1()
+                            h_flex()
                                 .gap_1p5()
-                                .border_t_1()
-                                .border_color(c::border())
-                                .child(field_label("Add Private Note"))
-                                .child(input_frame(&self.bot_studio.mem_title_input))
-                                .child(input_frame(&self.bot_studio.mem_body_input))
+                                .justify_end()
                                 .child(
-                                    h_flex().child(div().flex_1()).child(
-                                        Button::new("bot-priv-note-add")
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label("Add Private Note")
-                                            .disabled(self.bot_studio.private_memory_loading)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_bot_private_note(window, cx);
-                                            })),
-                                    ),
+                                    Button::new("bot-priv-note-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bot_studio.add_note_open = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("bot-priv-note-add")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::Check)
+                                        .label("Save Note")
+                                        .disabled(self.bot_studio.private_memory_loading)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_bot_private_note(window, cx);
+                                        })),
                                 ),
                         )
-                    }),
+                        .into_any_element(),
+                );
+            }
+            if notes.is_empty() && !self.bot_studio.add_note_open {
+                vault_rows.push(
+                    div()
+                        .px_3p5()
+                        .py_3()
+                        .text_meta()
+                        .text_color(c::text_subtle())
+                        .child("No private notes yet. Add rules, conventions, or domain facts that only this bot remembers.")
+                        .into_any_element(),
+                );
+            } else {
+                for (ix, note) in notes.iter().enumerate() {
+                    let nid = note.meta.id.clone();
+                    let rev = note.revision.clone();
+                    vault_rows.push(
+                        h_flex()
+                            .id(("bot-priv-note", ix))
+                            .px_3p5()
+                            .py_2p5()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .font_medium()
+                                            .text_color(c::text())
+                                            .child(note.meta.title.clone()),
+                                    )
+                                    .when(!note.body.trim().is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_meta()
+                                                .text_color(c::text_muted())
+                                                .child(note.body.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new(("bot-priv-note-del", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("Delete private note")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_bot_private_note(nid.clone(), rev.clone(), cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        let vault_header_actions = if self.bot_studio.is_new_draft {
+            None
+        } else {
+            let open_id = bot_id.clone();
+            Some(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("bot-open-vault")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Folder)
+                            .tooltip("Open private vault folder")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if let Some(app) = this.app_handle() {
+                                    let _ = backend::bots_open(&app, &open_id, true);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("bot-toggle-add-note")
+                            .ghost()
+                            .xsmall()
+                            .icon(if self.bot_studio.add_note_open {
+                                IconName::Close
+                            } else {
+                                IconName::Plus
+                            })
+                            .label(if self.bot_studio.add_note_open {
+                                "Close"
+                            } else {
+                                "Add Note"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.bot_studio.add_note_open = !this.bot_studio.add_note_open;
+                                if this.bot_studio.add_note_open {
+                                    this.bot_studio
+                                        .mem_title_input
+                                        .update(cx, |s, cx| s.focus(window, cx));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
             )
+        };
+
+        v_flex()
+            .gap_4()
+            .child(bot_card(
+                "Default Skills",
+                Some("Auto-attached on every new chat with this bot."),
+                Some(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(c::bg())
+                        .text_caption()
+                        .text_color(c::text_subtle())
+                        .child(format!("{selected_count} / 8"))
+                        .into_any_element(),
+                ),
+                vec![skills_body],
+            ))
+            .child(bot_card("Memory & Context", None, None, memory_config_rows))
+            .child(bot_card(
+                &format!("Private Bot Vault ({})", notes.len()),
+                Some("Memory notes scoped strictly to this bot."),
+                vault_header_actions,
+                vault_rows,
+            ))
             .into_any_element()
     }
 
@@ -2782,164 +3376,237 @@ impl Workspace {
             .map(|b| b.name.clone())
             .collect();
         let schedule_check = backend::bots_next_due(&draft.default_cron, &draft.timezone);
+        let handoff_desc = if !draft.allow_handoffs {
+            "Teammate roster hidden from this bot's prompt.".to_owned()
+        } else if teammates.is_empty() {
+            "Create a second active bot to enable cross-bot handoffs.".to_owned()
+        } else {
+            format!("Sees teammates: {}", teammates.join(", "))
+        };
 
-        v_flex()
-            .gap_3()
-            // Teamwork & limits card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(section_label("TEAMWORK & EXECUTION GUARDRAILS"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child({
-                                let btn = Button::new("bot-handoffs").small().label(
-                                    if draft.allow_handoffs {
-                                        "Teammate Handoffs: Enabled"
-                                    } else {
-                                        "Teammate Handoffs: Isolated"
-                                    },
-                                );
-                                let btn = if draft.allow_handoffs {
-                                    btn.primary()
+        let guardrail_rows = vec![
+            bot_setting_row(
+                "Teammate Handoffs",
+                &handoff_desc,
+                bot_toggle_pill(
+                    "bot-handoffs",
+                    draft.allow_handoffs,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.bot_studio.draft.as_mut() {
+                            d.allow_handoffs = !d.allow_handoffs;
+                        }
+                        cx.notify();
+                    }),
+                ),
+            ),
+            h_flex()
+                .px_3p5()
+                .py_3()
+                .gap_4()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_label()
+                                .font_medium()
+                                .text_color(c::text())
+                                .child("Tool Approvals"),
+                        )
+                        .child(
+                            div()
+                                .text_caption()
+                                .text_color(if draft.auto_approve_tools {
+                                    c::yellow()
                                 } else {
-                                    btn
-                                };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(d) = this.bot_studio.draft.as_mut() {
-                                        d.allow_handoffs = !d.allow_handoffs;
-                                    }
-                                    cx.notify();
-                                }))
-                            })
-                            .child(div().text_meta().text_color(c::text_muted()).child(
-                                if !draft.allow_handoffs {
-                                    "Teammate roster hidden from this bot's prompt.".to_owned()
-                                } else if teammates.is_empty() {
-                                    "Create a second active bot to enable cross-bot handoffs."
-                                        .to_owned()
+                                    c::text_subtle()
+                                })
+                                .child(if draft.auto_approve_tools {
+                                    "Tools run automatically without prompts in scheduled runs and new chats."
                                 } else {
-                                    format!("Sees teammates: {}", teammates.join(", "))
-                                },
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child({
-                                let btn = Button::new("bot-auto-approve-tools").small().label(
-                                    if draft.auto_approve_tools {
-                                        "Tool Approvals: Auto-approve"
-                                    } else {
-                                        "Tool Approvals: Ask before tools"
-                                    },
-                                );
-                                let btn = if draft.auto_approve_tools {
-                                    btn.primary()
-                                } else {
-                                    btn
-                                };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(d) = this.bot_studio.draft.as_mut() {
-                                        d.auto_approve_tools = !d.auto_approve_tools;
-                                    }
-                                    cx.notify();
-                                }))
-                            })
-                            .child(div().text_meta().text_color(if draft.auto_approve_tools {
-                                c::yellow()
-                            } else {
-                                c::text_muted()
-                            }).child(
-                                if draft.auto_approve_tools {
-                                    "Tools run automatically without prompts in scheduled runs and new chats with this bot."
-                                } else {
-                                    "Asks for your permission before running tools in scheduled runs and new chats."
-                                },
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_label("Max Run Duration (per autonomous turn)"))
-                            .child(h_flex().gap_1p5().flex_wrap().children(
-                                MAX_MINUTES_PRESETS.iter().enumerate().map(|(ix, mins)| {
-                                    let active = draft.max_minutes == *mins;
-                                    let m = *mins;
-                                    let btn = Button::new(("bot-max-min", ix))
-                                        .xsmall()
-                                        .label(format!("{mins} min"));
-                                    let btn = if active { btn.primary() } else { btn };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(d) = this.bot_studio.draft.as_mut() {
-                                            d.max_minutes = m;
-                                        }
-                                        cx.notify();
-                                    }))
+                                    "Asks for your permission before running tools."
                                 }),
-                            )),
-                    ),
-            )
-            // Schedule card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::surface())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().flex_1().child(section_label(
-                                    "DEFAULT SCHEDULE (KANBAN & AUTOMATIONS)",
-                                )),
-                            )
-                            .child({
-                                let btn = Button::new("bot-auto-toggle").xsmall().label(
-                                    if draft.automatic {
-                                        "Automatic: On"
-                                    } else {
-                                        "Automatic: Manual"
-                                    },
-                                );
-                                let btn = if draft.automatic { btn.primary() } else { btn };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .p_0p5()
+                        .gap_0p5()
+                        .radius_control()
+                        .border_1()
+                        .border_color(if draft.auto_approve_tools {
+                            c::yellow().opacity(0.45)
+                        } else {
+                            c::border()
+                        })
+                        .bg(c::bg())
+                        .child(
+                            div()
+                                .id("bot-tools-ask")
+                                .px_2()
+                                .py_0p5()
+                                .radius_control()
+                                .cursor_pointer()
+                                .text_caption()
+                                .when(!draft.auto_approve_tools, |d| {
+                                    d.bg(c::element_selected())
+                                        .font_medium()
+                                        .text_color(c::text())
+                                })
+                                .when(draft.auto_approve_tools, |d| {
+                                    d.text_color(c::text_subtle())
+                                        .hover(|s| s.text_color(c::text_muted()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(d) = this.bot_studio.draft.as_mut() {
-                                        d.automatic = !d.automatic;
+                                        d.auto_approve_tools = false;
                                     }
                                     cx.notify();
                                 }))
-                            }),
-                    )
+                                .child("Ask"),
+                        )
+                        .child(
+                            div()
+                                .id("bot-auto-approve-tools")
+                                .px_2()
+                                .py_0p5()
+                                .radius_control()
+                                .cursor_pointer()
+                                .text_caption()
+                                .when(draft.auto_approve_tools, |d| {
+                                    d.bg(c::yellow().opacity(0.16))
+                                        .font_medium()
+                                        .text_color(c::yellow())
+                                })
+                                .when(!draft.auto_approve_tools, |d| {
+                                    d.text_color(c::text_subtle())
+                                        .hover(|s| s.text_color(c::text_muted()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.bot_studio.draft.as_mut() {
+                                        d.auto_approve_tools = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Auto-approve"),
+                        ),
+                )
+                .into_any_element(),
+            bot_setting_row(
+                "Max Run Duration",
+                "Time limit per autonomous turn",
+                h_flex()
+                    .p_0p5()
+                    .gap_0p5()
+                    .radius_control()
+                    .border_1()
+                    .border_color(c::border())
+                    .bg(c::bg())
+                    .children(MAX_MINUTES_PRESETS.iter().enumerate().map(|(ix, mins)| {
+                        let active = draft.max_minutes == *mins;
+                        let m = *mins;
+                        div()
+                            .id(("bot-max-min", ix))
+                            .px_2()
+                            .py_0p5()
+                            .radius_control()
+                            .cursor_pointer()
+                            .text_caption()
+                            .when(active, |d| {
+                                d.bg(c::element_selected())
+                                    .font_medium()
+                                    .text_color(c::text())
+                            })
+                            .when(!active, |d| {
+                                d.text_color(c::text_subtle())
+                                    .hover(|s| s.text_color(c::text_muted()))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.bot_studio.draft.as_mut() {
+                                    d.max_minutes = m;
+                                }
+                                cx.notify();
+                            }))
+                            .child(format!("{mins}m"))
+                    }))
+                    .into_any_element(),
+            ),
+        ];
+
+        let schedule_desc = if draft.automatic {
+            format!(
+                "Runs automatically · {} ({})",
+                format_cron_human(&draft.default_cron),
+                if draft.timezone.is_empty() {
+                    "UTC"
+                } else {
+                    draft.timezone.as_str()
+                }
+            )
+        } else {
+            "Manual runs only — toggle on for Kanban & scheduled automations".to_owned()
+        };
+
+        let mut schedule_rows = vec![bot_setting_row(
+            "Automatic Schedule",
+            &schedule_desc,
+            bot_toggle_pill(
+                "bot-auto-toggle",
+                draft.automatic,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(d) = this.bot_studio.draft.as_mut() {
+                        d.automatic = !d.automatic;
+                    }
+                    cx.notify();
+                }),
+            ),
+        )];
+
+        if draft.automatic || self.bot_studio.show_schedule_config {
+            schedule_rows.push(
+                v_flex()
+                    .px_3p5()
+                    .py_3()
+                    .gap_3()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_label("Quick Schedule Presets"))
-                            .child(
-                                h_flex().gap_1p5().flex_wrap().children(
-                                    SCHEDULE_PRESETS.iter().enumerate().map(
-                                        |(ix, (label, expr))| {
-                                            let active = draft.default_cron.trim() == *expr;
-                                            let cron_val = (*expr).to_owned();
-                                            let btn = Button::new(("bot-cron-preset", ix))
-                                                .xsmall()
-                                                .label(*label);
-                                            let btn = if active { btn.primary() } else { btn };
-                                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                        v_flex().gap_1p5().child(field_label("Presets")).child(
+                            h_flex().gap_1p5().flex_wrap().children(
+                                SCHEDULE_PRESETS
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ix, (label, expr))| {
+                                        let active = draft.default_cron.trim() == *expr;
+                                        let cron_val = (*expr).to_owned();
+                                        div()
+                                            .id(("bot-cron-preset", ix))
+                                            .px_2p5()
+                                            .py_1()
+                                            .radius_control()
+                                            .border_1()
+                                            .border_color(if active {
+                                                c::accent()
+                                            } else {
+                                                c::border()
+                                            })
+                                            .bg(if active {
+                                                c::element_selected()
+                                            } else {
+                                                c::bg()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(c::element_hover()))
+                                            .text_caption()
+                                            .when(active, |d| d.font_medium())
+                                            .text_color(if active {
+                                                c::text()
+                                            } else {
+                                                c::text_muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Some(d) = this.bot_studio.draft.as_mut() {
                                                     d.default_cron = cron_val.clone();
                                                 }
@@ -2948,17 +3615,18 @@ impl Workspace {
                                                 });
                                                 cx.notify();
                                             }))
-                                        },
-                                    ),
-                                ),
+                                            .child(*label)
+                                    }),
                             ),
+                        ),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .min_w_0()
                                     .gap_1()
                                     .child(field_label("5-Field Cron Expression"))
                                     .child(input_frame(&self.bot_studio.cron_input)),
@@ -2966,6 +3634,7 @@ impl Workspace {
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .min_w_0()
                                     .gap_1()
                                     .child(field_label("IANA Timezone"))
                                     .child(input_frame(&self.bot_studio.tz_input)),
@@ -2975,17 +3644,32 @@ impl Workspace {
                         TIMEZONE_PRESETS.iter().enumerate().map(|(ix, tz)| {
                             let active = draft.timezone.trim() == *tz;
                             let tz_val = (*tz).to_owned();
-                            let btn = Button::new(("bot-tz-preset", ix)).xsmall().label(*tz);
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(d) = this.bot_studio.draft.as_mut() {
-                                    d.timezone = tz_val.clone();
-                                }
-                                this.bot_studio
-                                    .tz_input
-                                    .update(cx, |s, cx| s.set_value(tz_val.clone(), window, cx));
-                                cx.notify();
-                            }))
+                            div()
+                                .id(("bot-tz-preset", ix))
+                                .px_2()
+                                .py_0p5()
+                                .radius_control()
+                                .border_1()
+                                .border_color(if active { c::accent() } else { c::border() })
+                                .bg(if active {
+                                    c::element_selected()
+                                } else {
+                                    c::bg()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover()))
+                                .text_caption()
+                                .text_color(if active { c::text() } else { c::text_subtle() })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(d) = this.bot_studio.draft.as_mut() {
+                                        d.timezone = tz_val.clone();
+                                    }
+                                    this.bot_studio.tz_input.update(cx, |s, cx| {
+                                        s.set_value(tz_val.clone(), window, cx)
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(*tz)
                         }),
                     ))
                     .child(match schedule_check {
@@ -2996,35 +3680,189 @@ impl Workspace {
                                 .unwrap_or(0);
                             let wait_mins = next_ts.saturating_sub(now) / 60;
                             let summary = if wait_mins < 60 {
-                                format!("Valid schedule — next due in ~{wait_mins}m")
+                                format!("Valid schedule · next due in ~{wait_mins}m")
                             } else {
                                 format!(
-                                    "Valid schedule — next due in ~{}h {}m",
+                                    "Valid schedule · next due in ~{}h {}m",
                                     wait_mins / 60,
                                     wait_mins % 60
                                 )
                             };
-                            div().text_meta().text_color(c::green()).child(summary)
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().size(px(6.)).rounded_full().bg(c::green()))
+                                .child(div().text_caption().text_color(c::green()).child(summary))
+                                .into_any_element()
                         }
-                        Err(err) => div().text_meta().text_color(c::red()).child(err),
-                    }),
-            )
+                        Err(err) => h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(c::red()))
+                            .child(div().text_caption().text_color(c::red()).child(err))
+                            .into_any_element(),
+                    })
+                    .into_any_element(),
+            );
+        } else {
+            schedule_rows.push(
+                div()
+                    .id("bot-expand-schedule")
+                    .px_3p5()
+                    .py_2()
+                    .cursor_pointer()
+                    .text_caption()
+                    .text_color(c::text_subtle())
+                    .hover(|s| s.bg(c::element_hover()).text_color(c::text_muted()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bot_studio.show_schedule_config = true;
+                        cx.notify();
+                    }))
+                    .child(format!(
+                        "Configure default cron & timezone ({})…",
+                        format_cron_human(&draft.default_cron)
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .gap_4()
+            .child(bot_card(
+                "Guardrails & Teamwork",
+                None,
+                None,
+                guardrail_rows,
+            ))
+            .child(bot_card("Schedule", None, None, schedule_rows))
             .into_any_element()
     }
 }
 
-fn section_label(text: &str) -> AnyElement {
-    div()
-        .text_meta()
-        .font_semibold()
-        .text_color(c::text_subtle())
-        .child(text.to_owned())
+fn bot_card(
+    title: &str,
+    description: Option<&str>,
+    header_action: Option<AnyElement>,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    let mut card = v_flex()
+        .radius_surface()
+        .border_1()
+        .border_color(c::border())
+        .bg(c::surface())
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .px_3p5()
+                .py_2p5()
+                .gap_2()
+                .items_center()
+                .bg(c::panel())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_label()
+                                .font_semibold()
+                                .text_color(c::text())
+                                .child(title.to_owned()),
+                        )
+                        .when_some(description, |col, desc| {
+                            col.child(
+                                div()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(desc.to_owned()),
+                            )
+                        }),
+                )
+                .when_some(header_action, |r, action| r.child(action)),
+        );
+
+    for row in rows {
+        card = card.child(div().border_t_1().border_color(c::border()).child(row));
+    }
+
+    card.into_any_element()
+}
+
+fn bot_setting_row(title: &str, description: &str, control: AnyElement) -> AnyElement {
+    h_flex()
+        .px_3p5()
+        .py_3()
+        .gap_4()
+        .items_center()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_label()
+                        .font_medium()
+                        .text_color(c::text())
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(c::text_subtle())
+                        .child(description.to_owned()),
+                ),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+fn bot_toggle_pill(
+    id: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .gap_1p5()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(if on {
+            c::accent().opacity(0.55)
+        } else {
+            c::border()
+        })
+        .bg(if on {
+            c::accent().opacity(0.14)
+        } else {
+            c::bg()
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(c::element_hover()))
+        .on_click(on_click)
+        .child(div().size(px(6.)).rounded_full().bg(if on {
+            c::accent()
+        } else {
+            c::text_subtle()
+        }))
+        .child(
+            div()
+                .text_caption()
+                .font_medium()
+                .text_color(if on { c::text() } else { c::text_subtle() })
+                .child(if on { "On" } else { "Off" }),
+        )
         .into_any_element()
 }
 
 fn field_label(text: &str) -> AnyElement {
     div()
-        .text_meta()
+        .text_caption()
+        .font_medium()
         .text_color(c::text_muted())
         .child(text.to_owned())
         .into_any_element()
@@ -3034,35 +3872,12 @@ fn input_frame(state: &Entity<TextareaState>) -> AnyElement {
     div()
         .radius_control()
         .border_1()
-        .border_color(c::border_strong())
-        .bg(c::bg())
-        .px_2()
-        .py_1()
-        .child(Textarea::new(state).appearance(false))
-        .into_any_element()
-}
-
-fn bot_meta_pill(text: String) -> AnyElement {
-    div()
-        .px_1p5()
-        .py_0p5()
-        .rounded_full()
-        .bg(c::bg())
-        .border_1()
         .border_color(c::border())
-        .text_meta()
-        .text_color(c::text_muted())
-        .child(text)
+        .bg(c::bg())
+        .px_2p5()
+        .py_1p5()
+        .child(Textarea::new(state).appearance(false).bordered(false))
         .into_any_element()
-}
-
-trait TapIgnoreLabel {
-    fn tap_ignore_label(self, _label: &str) -> Self;
-}
-impl TapIgnoreLabel for AnyElement {
-    fn tap_ignore_label(self, _label: &str) -> Self {
-        self
-    }
 }
 
 #[cfg(test)]

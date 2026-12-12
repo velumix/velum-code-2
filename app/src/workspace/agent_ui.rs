@@ -13,9 +13,11 @@ use crate::backend::{QueueRequest, Request};
 use crate::explorer;
 use crate::motion;
 use crate::palette as c;
+use crate::panels::bot_color;
 use crate::sample::Entry;
 use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelPhase};
 use crate::ui::UiStyled as _;
+use crate::workspace::bots::bot_initials;
 use crate::workspace::{
     dot, format_tokens, icon_button, menu_note, pulse_dot, reasoning_description, reasoning_label,
     relative_time, request_button, spinner,
@@ -68,6 +70,24 @@ impl Workspace {
         let running_phase = thread.filter(|t| t.running).map(|t| t.monitor.phase);
         let queued = thread.map_or(0, |t| t.queue.items.len());
         let queue_paused = thread.is_some_and(|t| t.queue.paused);
+        let active_bot_badge: Option<(Option<String>, String, Hsla)> = thread.and_then(|t| {
+            if t.bot.is_empty() {
+                return None;
+            }
+            let color = t
+                .bot_id
+                .as_deref()
+                .and_then(|id| {
+                    self.bots_view
+                        .as_ref()?
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| bot_color(&p.color))
+                })
+                .unwrap_or_else(c::accent);
+            Some((t.bot_id.clone(), t.bot.to_string(), color))
+        });
 
         // Only surface an alert chip in the header when actionable (high context or rate limit).
         let alert_badge: Option<(String, Hsla)> = thread.and_then(|t| {
@@ -129,6 +149,9 @@ impl Workspace {
                         this.model_menu = false;
                         this.skills_menu = false;
                         if opening {
+                            if this.bots_view.is_none() {
+                                this.load_bots(cx);
+                            }
                             this.thread_search.update(cx, |s, cx| s.focus(window, cx));
                         }
                         cx.notify();
@@ -160,6 +183,40 @@ impl Workspace {
                         .text_color(c::text_subtle()),
                     ),
             )
+            .when_some(active_bot_badge, |d, (bot_id, bot_name, color)| {
+                d.child(
+                    h_flex()
+                        .id("toolbar-active-bot")
+                        .px_2()
+                        .py_0p5()
+                        .gap_1()
+                        .items_center()
+                        .rounded_full()
+                        .bg(color.opacity(0.12))
+                        .border_1()
+                        .border_color(color.opacity(0.38))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color.opacity(0.2)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.thread_picker_open = false;
+                            this.more_menu = false;
+                            this.open_view(ViewKind::Bots, cx);
+                            if let Some(id) = bot_id.clone() {
+                                this.select_bot_profile(id, window, cx);
+                            }
+                        }))
+                        .child(div().size(px(6.)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .max_w(px(110.))
+                                .truncate()
+                                .text_caption()
+                                .font_medium()
+                                .text_color(color)
+                                .child(bot_name),
+                        ),
+                )
+            })
             .when_some(alert_badge, |d, (label, color)| {
                 d.child(
                     div()
@@ -317,6 +374,9 @@ impl Workspace {
                                         } else {
                                             c::text_subtle()
                                         })
+                                        .when(!t.bot.is_empty(), |r| {
+                                            r.child(t.bot.clone()).child("·")
+                                        })
                                         .child(t.provider.label())
                                         .child("·")
                                         .child(if t.running {
@@ -424,7 +484,88 @@ impl Workspace {
             })
             .collect();
 
-        let no_matches = active_rows.is_empty() && history_rows.is_empty();
+        let bot_rows: Vec<AnyElement> = self
+            .bots_view
+            .as_ref()
+            .map(|v| v.profiles.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .filter(|b| b.enabled)
+            .filter(|b| {
+                filter.is_empty()
+                    || b.name.to_ascii_lowercase().contains(&filter)
+                    || b.role.to_ascii_lowercase().contains(&filter)
+                    || b.provider.label().to_ascii_lowercase().contains(&filter)
+            })
+            .take(8)
+            .enumerate()
+            .map(|(ix, bot)| {
+                let bid = bot.id.clone();
+                let accent = bot_color(&bot.color);
+                let initials = bot_initials(&bot.name);
+                let sub = if !bot.role.is_empty() {
+                    bot.role.clone()
+                } else {
+                    bot.provider.label().to_owned()
+                };
+                h_flex()
+                    .id(("picker-bot", ix))
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .radius_control()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.thread_picker_open = false;
+                        this.start_chat_with_bot(bid.clone(), cx);
+                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                    }))
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::bg())
+                            .child(initials),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_label()
+                                    .text_color(c::text())
+                                    .child(bot.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(sub),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ArrowRight)
+                            .xsmall()
+                            .text_color(c::text_subtle()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let no_matches = active_rows.is_empty() && history_rows.is_empty() && bot_rows.is_empty();
 
         div()
             .flex_none()
@@ -527,6 +668,22 @@ impl Workspace {
                                 )
                                 .children(history_rows)
                             })
+                            .when(!bot_rows.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .mt_1p5()
+                                        .pt_1p5()
+                                        .px_2()
+                                        .pb_0p5()
+                                        .border_t_1()
+                                        .border_color(c::border())
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(c::text_subtle())
+                                        .child("START WITH BOT"),
+                                )
+                                .children(bot_rows)
+                            })
                             .when(no_matches, |col| {
                                 col.child(menu_note("No matching conversations.".into()))
                             }),
@@ -542,18 +699,34 @@ impl Workspace {
                             .border_color(c::border())
                             .bg(c::panel())
                             .child(
-                                Button::new("picker-pin-sidebar")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::PanelLeft)
-                                    .label("Pin in Sidebar")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.thread_picker_open = false;
-                                        this.sidebar_open = true;
-                                        this.sidebar_mode = SidebarMode::Threads;
-                                        this.save_shell_preferences();
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("picker-pin-sidebar")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::PanelLeft)
+                                            .label("Pin in Sidebar")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.thread_picker_open = false;
+                                                this.sidebar_open = true;
+                                                this.sidebar_mode = SidebarMode::Threads;
+                                                this.save_shell_preferences();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("picker-open-bots")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Bot)
+                                            .label("Bots")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.thread_picker_open = false;
+                                                this.open_view(ViewKind::Bots, cx);
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()
