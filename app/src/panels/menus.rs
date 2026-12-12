@@ -11,7 +11,8 @@ use gpui_kit_assets::IconName as KitIcon;
 
 use super::folder_name;
 use crate::ui::UiStyled as _;
-use crate::{palette as c, Workspace, CONTENT_WIDTH};
+use crate::workspace::format_tokens;
+use crate::{palette as c, SidebarMode, Workspace, CONTENT_WIDTH, MONO};
 
 impl Workspace {
     /// Live LSP problems and session notices; click any row to jump to it.
@@ -212,59 +213,160 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The agent toolbar's "More" menu.
+    /// The agent toolbar's compact "More" popover menu.
     pub(crate) fn more_menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.more_menu {
             return div().into_any_element();
         }
-        let row = |id: &'static str, label: &'static str| {
+        let thread = self.threads.get(self.active);
+        let running = thread.is_some_and(|t| t.running);
+        let has_reply = thread.is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!(e, crate::sample::Entry::Assistant(s) if !s.trim().is_empty()))
+        });
+        let has_prompt = thread.is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!(e, crate::sample::Entry::User(s) if !s.trim().is_empty()))
+        });
+        let usage_text = thread.and_then(|t| {
+            let used = t.context_used?;
+            let prefix = if t.context_estimated { "~" } else { "" };
+            Some(match t.context_window {
+                Some(win) if win > 0 => {
+                    format!(
+                        "{prefix}{} / {} tokens",
+                        format_tokens(used),
+                        format_tokens(win)
+                    )
+                }
+                _ => format!("{prefix}{} tokens", format_tokens(used)),
+            })
+        });
+
+        let menu_row = |id: &'static str, icon: IconName, label: &'static str, danger: bool| {
             h_flex()
                 .id(id)
-                .px_2()
+                .px_2p5()
                 .py_1p5()
+                .gap_2()
+                .items_center()
                 .radius_control()
                 .cursor_pointer()
                 .text_label()
+                .text_color(if danger { c::red() } else { c::text() })
                 .hover(|s| s.bg(c::element_hover()))
+                .child(Icon::new(icon).xsmall().text_color(if danger {
+                    c::red()
+                } else {
+                    c::text_subtle()
+                }))
                 .child(label)
         };
+
+        let mut card = v_flex()
+            .w(px(236.))
+            .radius_surface()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::elevated())
+            .shadow_lg()
+            .p_1()
+            .gap_0p5();
+
+        if has_reply {
+            card = card.child(
+                menu_row("more-copy-reply", IconName::Copy, "Copy last reply", false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.more_menu = false;
+                        this.copy_last_reply(cx);
+                    }),
+                ),
+            );
+        }
+        if !running && has_prompt {
+            card = card.child(
+                h_flex()
+                    .id("more-regenerate")
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .radius_control()
+                    .cursor_pointer()
+                    .text_label()
+                    .text_color(c::text())
+                    .hover(|s| s.bg(c::element_hover()))
+                    .child(
+                        Icon::new(KitIcon::RotateCcw)
+                            .xsmall()
+                            .text_color(c::text_subtle()),
+                    )
+                    .child("Regenerate last turn")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.more_menu = false;
+                        this.regenerate_last_turn(window, cx);
+                    })),
+            );
+        }
+        if running {
+            card = card.child(
+                menu_row("more-stop", IconName::Square, "Stop current turn", true).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.more_menu = false;
+                        this.stop(cx);
+                    }),
+                ),
+            );
+        }
+
+        card = card
+            .child(
+                menu_row(
+                    "more-threads-sidebar",
+                    IconName::PanelLeft,
+                    "Pin threads in sidebar",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.more_menu = false;
+                    this.sidebar_open = true;
+                    this.sidebar_mode = SidebarMode::Threads;
+                    this.save_shell_preferences();
+                    cx.notify();
+                })),
+            )
+            .child(div().my_0p5().h(px(1.)).bg(c::border()))
+            .child(
+                menu_row("more-close", IconName::Close, "Close this thread", false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.more_menu = false;
+                        this.close_thread(cx);
+                    }),
+                ),
+            );
+
+        if let Some(usage) = usage_text {
+            card = card.child(div().my_0p5().h(px(1.)).bg(c::border())).child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .font_family(MONO)
+                    .text_caption()
+                    .text_color(c::text_subtle())
+                    .child(usage),
+            );
+        }
+
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
-            .pt_2()
+            .px_3()
+            .pt_1p5()
             .flex()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_md()
-                    .p_1()
-                    .gap_0p5()
-                    .child(
-                        row("more-new", "New thread").on_click(cx.listener(|this, _, _, cx| {
-                            this.more_menu = false;
-                            this.new_thread(cx);
-                        })),
-                    )
-                    .child(row("more-stop", "Stop current turn").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.more_menu = false;
-                            this.stop(cx);
-                        },
-                    )))
-                    .child(row("more-close", "Close this thread").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.more_menu = false;
-                            this.close_thread(cx);
-                        },
-                    ))),
-            )
+            .justify_end()
+            .child(card)
             .into_any_element()
     }
 

@@ -258,21 +258,6 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
     entries
 }
 
-pub(crate) fn pill(id: &'static str, icon: IconName, label: &'static str) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .gap_1()
-        .px_2()
-        .row_compact()
-        .radius_control()
-        .text_label()
-        .text_color(c::text_muted())
-        .cursor_pointer()
-        .hover(|s| s.bg(c::element_hover()))
-        .child(Icon::new(icon).xsmall())
-        .child(label)
-}
-
 pub(crate) fn chip(id: &'static str, icon: IconName, label: String, color: Hsla) -> Stateful<Div> {
     h_flex()
         .id(id)

@@ -1401,7 +1401,6 @@ impl Workspace {
             reasoning,
         };
         self.model_menu = false;
-        self.reasoning_menu = false;
         let tab = self
             .threads
             .get(self.active)
@@ -1447,7 +1446,6 @@ impl Workspace {
             model: current_model,
             reasoning: effort,
         };
-        self.reasoning_menu = false;
         let tab = self
             .threads
             .get(self.active)
@@ -1475,10 +1473,8 @@ impl Workspace {
 
     /// Switches provider for new conversations. A conversation's provider is
     /// fixed (as in the WebView app), so picking a different one starts a
-    /// fresh thread on it; picking the current one just closes the menu.
+    /// fresh thread on it; the unified selector stays open so its models load live.
     pub(crate) fn choose_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        self.provider_menu = false;
-        self.reasoning_menu = false;
         self.provider = provider;
         if self
             .threads
@@ -1486,6 +1482,7 @@ impl Workspace {
             .is_some_and(|t| t.provider == provider)
         {
             self.save_shell_preferences();
+            self.ensure_catalog(provider, cx);
             cx.notify();
             return;
         }
@@ -1493,6 +1490,7 @@ impl Workspace {
         self.options = RunOptions::default();
         self.save_shell_preferences();
         self.new_thread(cx);
+        self.ensure_catalog(provider, cx);
         cx.notify();
     }
 
@@ -1804,16 +1802,31 @@ impl Workspace {
 
     /// Removes the active conversation from the shell, stopping its turn.
     pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
+        self.close_thread_at(self.active, cx);
+    }
+
+    /// Closes a thread by index, stopping any running turn on it first.
+    pub(crate) fn close_thread_at(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.more_menu = false;
-        if self.threads.is_empty() || self.active >= self.threads.len() {
+        if ix >= self.threads.len() {
             return;
         }
-        self.stop(cx);
-        self.threads.remove(self.active);
+        if ix == self.active {
+            self.stop(cx);
+        } else if let (Backend::Ready { app, .. }, Some(tab)) =
+            (&self.backend, self.threads[ix].tab.as_deref())
+        {
+            let _ = backend::stop(app, tab);
+        }
+        self.threads.remove(ix);
         if self.threads.is_empty() {
             self.new_thread(cx);
         } else {
-            let next = self.active.min(self.threads.len() - 1);
+            let next = if ix < self.active {
+                self.active - 1
+            } else {
+                self.active.min(self.threads.len() - 1)
+            };
             self.select(next, cx);
         }
         cx.notify();

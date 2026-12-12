@@ -570,19 +570,124 @@ impl Workspace {
                         .value()
                         .trim()
                         .to_ascii_lowercase();
+                    let active_rows: Vec<AnyElement> = self
+                        .threads
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ix, t)| {
+                            if !thread_filter.is_empty()
+                                && !t.title.to_ascii_lowercase().contains(&thread_filter)
+                                && !t.bot.to_ascii_lowercase().contains(&thread_filter)
+                                && !t
+                                    .provider
+                                    .label()
+                                    .to_ascii_lowercase()
+                                    .contains(&thread_filter)
+                            {
+                                return None;
+                            }
+                            let active = ix == self.active;
+                            let show_close = self.threads.len() > 1;
+                            Some(
+                                h_flex()
+                                    .id(("thread", ix))
+                                    .px_2()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .radius_control()
+                                    .cursor_pointer()
+                                    .when(active, |d| d.bg(c::element_selected()))
+                                    .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.select(ix, cx)),
+                                    )
+                                    .child(if t.running {
+                                        pulse_dot(("thread-dot", ix), phase_color(t.monitor.phase))
+                                            .into_any_element()
+                                    } else if active {
+                                        dot(c::accent()).into_any_element()
+                                    } else {
+                                        dot(c::border_strong()).into_any_element()
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_label()
+                                                    .when(active, |d| d.font_medium())
+                                                    .text_color(if active {
+                                                        c::text()
+                                                    } else {
+                                                        c::text_muted()
+                                                    })
+                                                    .child(t.title.clone()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .text_caption()
+                                                    .text_color(if t.running {
+                                                        phase_color(t.monitor.phase)
+                                                    } else {
+                                                        c::text_subtle()
+                                                    })
+                                                    .child(t.provider.label())
+                                                    .child("·")
+                                                    .child(if t.running {
+                                                        t.monitor.compact_label().into()
+                                                    } else {
+                                                        t.when.clone()
+                                                    }),
+                                            ),
+                                    )
+                                    .when(show_close, |row| {
+                                        row.child(
+                                            div()
+                                                .id(("thread-close", ix))
+                                                .p_0p5()
+                                                .radius_control()
+                                                .text_color(c::text_subtle())
+                                                .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_thread_at(ix, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect();
+                    let history_rows = self.history_section(&thread_filter, cx);
+                    let empty_search = !thread_filter.is_empty()
+                        && active_rows.is_empty()
+                        && history_rows.is_empty();
+
                     v_flex()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .child(
-                            h_flex().flex_none().px_1p5().pt_1p5().pb_1().child(
+                            h_flex().flex_none().px_2().pt_1().pb_1p5().child(
                                 h_flex()
                                     .flex_1()
-                                    .gap_1()
-                                    .px_1p5()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .items_center()
                                     .radius_control()
                                     .border_1()
-                                    .border_color(c::border())
+                                    .border_color(if thread_filter.is_empty() {
+                                        c::border()
+                                    } else {
+                                        c::accent()
+                                    })
                                     .bg(c::bg())
                                     .child(
                                         Icon::new(IconName::Search)
@@ -620,77 +725,33 @@ impl Workspace {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .p_1p5()
+                                .px_1p5()
+                                .pb_2()
                                 .gap_0p5()
-                                .children(self.threads.iter().enumerate().filter_map(|(ix, t)| {
-                                    if !thread_filter.is_empty()
-                                        && !t.title.to_ascii_lowercase().contains(&thread_filter)
-                                        && !t.bot.to_ascii_lowercase().contains(&thread_filter)
-                                    {
-                                        return None;
-                                    }
-                                    let active = ix == self.active;
-                                    Some(
-                                        v_flex()
-                                            .id(("thread", ix))
+                                .when(!active_rows.is_empty(), |list| {
+                                    list.child(
+                                        div()
                                             .px_2()
-                                            .py_1p5()
-                                            .gap_0p5()
-                                            .radius_control()
-                                            .cursor_pointer()
-                                            .when(active, |d| d.bg(c::element_selected()))
-                                            .when(!active, |d| {
-                                                d.hover(|s| s.bg(c::element_hover()))
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select(ix, cx)
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .child(if t.running {
-                                                        pulse_dot(
-                                                            ("thread-dot", ix),
-                                                            phase_color(t.monitor.phase),
-                                                        )
-                                                        .into_any_element()
-                                                    } else {
-                                                        dot(c::text_subtle()).into_any_element()
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .truncate()
-                                                            .text_body()
-                                                            .text_color(if active {
-                                                                c::text()
-                                                            } else {
-                                                                c::text_muted()
-                                                            })
-                                                            .child(t.title.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .pl(px(15.))
-                                                    .gap_1()
-                                                    .text_meta()
-                                                    .text_color(if t.running {
-                                                        phase_color(t.monitor.phase)
-                                                    } else {
-                                                        c::text_subtle()
-                                                    })
-                                                    .child(t.bot.clone())
-                                                    .child("·")
-                                                    .child(if t.running {
-                                                        t.monitor.compact_label().into()
-                                                    } else {
-                                                        t.when.clone()
-                                                    }),
-                                            ),
+                                            .pt_1()
+                                            .pb_0p5()
+                                            .text_caption()
+                                            .font_semibold()
+                                            .text_color(c::text_subtle())
+                                            .child(format!("ACTIVE · {}", active_rows.len())),
                                     )
-                                }))
-                                .children(self.history_section(&thread_filter, cx)),
+                                    .children(active_rows)
+                                })
+                                .children(history_rows)
+                                .when(empty_search, |list| {
+                                    list.child(
+                                        div()
+                                            .px_2()
+                                            .py_4()
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
+                                            .child("No matching threads."),
+                                    )
+                                }),
                         )
                         .into_any_element()
                 }
@@ -724,54 +785,50 @@ impl Workspace {
                     .next()
                     .unwrap_or_default()
                     .to_owned();
-                v_flex()
+                h_flex()
                     .id((ElementId::from("history"), tab.clone()))
                     .px_2()
                     .py_1p5()
-                    .gap_0p5()
+                    .gap_2()
+                    .items_center()
                     .radius_control()
                     .cursor_pointer()
                     .hover(|s| s.bg(c::element_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(IconName::Inbox)
-                                    .xsmall()
-                                    .text_color(c::text_subtle()),
-                            )
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .flex_1()
                                     .truncate()
                                     .text_label()
                                     .text_color(c::text_muted())
                                     .child(saved.title.clone()),
                             )
                             .child(
-                                div()
-                                    .id((ElementId::from("history-forget"), forget_tab.clone()))
-                                    .p_0p5()
-                                    .radius_control()
+                                h_flex()
+                                    .gap_1()
+                                    .text_caption()
                                     .text_color(c::text_subtle())
-                                    .hover(|s| s.bg(c::element()).text_color(c::red()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.forget_history(forget_tab.clone(), cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).xsmall()),
+                                    .child(folder)
+                                    .child("·")
+                                    .child(relative_time(saved.modified)),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .pl(px(22.))
-                            .gap_1()
-                            .text_meta()
+                        div()
+                            .id((ElementId::from("history-forget"), forget_tab.clone()))
+                            .p_0p5()
+                            .radius_control()
                             .text_color(c::text_subtle())
-                            .child(folder)
-                            .child("·")
-                            .child(relative_time(saved.modified)),
+                            .hover(|s| s.bg(c::element()).text_color(c::red()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.forget_history(forget_tab.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::Close).xsmall()),
                     )
                     .into_any_element()
             })
@@ -779,17 +836,17 @@ impl Workspace {
         if rows.is_empty() {
             return rows;
         }
-        let mut section = vec![h_flex()
+        let mut section = vec![div()
+            .mt_2()
             .pt_2()
-            .pb_1()
+            .pb_0p5()
             .px_2()
-            .child(
-                div()
-                    .text_caption()
-                    .font_semibold()
-                    .text_color(c::text_subtle())
-                    .child("HISTORY"),
-            )
+            .border_t_1()
+            .border_color(c::border())
+            .text_caption()
+            .font_semibold()
+            .text_color(c::text_subtle())
+            .child("RECENT")
             .into_any_element()];
         section.extend(rows);
         section

@@ -510,9 +510,8 @@ struct Workspace {
     /// Every provider with its CLI presence, once the scan lands.
     provider_list: Option<Vec<ProviderInfo>>,
     model_menu: bool,
-    provider_menu: bool,
-    reasoning_menu: bool,
     skills_menu: bool,
+    thread_picker_open: bool,
     /// Saved conversations from earlier sessions.
     history: Vec<Summary>,
     /// Kanban board for the active workspace, once loaded.
@@ -1606,9 +1605,8 @@ impl Workspace {
             catalog_loading: HashSet::new(),
             provider_list: None,
             model_menu: false,
-            provider_menu: false,
-            reasoning_menu: false,
             skills_menu: false,
+            thread_picker_open: false,
             history: Vec::new(),
             board: None,
             bots_view: None,

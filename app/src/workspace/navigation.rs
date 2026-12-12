@@ -433,9 +433,8 @@ impl Workspace {
             || self.workspace_menu_open
             || self.notifications_open
             || self.more_menu
-            || self.provider_menu
+            || self.thread_picker_open
             || self.model_menu
-            || self.reasoning_menu
             || self.skills_menu
             || self.kernel_picker_open
             || self.ext_quick_pick.is_some()
@@ -459,10 +458,9 @@ impl Workspace {
         self.workspace_menu_open = false;
         self.notifications_open = false;
         self.more_menu = false;
+        self.thread_picker_open = false;
         self.cancel_ext_host_modals(window, cx);
-        self.provider_menu = false;
         self.model_menu = false;
-        self.reasoning_menu = false;
         self.skills_menu = false;
         self.modal_selected_index = 0;
         self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));

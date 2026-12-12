@@ -17,8 +17,8 @@ use crate::sample::Entry;
 use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelPhase};
 use crate::ui::UiStyled as _;
 use crate::workspace::{
-    dot, format_tokens, icon_button, menu_note, pill, pulse_dot, reasoning_description,
-    reasoning_label, request_button, spinner,
+    dot, format_tokens, icon_button, menu_note, pulse_dot, reasoning_description, reasoning_label,
+    relative_time, request_button, spinner,
 };
 use crate::{ExtensionsTab, SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
@@ -63,111 +63,114 @@ impl Workspace {
         let thread = self.threads.get(self.active);
         let title = thread
             .map(|t| t.title.clone())
-            .unwrap_or_else(|| "Velum Code".into());
+            .unwrap_or_else(|| "New thread".into());
         let running = thread.is_some_and(|t| t.running);
-        let has_reply = thread.is_some_and(|t| {
-            t.entries
-                .iter()
-                .any(|e| matches!(e, crate::sample::Entry::Assistant(s) if !s.trim().is_empty()))
-        });
-        let has_prompt = thread.is_some_and(|t| {
-            t.entries
-                .iter()
-                .any(|e| matches!(e, crate::sample::Entry::User(s) if !s.trim().is_empty()))
-        });
-        let running_badge = thread.filter(|t| t.running).map(|t| {
-            (
-                t.monitor.phase,
-                t.monitor.compact_label(),
-                phase_color(t.monitor.phase),
-            )
-        });
+        let running_phase = thread.filter(|t| t.running).map(|t| t.monitor.phase);
         let queued = thread.map_or(0, |t| t.queue.items.len());
         let queue_paused = thread.is_some_and(|t| t.queue.paused);
-        let usage_badge = thread.and_then(|t| {
-            let used = t.context_used?;
-            let prefix = if t.context_estimated { "~" } else { "" };
-            let (label, color) = match t.context_window {
-                Some(win) if win > 0 => {
-                    let pct = (used as f64 / win as f64) * 100.0;
-                    let color = if pct >= 90.0 {
-                        c::red()
-                    } else if pct >= 75.0 {
-                        c::yellow()
-                    } else {
-                        c::text_subtle()
-                    };
-                    (
-                        format!("{prefix}{} / {}", format_tokens(used), format_tokens(win)),
-                        color,
-                    )
-                }
-                _ => (
-                    format!("{prefix}{} tok", format_tokens(used)),
-                    c::text_subtle(),
-                ),
-            };
-            Some((label, color))
-        });
-        let rate_limit_badge = thread.and_then(|t| {
-            let hottest = t
+
+        // Only surface an alert chip in the header when actionable (high context or rate limit).
+        let alert_badge: Option<(String, Hsla)> = thread.and_then(|t| {
+            if let Some((w, u)) = t
                 .rate_limits
                 .iter()
                 .filter_map(|w| w.utilization.map(|u| (w, u)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))?;
-            if hottest.1 < 0.80 {
-                return None;
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, u)| *u >= 0.80)
+            {
+                let pct = (u * 100.0).round() as u64;
+                let color = if u >= 0.95 { c::red() } else { c::yellow() };
+                let name = if w.name.is_empty() {
+                    "Limit"
+                } else {
+                    w.name.as_str()
+                };
+                return Some((format!("{name} {pct}%"), color));
             }
-            let pct = (hottest.1 * 100.0).round() as u64;
-            let color = if hottest.1 >= 0.95 {
-                c::red()
-            } else {
-                c::yellow()
-            };
-            let name = if hottest.0.name.is_empty() {
-                "Limit".to_owned()
-            } else {
-                hottest.0.name.clone()
-            };
-            Some((format!("{name} {pct}%"), color))
+            let used = t.context_used?;
+            let win = t.context_window.filter(|w| *w > 0)?;
+            let pct = (used as f64 / win as f64) * 100.0;
+            if pct >= 75.0 {
+                let color = if pct >= 90.0 { c::red() } else { c::yellow() };
+                return Some((format!("{}%", pct.round() as u64), color));
+            }
+            None
         });
+
         h_flex()
             .row_tall()
-            .px_3()
-            .gap_2()
+            .px_2p5()
+            .gap_1p5()
+            .items_center()
             .flex_none()
             .bg(c::bg())
             .border_b_1()
             .border_color(c::border())
+            // Minimalist inline thread picker trigger
             .child(
-                div()
+                h_flex()
+                    .id("agent-thread-picker")
                     .flex_1()
-                    .truncate()
-                    .text_body()
-                    .font_medium()
-                    .child(title),
+                    .min_w_0()
+                    .h(px(26.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .radius_control()
+                    .cursor_pointer()
+                    .when(self.thread_picker_open, |d| d.bg(c::element_selected()))
+                    .when(!self.thread_picker_open, |d| {
+                        d.hover(|s| s.bg(c::element_hover()))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let opening = !this.thread_picker_open;
+                        this.thread_picker_open = opening;
+                        this.more_menu = false;
+                        this.model_menu = false;
+                        this.skills_menu = false;
+                        if opening {
+                            this.thread_search.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child(if let Some(phase) = running_phase {
+                        pulse_dot("toolbar-live-dot", phase_color(phase)).into_any_element()
+                    } else if running {
+                        pulse_dot("toolbar-live-dot", c::accent()).into_any_element()
+                    } else {
+                        dot(c::text_subtle()).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_label()
+                            .font_medium()
+                            .text_color(c::text())
+                            .child(title),
+                    )
+                    .child(
+                        Icon::new(if self.thread_picker_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(c::text_subtle()),
+                    ),
             )
-            .when_some(usage_badge, |d, (label, color)| {
+            .when_some(alert_badge, |d, (label, color)| {
                 d.child(
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .radius_control()
+                        .rounded_full()
                         .bg(c::surface())
-                        .text_meta()
-                        .text_color(color)
-                        .child(label),
-                )
-            })
-            .when_some(rate_limit_badge, |d, (label, color)| {
-                d.child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(c::element())
-                        .text_xs()
-                        .font_semibold()
+                        .border_1()
+                        .border_color(color.opacity(0.45))
+                        .font_family(MONO)
+                        .text_caption()
                         .text_color(color)
                         .child(label),
                 )
@@ -177,74 +180,29 @@ impl Workspace {
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .radius_control()
-                        .bg(c::element())
-                        .text_meta()
-                        .text_color(c::yellow())
-                        .child(if queue_paused {
-                            format!("+{queued} paused")
-                        } else {
-                            format!("+{queued} queued")
-                        }),
-                )
-            })
-            .when_some(running_badge, |d, (phase, label, color)| {
-                d.child(
-                    h_flex()
-                        .gap_1p5()
-                        .px_1p5()
-                        .py_0p5()
-                        .radius_control()
+                        .rounded_full()
                         .bg(c::surface())
                         .border_1()
                         .border_color(c::border())
-                        .text_meta()
-                        .text_color(color)
-                        .child(phase_indicator("toolbar-working", phase))
-                        .child(div().font_family(MONO).child(label)),
-                )
-            })
-            .when(!running && has_reply, |d| {
-                d.child(
-                    icon_button(
-                        "agent-copy-reply",
-                        IconName::Copy,
-                        "Copy last assistant reply",
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_last_reply(cx))),
-                )
-            })
-            .when(!running && has_prompt, |d| {
-                d.child(
-                    Button::new("agent-regenerate")
-                        .ghost()
-                        .xsmall()
-                        .icon(KitIcon::RotateCcw)
-                        .tooltip("Regenerate last turn")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.regenerate_last_turn(window, cx);
-                        })),
-                )
-            })
-            .when(running, |d| {
-                d.child(
-                    Button::new("stop")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Square)
-                        .label("Stop")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        .font_family(MONO)
+                        .text_caption()
+                        .text_color(c::yellow())
+                        .child(if queue_paused {
+                            format!("+{queued}‖")
+                        } else {
+                            format!("+{queued}")
+                        }),
                 )
             })
             .child(
-                icon_button("history", IconName::Inbox, "Threads & History").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.sidebar_open = true;
-                        this.sidebar_mode = SidebarMode::Threads;
-                        this.save_shell_preferences();
-                        cx.notify();
-                    },
-                )),
+                icon_button("agent-new-thread", IconName::Plus, "New thread").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.thread_picker_open = false;
+                        this.more_menu = false;
+                        this.new_thread(cx);
+                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                    }),
+                ),
             )
             .child(
                 icon_button(
@@ -261,6 +219,8 @@ impl Workspace {
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.thread_picker_open = false;
+                    this.more_menu = false;
                     if this.view == ViewKind::Chat {
                         this.view = ViewKind::Editor;
                         this.agent_dock_open = true;
@@ -271,13 +231,339 @@ impl Workspace {
                 })),
             )
             .child(
-                icon_button("more", IconName::Ellipsis, "More").on_click(cx.listener(
+                icon_button("more", IconName::Ellipsis, "Thread actions").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.more_menu = !this.more_menu;
+                        this.thread_picker_open = false;
+                        this.model_menu = false;
+                        this.skills_menu = false;
                         cx.notify();
                     },
                 )),
             )
+    }
+
+    /// Minimalist inline thread & history picker popover anchored beneath the agent header.
+    pub(crate) fn thread_picker_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.thread_picker_open {
+            return div().into_any_element();
+        }
+        let filter = self
+            .thread_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let show_close = self.threads.len() > 1;
+        let active_rows: Vec<AnyElement> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, t)| {
+                if !filter.is_empty()
+                    && !t.title.to_ascii_lowercase().contains(&filter)
+                    && !t.bot.to_ascii_lowercase().contains(&filter)
+                    && !t.provider.label().to_ascii_lowercase().contains(&filter)
+                {
+                    return None;
+                }
+                let active = ix == self.active;
+                Some(
+                    h_flex()
+                        .id(("picker-thread", ix))
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .radius_control()
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(c::element_selected()))
+                        .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.thread_picker_open = false;
+                            this.select(ix, cx);
+                        }))
+                        .child(if t.running {
+                            pulse_dot(("picker-dot", ix), phase_color(t.monitor.phase))
+                                .into_any_element()
+                        } else if active {
+                            dot(c::accent()).into_any_element()
+                        } else {
+                            dot(c::border_strong()).into_any_element()
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_label()
+                                        .when(active, |d| d.font_medium())
+                                        .text_color(if active {
+                                            c::text()
+                                        } else {
+                                            c::text_muted()
+                                        })
+                                        .child(t.title.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .text_caption()
+                                        .text_color(if t.running {
+                                            phase_color(t.monitor.phase)
+                                        } else {
+                                            c::text_subtle()
+                                        })
+                                        .child(t.provider.label())
+                                        .child("·")
+                                        .child(if t.running {
+                                            t.monitor.compact_label().into()
+                                        } else {
+                                            t.when.clone()
+                                        }),
+                                ),
+                        )
+                        .when(show_close, |row| {
+                            row.child(
+                                div()
+                                    .id(("picker-thread-close", ix))
+                                    .p_0p5()
+                                    .radius_control()
+                                    .text_color(c::text_subtle())
+                                    .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_thread_at(ix, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        let open_tabs: std::collections::HashSet<&str> = self
+            .threads
+            .iter()
+            .filter_map(|t| t.tab.as_deref())
+            .collect();
+        let history_limit = if filter.is_empty() { 12 } else { 25 };
+        let history_rows: Vec<AnyElement> = self
+            .history
+            .iter()
+            .filter(|saved| !open_tabs.contains(saved.tab.as_str()))
+            .filter(|saved| {
+                filter.is_empty()
+                    || saved.title.to_ascii_lowercase().contains(&filter)
+                    || saved.workspace.to_ascii_lowercase().contains(&filter)
+            })
+            .take(history_limit)
+            .map(|saved| {
+                let tab = saved.tab.clone();
+                let forget_tab = saved.tab.clone();
+                let folder = saved
+                    .workspace
+                    .trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                h_flex()
+                    .id((ElementId::from("picker-history"), tab.clone()))
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .radius_control()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.thread_picker_open = false;
+                        this.resume(tab.clone(), cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_label()
+                                    .text_color(c::text_muted())
+                                    .child(saved.title.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(folder)
+                                    .child("·")
+                                    .child(relative_time(saved.modified)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id((ElementId::from("picker-history-forget"), forget_tab.clone()))
+                            .p_0p5()
+                            .radius_control()
+                            .text_color(c::text_subtle())
+                            .hover(|s| s.bg(c::element()).text_color(c::red()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.forget_history(forget_tab.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::Close).xsmall()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let no_matches = active_rows.is_empty() && history_rows.is_empty();
+
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_3()
+            .pt_1p5()
+            .pb_1()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .radius_surface()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::elevated())
+                    .shadow_lg()
+                    .overflow_hidden()
+                    // Search + New header
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(c::border())
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .text_color(c::text_subtle()),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.thread_search)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .when(!filter.is_empty(), |r| {
+                                r.child(
+                                    Button::new("picker-search-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.thread_search
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("picker-new-thread")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("New")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.thread_picker_open = false;
+                                        this.new_thread(cx);
+                                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                                    })),
+                            ),
+                    )
+                    // Scrollable threads + history list
+                    .child(
+                        v_flex()
+                            .id("thread-picker-scroll")
+                            .max_h(px(290.))
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .gap_0p5()
+                            .when(!active_rows.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(c::text_subtle())
+                                        .child(format!("ACTIVE · {}", active_rows.len())),
+                                )
+                                .children(active_rows)
+                            })
+                            .when(!history_rows.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .mt_1p5()
+                                        .pt_1p5()
+                                        .px_2()
+                                        .pb_0p5()
+                                        .border_t_1()
+                                        .border_color(c::border())
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(c::text_subtle())
+                                        .child("RECENT"),
+                                )
+                                .children(history_rows)
+                            })
+                            .when(no_matches, |col| {
+                                col.child(menu_note("No matching conversations.".into()))
+                            }),
+                    )
+                    // Quiet footer
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(c::border())
+                            .bg(c::panel())
+                            .child(
+                                Button::new("picker-pin-sidebar")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::PanelLeft)
+                                    .label("Pin in Sidebar")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.thread_picker_open = false;
+                                        this.sidebar_open = true;
+                                        this.sidebar_mode = SidebarMode::Threads;
+                                        this.save_shell_preferences();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child("Esc to close"),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Active-conversation skills popover, shown above the composer while open.
@@ -377,7 +663,7 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_2()
             .flex()
             .justify_center()
@@ -390,120 +676,93 @@ impl Workspace {
                     .overflow_y_scroll()
                     .p_1p5()
                     .gap_0p5()
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(c::border_strong())
-                    .bg(c::surface())
+                    .bg(c::elevated())
                     .shadow_lg()
                     .children(rows),
             )
             .into_any_element()
     }
 
-    /// The provider list, shown above the composer while open.
-    pub(crate) fn provider_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.provider_menu {
-            return div().into_any_element();
-        }
-        let current = self.active_provider();
-        let mut rows: Vec<AnyElement> = vec![menu_note(
-            "Choosing a different provider starts a new conversation.".into(),
-        )];
-        match &self.provider_list {
-            None => rows.push(menu_note("Checking installed providers…".into())),
-            Some(list) => rows.extend(list.iter().enumerate().map(|(ix, info)| {
-                let provider = info.id;
-                let selected = provider == current;
-                let subtitle = if info.installed {
-                    provider.command().to_owned()
-                } else {
-                    format!("{} · CLI not installed", provider.command())
-                };
-                h_flex()
-                    .id(("provider-choice", ix))
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .radius_control()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(c::element_selected()))
-                    .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                    .child(
-                        Icon::new(if selected {
-                            IconName::Check
-                        } else {
-                            IconName::Bot
-                        })
-                        .xsmall()
-                        .text_color(if selected {
-                            c::accent()
-                        } else {
-                            c::text_subtle()
-                        }),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_body()
-                                    .text_color(if info.installed {
-                                        c::text()
-                                    } else {
-                                        c::text_muted()
-                                    })
-                                    .child(provider.label()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_meta()
-                                    .text_color(c::text_subtle())
-                                    .child(subtitle),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose_provider(provider, cx)))
-                    .into_any_element()
-            })),
-        }
-        div()
-            .flex_none()
-            .bg(c::bg())
-            .px_6()
-            .pb_2()
-            .flex()
-            .justify_center()
-            .child(
-                v_flex()
-                    .id("provider-menu-scroll")
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_md()
-                    .p_1()
-                    .gap_0p5()
-                    .children(rows),
-            )
-            .into_any_element()
-    }
-
-    /// The model catalog, shown above the composer while open.
+    /// Unified Provider + Model + Reasoning Effort popover, shown above the composer while open.
     pub(crate) fn model_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.model_menu {
             return div().into_any_element();
         }
-        let current = self
+        let active_provider = self.active_provider();
+        let current_model = self
             .threads
             .get(self.active)
             .map(|t| t.options.model.clone())
             .unwrap_or_default();
-        let rows: Vec<AnyElement> = match self.catalogs.get(&self.active_provider()) {
+        let efforts = self.active_reasoning_efforts();
+        let active_effort = self.active_reasoning();
+
+        // 1. Compact Provider pill strip
+        let provider_pills: Vec<AnyElement> = match &self.provider_list {
+            None => vec![menu_note("Detecting providers…".into())],
+            Some(list) => list
+                .iter()
+                .enumerate()
+                .map(|(ix, info)| {
+                    let provider = info.id;
+                    let selected = provider == active_provider;
+                    h_flex()
+                        .id(("provider-pill", ix))
+                        .px_2()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .radius_control()
+                        .border_1()
+                        .border_color(if selected { c::accent() } else { c::border() })
+                        .bg(if selected {
+                            c::element_selected()
+                        } else {
+                            c::bg()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(if selected {
+                                c::element_selected()
+                            } else {
+                                c::element_hover()
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_provider(provider, cx);
+                        }))
+                        .child(div().size(px(6.)).rounded_full().bg(if info.installed {
+                            if selected {
+                                c::accent()
+                            } else {
+                                c::green()
+                            }
+                        } else {
+                            c::border_strong()
+                        }))
+                        .child(
+                            div()
+                                .text_meta()
+                                .when(selected, |d| d.font_medium())
+                                .text_color(if selected {
+                                    c::text()
+                                } else if info.installed {
+                                    c::text_muted()
+                                } else {
+                                    c::text_subtle()
+                                })
+                                .child(provider.label()),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+        };
+
+        // 2. Model catalog rows for the active provider
+        let model_rows: Vec<AnyElement> = match self.catalogs.get(&active_provider) {
             None => vec![menu_note("Loading models…".into())],
             Some(catalog) if catalog.models.is_empty() => {
                 vec![menu_note(catalog.notice.clone().unwrap_or_else(|| {
@@ -515,17 +774,19 @@ impl Workspace {
                 .iter()
                 .enumerate()
                 .map(|(ix, model)| {
-                    let selected = model.id == current || (current.is_empty() && model.is_default);
+                    let selected =
+                        model.id == current_model || (current_model.is_empty() && model.is_default);
                     let description = if model.description.is_empty() {
-                        model.efforts.join(", ")
+                        model.efforts.join(" · ")
                     } else {
                         model.description.clone()
                     };
                     h_flex()
                         .id(("model-choice", ix))
                         .gap_2()
-                        .px_2()
+                        .px_2p5()
                         .py_1p5()
+                        .items_center()
                         .radius_control()
                         .cursor_pointer()
                         .when(selected, |d| d.bg(c::element_selected()))
@@ -547,141 +808,143 @@ impl Workspace {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
+                                .gap_0p5()
                                 .child(
                                     div()
-                                        .text_body()
+                                        .text_label()
+                                        .when(selected, |d| d.font_medium())
                                         .text_color(c::text())
                                         .child(model.label.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_meta()
-                                        .text_color(c::text_subtle())
-                                        .child(description),
-                                ),
+                                .when(!description.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child(description),
+                                    )
+                                }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| this.choose_model(ix, cx)))
                         .into_any_element()
                 })
                 .collect(),
         };
-        div()
-            .flex_none()
-            .bg(c::bg())
-            .px_6()
-            .pb_2()
-            .flex()
-            .justify_center()
+
+        let mut card = v_flex()
+            .w_full()
+            .max_w(px(CONTENT_WIDTH))
+            .radius_surface()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::elevated())
+            .shadow_lg()
+            .overflow_hidden()
+            // Provider switcher section
+            .child(
+                v_flex()
+                    .px_2p5()
+                    .py_2()
+                    .gap_1p5()
+                    .bg(c::panel())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::text_subtle())
+                                    .child("PROVIDER"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child("· switching starts a new thread"),
+                            )
+                            .child(
+                                Button::new("model-menu-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model_menu = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(h_flex().flex_wrap().gap_1().children(provider_pills)),
+            )
+            // Scrollable model list
             .child(
                 v_flex()
                     .id("model-menu-scroll")
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .max_h(px(260.))
+                    .max_h(px(210.))
                     .overflow_y_scroll()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_md()
-                    .p_1()
+                    .p_1p5()
                     .gap_0p5()
-                    .children(rows),
-            )
-            .into_any_element()
-    }
+                    .children(model_rows),
+            );
 
-    /// Reasoning effort picker, shown above the composer while open.
-    pub(crate) fn reasoning_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.reasoning_menu {
-            return div().into_any_element();
+        // 3. Inline segmented Reasoning Effort bar when the model supports it
+        if !efforts.is_empty() {
+            card = card.child(
+                h_flex()
+                    .px_2p5()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .bg(c::panel())
+                    .border_t_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::text_subtle())
+                            .child("REASONING"),
+                    )
+                    .child(
+                        h_flex()
+                            .p_0p5()
+                            .gap_0p5()
+                            .radius_control()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::bg())
+                            .children(efforts.into_iter().enumerate().map(|(ix, effort)| {
+                                let selected = effort == active_effort;
+                                let choice = effort.clone();
+                                let btn = Button::new(("reasoning-seg", ix))
+                                    .xsmall()
+                                    .label(reasoning_label(&effort))
+                                    .tooltip(reasoning_description(&effort));
+                                let btn = if selected { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_reasoning(choice.clone(), cx);
+                                }))
+                            })),
+                    ),
+            );
         }
-        let efforts = self.active_reasoning_efforts();
-        let active = self.active_reasoning();
-        let mut rows: Vec<AnyElement> = vec![menu_note(format!(
-            "Reasoning effort for {}",
-            self.model_label()
-        ))];
-        if efforts.is_empty() {
-            rows.push(menu_note(
-                "This model does not expose configurable reasoning effort.".into(),
-            ));
-        } else {
-            for (ix, effort) in efforts.into_iter().enumerate() {
-                let selected = effort == active;
-                let choice = effort.clone();
-                rows.push(
-                    h_flex()
-                        .id(("reasoning-choice", ix))
-                        .gap_2()
-                        .px_2()
-                        .py_1p5()
-                        .radius_control()
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(c::element_selected()))
-                        .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                        .child(
-                            Icon::new(if selected {
-                                IconName::Check
-                            } else {
-                                IconName::Settings2
-                            })
-                            .xsmall()
-                            .text_color(if selected {
-                                c::accent()
-                            } else {
-                                c::text_subtle()
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_body()
-                                        .text_color(c::text())
-                                        .child(reasoning_label(&effort)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_meta()
-                                        .text_color(c::text_subtle())
-                                        .child(reasoning_description(&effort)),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_reasoning(choice.clone(), cx)
-                        }))
-                        .into_any_element(),
-                );
-            }
-        }
+
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_2()
             .flex()
             .justify_center()
-            .child(
-                v_flex()
-                    .id("reasoning-menu-scroll")
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_md()
-                    .p_1()
-                    .gap_0p5()
-                    .children(rows),
-            )
+            .child(card)
             .into_any_element()
     }
 
@@ -704,7 +967,7 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_2()
             .flex()
             .justify_center()
@@ -926,7 +1189,7 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_1p5()
             .flex()
             .justify_center()
@@ -1064,7 +1327,7 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_1p5()
             .flex()
             .justify_center()
@@ -1072,7 +1335,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded_lg()
+                    .radius_surface()
                     .border_1()
                     .border_color(if paused { c::yellow() } else { c::border() })
                     .bg(c::surface())
@@ -1165,7 +1428,7 @@ impl Workspace {
             return div()
                 .flex_none()
                 .bg(c::bg())
-                .px_6()
+                .px_3()
                 .pb_1p5()
                 .flex()
                 .justify_center()
@@ -1242,7 +1505,7 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_1p5()
             .flex()
             .justify_center()
@@ -1454,7 +1717,7 @@ impl Workspace {
             return div()
                 .flex_none()
                 .bg(c::bg())
-                .px_6()
+                .px_3()
                 .pb_1p5()
                 .flex()
                 .justify_center()
@@ -1520,7 +1783,7 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_1p5()
             .flex()
             .justify_center()
@@ -1608,12 +1871,25 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_6()
+            .px_3()
             .pb_3()
             .pt_1()
             .flex()
             .justify_center()
             .child({
+                let yolo = self.active_yolo();
+                let skill_count = self
+                    .threads
+                    .get(self.active)
+                    .map_or(0, |t| t.skill_ids.len());
+                let provider_label = self.active_provider().label();
+                let model_label = self.model_label();
+                let has_efforts = !self.active_reasoning_efforts().is_empty();
+                let effort_label = has_efforts
+                    .then(|| self.active_reasoning())
+                    .filter(|e| !e.is_empty())
+                    .map(|e| reasoning_label(&e));
+
                 let card = v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
@@ -1625,11 +1901,11 @@ impl Workspace {
                         c::border_strong()
                     })
                     .bg(c::elevated())
-                    .shadow_lg()
+                    .shadow_md()
                     .child(
                         div()
-                            .px_1()
-                            .pt_1()
+                            .px_2()
+                            .pt_1p5()
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                                 if event.keystroke.modifiers.control
                                     && !event.keystroke.modifiers.alt
@@ -1643,7 +1919,7 @@ impl Workspace {
                             .child(Textarea::new(&self.composer).appearance(false)),
                     )
                     .when(!pending_context.is_empty(), |d| {
-                        d.child(h_flex().flex_wrap().px_2().pb_1().gap_1().children(
+                        d.child(h_flex().flex_wrap().px_2p5().pb_1().gap_1().children(
                             pending_context.iter().enumerate().map(|(ix, path)| {
                                 let name = path
                                     .trim_end_matches(['\\', '/'])
@@ -1658,7 +1934,7 @@ impl Workspace {
                                     .row_compact()
                                     .rounded_full()
                                     .bg(c::element())
-                                    .text_meta()
+                                    .text_caption()
                                     .text_color(c::text_muted())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c::element_hover()))
@@ -1676,18 +1952,26 @@ impl Workspace {
                             }),
                         ))
                     })
+                    // Single calm, non-wrapping minimalist footer bar
                     .child(
                         h_flex()
-                            .flex_wrap()
                             .px_2()
-                            .pb_2()
+                            .pb_1p5()
+                            .pt_0p5()
                             .gap_1()
+                            .items_center()
+                            // Left icon cluster: attach, paste image, skills, approval policy
                             .child(
-                                pill("context", IconName::Plus, "Add context")
+                                icon_button("context", IconName::Plus, "Add file or context")
                                     .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
                             )
-                            .child(pill("paste-clip", IconName::Copy, "Paste image").on_click(
-                                cx.listener(|this, _, _, cx| {
+                            .child(
+                                icon_button(
+                                    "paste-clip",
+                                    IconName::Copy,
+                                    "Paste image or file from clipboard",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     if !this.attach_clipboard_media(cx) {
                                         this.notifications.push(crate::Notification {
                                             tab: None,
@@ -1696,168 +1980,138 @@ impl Workspace {
                                         });
                                         cx.notify();
                                     }
-                                }),
-                            ))
-                            .child({
-                                let yolo = self.active_yolo();
-                                h_flex()
-                                    .id("approval-mode")
-                                    .gap_1()
-                                    .px_2()
-                                    .row_compact()
-                                    .radius_control()
-                                    .text_meta()
-                                    .cursor_pointer()
-                                    .text_color(if yolo { c::yellow() } else { c::text_muted() })
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .child(Icon::new(IconName::Settings2).xsmall())
-                                    .child(if yolo {
-                                        "Auto-approve tools"
-                                    } else {
-                                        "Ask before tools"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_approval_mode(!yolo, cx);
-                                    }))
-                            })
+                                })),
+                            )
                             .child(
-                                h_flex()
-                                    .id("skills-picker")
-                                    .gap_1()
-                                    .px_2()
-                                    .h(px(24.))
-                                    .rounded_md()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .text_color({
-                                        let count = self
-                                            .threads
-                                            .get(self.active)
-                                            .map_or(0, |t| t.skill_ids.len());
-                                        if count > 0 {
-                                            c::accent()
-                                        } else if self.skills_menu {
-                                            c::text()
-                                        } else {
-                                            c::text_muted()
-                                        }
-                                    })
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .child(Icon::new(IconName::BookOpen).xsmall())
-                                    .child({
-                                        let count = self
-                                            .threads
-                                            .get(self.active)
-                                            .map_or(0, |t| t.skill_ids.len());
-                                        if count > 0 {
-                                            format!("Skills ({count})")
-                                        } else {
-                                            "Skills".into()
-                                        }
+                                Button::new("skills-picker")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::BookOpen)
+                                    .when(skill_count > 0, |b| b.label(format!("{skill_count}")))
+                                    .tooltip(if skill_count > 0 {
+                                        format!("{skill_count} active skill(s) — click to manage")
+                                    } else {
+                                        "Attach conversation skills".into()
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.skills_menu = !this.skills_menu;
-                                        this.provider_menu = false;
                                         this.model_menu = false;
-                                        this.reasoning_menu = false;
+                                        this.thread_picker_open = false;
+                                        this.more_menu = false;
                                         if this.skills_menu {
                                             this.load_velum_skills(cx);
                                         }
                                         cx.notify();
                                     })),
                             )
-                            .child(div().flex_1())
                             .child(
-                                h_flex()
-                                    .id("provider")
-                                    .gap_1()
-                                    .px_2()
-                                    .row_compact()
+                                div()
                                     .radius_control()
-                                    .text_meta()
-                                    .text_color(if self.provider_menu {
-                                        c::text()
-                                    } else {
-                                        c::text_muted()
+                                    .when(yolo, |d| {
+                                        d.bg(c::yellow().opacity(0.14))
+                                            .border_1()
+                                            .border_color(c::yellow().opacity(0.45))
                                     })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .child(Icon::new(IconName::Bot).xsmall())
-                                    .child(self.active_provider().label())
-                                    .child(Icon::new(IconName::ChevronDown).xsmall())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.provider_menu = !this.provider_menu;
-                                        this.model_menu = false;
-                                        this.reasoning_menu = false;
-                                        this.skills_menu = false;
-                                        cx.notify();
-                                    })),
+                                    .child(
+                                        Button::new("approval-mode")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(KitIcon::Shield)
+                                            .when(yolo, |b| b.label("Auto"))
+                                            .tooltip(if yolo {
+                                                "Auto-approve tools (YOLO) — click to ask before tools"
+                                            } else {
+                                                "Ask before tools — click to auto-approve"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_approval_mode(!yolo, cx);
+                                            })),
+                                    ),
                             )
+                            .child(div().flex_1().min_w_0())
+                            // Unified compact Provider · Model · Reasoning trigger
                             .child(
                                 h_flex()
-                                    .id("model")
-                                    .gap_1()
+                                    .id("model-selector")
+                                    .min_w_0()
+                                    .max_w(px(230.))
+                                    .h(px(24.))
                                     .px_2()
-                                    .row_compact()
+                                    .gap_1()
+                                    .items_center()
                                     .radius_control()
-                                    .text_meta()
-                                    .text_color(if self.model_menu {
-                                        c::text()
-                                    } else {
-                                        c::text_muted()
-                                    })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .child(Icon::new(IconName::Cpu).xsmall())
-                                    .child(self.model_label())
-                                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                                    .when(self.model_menu, |d| d.bg(c::element_selected()))
+                                    .when(!self.model_menu, |d| {
+                                        d.hover(|s| s.bg(c::element_hover()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model_menu = !this.model_menu;
-                                        this.provider_menu = false;
-                                        this.reasoning_menu = false;
                                         this.skills_menu = false;
+                                        this.thread_picker_open = false;
+                                        this.more_menu = false;
                                         cx.notify();
-                                    })),
-                            )
-                            .when(!self.active_reasoning_efforts().is_empty(), |row| {
-                                let effort = self.active_reasoning();
-                                row.child(
-                                    h_flex()
-                                        .id("reasoning")
-                                        .gap_1()
-                                        .px_2()
-                                        .row_compact()
-                                        .radius_control()
-                                        .text_meta()
-                                        .text_color(if self.reasoning_menu {
-                                            c::accent()
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
+                                            .child(provider_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_meta()
+                                            .font_medium()
+                                            .text_color(if self.model_menu {
+                                                c::text()
+                                            } else {
+                                                c::text_muted()
+                                            })
+                                            .child(model_label),
+                                    )
+                                    .when_some(effort_label, |r, eff| {
+                                        r.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(c::element())
+                                                .text_caption()
+                                                .text_color(c::text_subtle())
+                                                .child(eff),
+                                        )
+                                    })
+                                    .child(
+                                        Icon::new(if self.model_menu {
+                                            IconName::ChevronUp
                                         } else {
-                                            c::text_muted()
+                                            IconName::ChevronDown
                                         })
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(c::element_hover()))
-                                        .child(Icon::new(IconName::Settings2).xsmall())
-                                        .child(reasoning_label(&effort))
-                                        .child(Icon::new(IconName::ChevronDown).xsmall())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reasoning_menu = !this.reasoning_menu;
-                                            this.provider_menu = false;
-                                            this.model_menu = false;
-                                            cx.notify();
-                                        })),
-                                )
-                            })
+                                        .xsmall()
+                                        .text_color(c::text_subtle()),
+                                    ),
+                            )
                             .child(if running && composer_empty {
                                 Button::new("composer-stop")
                                     .danger()
-                                    .small()
+                                    .xsmall()
                                     .icon(IconName::Square)
                                     .tooltip("Stop current turn (Esc)")
                                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                             } else {
                                 Button::new("send")
                                     .primary()
-                                    .small()
+                                    .xsmall()
                                     .icon(IconName::ArrowUp)
                                     .tooltip(if running { "Queue message" } else { "Send" })
                                     .on_click(
@@ -1926,7 +2180,7 @@ impl Workspace {
             .bg(c::bg())
             .items_center()
             .justify_center()
-            .px_6()
+            .px_4()
             .child(
                 v_flex()
                     .w_full()
@@ -1934,44 +2188,58 @@ impl Workspace {
                     .gap_4()
                     .child(
                         v_flex()
-                            .gap_1()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(dot(c::accent()))
+                                    .child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
+                                            .child(format!(
+                                                "{} · {}",
+                                                self.active_provider().label(),
+                                                self.model_label()
+                                            )),
+                                    ),
+                            )
                             .child(
                                 div()
-                                    .text_2xl()
+                                    .text_xl()
                                     .font_semibold()
                                     .text_color(c::text())
                                     .child("What should we work on?"),
                             )
                             .child(
                                 div()
-                                    .text_body()
-                                    .text_color(c::text_muted())
+                                    .text_label()
+                                    .text_color(c::text_subtle())
                                     .child(if folder.is_empty() {
-                                        "Ask the agent to read, change or run anything in your workspace.".to_string()
+                                        "Ask the agent to read, edit, or run anything in your workspace.".to_string()
                                     } else {
-                                        format!("Ask the agent to read, change or run anything in {folder}.")
+                                        format!("Working in {folder}. Type @ to attach files or / for commands.")
                                     }),
                             ),
                     )
                     .child(
-                        h_flex().flex_wrap().gap_2().children(STARTERS.iter().enumerate().map(
-                            |(ix, (label, prompt))| {
+                        v_flex()
+                            .radius_surface()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .overflow_hidden()
+                            .children(STARTERS.iter().enumerate().map(|(ix, (label, prompt))| {
                                 let prompt = *prompt;
-                                h_flex()
+                                let mut row = h_flex()
                                     .id(("welcome-starter", ix))
-                                    .gap_1p5()
                                     .px_3()
-                                    .row()
-                                    .radius_control()
-                                    .border_1()
-                                    .border_color(c::border())
-                                    .bg(c::elevated())
-                                    .text_label()
-                                    .text_color(c::text_muted())
+                                    .py_2()
+                                    .gap_2()
+                                    .items_center()
                                     .cursor_pointer()
-                                    .hover(|s| {
-                                        s.border_color(c::border_focused()).text_color(c::text())
-                                    })
+                                    .hover(|s| s.bg(c::element_hover()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.composer.update(cx, |s, cx| {
                                             s.set_value(prompt, window, cx);
@@ -1980,13 +2248,22 @@ impl Workspace {
                                         cx.notify();
                                     }))
                                     .child(
+                                        div()
+                                            .flex_1()
+                                            .text_label()
+                                            .text_color(c::text_muted())
+                                            .child(*label),
+                                    )
+                                    .child(
                                         Icon::new(IconName::ArrowRight)
                                             .xsmall()
-                                            .text_color(c::text_accent()),
-                                    )
-                                    .child(*label)
-                            },
-                        )),
+                                            .text_color(c::text_subtle()),
+                                    );
+                                if ix > 0 {
+                                    row = row.border_t_1().border_color(c::border());
+                                }
+                                row
+                            })),
                     )
                     .children(notices.into_iter().map(|(text, error)| {
                         h_flex()
@@ -2011,6 +2288,7 @@ impl Workspace {
             .size_full()
             .bg(c::bg())
             .child(self.agent_toolbar(cx))
+            .child(self.thread_picker_menu(cx))
             .child(self.more_menu_panel(cx))
             .child(if self.conversation_is_empty() {
                 self.welcome(cx).into_any_element()
@@ -2026,9 +2304,7 @@ impl Workspace {
             .child(self.queue_panel(cx))
             .child(self.composer_suggestions(cx))
             .child(self.skills_menu(cx))
-            .child(self.provider_menu(cx))
             .child(self.model_menu(cx))
-            .child(self.reasoning_menu(cx))
             .child(self.composer(window, cx))
             .into_any_element()
     }
