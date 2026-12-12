@@ -75,6 +75,31 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     Some((major, minor, patch, pre))
 }
 
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let x_num = x.parse::<u64>().ok();
+                let y_num = y.parse::<u64>().ok();
+                let ord = match (x_num, y_num) {
+                    (Some(xn), Some(yn)) => xn.cmp(&yn),
+                    (Some(_), None) => std::cmp::Ordering::Less, // numeric < non-numeric
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => x.cmp(y),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 /// Returns true when `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     let (Some((c_maj, c_min, c_pat, c_pre)), Some((n_maj, n_min, n_pat, n_pre))) =
@@ -89,7 +114,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
             // Stable release is newer than a pre-release of the same version.
             (Some(_), None) => true,
             (None, Some(_)) | (None, None) => false,
-            (Some(c), Some(n)) => n > c,
+            (Some(c), Some(n)) => cmp_prerelease(&n, &c) == std::cmp::Ordering::Greater,
         },
     }
 }
@@ -1667,6 +1692,20 @@ mod tests {
     use super::*;
 
     const VALID_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn is_newer_version_handles_semver_prerelease_precedence() {
+        assert!(is_newer_version("2.0.0", "2.0.1"));
+        assert!(is_newer_version("2.0.0-beta.1", "2.0.0"));
+        assert!(!is_newer_version("2.0.0", "2.0.0-beta.1"));
+        assert!(is_newer_version("1.0.0-alpha.2", "1.0.0-alpha.10"));
+        assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.beta"));
+        assert!(is_newer_version("1.0.0-alpha.beta", "1.0.0-beta"));
+        assert!(is_newer_version("1.0.0-beta", "1.0.0-beta.2"));
+        assert!(is_newer_version("1.0.0-beta.2", "1.0.0-beta.11"));
+        assert!(is_newer_version("1.0.0-rc.1", "1.0.0"));
+        assert!(!is_newer_version("1.0.0-alpha.10", "1.0.0-alpha.2"));
+    }
 
     #[test]
     fn latest_manifest_requires_trusted_url_and_valid_64_hex_sha256() {

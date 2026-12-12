@@ -2,14 +2,18 @@
 //!
 //! Captured immediately before each agent turn:
 //! - In a Git repository: records `HEAD`, every currently modified/untracked
-//!   file's exact bytes, and the set of pre-existing untracked files. On
-//!   rollback, dirty files restore their exact pre-turn bytes, previously clean
-//!   tracked files restore from `HEAD`, and newly created agent files are removed.
+//!   file's exact bytes that can be safely snapshotted, and the set of
+//!   pre-existing untracked files. On rollback, dirty files restore their exact
+//!   pre-turn bytes, previously clean tracked files restore from `HEAD`, and
+//!   newly created agent files are removed.
 //! - Outside Git: snapshots open/small workspace text files directly.
+//!
+//! Safety: if a pre-existing file cannot be snapshotted exactly (too large,
+//! unreadable, etc.), restore refuses to overwrite or delete it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const MAX_CHECKPOINTS: usize = 12;
@@ -26,6 +30,9 @@ pub struct TurnCheckpoint {
     pub saved_files: HashMap<String, Vec<u8>>,
     /// Relative paths that existed before the turn (used to identify newly created files).
     pub pre_existing_untracked: HashSet<String>,
+    /// Pre-existing paths that could not be snapshotted exactly; restore must not
+    /// overwrite/delete these because doing so could lose user work.
+    pub unsnapshotted_pre_existing: HashSet<String>,
     /// Files changed during this turn (populated on TurnEnd).
     pub touched_files: Vec<PathBuf>,
 }
@@ -109,17 +116,75 @@ fn run_git_bytes(ws: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 fn rel_slash(ws: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(ws).ok()?;
-    let s = rel.to_string_lossy().replace('\\', "/");
-    if s.is_empty() {
+    sanitize_rel_slash(&rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn sanitize_rel_slash(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let rel = Path::new(raw);
+    let mut clean = Vec::<String>::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.is_empty() || s == "." || s == ".." || s.contains('\0') {
+                    return None;
+                }
+                clean.push(s.into_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.is_empty() {
         None
     } else {
-        Some(s)
+        Some(clean.join("/"))
     }
 }
 
+fn resolve_workspace_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    let safe_rel =
+        sanitize_rel_slash(rel).ok_or_else(|| format!("Refusing unsafe checkpoint path: {rel}"))?;
+    let ws_canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let full = workspace.join(&safe_rel);
+    let parent = full
+        .parent()
+        .ok_or_else(|| format!("Checkpoint path has no parent: {rel}"))?;
+    if parent.exists() {
+        let parent_canon = parent
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve checkpoint parent for {rel}: {e}"))?;
+        if !parent_canon.starts_with(&ws_canon) {
+            return Err(format!("Checkpoint path escapes workspace: {rel}"));
+        }
+    }
+    if full.exists() {
+        let full_canon = full
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve checkpoint path {rel}: {e}"))?;
+        if !full_canon.starts_with(&ws_canon) {
+            return Err(format!("Checkpoint path escapes workspace: {rel}"));
+        }
+    } else {
+        // For a non-existent target, ensure its lexical location is inside workspace.
+        let lexical = workspace.join(&safe_rel);
+        if !lexical.starts_with(workspace) && !lexical.starts_with(&ws_canon) {
+            return Err(format!("Checkpoint path escapes workspace: {rel}"));
+        }
+    }
+    Ok(full)
+}
+
 fn read_small(path: &Path) -> Option<Vec<u8>> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
         return None;
     }
     fs::read(path).ok()
@@ -137,25 +202,43 @@ pub fn capture_checkpoint(
 
     let mut saved_files = HashMap::new();
     let mut pre_existing_untracked = HashSet::new();
+    let mut unsnapshotted_pre_existing = HashSet::new();
 
     if git_head.is_some() {
         if let Some(porcelain) = run_git(workspace, &["status", "--porcelain", "-uall"]) {
             for entry in crate::diff_view::parse_porcelain_status(&porcelain) {
+                let Some(rel) = sanitize_rel_slash(&entry.path) else {
+                    continue;
+                };
+                let full = workspace.join(&rel);
                 if entry.is_untracked() {
-                    pre_existing_untracked.insert(entry.path.clone());
+                    pre_existing_untracked.insert(rel.clone());
                 }
-                let full = workspace.join(&entry.path);
                 if let Some(bytes) = read_small(&full) {
-                    saved_files.insert(entry.path, bytes);
+                    saved_files.insert(rel, bytes);
+                } else if full.exists() {
+                    // Pre-existing file exists but cannot be snapshotted exactly.
+                    // Mark it so restore refuses to overwrite/delete it.
+                    unsnapshotted_pre_existing.insert(rel.clone());
+                    if entry.is_untracked() {
+                        pre_existing_untracked.insert(rel);
+                    }
+                } else if !entry.is_untracked() {
+                    // Dirty tracked path that no longer exists on disk (deleted/renamed)
+                    // is pre-existing; restore may need HEAD bytes and must not guess.
+                    unsnapshotted_pre_existing.insert(rel);
                 }
             }
         }
         // Also snapshot any open tabs in case they differ from disk or aren't tracked.
         for path in open_paths {
             if let Some(rel) = rel_slash(workspace, path) {
-                if let std::collections::hash_map::Entry::Vacant(e) = saved_files.entry(rel) {
+                if let std::collections::hash_map::Entry::Vacant(e) = saved_files.entry(rel.clone())
+                {
                     if let Some(bytes) = read_small(path) {
                         e.insert(bytes);
+                    } else if path.exists() {
+                        unsnapshotted_pre_existing.insert(rel);
                     }
                 }
             }
@@ -167,6 +250,9 @@ pub fn capture_checkpoint(
                 if let Some(bytes) = read_small(path) {
                     saved_files.insert(rel.clone(), bytes);
                     pre_existing_untracked.insert(rel);
+                } else if path.exists() {
+                    pre_existing_untracked.insert(rel.clone());
+                    unsnapshotted_pre_existing.insert(rel);
                 }
             }
         }
@@ -174,11 +260,17 @@ pub fn capture_checkpoint(
             .into_iter()
             .take(MAX_NONGIT_FILES)
         {
-            if !saved_files.contains_key(&indexed.rel) {
-                if let Some(bytes) = read_small(&indexed.path) {
-                    saved_files.insert(indexed.rel.clone(), bytes);
-                    pre_existing_untracked.insert(indexed.rel);
-                }
+            if saved_files.contains_key(&indexed.rel)
+                || unsnapshotted_pre_existing.contains(&indexed.rel)
+            {
+                continue;
+            }
+            if let Some(bytes) = read_small(&indexed.path) {
+                saved_files.insert(indexed.rel.clone(), bytes);
+                pre_existing_untracked.insert(indexed.rel);
+            } else if indexed.path.exists() {
+                pre_existing_untracked.insert(indexed.rel.clone());
+                unsnapshotted_pre_existing.insert(indexed.rel);
             }
         }
     }
@@ -190,6 +282,7 @@ pub fn capture_checkpoint(
         git_head,
         saved_files,
         pre_existing_untracked,
+        unsnapshotted_pre_existing,
         touched_files: Vec::new(),
     }
 }
@@ -200,19 +293,31 @@ pub fn compute_touched_files(cp: &TurnCheckpoint) -> Vec<PathBuf> {
     if let Some(head) = &cp.git_head {
         if let Some(porcelain) = run_git(&cp.workspace, &["status", "--porcelain", "-uall"]) {
             for entry in crate::diff_view::parse_porcelain_status(&porcelain) {
-                let full = cp.workspace.join(&entry.path);
-                if let Some(pre) = cp.saved_files.get(&entry.path) {
+                let Some(rel) = sanitize_rel_slash(&entry.path) else {
+                    continue;
+                };
+                let Ok(full) = resolve_workspace_path(&cp.workspace, &rel) else {
+                    continue;
+                };
+                if let Some(pre) = cp.saved_files.get(&rel) {
                     let cur = fs::read(&full).ok();
                     if cur.as_deref() != Some(pre.as_slice()) {
                         touched.push(full);
                     }
                 } else if entry.is_untracked() {
-                    if !cp.pre_existing_untracked.contains(&entry.path) {
+                    if !cp.pre_existing_untracked.contains(&rel) {
+                        touched.push(full);
+                    } else if cp.unsnapshotted_pre_existing.contains(&rel) {
+                        // Existed before turn but we couldn't snapshot exact bytes.
+                        // Surface it as touched so the user can decide manually.
                         touched.push(full);
                     }
+                } else if cp.unsnapshotted_pre_existing.contains(&rel) {
+                    // Pre-existing dirty tracked file without exact snapshot.
+                    touched.push(full);
                 } else {
                     // Was clean at HEAD before the turn, now modified/deleted.
-                    let head_spec = format!("{head}:{}", entry.path);
+                    let head_spec = format!("{head}:{rel}");
                     let cur = fs::read(&full).ok();
                     let head_bytes = run_git_bytes(&cp.workspace, &["show", &head_spec]);
                     if cur != head_bytes {
@@ -223,7 +328,9 @@ pub fn compute_touched_files(cp: &TurnCheckpoint) -> Vec<PathBuf> {
         }
     } else {
         for (rel, pre) in &cp.saved_files {
-            let full = cp.workspace.join(rel);
+            let Ok(full) = resolve_workspace_path(&cp.workspace, rel) else {
+                continue;
+            };
             let cur = fs::read(&full).ok();
             if cur.as_deref() != Some(pre.as_slice()) {
                 touched.push(full);
@@ -233,8 +340,15 @@ pub fn compute_touched_files(cp: &TurnCheckpoint) -> Vec<PathBuf> {
             .into_iter()
             .take(MAX_NONGIT_FILES)
         {
-            if !cp.pre_existing_untracked.contains(&indexed.rel) {
-                touched.push(indexed.path);
+            let Some(rel) = sanitize_rel_slash(&indexed.rel) else {
+                continue;
+            };
+            if !cp.pre_existing_untracked.contains(&rel)
+                && !cp.unsnapshotted_pre_existing.contains(&rel)
+            {
+                if let Ok(full) = resolve_workspace_path(&cp.workspace, &rel) {
+                    touched.push(full);
+                }
             }
         }
     }
@@ -247,75 +361,131 @@ pub fn compute_touched_files(cp: &TurnCheckpoint) -> Vec<PathBuf> {
 pub fn restore_checkpoint(cp: &TurnCheckpoint) -> Result<RestoreSummary, String> {
     let mut summary = RestoreSummary::default();
     let mut handled: HashSet<String> = HashSet::new();
+    let mut blocked: Vec<String> = Vec::new();
 
     if let Some(head) = &cp.git_head {
         let porcelain = run_git(&cp.workspace, &["status", "--porcelain", "-uall"])
             .ok_or_else(|| "git status failed while restoring checkpoint".to_owned())?;
+        // Preflight: refuse full restore when any pre-existing path could not be snapshotted exactly.
+        if !cp.unsnapshotted_pre_existing.is_empty() {
+            let mut blocked: Vec<String> = cp.unsnapshotted_pre_existing.iter().cloned().collect();
+            blocked.sort();
+            blocked.dedup();
+            return Err(format!(
+                "Checkpoint restore refused for pre-existing unsnapshotted path(s): {}",
+                blocked.join(", ")
+            ));
+        }
+
         for entry in crate::diff_view::parse_porcelain_status(&porcelain) {
-            let full = cp.workspace.join(&entry.path);
-            if let Some(pre) = cp.saved_files.get(&entry.path) {
+            let Some(rel) = sanitize_rel_slash(&entry.path) else {
+                blocked.push(format!("{} (unsafe path)", entry.path));
+                continue;
+            };
+            let full = resolve_workspace_path(&cp.workspace, &rel)?;
+            if let Some(pre) = cp.saved_files.get(&rel) {
                 let cur = fs::read(&full).ok();
                 if cur.as_deref() != Some(pre.as_slice()) {
                     if let Some(parent) = full.parent() {
-                        let _ = fs::create_dir_all(parent);
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("Failed creating parent for {rel}: {e}"))?;
                     }
-                    fs::write(&full, pre)
-                        .map_err(|e| format!("Failed restoring {}: {e}", entry.path))?;
+                    fs::write(&full, pre).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
                     summary.restored += 1;
                     summary.paths.push(full);
                 }
-                handled.insert(entry.path);
-            } else if entry.is_untracked() && !cp.pre_existing_untracked.contains(&entry.path) {
-                if full.is_file() && fs::remove_file(&full).is_ok() {
+                handled.insert(rel);
+            } else if entry.is_untracked() && !cp.pre_existing_untracked.contains(&rel) {
+                if full.is_file() {
+                    fs::remove_file(&full).map_err(|e| format!("Failed removing {rel}: {e}"))?;
                     summary.removed += 1;
                     summary.paths.push(full);
                 }
-                handled.insert(entry.path);
+                handled.insert(rel);
+            } else if cp.unsnapshotted_pre_existing.contains(&rel) {
+                // Pre-existing file but no exact snapshot: refusing to guess prevents data loss.
+                blocked.push(rel.clone());
+                handled.insert(rel);
+            } else if entry.is_untracked() {
+                // Pre-existing untracked file without a snapshot should never be deleted.
+                blocked.push(rel.clone());
+                handled.insert(rel);
             } else {
                 // Tracked file clean before the turn: restore from HEAD.
-                let head_spec = format!("{head}:{}", entry.path);
-                if let Some(bytes) = run_git_bytes(&cp.workspace, &["show", &head_spec]) {
-                    if let Some(parent) = full.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    fs::write(&full, &bytes)
-                        .map_err(|e| format!("Failed restoring {}: {e}", entry.path))?;
-                    summary.restored += 1;
-                    summary.paths.push(full);
-                    handled.insert(entry.path);
+                let head_spec = format!("{head}:{rel}");
+                let bytes = run_git_bytes(&cp.workspace, &["show", &head_spec])
+                    .ok_or_else(|| format!("Missing HEAD snapshot for {rel}; refusing to guess"))?;
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating parent for {rel}: {e}"))?;
                 }
+                fs::write(&full, &bytes).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
+                summary.restored += 1;
+                summary.paths.push(full);
+                handled.insert(rel);
             }
         }
     } else {
+        if !cp.unsnapshotted_pre_existing.is_empty() {
+            let mut blocked: Vec<String> = cp.unsnapshotted_pre_existing.iter().cloned().collect();
+            blocked.sort();
+            blocked.dedup();
+            return Err(format!(
+                "Checkpoint restore refused for pre-existing unsnapshotted path(s): {}",
+                blocked.join(", ")
+            ));
+        }
         for indexed in crate::explorer::index_workspace_files(&cp.workspace)
             .into_iter()
             .take(MAX_NONGIT_FILES)
         {
-            if !cp.pre_existing_untracked.contains(&indexed.rel)
-                && indexed.path.is_file()
-                && fs::remove_file(&indexed.path).is_ok()
-            {
+            let Some(rel) = sanitize_rel_slash(&indexed.rel) else {
+                continue;
+            };
+            let existed_before = cp.pre_existing_untracked.contains(&rel)
+                || cp.saved_files.contains_key(&rel)
+                || cp.unsnapshotted_pre_existing.contains(&rel);
+            if existed_before {
+                continue;
+            }
+            let full = resolve_workspace_path(&cp.workspace, &rel)?;
+            if full.is_file() {
+                fs::remove_file(&full).map_err(|e| format!("Failed removing {rel}: {e}"))?;
                 summary.removed += 1;
-                summary.paths.push(indexed.path);
+                summary.paths.push(full);
             }
         }
     }
 
     // Also restore any saved pre-turn files that were deleted or reverted to HEAD differently.
     for (rel, pre) in &cp.saved_files {
-        if handled.contains(rel) {
+        let Some(safe_rel) = sanitize_rel_slash(rel) else {
+            blocked.push(format!("{rel} (unsafe path)"));
+            continue;
+        };
+        if handled.contains(&safe_rel) {
             continue;
         }
-        let full = cp.workspace.join(rel);
+        let full = resolve_workspace_path(&cp.workspace, &safe_rel)?;
         let cur = fs::read(&full).ok();
         if cur.as_deref() != Some(pre.as_slice()) {
             if let Some(parent) = full.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating parent for {safe_rel}: {e}"))?;
             }
-            fs::write(&full, pre).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
+            fs::write(&full, pre).map_err(|e| format!("Failed restoring {safe_rel}: {e}"))?;
             summary.restored += 1;
             summary.paths.push(full);
         }
+    }
+
+    if !blocked.is_empty() {
+        blocked.sort();
+        blocked.dedup();
+        return Err(format!(
+            "Checkpoint restore refused for pre-existing unsnapshotted path(s): {}",
+            blocked.join(", ")
+        ));
     }
 
     Ok(summary)
@@ -327,21 +497,38 @@ pub fn restore_checkpoint(cp: &TurnCheckpoint) -> Result<RestoreSummary, String>
 pub fn restore_single_file(cp: &TurnCheckpoint, target: &Path) -> Result<bool, String> {
     let rel = rel_slash(&cp.workspace, target)
         .ok_or_else(|| format!("Path is outside workspace: {}", target.display()))?;
-    let full = cp.workspace.join(&rel);
+    let full = resolve_workspace_path(&cp.workspace, &rel)?;
+
+    if cp.unsnapshotted_pre_existing.contains(&rel) {
+        return Err(format!(
+            "Refusing to restore pre-existing unsnapshotted path: {rel}"
+        ));
+    }
 
     if let Some(pre) = cp.saved_files.get(&rel) {
         if let Some(parent) = full.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating parent for {rel}: {e}"))?;
         }
         fs::write(&full, pre).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
         return Ok(false);
     }
 
     if let Some(head) = &cp.git_head {
+        // Only restore from HEAD when we know the path was not a pre-existing dirty/untracked
+        // file lacking a snapshot. Unsnapshotted pre-existing paths are blocked above.
         let head_spec = format!("{head}:{rel}");
         if let Some(bytes) = run_git_bytes(&cp.workspace, &["show", &head_spec]) {
+            // If this was a pre-existing tracked file (not in saved_files) we can't prove it was
+            // clean at checkpoint time; refuse to guess.
+            if cp.pre_existing_untracked.contains(&rel) {
+                return Err(format!(
+                    "Refusing to restore pre-existing unsnapshotted path: {rel}"
+                ));
+            }
             if let Some(parent) = full.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating parent for {rel}: {e}"))?;
             }
             fs::write(&full, &bytes).map_err(|e| format!("Failed restoring {rel}: {e}"))?;
             return Ok(false);
@@ -354,4 +541,70 @@ pub fn restore_single_file(cp: &TurnCheckpoint, target: &Path) -> Result<bool, S
     }
 
     Err(format!("No pre-turn snapshot available for {rel}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("velum-checkpoint-{name}-{nanos}"))
+    }
+
+    #[test]
+    fn restore_refuses_unsnapshotted_preexisting_nongit_file() {
+        let ws = temp_dir("nongit");
+        fs::create_dir_all(&ws).unwrap();
+        let file = ws.join("big.txt");
+        fs::write(&file, "original").unwrap();
+
+        let cp = TurnCheckpoint {
+            id: 1,
+            label: "t".into(),
+            workspace: ws.clone(),
+            git_head: None,
+            saved_files: HashMap::new(),
+            pre_existing_untracked: HashSet::from(["big.txt".to_string()]),
+            unsnapshotted_pre_existing: HashSet::from(["big.txt".to_string()]),
+            touched_files: vec![file.clone()],
+        };
+
+        fs::write(&file, "agent changed").unwrap();
+        let err = restore_checkpoint(&cp).unwrap_err();
+        assert!(err.contains("unsnapshotted"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "agent changed");
+
+        let _ = fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn restore_single_file_rejects_workspace_escape() {
+        let ws = temp_dir("escape");
+        fs::create_dir_all(&ws).unwrap();
+        let outside = ws.parent().unwrap().join("outside.txt");
+        fs::write(&outside, "keep").unwrap();
+
+        let cp = TurnCheckpoint {
+            id: 1,
+            label: "t".into(),
+            workspace: ws.clone(),
+            git_head: None,
+            saved_files: HashMap::new(),
+            pre_existing_untracked: HashSet::new(),
+            unsnapshotted_pre_existing: HashSet::new(),
+            touched_files: vec![],
+        };
+
+        let err = restore_single_file(&cp, &ws.join("../outside.txt")).unwrap_err();
+        assert!(err.contains("outside workspace") || err.contains("unsafe"));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+
+        let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(ws);
+    }
 }

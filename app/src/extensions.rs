@@ -259,17 +259,34 @@ fn registry_path_in(root: &Path) -> PathBuf {
 }
 
 pub fn load_installed() -> Vec<InstalledExtension> {
-    load_installed_from_root(&extensions_root())
+    load_installed_from_root(&extensions_root()).unwrap_or_default()
 }
 
-fn load_installed_from_root(root: &Path) -> Vec<InstalledExtension> {
+fn load_installed_from_root(root: &Path) -> Result<Vec<InstalledExtension>, String> {
+    load_installed_from_root_inner(root, true)
+}
+
+fn load_installed_from_root_no_persist(root: &Path) -> Result<Vec<InstalledExtension>, String> {
+    load_installed_from_root_inner(root, false)
+}
+
+fn load_installed_from_root_inner(
+    root: &Path,
+    persist_migration: bool,
+) -> Result<Vec<InstalledExtension>, String> {
     let path = registry_path_in(root);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "Failed to read extensions registry {}: {err}",
+                path.display()
+            ))
+        }
     };
-    let Ok(mut reg) = serde_json::from_str::<RegistryFile>(&raw) else {
-        return Vec::new();
-    };
+    let mut reg = serde_json::from_str::<RegistryFile>(&raw)
+        .map_err(|err| format!("Extensions registry is corrupt ({}): {err}", path.display()))?;
     let mut upgraded = false;
     for ext in &mut reg.extensions {
         if ext.theme_schema < THEME_SCHEMA {
@@ -327,10 +344,13 @@ fn load_installed_from_root(root: &Path) -> Vec<InstalledExtension> {
         }
     }
     reg.extensions.sort_by(|a, b| a.name.cmp(&b.name));
-    if upgraded {
-        let _ = save_installed_to_root(root, &reg.extensions);
+    if upgraded && persist_migration {
+        let _guard = REGISTRY_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        save_installed_to_root_unlocked(root, &reg.extensions)?;
     }
-    reg.extensions
+    Ok(reg.extensions)
 }
 
 static REGISTRY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -342,14 +362,7 @@ pub fn is_google_colab_id(id: &str) -> bool {
     id.eq_ignore_ascii_case("google.colab") || id.eq_ignore_ascii_case("vsx:google.colab")
 }
 
-fn save_installed(list: &[InstalledExtension]) -> Result<(), String> {
-    save_installed_to_root(&extensions_root(), list)
-}
-
-fn save_installed_to_root(root: &Path, list: &[InstalledExtension]) -> Result<(), String> {
-    let _guard = REGISTRY_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn save_installed_to_root_unlocked(root: &Path, list: &[InstalledExtension]) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| format!("Could not create extensions folder: {e}"))?;
     let payload = serde_json::to_string_pretty(&RegistryFile {
         extensions: list.to_vec(),
@@ -404,7 +417,10 @@ fn set_extension_enabled_in_root(
     enabled: bool,
     approve_runtime: bool,
 ) -> Result<Vec<InstalledExtension>, String> {
-    let mut list = load_installed_from_root(root);
+    let _guard = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut list = load_installed_from_root_no_persist(root)?;
     let Some(item) = list.iter_mut().find(|e| e.id == id) else {
         return Err("Extension is not installed.".into());
     };
@@ -415,7 +431,8 @@ fn set_extension_enabled_in_root(
     }
     item.enabled = enabled;
     item.runtime_approved = enabled && item.main_entry.is_some() && approve_runtime;
-    save_installed_to_root(root, &list)?;
+    save_installed_to_root_unlocked(root, &list)?;
+    drop(_guard);
     Ok(list)
 }
 
@@ -432,17 +449,23 @@ pub fn approve_and_enable_runtime_extension(id: &str) -> Result<Vec<InstalledExt
 }
 
 pub fn uninstall_extension(id: &str) -> Result<Vec<InstalledExtension>, String> {
-    let mut list = load_installed();
+    let root = extensions_root();
+    let _guard = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut list = load_installed_from_root_no_persist(&root)?;
     let Some(pos) = list.iter().position(|e| e.id == id) else {
         return Err("Extension is not installed.".into());
     };
     let removed = list.remove(pos);
     let dir = PathBuf::from(&removed.install_dir);
-    let root = extensions_root();
+    // Save registry first so a save failure does not leave a dangling record removed from disk.
+    save_installed_to_root_unlocked(&root, &list)?;
+    drop(_guard);
     if dir.starts_with(&root) && dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)
+            .map_err(|e| format!("Failed to remove extension files {}: {e}", dir.display()))?;
     }
-    save_installed(&list)?;
     sync_language_associations(&list);
     Ok(list)
 }
@@ -795,34 +818,85 @@ pub fn install_marketplace_item(
     let root = extensions_root();
     fs::create_dir_all(&root).map_err(|e| format!("Failed to create extensions dir: {e}"))?;
     let target_dir = root.join(safe_folder_slug(&item.id));
-    if target_dir.exists() {
-        let _ = fs::remove_dir_all(&target_dir);
+    let staging_dir = root.join(format!(
+        ".{}.staging-{}",
+        safe_folder_slug(&item.id),
+        std::process::id()
+    ));
+    let backup_dir = root.join(format!(
+        ".{}.backup-{}",
+        safe_folder_slug(&item.id),
+        std::process::id()
+    ));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
     }
-    fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create target dir: {e}"))?;
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("Failed to create staging dir: {e}"))?;
 
     let assets = match item.source {
         ExtensionSource::Zed => {
-            if let Err(err) = extract_tar_gz(&archive_bytes, &target_dir) {
-                let _ = fs::remove_dir_all(&target_dir);
+            if let Err(err) = extract_tar_gz(&archive_bytes, &staging_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
                 return Err(err);
             }
-            inspect_zed_extension(&item.id, &target_dir)
+            inspect_zed_extension(&item.id, &staging_dir)
         }
         ExtensionSource::OpenVsx => {
-            if let Err(err) = extract_zip(&archive_bytes, &target_dir) {
-                let _ = fs::remove_dir_all(&target_dir);
+            if let Err(err) = extract_zip(&archive_bytes, &staging_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
                 return Err(err);
             }
-            inspect_vscode_extension(&item.id, &target_dir)
+            inspect_vscode_extension(&item.id, &staging_dir)
         }
     };
     let installed = build_installed_extension(item, &target_dir, assets);
 
-    let mut list = load_installed();
+    let _guard = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut list = load_installed_from_root_no_persist(&root)?;
+
+    let had_existing = target_dir.exists();
+    if had_existing {
+        fs::rename(&target_dir, &backup_dir).map_err(|e| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            format!(
+                "Failed to back up existing extension {}: {e}",
+                target_dir.display()
+            )
+        })?;
+    }
+    if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &target_dir);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(format!(
+            "Failed to activate staged extension {}: {err}",
+            target_dir.display()
+        ));
+    }
+
     list.retain(|existing| existing.id != installed.id);
     list.push(installed.clone());
     list.sort_by(|a, b| a.name.cmp(&b.name));
-    save_installed(&list)?;
+    if let Err(err) = save_installed_to_root_unlocked(&root, &list) {
+        // Roll back filesystem swap.
+        let _ = fs::remove_dir_all(&target_dir);
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &target_dir);
+        } else {
+            let _ = fs::remove_dir_all(&target_dir);
+        }
+        return Err(err);
+    }
+    drop(_guard);
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
     sync_language_associations(&list);
     Ok((installed, list))
 }
@@ -1821,7 +1895,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = super::load_installed_from_root(&root);
+        let loaded = super::load_installed_from_root(&root).unwrap();
         assert_eq!(loaded.len(), 3);
 
         let backfill = loaded.iter().find(|e| e.id == "vsx:acme.backfill").unwrap();
@@ -1862,7 +1936,7 @@ mod tests {
             .unwrap();
         assert!(backfill_approved.can_activate_runtime());
 
-        let reloaded = super::load_installed_from_root(&root);
+        let reloaded = super::load_installed_from_root(&root).unwrap();
         assert!(reloaded
             .iter()
             .find(|e| e.id == "vsx:acme.backfill")

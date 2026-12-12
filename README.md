@@ -57,7 +57,7 @@ VelumCode 2.0 pairs a native, GPU-accelerated **4-dock Zed-style IDE** with the 
 
 ```powershell
 cd app
-cargo test                           # 113 app tests (+366 in ../backend)
+cargo test --workspace               # app + backend test suites
 cargo build --release                # -> app\target\release\velum-code-2.exe
 .\installer\build-installer.ps1      # -> app\dist\VelumCodeGPUI-Setup.exe
 ```

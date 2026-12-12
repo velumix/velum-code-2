@@ -21,9 +21,10 @@ offered; a future program requires separate published terms.
 ## Current support scope
 
 Reports should be reproduced against the latest available development build.
-Version 0.6.2 is the version reviewed for the current documentation. No long-term
-support or security update period has been promised. CI artifacts are unsigned
-development builds; verify their source and provenance before installation.
+Version 2.28.0 (app) / 0.7.65 (backend) is the version reviewed for the current
+documentation. No long-term support or security update period has been promised.
+CI artifacts are unsigned development builds; verify their source and provenance
+before installation.
 
 ## Security boundaries
 

@@ -96,9 +96,11 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($requestedBump)) { $requestedBump = "auto" }
 
           if ($lastTag) {
-            $commitLines = @(git log "$lastTag..HEAD" --no-merges --pretty=format:"%s")
+            $commitSubjects = @(git log "$lastTag..HEAD" --no-merges --pretty=format:"%s")
+            $commitBodies = @(git log "$lastTag..HEAD" --no-merges --pretty=format:"%B")
           } else {
-            $commitLines = @(git log -n 15 --no-merges --pretty=format:"%s")
+            $commitSubjects = @(git log -n 15 --no-merges --pretty=format:"%s")
+            $commitBodies = @(git log -n 15 --no-merges --pretty=format:"%B")
           }
 
           $bump = $requestedBump
@@ -109,11 +111,16 @@ jobs:
             } else {
               $hasBreaking = $false
               $hasFeat = $false
-              foreach ($line in $commitLines) {
-                if ($line -match '^[a-z]+(\([^)]+\))?!:' -or $line -match 'BREAKING CHANGE') {
+              foreach ($line in $commitSubjects) {
+                if ($line -match '^[a-z]+(\([^)]+\))?!:') {
                   $hasBreaking = $true
                 } elseif ($line -match '^feat(\([^)]+\))?:') {
                   $hasFeat = $true
+                }
+              }
+              foreach ($body in $commitBodies) {
+                if ($body -match '(?m)^(BREAKING CHANGE|BREAKING-CHANGE)(:| #)') {
+                  $hasBreaking = $true
                 }
               }
               if ($hasBreaking) { $bump = "major" }
@@ -155,7 +162,7 @@ jobs:
 
           # Build concise release notes from commits since the last tag.
           $notesLines = @()
-          foreach ($line in $commitLines) {
+          foreach ($line in $commitSubjects) {
             if ($line -and -not ($line -like "chore(release):*")) {
               $notesLines += "- $line"
             }

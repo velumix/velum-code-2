@@ -8,7 +8,7 @@ name has not yet been confirmed as the legal person or company publishing the ap
 | Document | What it covers | Current status |
 | --- | --- | --- |
 | [Terms of use](TERMS.md) | App use, AI actions, responsibilities, warranties and liability | Draft; publisher, contact, location and effective date required |
-| [Privacy notice](PRIVACY.md) | Data stored locally, external services, phone access and deletion | Draft; behavior audited against version 0.6.2; publisher/contact required |
+| [Privacy notice](PRIVACY.md) | Data stored locally, external services, phone access and deletion | Draft; behavior audited against desktop 2.28.0 (backend 0.7.65); publisher/contact required |
 | [Third-party notices](THIRD_PARTY_NOTICES.txt) | Dependency license texts and attributions | Generated separately from the app's terms |
 | [Security policy](SECURITY.md) | Reporting and security boundaries | Private reporting contact still required |
 | [Release guide](docs/legal-release.md) | Owner decisions, legal review, distribution and acceptance | Required before publishing final legal documents |
