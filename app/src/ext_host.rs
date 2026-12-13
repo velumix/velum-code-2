@@ -874,6 +874,32 @@ impl ExtHostManager {
         )
     }
 
+    pub fn is_running(&self) -> bool {
+        self.process
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.is_alive()))
+            .unwrap_or(false)
+    }
+
+    pub fn evict_server_sync(
+        &self,
+        collection_id: &str,
+        server_id: &str,
+    ) -> Result<Value, String> {
+        if !self.is_running() {
+            return Ok(json!({ "evicted": 0 }));
+        }
+        self.call_blocking(
+            "jupyter/evictServer",
+            json!({
+                "collectionId": collection_id,
+                "serverId": server_id,
+            }),
+            std::time::Duration::from_secs(10),
+        )
+    }
+
     pub fn jupyter_fs_delete_sync(
         &self,
         collection_id: &str,

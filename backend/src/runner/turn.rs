@@ -903,7 +903,7 @@ pub(super) fn spawn_reader(
                     &status
                 },
                 &answer,
-                action_error.or(action_report).or(reason),
+                action_error.or(action_report).or(reason.clone()),
                 run_usage.as_ref(),
             ) {
                 emit(
@@ -911,6 +911,22 @@ pub(super) fn spawn_reader(
                     &id,
                     AgentEvent::Notice {
                         text: format!("Could not finish the scheduled run: {error}"),
+                    },
+                );
+            }
+            if let Err(error) = crate::routines::finish(
+                &app,
+                &id,
+                &status,
+                &answer,
+                reason,
+                run_usage.as_ref(),
+            ) {
+                emit(
+                    &app,
+                    &id,
+                    AgentEvent::Notice {
+                        text: format!("Could not finish the routine run: {error}"),
                     },
                 );
             }

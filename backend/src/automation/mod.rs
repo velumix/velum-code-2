@@ -1,6 +1,6 @@
 //! Persistent, bounded task scheduling. No model call occurs until a job is due.
 use crate::{bots, kanban, provider_models::RunOptions, providers::Provider, storage};
-use chrono::{TimeZone, Utc};
+use chrono::{Datelike as _, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::Duration,
@@ -32,6 +32,65 @@ fn execution_limit_reached(
     max_minutes: u32,
 ) -> bool {
     !waiting && now.saturating_sub(started).saturating_sub(waited) > u64::from(max_minutes) * 60
+}
+/// A run waiting on a user response is exempt from its execution limit,
+/// but not forever: after a week it releases its scheduler slot.
+pub const MAX_REVIEW_WAIT_SECS: u64 = 7 * 86400;
+fn review_wait_expired(waited: u64) -> bool {
+    waited > MAX_REVIEW_WAIT_SECS
+}
+/// Day number (days since epoch) in the job's timezone, so the daily run
+/// cap resets at local midnight instead of midnight UTC.
+fn local_day(time: u64, timezone: &str) -> u64 {
+    let zone: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let date = zone
+        .timestamp_opt(time.min(i64::MAX as u64) as i64, 0)
+        .single()
+        .map(|dt| dt.date_naive())
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    date.num_days_from_ce()
+        .saturating_sub(epoch.num_days_from_ce())
+        .max(0) as u64
+}
+/// Unix time of the next local midnight in the job's timezone.
+fn next_local_midnight(time: u64, timezone: &str) -> u64 {
+    let zone: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let Some(dt) = zone
+        .timestamp_opt(time.min(i64::MAX as u64) as i64, 0)
+        .single()
+    else {
+        return (time / 86400 + 1) * 86400;
+    };
+    let next_date = dt.date_naive() + chrono::Duration::days(1);
+    let Some(midnight) = next_date.and_hms_opt(0, 0, 0) else {
+        return (time / 86400 + 1) * 86400;
+    };
+    zone.from_local_datetime(&midnight)
+        .single()
+        .map(|v| v.timestamp().max(0) as u64)
+        .unwrap_or((time / 86400 + 1) * 86400)
+}
+/// Effective scheduling rank: base priority aged by how long the job has
+/// been overdue, so long-waiting jobs cannot starve behind newer ones.
+/// Each full day overdue improves the rank by one (0 is highest).
+fn effective_priority(priority: &str, next_run: u64, now: u64) -> u8 {
+    let base: u8 = match priority {
+        "high" => 0,
+        "low" => 2,
+        _ => 1,
+    };
+    let overdue_days = (now.saturating_sub(next_run) / 86400).min(2) as u8;
+    base.saturating_sub(overdue_days)
+}
+/// Drop the oldest finished run when history is full; never evict a run
+/// that is still executing (its `finish` would then leak the session).
+fn prune_run_history(runs: &mut Vec<Run>) {
+    if runs.len() >= 100 {
+        if let Some(ix) = runs.iter().position(|r| r.status != "running") {
+            runs.remove(ix);
+        }
+    }
 }
 pub fn next_due(expression: &str, timezone: &str, after: u64) -> Result<u64, String> {
     if expression.len() > 100 || expression.split_whitespace().count() != 5 {
@@ -102,6 +161,10 @@ pub struct Run {
     pub status: String,
     pub output: String,
     pub detail: String,
+    /// Set when the user explicitly stopped this run, so `finish` does not
+    /// pause the job's schedule the way a timeout or failure does.
+    #[serde(default)]
+    pub stop_requested: bool,
     pub max_minutes: u32,
     #[serde(default)]
     pub input_tokens: Option<u64>,
@@ -128,6 +191,10 @@ pub struct View {
     #[serde(flatten)]
     pub snapshot: Snapshot,
     pub warning: Option<String>,
+    /// False when the scheduler thread has not ticked recently, so the UI
+    /// never shows "Scheduler Active" for a dead scheduler.
+    #[serde(default)]
+    pub scheduler_alive: bool,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -146,6 +213,7 @@ pub struct Store {
     warning: Mutex<Option<String>>,
     read_only: bool,
     stopped: AtomicBool,
+    last_tick: AtomicU64,
 }
 
 pub fn changed(app: &crate::AppHandle) {
@@ -157,6 +225,17 @@ pub fn sync(app: &crate::AppHandle, workspace: &str, board: &kanban::Board) -> R
     changed(app);
     Ok(())
 }
+/// Pause schedules whose bot was just removed. Returns how many were paused.
+pub fn pause_jobs_for_bot(app: &crate::AppHandle, bot_id: &str) -> usize {
+    let count = app
+        .state::<Store>()
+        .pause_for_bot(bot_id)
+        .unwrap_or(0);
+    if count > 0 {
+        changed(app);
+    }
+    count
+}
 pub fn setup(app: &crate::AppHandle) {
     let root = crate::paths::config_dir_override()
         .or_else(|| app.path().app_config_dir().ok())
@@ -164,10 +243,16 @@ pub fn setup(app: &crate::AppHandle) {
     app.manage(Store::load(root.join("automation.json")));
     let app = app.clone();
     std::thread::spawn(move || {
+        app.state::<Store>()
+            .last_tick
+            .store(now(), Ordering::Release);
         while app.state::<crate::runner::AgentState>().startup_pending() {
             if app.state::<Store>().stopped.load(Ordering::Acquire) {
                 return;
             }
+            app.state::<Store>()
+                .last_tick
+                .store(now(), Ordering::Release);
             std::thread::sleep(Duration::from_millis(50));
         }
         // Reconcile checkpoints once after restart, including a board write that
@@ -186,6 +271,27 @@ pub fn setup(app: &crate::AppHandle) {
                 .request(&workspace, kanban::Request::Load {})
                 .and_then(|board| sync(&app, &workspace, &board));
             if let Err(error) = result {
+                // A workspace folder deleted while Velum was closed can
+                // never be reconciled: drop its orphaned schedules.
+                if !PathBuf::from(&workspace).exists() {
+                    if let Ok(removed) = app.state::<Store>().purge_workspace(&workspace) {
+                        if removed > 0 {
+                            let store = app.state::<Store>();
+                            let mut warning = store
+                                .warning
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if warning.is_none() {
+                                *warning = Some(format!(
+                                    "Removed {removed} scheduled job(s) for a workspace folder that no longer exists: {workspace}"
+                                ));
+                            }
+                            drop(warning);
+                            changed(&app);
+                            continue;
+                        }
+                    }
+                }
                 let store = app.state::<Store>();
                 let mut warning = store
                     .warning
@@ -203,6 +309,9 @@ pub fn setup(app: &crate::AppHandle) {
             if app.state::<Store>().stopped.load(Ordering::Acquire) {
                 break;
             }
+            app.state::<Store>()
+                .last_tick
+                .store(now(), Ordering::Release);
             if let Err(e) = tick(&app) {
                 let store = app.state::<Store>();
                 let mut warning = store
@@ -290,6 +399,12 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
             if !kanban::blockers(&board, card).is_empty() {
                 return Err("A prerequisite is no longer complete. Review the task dependencies before continuing.".into());
             }
+            if waiting && review_wait_expired(waited) {
+                return Err(
+                    "The run waited over a week for a response and was stopped to free the scheduler."
+                        .into(),
+                );
+            }
             if execution_limit_reached(now(), run.started_at, waited, waiting, run.max_minutes) {
                 return Err("The run reached its time limit.".into());
             }
@@ -317,6 +432,7 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
     if !snapshot.enabled {
         return Ok(());
     }
+    let now_ts = now();
     let mut eligible: Vec<_> = snapshot
         .jobs
         .iter()
@@ -325,17 +441,13 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
                 && j.blocked_by.is_empty()
                 && j.assignment.automatic
                 && j.status != "complete"
-                && j.next_run <= now()
+                && j.next_run <= now_ts
         })
         .collect();
     eligible.sort_by_key(|j| {
         (
             j.due_date.as_deref().unwrap_or("9999-12-31"),
-            match j.priority.as_str() {
-                "high" => 0,
-                "low" => 2,
-                _ => 1,
-            },
+            effective_priority(&j.priority, j.next_run, now_ts),
             j.next_run,
         )
     });
@@ -468,12 +580,13 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
         {
             return Err("This schedule changed before it started.".into());
         }
-        if live.day != time / 86400 {
-            live.day = time / 86400;
+        let today = local_day(time, &live.assignment.timezone);
+        if live.day != today {
+            live.day = today;
             live.day_runs = 0;
         }
         if live.day_runs >= 24 && !manual {
-            live.next_run = (time / 86400 + 1) * 86400;
+            live.next_run = next_local_midnight(time, &live.assignment.timezone);
             live.last_error = "Daily limit of 24 runs reached. Run now is still available.".into();
             return Ok(false);
         }
@@ -494,9 +607,7 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
         job.handoff = handoff_note;
         s.runs
             .retain(|r| r.status == "running" || r.finished_at.is_some());
-        if s.runs.len() >= 100 {
-            s.runs.remove(0);
-        }
+        prune_run_history(&mut s.runs);
         s.runs.push(Run {
             workspace: job.workspace.clone(),
             id: run_id.clone(),
@@ -513,6 +624,7 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
             status: "running".into(),
             output: String::new(),
             detail: String::new(),
+            stop_requested: false,
             max_minutes: profile.max_minutes,
             input_tokens: None,
             output_tokens: None,
@@ -671,8 +783,19 @@ pub fn finish(
                         "The provider run failed. Open its result for details.".into()
                     }
                 });
-                if matches!(status, "cancelled" | "review" | "blocked") || j.failures >= 3 {
+                if (matches!(status, "cancelled" | "review" | "blocked")
+                    && !run.stop_requested)
+                    || j.failures >= 3
+                {
                     j.paused = true;
+                }
+                if status == "cancelled" && run.stop_requested && j.status == "cancelled" {
+                    j.status = if j.assignment.automatic {
+                        "scheduled"
+                    } else {
+                        "approval"
+                    }
+                    .into();
                 }
             }
         }
@@ -904,6 +1027,25 @@ pub fn request(app: &crate::AppHandle, q: Request) -> Result<serde_json::Value, 
         Request::Configure { enabled } => {
             store.edit(|s| {
                 s.enabled = enabled;
+                if enabled {
+                    // Skip occurrences missed while the scheduler was
+                    // paused, matching individual Resume, so re-enabling
+                    // does not fire every overdue job at once.
+                    let time = now();
+                    for j in &mut s.jobs {
+                        if !j.paused
+                            && j.assignment.automatic
+                            && j.status != "complete"
+                            && j.next_run <= time
+                        {
+                            if let Ok(next) =
+                                next_due(&j.assignment.cron, &j.assignment.timezone, time)
+                            {
+                                j.next_run = next;
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })?;
         }
@@ -981,15 +1123,19 @@ pub fn request(app: &crate::AppHandle, q: Request) -> Result<serde_json::Value, 
         }
         Request::Run { id } => start(app, &id, true)?,
         Request::Stop { id } => {
+            // Stop only the active run(s); the job keeps its schedule and
+            // paused state. Use Pause to stop future runs.
             let sessions = store.edit(|s| {
-                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == id) {
-                    j.paused = true;
-                }
-                Ok(s.runs
-                    .iter()
+                let mut sessions = Vec::new();
+                for r in s
+                    .runs
+                    .iter_mut()
                     .filter(|r| r.job_id == id && r.status == "running")
-                    .map(|r| r.session_id.clone())
-                    .collect::<Vec<_>>())
+                {
+                    r.stop_requested = true;
+                    sessions.push(r.session_id.clone());
+                }
+                Ok(sessions)
             })?;
             for id in sessions {
                 app.state::<crate::runner::AgentState>().stop_id(&id);

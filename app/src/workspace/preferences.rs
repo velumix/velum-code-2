@@ -177,6 +177,13 @@ impl Workspace {
                 .next()
                 .map(|t| t.id.clone());
         }
+        if let Some(cfg) = gpui
+            .get("colab_guardrails")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<crate::colab_mcp::ColabGuardrailsConfig>(v).ok())
+        {
+            self.colab_mcp.set_config(cfg);
+        }
         if let Some(auto) = gpui
             .get("auto_check_updates")
             .and_then(serde_json::Value::as_bool)
@@ -264,6 +271,7 @@ impl Workspace {
             "custom_theme": self.custom_theme_id,
             "icon_theme": self.icon_theme_id,
             "auto_check_updates": self.auto_check_updates,
+            "colab_guardrails": self.colab_mcp.config(),
             "open_tabs": self.saved_primary_tabs,
             "split_tabs": self.saved_split_tabs,
             "thread_drafts": self.saved_drafts,

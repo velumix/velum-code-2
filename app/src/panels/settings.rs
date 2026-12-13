@@ -2119,7 +2119,7 @@ impl Workspace {
                                 .child("Google Colab Runtime"),
                         )
                         .child(div().text_meta().text_color(c::text_subtle()).child(
-                            "Attach GPU/TPU runtimes inside Colab Hub. Tokens are DPAPI-encrypted.",
+                            "Ephemeral GPU/TPU offload with auto-shutdown, single-flight lock, and DPAPI-encrypted OAuth.",
                         )),
                 )
                 .child(

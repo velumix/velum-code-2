@@ -761,6 +761,10 @@ pub fn routines_running_ids(app: &AppHandle) -> Vec<String> {
     headless::routines_running_ids(app)
 }
 
+pub fn routines_set_enabled(app: &AppHandle, enabled: bool) -> Result<RoutinesSnapshot, String> {
+    headless::routines_set_enabled(app, enabled)
+}
+
 pub fn save_routine(app: &AppHandle, routine: Routine) -> Result<Routine, String> {
     headless::save_routine(app, routine)
 }
@@ -779,6 +783,10 @@ pub fn delete_routine(app: &AppHandle, id: &str) -> Result<RoutinesSnapshot, Str
 
 pub fn run_routine_now(app: &AppHandle, id: &str) -> Result<Value, String> {
     headless::run_routine_now(app, id)
+}
+
+pub fn stop_routine(app: &AppHandle, id: &str) -> Result<Value, String> {
+    headless::stop_routine(app, id)
 }
 
 pub fn market_catalog(app: &AppHandle) -> Vec<MarketItem> {

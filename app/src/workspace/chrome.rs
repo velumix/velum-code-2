@@ -1641,6 +1641,25 @@ impl Workspace {
                         .child(label),
                 )
             })
+            .when_some(self.colab_mcp.telemetry_snapshot().active_phase, |d, phase| {
+                d.child(
+                    h_flex()
+                        .id("status-colab-ephemeral-phase")
+                        .gap_1()
+                        .px_1p5()
+                        .h(px(20.))
+                        .rounded_sm()
+                        .bg(c::element())
+                        .cursor_pointer()
+                        .text_color(c::on_status_bar(c::accent()))
+                        .hover(|s| s.bg(c::element_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_view(ViewKind::Colab, cx);
+                        }))
+                        .child(pulse_dot("colab-eph-dot", c::on_status_bar(c::accent())))
+                        .child(div().max_w(px(220.)).truncate().child(phase)),
+                )
+            })
             .when_some(self.notebook.read(cx).active_server_label(), |d, label| {
                 let state = self.notebook.read(cx).kernel_state();
                 let color = match state {

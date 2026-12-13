@@ -104,7 +104,13 @@ fn send_inner(
         }
     };
     let session = Arc::clone(session);
-    let managed = app.state::<crate::automation::Store>().managed(&id);
+    let is_managed = |session_id: &str| {
+        app.state::<crate::automation::Store>().managed(session_id)
+            || app
+                .try_state::<crate::routines::RoutinesState>()
+                .is_some_and(|state| state.managed(session_id))
+    };
+    let managed = is_managed(&id);
     if sessions.iter().any(|(other_id, other)| {
         other_id != &id
             && *other
@@ -112,7 +118,7 @@ fn send_inner(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
             && same_workspace(&other.workspace, &session.workspace)
-            && (managed || app.state::<crate::automation::Store>().managed(other_id))
+            && (managed || is_managed(other_id))
     }) {
         return Err("Scheduled work and chat cannot run together in the same workspace. Wait for the current turn or stop it first.".into());
     }

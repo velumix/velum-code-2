@@ -412,6 +412,16 @@ pub(super) async fn routines_run(
     let out = crate::headless::run_routine_now(&app, &body.id).map_err(bad)?;
     Ok(Json(out))
 }
+pub(super) async fn routines_stop(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<RoutineRunBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let out = crate::headless::stop_routine(&app, &body.id).map_err(bad)?;
+    Ok(Json(out))
+}
 
 pub(super) async fn market_get(
     State(state): State<WebState>,
@@ -771,6 +781,14 @@ pub(super) async fn automation_request(
             crate::automation::Request::List {} | crate::automation::Request::Preview { .. }
         ),
     )?;
+    // The global scheduler toggle affects every workspace, so it stays a
+    // desktop-only action; remote clients may act on their own jobs below.
+    if matches!(request, crate::automation::Request::Configure { .. }) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "The automation scheduler can only be toggled on the desktop.".into(),
+        ));
+    }
     let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
     let workspace = session_workspace(&app, &id)?;
     let workspace_key = crate::automation::canonical(&workspace).map_err(bad)?;

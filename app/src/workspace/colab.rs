@@ -466,6 +466,8 @@ impl Workspace {
                 this.kernel_picker_loading = false;
                 match res {
                     Ok(listing) => {
+                        this.colab_mcp
+                            .sync_known_server_count(listing.servers.len());
                         this.kernel_listing = listing;
                         this.kernel_picker_error = None;
                     }
@@ -528,6 +530,141 @@ impl Workspace {
                     this.kernel_picker_error = Some(err);
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn update_colab_guardrails(
+        &mut self,
+        mutate: impl FnOnce(&mut crate::colab_mcp::ColabGuardrailsConfig),
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.colab_mcp.config();
+        mutate(&mut cfg);
+        self.colab_mcp.set_config(cfg);
+        self.save_shell_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn terminate_colab_server(
+        &mut self,
+        srv: ExtJupyterServer,
+        cx: &mut Context<Self>,
+    ) {
+        if self.colab_stopping {
+            return;
+        }
+        self.colab_stopping = true;
+        self.ext_progress = Some(format!("Terminating {}…", srv.label));
+        cx.notify();
+
+        let bridge = self.colab_mcp.clone();
+        let target_id = srv.id.clone();
+        let target_label = srv.label.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = bridge.terminate_server_blocking(&target_id);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.colab_stopping = false;
+                this.ext_progress = None;
+                match res {
+                    Ok(_) => {
+                        this.notebook
+                            .update(cx, |nb, cx| nb.disconnect_kernel(cx));
+                        this.toast(
+                            format!("Terminated \"{target_label}\" — billing stopped"),
+                            crate::workspace::ToastKind::Success,
+                            cx,
+                        );
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!("Terminated Colab runtime \"{target_label}\" — billing stopped."),
+                            error: false,
+                        });
+                        this.refresh_kernel_listing(cx);
+                    }
+                    Err(err) => {
+                        this.toast(
+                            format!("Couldn't terminate \"{target_label}\": {err}"),
+                            crate::workspace::ToastKind::Error,
+                            cx,
+                        );
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!("Couldn't terminate Colab runtime \"{target_label}\": {err}"),
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn terminate_all_colab_servers(&mut self, cx: &mut Context<Self>) {
+        if self.colab_stopping {
+            return;
+        }
+        self.colab_stopping = true;
+        self.ext_progress = Some("Stopping all Colab runtimes…".into());
+        cx.notify();
+
+        let bridge = self.colab_mcp.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = bridge.terminate_all_servers_blocking();
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.colab_stopping = false;
+                this.ext_progress = None;
+                match res {
+                    Ok(val) => {
+                        let count = val
+                            .get("terminated_count")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        this.notebook
+                            .update(cx, |nb, cx| nb.disconnect_kernel(cx));
+                        let msg = if count == 0 {
+                            "No active Colab runtimes to stop.".to_owned()
+                        } else {
+                            format!("Stopped {count} Colab runtime(s) — billing halted.")
+                        };
+                        this.toast(msg.clone(), crate::workspace::ToastKind::Success, cx);
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: msg,
+                            error: false,
+                        });
+                        this.refresh_kernel_listing(cx);
+                    }
+                    Err(err) => {
+                        this.toast(
+                            format!("Couldn't stop Colab runtimes: {err}"),
+                            crate::workspace::ToastKind::Error,
+                            cx,
+                        );
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!("Couldn't stop Colab runtimes: {err}"),
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1266,12 +1403,14 @@ impl Workspace {
     }
 
     /// Built-in first-class Google Colab Hub (`ViewKind::Colab`): manage Colab
-    /// GPU/TPU runtimes, launch Colab notebooks, connect direct Jupyter URLs,
-    /// or open Colab Web side-by-side inside VelumCode.
+    /// GPU/TPU runtimes, credit-conservation guardrails, ephemeral batch runs,
+    /// workspace notebooks, or Colab Web side-by-side inside VelumCode.
     pub(crate) fn colab_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_colab = self.has_google_colab_installed();
         let node_ok = self.colab_node_available;
         let servers = self.kernel_listing.servers.clone();
+        let has_servers = !servers.is_empty();
+        let server_count = servers.len();
         let commands = self.kernel_listing.commands.clone();
         let err = self.kernel_picker_error.clone();
         let active_kernel = self.notebook.read(cx).active_server_label();
@@ -1288,16 +1427,188 @@ impl Workspace {
             .take(40)
             .cloned()
             .collect();
+        let telemetry = self.colab_mcp.telemetry_snapshot();
+        let cfg = telemetry.config.clone();
+        let ccu_items: Vec<String> = self
+            .ext_status_items
+            .iter()
+            .map(|it| it.text.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
 
         let (status_label, status_color) = if !node_ok {
-            ("Node.js v18+ Required", c::red())
+            ("Node.js v18+ Required".to_owned(), c::red())
         } else if !has_colab {
-            ("Built-in Colab Engine Ready to Enable", c::yellow())
-        } else if !servers.is_empty() || active_kernel.is_some() {
-            ("Google Colab Connected", c::green())
+            ("Setup Required".to_owned(), c::yellow())
+        } else if has_servers {
+            (
+                format!(
+                    "Active · {server_count} Runtime{}",
+                    if server_count == 1 { "" } else { "s" }
+                ),
+                c::green(),
+            )
+        } else if telemetry.active_phase.is_some() {
+            ("Running Ephemeral Job".to_owned(), c::accent())
         } else {
-            ("Google Colab Ready", c::accent())
+            ("Idle · 0 Billing".to_owned(), c::text_muted())
         };
+
+        let billing_guard_note = if let Some(ref phase) = telemetry.active_phase {
+            phase.clone()
+        } else if has_servers {
+            match telemetry.idle_remaining_secs {
+                Some(rem) => format!("Auto-stop in {} if idle", format_duration_short(rem)),
+                None if cfg.idle_shutdown_secs == 0 => {
+                    "Idle auto-shutdown is off — stop runtimes when finished".to_owned()
+                }
+                None => "Runtime busy".to_owned(),
+            }
+        } else {
+            "0 active runtimes — no Compute Units burning".to_owned()
+        };
+
+        let colab_stopping = self.colab_stopping;
+
+        let guardrail_row = |title: &'static str, desc: &'static str, control: AnyElement| {
+            h_flex()
+                .py_1p5()
+                .gap_3()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_meta()
+                                .font_medium()
+                                .text_color(c::text())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_meta()
+                                .text_color(c::text_subtle())
+                                .child(desc),
+                        ),
+                )
+                .child(control)
+        };
+
+        let idle_presets: &[(u64, &str)] = &[
+            (0, "Off"),
+            (120, "2m"),
+            (300, "5m"),
+            (600, "10m"),
+            (900, "15m"),
+        ];
+        let idle_segmented = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .radius_control()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::bg())
+            .children(idle_presets.iter().enumerate().map(|(ix, &(secs, label))| {
+                let active = cfg.idle_shutdown_secs == secs;
+                let btn = Button::new(("colab-idle-opt", ix)).xsmall().label(label);
+                let btn = if active { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_colab_guardrails(|g| g.idle_shutdown_secs = secs, cx);
+                }))
+            }))
+            .into_any_element();
+
+        let single_flight_on = cfg.single_flight;
+        let single_flight_ctrl = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .radius_control()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::bg())
+            .child({
+                let b = Button::new("colab-sf-on").xsmall().label("On");
+                let b = if single_flight_on { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.update_colab_guardrails(|g| g.single_flight = true, cx);
+                }))
+            })
+            .child({
+                let b = Button::new("colab-sf-off").xsmall().label("Off");
+                let b = if !single_flight_on { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.update_colab_guardrails(|g| g.single_flight = false, cx);
+                }))
+            })
+            .into_any_element();
+
+        let coalesce_presets: &[(u64, &str)] = &[(0, "Off"), (5, "5s"), (12, "12s")];
+        let coalesce_ctrl = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .radius_control()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::bg())
+            .children(
+                coalesce_presets
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, &(secs, label))| {
+                        let active = cfg.batch_coalesce_secs == secs;
+                        let btn = Button::new(("colab-coal-opt", ix)).xsmall().label(label);
+                        let btn = if active { btn.primary() } else { btn.ghost() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_colab_guardrails(|g| g.batch_coalesce_secs = secs, cx);
+                        }))
+                    }),
+            )
+            .into_any_element();
+
+        let quit_stop_on = cfg.shutdown_on_exit;
+        let quit_stop_ctrl = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .radius_control()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::bg())
+            .child({
+                let b = Button::new("colab-quit-on").xsmall().label("On");
+                let b = if quit_stop_on { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.update_colab_guardrails(|g| g.shutdown_on_exit = true, cx);
+                }))
+            })
+            .child({
+                let b = Button::new("colab-quit-off").xsmall().label("Off");
+                let b = if !quit_stop_on { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    this.update_colab_guardrails(|g| g.shutdown_on_exit = false, cx);
+                }))
+            })
+            .into_any_element();
+
+        let acc_presets: &[&str] = &["CPU", "T4", "L4", "A100"];
+        let acc_ctrl = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .radius_control()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::bg())
+            .children(acc_presets.iter().enumerate().map(|(ix, &acc)| {
+                let active = cfg.default_accelerator.eq_ignore_ascii_case(acc);
+                let btn = Button::new(("colab-acc-opt", ix)).xsmall().label(acc);
+                let btn = if active { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_colab_guardrails(|g| g.default_accelerator = acc.to_owned(), cx);
+                }))
+            }))
+            .into_any_element();
 
         v_flex()
             .size_full()
@@ -1328,7 +1639,15 @@ impl Workspace {
                             .rounded_full()
                             .bg(c::element())
                             .items_center()
-                            .child(div().size(px(6.)).rounded_full().bg(status_color))
+                            .child(div().size(px(6.)).rounded_full().bg(if has_servers {
+                                c::green()
+                            } else if !node_ok {
+                                c::red()
+                            } else if !has_colab {
+                                c::yellow()
+                            } else {
+                                c::green()
+                            }))
                             .child(
                                 div()
                                     .text_meta()
@@ -1337,9 +1656,26 @@ impl Workspace {
                             ),
                     )
                     .child(div().flex_1())
+                    .when(has_servers, |row| {
+                        row.child(
+                            Button::new("colab-stop-all")
+                                .danger()
+                                .xsmall()
+                                .icon(IconName::Square)
+                                .label(if colab_stopping {
+                                    "Stopping…"
+                                } else {
+                                    "Stop All Runtimes"
+                                })
+                                .disabled(colab_stopping)
+                                .tooltip("Terminate all assigned Google Colab VMs immediately to stop Compute Unit billing")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.terminate_all_colab_servers(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("colab-new-nb")
-                            .primary()
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("New Notebook")
@@ -1429,6 +1765,7 @@ impl Workspace {
                                 .child(
                                     v_flex()
                                         .flex_1()
+                                        .min_w_0()
                                         .gap_1()
                                         .child(
                                             div()
@@ -1442,7 +1779,7 @@ impl Workspace {
                                                 .text_meta()
                                                 .text_color(c::text_muted())
                                                 .child(
-                                                    "Provision Google Colab's runtime engine once to authenticate with Google OAuth (DPAPI encrypted) and run local .ipynb notebooks directly on Colab T4, L4, A100, and TPU backends.",
+                                                    "Provision Google Colab's runtime engine once to authenticate with Google OAuth (DPAPI encrypted) so every AI provider can offload heavy GPU/TPU workloads with zero idle billing.",
                                                 ),
                                         ),
                                 )
@@ -1490,11 +1827,26 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_meta()
                                             .font_semibold()
                                             .text_color(c::text_subtle())
-                                            .child("ACTIVE NOTEBOOK KERNEL"),
+                                            .child("COLAB RUNTIMES & BILLING"),
                                     )
+                                    .when(!ccu_items.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(c::bg())
+                                                .border_1()
+                                                .border_color(c::border())
+                                                .text_meta()
+                                                .text_color(c::text_muted())
+                                                .child(ccu_items.join(" · ")),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .px_2()
@@ -1520,6 +1872,317 @@ impl Workspace {
                                                     "Agent MCP: Off"
                                                 },
                                             ),
+                                    )
+                                    .when(self.kernel_picker_loading, |row| {
+                                        row.child(
+                                            div()
+                                                .text_meta()
+                                                .text_color(c::accent())
+                                                .child("Querying Colab…"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_meta()
+                                    .text_color(if has_servers {
+                                        c::text()
+                                    } else {
+                                        c::text_muted()
+                                    })
+                                    .child(billing_guard_note),
+                            )
+                            .when(!servers.is_empty(), |d| {
+                                d.children(servers.into_iter().enumerate().map(|(ix, srv)| {
+                                    let click_srv = srv.clone();
+                                    let term_srv = srv.clone();
+                                    h_flex()
+                                        .id(("colab-hub-srv", ix))
+                                        .px_2p5()
+                                        .py_2()
+                                        .gap_2()
+                                        .radius_control()
+                                        .bg(c::editor_dark())
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .items_center()
+                                        .child(div().size(px(8.)).rounded_full().bg(c::green()))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_meta()
+                                                        .font_medium()
+                                                        .text_color(c::text())
+                                                        .truncate()
+                                                        .child(srv.label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_meta()
+                                                        .text_color(c::text_subtle())
+                                                        .child(srv.collection_label),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("colab-attach-srv", ix))
+                                                .xsmall()
+                                                .label("Attach")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_extension_server(
+                                                        click_srv.clone(),
+                                                        cx,
+                                                    );
+                                                    if this.notebook.read(cx).current_path().is_some()
+                                                    {
+                                                        this.show_view(ViewKind::Notebook, cx);
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("colab-terminate-srv", ix))
+                                                .danger()
+                                                .xsmall()
+                                                .icon(IconName::Square)
+                                                .label("Terminate")
+                                                .disabled(colab_stopping)
+                                                .tooltip("Unassign this Colab VM immediately to stop Compute Unit billing")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.terminate_colab_server(
+                                                        term_srv.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                }))
+                            })
+                            .when(!commands.is_empty(), |d| {
+                                d.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .pt_1()
+                                        .children(commands.into_iter().enumerate().map(
+                                            |(ix, cmd)| {
+                                                let click_cmd = cmd.clone();
+                                                Button::new(("colab-hub-cmd", ix))
+                                                    .small()
+                                                    .icon(IconName::ChevronRight)
+                                                    .label(cmd.clean_label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.run_extension_jupyter_cmd(
+                                                            click_cmd.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                            },
+                                        )),
+                                )
+                            })
+                            .when(
+                                !self.kernel_picker_loading
+                                    && has_colab
+                                    && !has_servers
+                                    && self.kernel_listing.commands.is_empty(),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(c::text_muted())
+                                            .child(
+                                                "No Colab runtimes running. Providers automatically boot and tear down GPUs on demand via colab_run_ephemeral, or click Refresh to sign in.",
+                                            ),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3p5()
+                            .gap_1()
+                            .radius_surface()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .child(
+                                div()
+                                    .pb_1()
+                                    .text_meta()
+                                    .font_semibold()
+                                    .text_color(c::text_subtle())
+                                    .child("CREDIT-CONSERVATION GUARDRAILS"),
+                            )
+                            .child(guardrail_row(
+                                "Idle auto-shutdown",
+                                "Terminate unused Colab VMs automatically so idle GPUs never drain Compute Units.",
+                                idle_segmented,
+                            ))
+                            .child(div().h(px(1.)).bg(c::border()))
+                            .child(guardrail_row(
+                                "Single-flight GPU lock",
+                                "Allow only one Colab runtime at a time so parallel providers and sub-agents never spawn duplicate VMs.",
+                                single_flight_ctrl,
+                            ))
+                            .child(div().h(px(1.)).bg(c::border()))
+                            .child(guardrail_row(
+                                "Batch coalescing window",
+                                "Buffer concurrent ephemeral GPU calls briefly so parallel agents share a single VM boot.",
+                                coalesce_ctrl,
+                            ))
+                            .child(div().h(px(1.)).bg(c::border()))
+                            .child(guardrail_row(
+                                "Stop runtimes on app quit",
+                                "Automatically unassign active Google Colab runtimes when closing VelumCode.",
+                                quit_stop_ctrl,
+                            ))
+                            .child(div().h(px(1.)).bg(c::border()))
+                            .child(guardrail_row(
+                                "Default accelerator",
+                                "Hardware tier used by colab_run_ephemeral when a provider omits an accelerator.",
+                                acc_ctrl,
+                            ))
+                            .child(div().h(px(1.)).bg(c::border()))
+                            .child(
+                                h_flex()
+                                    .pt_1p5()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_meta()
+                                                    .font_medium()
+                                                    .text_color(c::text())
+                                                    .child("Persistent Drive cache root"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_meta()
+                                                    .text_color(c::text_subtle())
+                                                    .child("Stores reusable venv tarballs and HF_HOME / TORCH_HOME / PIP_CACHE_DIR across ephemeral runs."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .radius_control()
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .bg(c::editor_dark())
+                                            .text_meta()
+                                            .text_color(c::text_muted())
+                                            .child(cfg.drive_cache_root),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3p5()
+                            .gap_2()
+                            .radius_surface()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_meta()
+                                            .font_semibold()
+                                            .text_color(c::text_subtle())
+                                            .child("EPHEMERAL RUNS & CREDIT SAVINGS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(c::text_muted())
+                                            .child(format!(
+                                                "Runs: {} · Boots saved: {} · Auto-stops: {}",
+                                                telemetry.ephemeral_runs_total,
+                                                telemetry.boots_saved_total,
+                                                telemetry.auto_shutdowns
+                                            )),
+                                    ),
+                            )
+                            .when(telemetry.recent_runs.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_meta()
+                                        .text_color(c::text_muted())
+                                        .child(
+                                            "No ephemeral GPU runs in this session yet. Any configured AI provider can invoke colab_run_ephemeral (pre-flight validated, Drive-cached, auto-terminated) or colab_cache_setup for heavy 3D, ML, or batch compute.",
+                                        ),
+                                )
+                            })
+                            .children(telemetry.recent_runs.into_iter().take(6).enumerate().map(
+                                |(ix, run)| {
+                                    let status_col = if run.status == "failed" {
+                                        c::red()
+                                    } else if run.runtime_terminated {
+                                        c::green()
+                                    } else {
+                                        c::yellow()
+                                    };
+                                    h_flex()
+                                        .id(("colab-run-rec", ix))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .radius_control()
+                                        .bg(c::editor_dark())
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .items_center()
+                                        .child(div().size(px(6.)).rounded_full().bg(status_col))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_meta()
+                                                .text_color(c::text())
+                                                .truncate()
+                                                .child(run.summary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_meta()
+                                                .text_color(status_col)
+                                                .child(run.phase),
+                                        )
+                                },
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3p5()
+                            .gap_2()
+                            .radius_surface()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_meta()
+                                            .font_semibold()
+                                            .text_color(c::text_subtle())
+                                            .child("ACTIVE NOTEBOOK KERNEL"),
                                     )
                                     .when_some(active_nb_path.clone(), |row, nb_path| {
                                         let name = nb_path
@@ -1553,16 +2216,18 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_body()
                                             .font_medium()
                                             .text_color(c::text())
+                                            .truncate()
                                             .child(label),
                                     )
                                     .child(
                                         Button::new("colab-switch-kernel")
                                             .ghost()
                                             .xsmall()
-                                            .label("Switch Kernel")
+                                            .label("Switch Kernel…")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_kernel_picker(window, cx);
                                             })),
@@ -1571,7 +2236,8 @@ impl Workspace {
                                         Button::new("colab-disconnect-kernel")
                                             .ghost()
                                             .xsmall()
-                                            .label("Disconnect")
+                                            .label("Detach")
+                                            .tooltip("Detach notebook locally (remote Colab runtime stays active — use Terminate above to stop billing)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.colab_mcp.clear_active_server();
                                                 this.notebook
@@ -1586,10 +2252,11 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_meta()
                                             .text_color(c::text_muted())
                                             .child(
-                                                "No kernel attached yet. Select a Colab runtime below or connect a Jupyter URL.",
+                                                "No notebook kernel attached. Attach a Colab runtime above or connect a direct Jupyter URL.",
                                             ),
                                     )
                                     .child(
@@ -1603,126 +2270,6 @@ impl Workspace {
                                     )
                                     .into_any_element(),
                             }),
-                    )
-                    .child(
-                        v_flex()
-                            .p_3p5()
-                            .gap_2()
-                            .radius_surface()
-                            .border_1()
-                            .border_color(c::border())
-                            .bg(c::surface())
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_meta()
-                                            .font_semibold()
-                                            .text_color(c::text_subtle())
-                                            .child("COLAB RUNTIMES & ACTIONS"),
-                                    )
-                                    .when(self.kernel_picker_loading, |row| {
-                                        row.child(
-                                            div()
-                                                .text_meta()
-                                                .text_color(c::accent())
-                                                .child("Querying Colab…"),
-                                        )
-                                    }),
-                            )
-                            .when(!servers.is_empty(), |d| {
-                                d.children(servers.into_iter().enumerate().map(|(ix, srv)| {
-                                    let click_srv = srv.clone();
-                                    h_flex()
-                                        .id(("colab-hub-srv", ix))
-                                        .px_2p5()
-                                        .py_2()
-                                        .gap_2()
-                                        .radius_control()
-                                        .bg(c::editor_dark())
-                                        .border_1()
-                                        .border_color(c::border())
-                                        .items_center()
-                                        .child(div().size(px(8.)).rounded_full().bg(c::green()))
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_meta()
-                                                        .font_medium()
-                                                        .text_color(c::text())
-                                                        .truncate()
-                                                        .child(srv.label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_meta()
-                                                        .text_color(c::text_subtle())
-                                                        .child(srv.collection_label),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new(("colab-attach-srv", ix))
-                                                .primary()
-                                                .xsmall()
-                                                .label("Attach Kernel")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_extension_server(
-                                                        click_srv.clone(),
-                                                        cx,
-                                                    );
-                                                    if this.notebook.read(cx).current_path().is_some()
-                                                    {
-                                                        this.show_view(ViewKind::Notebook, cx);
-                                                    }
-                                                })),
-                                        )
-                                }))
-                            })
-                            .when(!commands.is_empty(), |d| {
-                                d.child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .pt_1()
-                                        .children(commands.into_iter().enumerate().map(
-                                            |(ix, cmd)| {
-                                                let click_cmd = cmd.clone();
-                                                Button::new(("colab-hub-cmd", ix))
-                                                    .small()
-                                                    .icon(IconName::ChevronRight)
-                                                    .label(cmd.clean_label)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.run_extension_jupyter_cmd(
-                                                            click_cmd.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                            },
-                                        )),
-                                )
-                            })
-                            .when(
-                                !self.kernel_picker_loading
-                                    && has_colab
-                                    && self.kernel_listing.servers.is_empty()
-                                    && self.kernel_listing.commands.is_empty(),
-                                |d| {
-                                    d.child(
-                                        div()
-                                            .text_meta()
-                                            .text_color(c::text_muted())
-                                            .child(
-                                                "No Colab runtimes returned yet. Click Refresh above or open Colab Web in Split Preview.",
-                                            ),
-                                    )
-                                },
-                            ),
                     )
                     .child(
                         v_flex()
@@ -1882,6 +2429,18 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+}
+
+fn format_duration_short(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins == 0 {
+        format!("{rem}s")
+    } else if rem == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {rem:02}s")
     }
 }
 

@@ -296,6 +296,8 @@ struct Workspace {
     /// In-process Google Colab MCP controller exposed to all harness models via `velum_code`.
     colab_mcp: Arc<colab_mcp::ColabMcpBridge>,
     _ext_host_pump: Task<()>,
+    _colab_ui_pump: Task<()>,
+    colab_stopping: bool,
     ext_status_items: Vec<ext_host::ExtStatusBarItem>,
     ext_progress: Option<String>,
     ext_commands: Vec<String>,
@@ -628,7 +630,9 @@ struct Workspace {
     wh_name_input: Entity<TextareaState>,
     routine_name_input: Entity<TextareaState>,
     routine_cron_input: Entity<TextareaState>,
+    routine_tz_input: Entity<TextareaState>,
     routine_prompt_input: Entity<TextareaState>,
+    routine_auto_approve: bool,
     routine_expanded_notepad: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -1124,7 +1128,8 @@ impl Workspace {
         let (lsp_manager, mut diag_rx) = lsp::LspManager::new(PathBuf::from(&initial_workspace));
         let (ext_host, mut ext_host_rx) =
             ext_host::ExtHostManager::new(PathBuf::from(&initial_workspace));
-        let colab_mcp = colab_mcp::ColabMcpBridge::new(ext_host.clone());
+        let (colab_mcp, mut colab_ui_rx) = colab_mcp::ColabMcpBridge::new(ext_host.clone());
+        colab_mcp::register_active_bridge(&colab_mcp);
         backend::register_colab_handler(colab_mcp.into_handler());
         let (ui_tx, mut ui_rx) = futures::channel::mpsc::unbounded::<(
             String,
@@ -1157,6 +1162,32 @@ impl Workspace {
             while let Some(ev) = futures::StreamExt::next(&mut ext_host_rx).await {
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.handle_ext_host_event(ev, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let colab_ui_pump = cx.spawn(async move |this, cx| {
+            while let Some(ev) = futures::StreamExt::next(&mut colab_ui_rx).await {
+                let alive = this.update(cx, |this, cx| match ev {
+                    colab_mcp::ColabUiEvent::Changed => {
+                        cx.notify();
+                    }
+                    colab_mcp::ColabUiEvent::AutoShutdown { labels } => {
+                        this.notebook
+                            .update(cx, |nb, cx| nb.disconnect_kernel(cx));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!(
+                                "Auto-stopped idle Colab runtime(s) to save credits: {}",
+                                labels.join(", ")
+                            ),
+                            error: false,
+                        });
+                        this.refresh_colab_hub(cx);
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1562,6 +1593,8 @@ impl Workspace {
             ext_host,
             colab_mcp,
             _ext_host_pump: ext_host_pump,
+            _colab_ui_pump: colab_ui_pump,
+            colab_stopping: false,
             ext_status_items: Vec::new(),
             ext_progress: None,
             ext_commands: Vec::new(),
@@ -1810,7 +1843,9 @@ impl Workspace {
             wh_name_input: input("Webhook route name (e.g. GitHub CI Alert)", 1, window, cx),
             routine_name_input: input("Routine name (e.g. Morning Health Check)", 1, window, cx),
             routine_cron_input: input("Cron (e.g. 0 9 * * 1-5)", 1, window, cx),
+            routine_tz_input: input("Timezone (e.g. America/New_York)", 1, window, cx),
             routine_prompt_input: input("What should this routine check and report?", 2, window, cx),
+            routine_auto_approve: false,
             routine_expanded_notepad: None,
             _subscriptions: vec![
                 send_on_enter,
@@ -3845,6 +3880,7 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+    colab_mcp::shutdown_active_on_exit();
     backend::shutdown_active();
 }
 

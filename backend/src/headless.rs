@@ -416,6 +416,12 @@ pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView
             revision: revision.to_owned(),
         })?;
     crate::bots::changed(app);
+    // Pause this bot's scheduled jobs immediately so orphaned schedules
+    // surface in Automations instead of failing one tick at a time.
+    crate::automation::pause_jobs_for_bot(app, id);
+    if let Some(routines) = app.try_state::<crate::routines::RoutinesState>() {
+        routines.pause_for_bot(id);
+    }
     Ok(view)
 }
 
@@ -1079,6 +1085,10 @@ pub fn delete_routine(app: &AppHandle, id: &str) -> Result<RoutinesSnapshot, Str
 
 pub fn run_routine_now(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
     app.state::<crate::routines::RoutinesState>().run_now(id)
+}
+
+pub fn stop_routine(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::routines::RoutinesState>().stop(id)
 }
 
 pub fn market_catalog(app: &AppHandle) -> Vec<MarketItem> {

@@ -145,7 +145,11 @@ impl Workspace {
     }
 
     pub(crate) fn stop_automation_job(&mut self, id: String, cx: &mut Context<Self>) {
-        self.run_automation_mutation(AutomationRequest::Stop { id }, Some("Stopped job."), cx);
+        self.run_automation_mutation(
+            AutomationRequest::Stop { id },
+            Some("Stopped run. The job keeps its schedule; use Pause to stop future runs."),
+            cx,
+        );
     }
 
     pub(crate) fn respond_automation_choice(
@@ -337,6 +341,7 @@ impl Workspace {
     pub(crate) fn automations_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = self.automation_view.clone();
         let scheduler_enabled = view.as_ref().is_none_or(|v| v.snapshot.enabled);
+        let scheduler_alive = view.as_ref().is_none_or(|v| v.scheduler_alive);
         let jobs = view
             .as_ref()
             .map(|v| v.snapshot.jobs.clone())
@@ -391,23 +396,31 @@ impl Workspace {
                     .border_1()
                     .border_color(c::border())
                     .items_center()
-                    .child(div().size(px(6.)).rounded_full().bg(if scheduler_enabled {
-                        c::green()
-                    } else {
-                        c::yellow()
-                    }))
+                    .child(div().size(px(6.)).rounded_full().bg(
+                        if scheduler_enabled && scheduler_alive {
+                            c::green()
+                        } else if scheduler_enabled {
+                            c::red()
+                        } else {
+                            c::yellow()
+                        },
+                    ))
                     .child(
                         div()
                             .text_meta()
-                            .text_color(if scheduler_enabled {
+                            .text_color(if scheduler_enabled && scheduler_alive {
                                 c::green()
+                            } else if scheduler_enabled {
+                                c::red()
                             } else {
                                 c::yellow()
                             })
-                            .child(if scheduler_enabled {
+                            .child(if !scheduler_enabled {
+                                "Scheduler Paused"
+                            } else if scheduler_alive {
                                 "Scheduler Active"
                             } else {
-                                "Scheduler Paused"
+                                "Scheduler Stalled"
                             }),
                     ),
             )
@@ -551,10 +564,59 @@ impl Workspace {
                                     div()
                                         .text_meta()
                                         .text_color(c::text_subtle())
-                                        .child("Standalone scheduled workspace routines — no Kanban card required. Each run carries forward a persistent notepad."),
+                                        .child(if rtn_snap.enabled && !rtn_snap.scheduler_alive {
+                                            "Standalone scheduled workspace routines — scheduler stalled, restart Velum if runs stop firing."
+                                        } else {
+                                            "Standalone scheduled workspace routines — no Kanban card required. Each run carries forward a persistent notepad."
+                                        }),
                                 ),
+                        )
+                        .child(
+                            Button::new("rtn-toggle-global")
+                                .ghost()
+                                .xsmall()
+                                .label(if rtn_snap.enabled {
+                                    "Pause All"
+                                } else {
+                                    "Resume All"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        let enabled =
+                                            !backend::routines_snapshot(&app).enabled;
+                                        match backend::routines_set_enabled(&app, enabled) {
+                                            Ok(_) => {
+                                                this.auto_notice = Some((
+                                                    if enabled {
+                                                        "Routine scheduler resumed.".into()
+                                                    } else {
+                                                        "Routine scheduler paused.".into()
+                                                    },
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                this.auto_notice = Some((e, true));
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
                         ),
                 )
+                .when_some(rtn_snap.warning.clone(), |card, warn| {
+                    card.child(
+                        div()
+                            .p_2()
+                            .radius_control()
+                            .bg(c::bg())
+                            .border_1()
+                            .border_color(c::yellow())
+                            .text_meta()
+                            .text_color(c::yellow())
+                            .child(warn),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -609,6 +671,30 @@ impl Workspace {
                         )
                         .child(
                             div()
+                                .w(px(170.))
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(Textarea::new(&self.routine_tz_input).appearance(false)),
+                        )
+                        .child(
+                            Button::new("rtn-auto-approve")
+                                .ghost()
+                                .xsmall()
+                                .label(if self.routine_auto_approve {
+                                    "Auto-approve: On"
+                                } else {
+                                    "Auto-approve: Off"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.routine_auto_approve = !this.routine_auto_approve;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
                                 .radius_control()
                                 .border_1()
@@ -634,11 +720,18 @@ impl Workspace {
                                         cron_raw
                                     };
                                     let prompt = this.routine_prompt_input.read(cx).value().trim().to_string();
+                                    let timezone = {
+                                        let tz =
+                                            this.routine_tz_input.read(cx).value().trim().to_string();
+                                        if tz.is_empty() { "UTC".into() } else { tz }
+                                    };
                                     let res = backend::save_routine(
                                         &app,
                                         backend::Routine {
                                             name,
                                             cron,
+                                            timezone,
+                                            auto_approve: this.routine_auto_approve,
                                             prompt,
                                             workspace: this.workspace_path(),
                                             provider: this.provider,
@@ -648,6 +741,7 @@ impl Workspace {
                                     match res {
                                         Ok(saved) => {
                                             this.routine_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.routine_cron_input.update(cx, |s, cx| s.set_value("", window, cx));
                                             this.routine_prompt_input.update(cx, |s, cx| s.set_value("", window, cx));
                                             this.auto_notice = Some((
                                                 format!("Created routine '{}' ({}).", saved.name, saved.cron),
@@ -666,6 +760,7 @@ impl Workspace {
             for (ri, r) in rtn_snap.routines.iter().enumerate() {
                 let is_running = running_ids.iter().any(|id| id == &r.id);
                 let r_id_run = r.id.clone();
+                let r_id_stop = r.id.clone();
                 let r_id_tog = r.id.clone();
                 let r_id_note = r.id.clone();
                 let r_id_del = r.id.clone();
@@ -707,7 +802,16 @@ impl Workspace {
                                                     .font_family(MONO)
                                                     .text_caption()
                                                     .text_color(c::accent())
-                                                    .child(r.cron.clone()),
+                                                    .child(format!(
+                                                        "{} ({}){}",
+                                                        r.cron,
+                                                        r.timezone,
+                                                        if r.auto_approve {
+                                                            " · auto-approve"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -740,7 +844,7 @@ impl Workspace {
                                     .primary()
                                     .xsmall()
                                     .disabled(is_running)
-                                    .label("Run Now")
+                                    .label(if is_running { "Running…" } else { "Run Now" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(app) = this.app_handle() {
                                             match backend::run_routine_now(&app, &r_id_run) {
@@ -758,6 +862,30 @@ impl Workspace {
                                         }
                                     })),
                             )
+                            .when(is_running, |row| {
+                                row.child(
+                                    Button::new(("rtn-stop", ri))
+                                        .danger()
+                                        .xsmall()
+                                        .label("Stop")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(app) = this.app_handle() {
+                                                match backend::stop_routine(&app, &r_id_stop) {
+                                                    Ok(_) => {
+                                                        this.auto_notice = Some((
+                                                            "Routine stop requested.".into(),
+                                                            false,
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        this.auto_notice = Some((e, true));
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new(("rtn-toggle", ri))
                                     .ghost()
@@ -765,7 +893,14 @@ impl Workspace {
                                     .label(if r.enabled { "Pause" } else { "Resume" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(app) = this.app_handle() {
-                                            let _ = backend::toggle_routine(&app, &r_id_tog, next_enabled);
+                                            match backend::toggle_routine(&app, &r_id_tog, next_enabled) {
+                                                Ok(_) => {
+                                                    this.auto_notice = None;
+                                                }
+                                                Err(e) => {
+                                                    this.auto_notice = Some((e, true));
+                                                }
+                                            }
                                             cx.notify();
                                         }
                                     })),
@@ -791,7 +926,15 @@ impl Workspace {
                                     .icon(IconName::Close)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(app) = this.app_handle() {
-                                            let _ = backend::delete_routine(&app, &r_id_del);
+                                            match backend::delete_routine(&app, &r_id_del) {
+                                                Ok(_) => {
+                                                    this.auto_notice =
+                                                        Some(("Routine deleted.".into(), false));
+                                                }
+                                                Err(e) => {
+                                                    this.auto_notice = Some((e, true));
+                                                }
+                                            }
                                             cx.notify();
                                         }
                                     })),

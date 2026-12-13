@@ -595,6 +595,7 @@ fn router(state: WebState) -> Router {
         .route("/api/providers/{provider}/models", get(models))
         .route("/api/routines", get(routines_get))
         .route("/api/routines/run", post(routines_run))
+        .route("/api/routines/stop", post(routines_stop))
         .route("/api/market", get(market_get))
         .route("/api/market/install", post(market_install))
         .route("/api/self-improve", get(self_improve_get))

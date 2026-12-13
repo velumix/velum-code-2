@@ -89,6 +89,7 @@ impl Store {
             warning: Mutex::new(warning),
             read_only,
             stopped: AtomicBool::new(false),
+            last_tick: AtomicU64::new(0),
         }
     }
     pub(super) fn edit<T>(
@@ -119,6 +120,7 @@ impl Store {
         Ok(result)
     }
     pub fn view(&self) -> View {
+        let last_tick = self.last_tick.load(Ordering::Acquire);
         View {
             snapshot: self
                 .state
@@ -130,7 +132,45 @@ impl Store {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
+            scheduler_alive: last_tick > 0
+                && !self.stopped.load(Ordering::Acquire)
+                && now().saturating_sub(last_tick) <= 15,
         }
+    }
+    /// Pause every non-complete job assigned to a bot that was removed, so
+    /// orphaned schedules surface immediately instead of failing per tick.
+    pub fn pause_for_bot(&self, bot_id: &str) -> Result<usize, String> {
+        self.edit(|s| {
+            let mut count = 0;
+            for job in &mut s.jobs {
+                if job.assignment.bot_id == bot_id && job.status != "complete" && !job.paused {
+                    job.paused = true;
+                    job.status = "blocked".into();
+                    job.last_error =
+                        "The assigned bot was removed. Reassign the task or restore the bot, then resume."
+                            .into();
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    }
+    /// Drop jobs (and their runs) for a workspace folder that no longer
+    /// exists, so they cannot accumulate against the 500-job cap.
+    pub fn purge_workspace(&self, workspace: &str) -> Result<usize, String> {
+        self.edit(|s| {
+            let before = s.jobs.len();
+            let ids: Vec<String> = s
+                .jobs
+                .iter()
+                .filter(|j| j.workspace == workspace)
+                .map(|j| j.id.clone())
+                .collect();
+            s.jobs.retain(|j| j.workspace != workspace);
+            s.runs
+                .retain(|r| r.workspace != workspace && !ids.contains(&r.job_id));
+            Ok(before - s.jobs.len())
+        })
     }
     pub fn managed(&self, id: &str) -> bool {
         self.state

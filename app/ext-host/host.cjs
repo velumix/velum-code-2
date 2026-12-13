@@ -509,29 +509,104 @@ let nextStatusId = 1;
 // Built-in `ms-toolsai.jupyter` server collections & active kernel sessions.
 const jupyterCollections = new Map();
 const activeKernels = new Map(); // key `${collectionId}::${serverId}` -> { kernelId, server, ws }
+const busyExecCounts = new Map(); // key `${collectionId}::${serverId}` -> active foreground execution count
 const backgroundJobs = new Map(); // jobId -> { status, stdout, stderr, results, images, error, execution_count, startedAt, finishedAt, ok, timed_out, kernelId }
 let nextJobSeq = 1;
+
+function markExecStart(collectionId, serverId) {
+  const key = `${collectionId}::${serverId}`;
+  busyExecCounts.set(key, (busyExecCounts.get(key) || 0) + 1);
+}
+
+function markExecEnd(collectionId, serverId) {
+  const key = `${collectionId}::${serverId}`;
+  const next = (busyExecCounts.get(key) || 0) - 1;
+  if (next <= 0) busyExecCounts.delete(key);
+  else busyExecCounts.set(key, next);
+}
+
+function evictServerCache({ collectionId, serverId } = {}) {
+  if (!serverId) {
+    activeKernels.clear();
+    busyExecCounts.clear();
+    return { evicted: 'all' };
+  }
+  const exactKey = collectionId ? `${collectionId}::${serverId}` : null;
+  let removed = 0;
+  for (const key of Array.from(activeKernels.keys())) {
+    if (key === exactKey || key.endsWith(`::${serverId}`)) {
+      activeKernels.delete(key);
+      busyExecCounts.delete(key);
+      removed += 1;
+    }
+  }
+  return { evicted: removed };
+}
+
+async function pruneStaleKernels() {
+  try {
+    const listing = await listJupyterServersAndCommands();
+    const liveKeys = new Set(listing.servers.map((s) => `${s.collectionId}::${s.id}`));
+    for (const key of Array.from(activeKernels.keys())) {
+      if (!liveKeys.has(key)) {
+        activeKernels.delete(key);
+        busyExecCounts.delete(key);
+      }
+    }
+  } catch (_) {}
+}
 
 // Scoped auto-pick queue for non-interactive MCP invocations (e.g. colab_connect / colab_remove_server).
 let activeAutoPick = null;
 let autoPickChain = Promise.resolve();
+let lastAutoPickError = null;
 
-function consumeAutoPickQuickPick(normalized) {
-  if (!activeAutoPick || activeAutoPick.length === 0) return null;
+function pickEntryForPrompt(kindWanted, title) {
+  if (!activeAutoPick || activeAutoPick.length === 0) return -1;
+  const titleLow = String(title || '').trim().toLowerCase();
+  // 1. Prefer an entry with a matching `titleMatch` (handles optional wizard steps cleanly).
+  if (titleLow) {
+    for (let i = 0; i < activeAutoPick.length; i++) {
+      const entry = activeAutoPick[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const kind = entry.kind || 'any';
+      if (kind !== 'any' && kind !== kindWanted) continue;
+      if (typeof entry.titleMatch === 'string' && entry.titleMatch.trim()) {
+        if (titleLow.includes(entry.titleMatch.trim().toLowerCase())) {
+          return i;
+        }
+      }
+    }
+  }
+  // 2. Fallback to the first untitled entry matching the prompt kind.
+  for (let i = 0; i < activeAutoPick.length; i++) {
+    const entry = activeAutoPick[i];
+    if (typeof entry === 'string') return i;
+    if (!entry || typeof entry !== 'object') continue;
+    const kind = entry.kind || 'any';
+    if (kind !== 'any' && kind !== kindWanted) continue;
+    if (!entry.titleMatch) return i;
+  }
+  return -1;
+}
+
+function consumeAutoPickQuickPick(normalized, title) {
+  const idx = pickEntryForPrompt('quickPick', title);
+  if (idx < 0) return null;
   const selectable = normalized.filter((it) => !it.separator);
   if (selectable.length === 0) return null;
-  const next = activeAutoPick[0];
+  const next = activeAutoPick[idx];
   const hint = typeof next === 'string' ? next : (next && typeof next.match === 'string' ? next.match : '');
-  const kind = typeof next === 'object' && next && next.kind ? next.kind : 'any';
-  if (kind !== 'any' && kind !== 'quickPick') return null;
+  const fallbackFirst = Boolean(typeof next === 'object' && next && next.fallbackFirst);
+  const failOnNoMatch = Boolean(typeof next === 'object' && next && next.failOnNoMatch);
   const q = hint.trim().toLowerCase();
   if (!q) {
-    activeAutoPick.shift();
+    activeAutoPick.splice(idx, 1);
     return { index: selectable[0].index };
   }
   const exact = selectable.find((it) => it.label.toLowerCase() === q);
   if (exact) {
-    activeAutoPick.shift();
+    activeAutoPick.splice(idx, 1);
     return { index: exact.index };
   }
   const partial = selectable.find((it) =>
@@ -540,20 +615,29 @@ function consumeAutoPickQuickPick(normalized) {
     || it.detail.toLowerCase().includes(q)
   );
   if (partial) {
-    activeAutoPick.shift();
+    activeAutoPick.splice(idx, 1);
     return { index: partial.index };
+  }
+  if (fallbackFirst) {
+    activeAutoPick.splice(idx, 1);
+    return { index: selectable[0].index };
+  }
+  if (failOnNoMatch) {
+    activeAutoPick.splice(idx, 1);
+    const available = selectable.map((it) => it.label).join(', ');
+    lastAutoPickError = `Requested option '${hint}' not found for '${title || 'QuickPick'}'. Available: ${available}`;
+    return { cancelled: true };
   }
   return null;
 }
 
 function consumeAutoPickInputBox(options) {
-  if (!activeAutoPick || activeAutoPick.length === 0) return null;
-  const next = activeAutoPick[0];
-  const kind = typeof next === 'object' && next && next.kind ? next.kind : 'any';
-  if (kind !== 'any' && kind !== 'inputBox') return null;
-  activeAutoPick.shift();
+  const idx = pickEntryForPrompt('inputBox', options && options.title);
+  if (idx < 0) return null;
+  const next = activeAutoPick[idx];
+  activeAutoPick.splice(idx, 1);
   const val = typeof next === 'string' ? next : (next && typeof next.value === 'string' ? next.value : '');
-  return { cancelled: false, value: val || options.value || '' };
+  return { cancelled: false, value: val || (options && options.value) || '' };
 }
 
 async function withAutoPick(picks, fn) {
@@ -562,11 +646,18 @@ async function withAutoPick(picks, fn) {
   }
   const run = autoPickChain.then(async () => {
     const prev = activeAutoPick;
+    const prevErr = lastAutoPickError;
     activeAutoPick = picks.slice();
+    lastAutoPickError = null;
     try {
-      return await fn();
+      const res = await fn();
+      if (lastAutoPickError && !res) {
+        throw new Error(lastAutoPickError);
+      }
+      return res;
     } finally {
       activeAutoPick = prev;
+      lastAutoPickError = prevErr;
     }
   });
   autoPickChain = run.catch(() => {});
@@ -647,7 +738,7 @@ function normalizeQuickPickItems(rawItems) {
 async function showQuickPickImpl(itemsOrPromise, options = {}) {
   const rawItems = await Promise.resolve(itemsOrPromise);
   const normalized = normalizeQuickPickItems(rawItems);
-  const auto = !options.canPickMany ? consumeAutoPickQuickPick(normalized) : null;
+  const auto = !options.canPickMany ? consumeAutoPickQuickPick(normalized, options.title || '') : null;
   const res = auto || await callHost('ui/quickPick', {
     title: options.title || '',
     placeholder: options.placeHolder || options.placeholder || '',
@@ -702,7 +793,7 @@ function createQuickPickImpl() {
           await new Promise((r) => setTimeout(r, 50));
         }
         const normalized = normalizeQuickPickItems(qp.items);
-        const auto = !qp.canSelectMany ? consumeAutoPickQuickPick(normalized) : null;
+        const auto = !qp.canSelectMany ? consumeAutoPickQuickPick(normalized, qp.title || '') : null;
         const res = auto || await callHost('ui/quickPick', {
           title: qp.title || '',
           placeholder: qp.placeholder || '',
@@ -1486,6 +1577,7 @@ function normalizeMimeBundle(data) {
 }
 
 async function executeExtensionCell({ collectionId, serverId, cellId, code }) {
+  markExecStart(collectionId, serverId);
   try {
     const kernel = await ensureExtensionKernel(collectionId, serverId);
     const wsBase = kernel.baseUrl.replace(/^http/, 'ws');
@@ -1633,6 +1725,8 @@ async function executeExtensionCell({ collectionId, serverId, cellId, code }) {
         error: err && err.message ? err.message : String(err),
       },
     });
+  } finally {
+    markExecEnd(collectionId, serverId);
   }
 }
 
@@ -1693,10 +1787,33 @@ function truncateText(text, maxChars) {
 
 async function getColabStatus() {
   const listing = await listJupyterServersAndCommands();
+  const runningBgByServer = new Map();
+  let activeBackgroundJobs = 0;
+  for (const job of backgroundJobs.values()) {
+    if (job.status === 'running') {
+      activeBackgroundJobs += 1;
+      const k = `${job.collection_id}::${job.server_id}`;
+      runningBgByServer.set(k, (runningBgByServer.get(k) || 0) + 1);
+    }
+  }
+  const busyServers = [];
   const servers = listing.servers.map((srv) => {
     const key = `${srv.collectionId}::${srv.id}`;
     const k = activeKernels.get(key);
-    return Object.assign({}, srv, { kernelId: k ? k.kernelId : null });
+    const activeExecs = busyExecCounts.get(key) || 0;
+    const activeBg = runningBgByServer.get(key) || 0;
+    if (activeExecs > 0 || activeBg > 0) {
+      busyServers.push({
+        collectionId: srv.collectionId,
+        serverId: srv.id,
+        activeExecs,
+        activeBackgroundJobs: activeBg,
+      });
+    }
+    return Object.assign({}, srv, {
+      kernelId: k ? k.kernelId : null,
+      busy: activeExecs > 0 || activeBg > 0,
+    });
   });
   const extensions = Array.from(loadedExtensions.values()).map((ext) => ({
     id: ext.id,
@@ -1707,6 +1824,8 @@ async function getColabStatus() {
     node: process.version,
     extensions,
     servers,
+    busyServers,
+    activeBackgroundJobs,
     commands: listing.commands,
     statusBar: getStatusBarSnapshot(),
     registeredCommands: Array.from(registeredCommands.keys()),
@@ -1745,6 +1864,7 @@ function runKernelExec(kernel, collectionId, serverId, code, timeoutMs, maxOutpu
   };
 
   return new Promise((resolve, reject) => {
+    markExecStart(collectionId, serverId);
     const ws = new WsCtor(wsUrl);
     let sawBusy = false;
     let sawError = false;
@@ -1754,6 +1874,7 @@ function runKernelExec(kernel, collectionId, serverId, code, timeoutMs, maxOutpu
     const finalize = (err, timedOut = false) => {
       if (settled) return;
       settled = true;
+      markExecEnd(collectionId, serverId);
       if (timer) clearTimeout(timer);
       try { ws.close(); } catch (_) {}
       state.finishedAt = Date.now();
@@ -2094,6 +2215,9 @@ async function handleRequest(method, params) {
       const fn = registeredCommands.get(params.command);
       if (!fn) throw new Error(`Unknown extension command: ${params.command}`);
       const res = await withAutoPick(params.autoPick, () => fn(...(params.args || [])));
+      if (params.command === 'colab.removeServer') {
+        await pruneStaleKernels();
+      }
       return { result: res === undefined ? null : res };
     }
     case 'ext/handleUri': {
@@ -2105,6 +2229,8 @@ async function handleRequest(method, params) {
     }
     case 'jupyter/status':
       return await getColabStatus();
+    case 'jupyter/evictServer':
+      return evictServerCache(params || {});
     case 'jupyter/list':
       return await listJupyterServersAndCommands();
     case 'jupyter/runCommand':

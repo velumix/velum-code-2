@@ -431,6 +431,8 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
                 | "git_diff"
                 | "git_log"
                 | "colab_exec"
+                | "colab_run_ephemeral"
+                | "colab_cache_setup"
                 | "colab_upload_file"
                 | "colab_download_file"
                 | "colab_notebook_read"
@@ -471,7 +473,7 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "git_log" | "turn_diagnostics" | "context_pack" | "memory_manage" | "skills_list"
         | "skill_view" | "skill_manage" | "session_search" | "clarify" | "tool_search"
         | "tool_describe" | "tool_call" | "ui_artifact" | "gateway_send" | "routine_list"
-        | "routine_create" | "routine_run" | "routine_notepad" | "market_browse"
+        | "routine_create" | "routine_run" | "routine_stop" | "routine_notepad" | "market_browse"
         | "market_install" | "self_improve_status" | "self_improve_reflect" => true,
         "gojo_doctor" | "gojo_list_studios" | "gojo_execute_luau" | "gojo_pull_scripts"
         | "gojo_push_scripts" | "gojo_inspect_place_tree" | "gojo_search_scripts"
@@ -488,6 +490,11 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
 }
 
 fn is_deferred_tool(name: &str) -> bool {
+    // Keep `colab_run_ephemeral` visible by default so every provider knows it
+    // can offload heavy GPU/TPU jobs with zero idle billing without hunting first.
+    if name == "colab_run_ephemeral" {
+        return false;
+    }
     name.starts_with("browser_")
         || name.starts_with("native_")
         || name.starts_with("colab_")
@@ -520,7 +527,9 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
                   required: Vec<&str>,
                   read: bool| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":name.starts_with("browser_") || name.starts_with("native_") || name.starts_with("colab_")}});
     let code_string = json!({"type":"string","maxLength":65536});
-    let timeout_sec = json!({"type":"integer","minimum":5,"maximum":220});
+    let timeout_sec = json!({"type":"integer","minimum":5,"maximum":600});
+    let ephemeral_timeout_sec = json!({"type":"integer","minimum":10,"maximum":3600});
+    let coalesce_sec = json!({"type":"integer","minimum":0,"maximum":30});
     let cell_index = json!({"type":"integer","minimum":0,"maximum":2000});
     vec![
         define("inspect_file","Inspect one regular project file and return its SHA-256 for delete_file. No content is returned.",json!({"path":string}),vec!["path"],true),
@@ -546,11 +555,15 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("native_windows","List visible Windows app windows and their IDs for native_screenshot/native_input. Enabled only by the user's separate desktop permissions.",json!({}),vec![],true),
         define("native_screenshot","Capture the visible pixels in one selected Windows window rectangle. Occluding windows may appear. Returns a PNG to the provider. Desktop screenshot permission must be enabled.",json!({"window_id":string}),vec!["window_id"],true),
         define("native_input","Focus one visible Windows window and click window-relative x/y, type Unicode text, or press a supported key. Native input permission must be enabled. Only perform actions authorized by the current user request.",json!({"window_id":string,"action":{"enum":["click","type","press"]},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"text":string,"key":{"enum":["Enter","Tab","Escape","Backspace","ArrowDown","ArrowUp","ArrowLeft","ArrowRight"]}}),vec!["window_id","action"],false),
-        define("colab_status","Inspect Google Colab status inside VelumCode: whether Google.colab is installed/active, assigned GPU/TPU runtimes, active Jupyter kernels, Compute Units (CCU) status bar items, and available provisioning commands.",json!({}),vec![],true),
-        define("colab_connect","Connect to an existing Google Colab server or provision a new Colab CPU/GPU/TPU runtime via VelumCode's built-in Google.colab extension. If server_id is omitted and no server is assigned yet, provisions a new runtime using optional accelerator hint (e.g. CPU, T4, L4, A100, V28, TPU) and sets it as the active default server.",json!({"server_id":string,"accelerator":string,"command":string,"alias":string}),vec![],false),
-        define("colab_remove_server","Terminate/remove an assigned Google Colab server to release cloud GPU/TPU compute units. Pass server_id or label substring to target a specific runtime.",json!({"server_id":string,"label":string}),vec![],false),
-        define("colab_exec","Execute Python code (or IPython !shell / %%bash commands) on a connected Google Colab Jupyter kernel. Provide either inline `code` or a workspace-relative `script_path`. Returns stdout, stderr, text results, tracebacks, and matplotlib PNG plots directly as images. Set `background: true` for long training runs and poll with `colab_poll_job`.",json!({"code":code_string,"script_path":string,"server_id":string,"timeout_sec":timeout_sec,"background":boolean}),vec![],false),
-        define("colab_poll_job","Poll status, incremental stdout/stderr, errors, and rendered PNG plots of a background `colab_exec` job by `job_id`.",json!({"job_id":string}),vec!["job_id"],true),
+        define("colab_status","Inspect Google Colab status inside VelumCode: whether Google.colab is installed/active, assigned GPU/TPU runtimes, busy state, active Jupyter kernels, Compute Units (CCU) status bar items, active credit guardrails, and available provisioning commands.",json!({}),vec![],true),
+        define("colab_policy","Inspect VelumCode's enforced Google Colab credit-conservation guardrails: idle auto-shutdown timer & remaining countdown, single-flight GPU lock, batch coalescing window, shutdown-on-quit, persistent Drive cache root, boots saved, and recent ephemeral run telemetry.",json!({}),vec![],true),
+        define("colab_run_ephemeral","PREFERRED zero-idle-cost GPU/TPU runner for heavy compute (ML training/fine-tuning, 3D mesh/PBR generation & Blender baking, batch inference, heavy numerical/video rendering). Enforces in code: (1) local pre-flight validation of script/uploads/images before booting (0 CCUs wasted on bad inputs), (2) single-flight GPU lock + batch coalescing so concurrent calls share ONE VM boot, (3) optional persistent Google Drive cache unpack (HF_HOME/TORCH_HOME/PIP_CACHE_DIR + reusable env tarball in ~20s), (4) batch upload + `jobs` manifest (/content/velum_jobs_manifest.json) + execution + batch download of outputs, and (5) guaranteed dual runtime teardown (`colab.removeServer` + `runtime.unassign()` fallback) on exit or error so idle billing is ZERO. Always batch multi-item work into one call via `jobs`. Set `async_run: true` for >10m runs and poll with `colab_poll_job`.",json!({"code":code_string,"script_path":string,"accelerator":string,"high_ram":boolean,"cache_profile":string,"mount_drive":boolean,"pip_packages":{"type":"array","items":string},"upload_files":{"type":"array","items":{"type":"object","properties":{"local_path":string,"remote_path":string},"required":["local_path"]}},"download_files":{"type":"array","items":{"type":"object","properties":{"remote_path":string,"local_path":string,"optional":boolean},"required":["remote_path","local_path"]}},"jobs":{"type":"array","items":{"type":"object"}},"validate_images":boolean,"coalesce":boolean,"coalesce_secs":coalesce_sec,"timeout_sec":ephemeral_timeout_sec,"async_run":boolean,"keep_alive":boolean,"alias":string}),vec![],false),
+        define("colab_cache_setup","One-time persistent Google Drive cache builder to eliminate 5-10 minute cold starts on future `colab_run_ephemeral` runs. Boots one Colab runtime (CPU by default, or GPU like A100/L4/T4 when compiling CUDA ops), mounts Google Drive, builds a portable venv tarball (`{drive_cache_root}/envs/{profile}.tar.gz`) with `pip_packages`/`apt_packages`/custom setup script, pre-downloads HuggingFace repos (`hf_models`) into `{drive_cache_root}/shared/hf_cache`, verifies saved artifacts, and immediately tears down the runtime.",json!({"profile":string,"accelerator":string,"high_ram":boolean,"pip_packages":{"type":"array","items":string},"apt_packages":{"type":"array","items":string},"hf_models":{"type":"array","items":string},"setup_code":code_string,"setup_script_path":string,"timeout_sec":ephemeral_timeout_sec,"async_run":boolean}),vec!["profile"],false),
+        define("colab_connect","Connect to an existing Google Colab server or provision a new Colab CPU/GPU/TPU runtime via VelumCode's built-in Google.colab extension. Respects single-flight lock to avoid duplicate VMs; supports `accelerator` (CPU, T4, L4, A100, V28, TPU), `high_ram` (High-RAM vs Standard machine shape), `replace_existing` (terminate mismatched server first), and `alias` (max 10 chars). Prefer `colab_run_ephemeral` for one-shot heavy tasks so GPUs are torn down automatically; if using `colab_connect`, call `colab_remove_server` when finished.",json!({"server_id":string,"accelerator":string,"high_ram":boolean,"replace_existing":boolean,"command":string,"alias":string}),vec![],false),
+        define("colab_remove_server","Terminate/remove an assigned Google Colab server to immediately stop cloud GPU/TPU Compute Unit (CCU) billing. Pass server_id or label substring to target a specific runtime.",json!({"server_id":string,"label":string}),vec![],false),
+        define("colab_terminate_all","Immediately terminate ALL assigned Google Colab runtimes and clear cached kernels to guarantee zero active Compute Unit (CCU) billing.",json!({}),vec![],false),
+        define("colab_exec","Execute Python code (or IPython !shell / %%bash commands) on an already-connected Google Colab Jupyter kernel. Provide either inline `code` or a workspace-relative `script_path`. Returns stdout, stderr, text results, tracebacks, and matplotlib PNG plots directly as images. Set `background: true` for long runs and poll with `colab_poll_job`. For one-shot heavy tasks, prefer `colab_run_ephemeral` for automatic caching and guaranteed zero-idle teardown.",json!({"code":code_string,"script_path":string,"server_id":string,"timeout_sec":timeout_sec,"background":boolean}),vec![],false),
+        define("colab_poll_job","Poll status, live phase, incremental stdout/stderr, downloaded files, teardown status, errors, and rendered PNG plots of a background `colab_exec` (`job-...`) or `colab_run_ephemeral(async_run: true)` / `colab_cache_setup(async_run: true)` (`eph-...`) job by `job_id`.",json!({"job_id":string}),vec!["job_id"],true),
         define("colab_interrupt","Interrupt the currently running execution on a Google Colab Jupyter kernel.",json!({"server_id":string}),vec![],false),
         define("colab_restart","Restart the Python kernel on a Google Colab server (clears Python RAM/VRAM state while preserving /content files).",json!({"server_id":string}),vec![],false),
         define("colab_list_files","List files and directories on the connected Google Colab runtime via Jupyter Contents API (e.g. '' for /content root or 'drive/MyDrive').",json!({"remote_path":string,"server_id":string}),vec![],true),
@@ -576,8 +589,9 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("ui_artifact","Render an interactive inline artifact card directly in the GPUI chat transcript with optional metrics, preview link, and clickable action buttons that open files, open preview, or send a follow-up prompt back to the agent.",json!({"title":string,"subtitle":string,"body":code_string,"preview_path":string,"metrics":{"type":"array","items":{"type":"object","properties":{"label":string,"value":string,"tone":string},"required":["label","value"]}},"actions":{"type":"array","items":{"type":"object","properties":{"label":string,"send_prompt":string,"open_path":string,"line":{"type":"integer","minimum":1,"maximum":1000000},"preview_url":string,"style":string},"required":["label"]}}}),vec!["title"],false),
         define("gateway_send","Send a message or status digest to a configured Discord, Slack, or Telegram gateway by `gateway_id`.",json!({"gateway_id":string,"text":string}),vec!["gateway_id","text"],false),
         define("routine_list","List scheduled Velum Routines, their cron expressions, next run times, persistent notepads, and recent execution history.",json!({}),vec![],true),
-        define("routine_create","Create or update a scheduled Velum Routine (5-field cron, prompt, optional delivery target `team_room` | `toast` | `gateway:<id>`).",json!({"id":string,"name":string,"description":string,"cron":string,"prompt":code_string,"delivery":string,"enabled":boolean}),vec!["name","cron","prompt"],false),
+        define("routine_create","Create or update a scheduled Velum Routine (5-field cron, prompt, optional delivery target `team_room` | `toast` | `gateway:<id>`).",json!({"id":string,"name":string,"description":string,"cron":string,"timezone":string,"auto_approve":boolean,"prompt":code_string,"delivery":string,"enabled":boolean}),vec!["name","cron","prompt"],false),
         define("routine_run","Trigger a scheduled Velum Routine immediately in the background by `id`.",json!({"id":string}),vec!["id"],false),
+        define("routine_stop","Stop the active run of a scheduled Velum Routine by `id`.",json!({"id":string}),vec!["id"],false),
         define("routine_notepad","Read or update a Routine's persistent cross-run notepad by `id`.",json!({"id":string,"content":code_string}),vec!["id"],false),
         define("market_browse","Browse the Velum Market catalog (Skills, Routine Blueprints, Specialist Bots, and MCP Tool Presets) with live installed status.",json!({"kind":{"enum":["all","skill","routine","bot","preset"]},"query":string}),vec![],true),
         define("market_install","1-click install a Velum Market item (Skill, Routine Blueprint, Bot Pack, or MCP Preset) by `item_id`.",json!({"item_id":string}),vec!["item_id"],false),
@@ -1229,6 +1243,15 @@ fn call(
                     name: string("name").to_owned(),
                     description: string("description").to_owned(),
                     cron: string("cron").to_owned(),
+                    timezone: {
+                        let tz = string("timezone");
+                        if tz.is_empty() {
+                            "UTC".into()
+                        } else {
+                            tz.to_owned()
+                        }
+                    },
+                    auto_approve: args["auto_approve"].as_bool().unwrap_or(false),
                     enabled: args["enabled"].as_bool().unwrap_or(true),
                     workspace: scope.workspace.to_string_lossy().into_owned(),
                     provider: crate::providers::Provider::ALL
@@ -1242,6 +1265,7 @@ fn call(
                     notepad: String::new(),
                     last_run_at: None,
                     last_status: None,
+                    failures: 0,
                     next_run_at: None,
                     run_count: 0,
                     blueprint_id: None,
@@ -1252,6 +1276,10 @@ fn call(
             .app
             .state::<crate::routines::RoutinesState>()
             .run_now(string("id")),
+        "routine_stop" => inner
+            .app
+            .state::<crate::routines::RoutinesState>()
+            .stop(string("id")),
         "routine_notepad" => {
             let state = inner.app.state::<crate::routines::RoutinesState>();
             let id = string("id");
@@ -1529,29 +1557,38 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
         if !profile_root {
             tools.push("context_pack");
         }
-        if current.colab && colab_available() && !current.deferred_tool_loading {
-            tools.extend([
-                "colab_status",
-                "colab_connect",
-                "colab_remove_server",
-                "colab_exec",
-                "colab_poll_job",
-                "colab_interrupt",
-                "colab_restart",
-                "colab_list_files",
-                "colab_delete_file",
-            ]);
+        if current.colab && colab_available() {
             if !profile_root {
+                tools.push("colab_run_ephemeral");
+            }
+            if !current.deferred_tool_loading {
                 tools.extend([
-                    "colab_upload_file",
-                    "colab_download_file",
-                    "colab_notebook_read",
-                    "colab_notebook_edit",
-                    "colab_notebook_run_cell",
+                    "colab_status",
+                    "colab_policy",
+                    "colab_connect",
+                    "colab_remove_server",
+                    "colab_terminate_all",
+                    "colab_exec",
+                    "colab_poll_job",
+                    "colab_interrupt",
+                    "colab_restart",
+                    "colab_list_files",
+                    "colab_delete_file",
                 ]);
+                if !profile_root {
+                    tools.extend([
+                        "colab_cache_setup",
+                        "colab_upload_file",
+                        "colab_download_file",
+                        "colab_notebook_read",
+                        "colab_notebook_edit",
+                        "colab_notebook_run_cell",
+                    ]);
+                }
             }
         }
     }
+    let colab_ready = current.enabled && current.colab && colab_available();
     json!({
         "enabled": current.enabled,
         "transport": "Velum per-turn MCP stdio adapter; successful initialize/tool calls appear in diagnostics",
@@ -1560,7 +1597,12 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
         "delete_file": current.enabled && current.file_delete && !profile_root,
         "vault_search": current.enabled && current.vault_search,
         "swarm": current.enabled && current.swarm && std::env::var("VELUM_SWARM_DEPTH").unwrap_or_default() != "1",
-        "colab": current.enabled && current.colab && colab_available(),
+        "colab": colab_ready,
+        "colab_guidance": if colab_ready {
+            Value::String("Google Colab GPU/TPU offload is active (T4/L4/A100/TPU). Offload heavy compute (ML training/fine-tuning, 3D mesh/PBR generation & Blender baking, batch inference, heavy numerical/video rendering) to Colab instead of overloading the local machine. ALWAYS prefer `colab_run_ephemeral` (validates local inputs before booting, reuses Drive caches, coalesces concurrent calls into one VM boot, and guarantees immediate runtime teardown for zero idle CCU burn). Batch multi-item jobs into ONE `colab_run_ephemeral` call via `jobs`. Use `colab_cache_setup` once per heavy Python/model stack to persist venv tarballs and HF weights on Drive. If using interactive `colab_connect`/`colab_exec`, call `colab_remove_server` or `colab_terminate_all` when done (idle auto-shutdown is also enforced).".into())
+        } else {
+            Value::Null
+        },
         "isolated_browser": current.enabled && current.browser && crate::tool_control::browser_available(),
         "native_screenshot": current.enabled && current.native_screenshot && cfg!(windows),
         "native_input": current.enabled && current.native_control && cfg!(windows),
@@ -1614,7 +1656,7 @@ pub fn stdio() -> Result<(), String> {
             }
             let client = reqwest::blocking::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(320))
+                .timeout(Duration::from_secs(1800))
                 .build()
                 .map_err(|_| "Cannot create tool transport.")?;
             Some((client, url, token))
