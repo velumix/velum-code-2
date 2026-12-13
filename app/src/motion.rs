@@ -55,8 +55,14 @@ pub fn sweep_line(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
 /// gpui-kit's `ShimmerText` in the shell's colours: the label to show while
 /// work is in progress (thinking, a running tool, a turn with nothing new
 /// to show yet). The component honours reduced-motion on its own.
+///
+/// Single-line by construction: `truncate()` is nowrap + ellipsis +
+/// overflow-hidden, so narrowing a panel on resize ellipsizes the label
+/// instead of wrapping it onto a second line and spreading the row
+/// vertically. Callers' sibling labels already use `flex_none`/`truncate`
+/// for the same reason; the shimmer variant must match them.
 pub fn shimmer_label(text: impl Into<SharedString>, color: Hsla) -> ShimmerText {
-    ShimmerText::new(text).text_color(color)
+    ShimmerText::new(text).text_color(color).truncate()
 }
 
 /// Placeholder rows while a list loads, built from gpui-kit's `Skeleton`
