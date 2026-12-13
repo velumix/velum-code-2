@@ -568,7 +568,7 @@ impl Workspace {
                 .child(toggle_row(
                     "mcp-gojo",
                     "Gojo Roblox Studio (Built-in)",
-                    "Built-in standalone Roblox Studio MCP bridge: pull/push Luau scripts, execute Luau, inspect DataModel tree, search & snapshots.",
+                    "Velum-native Rust bridge to Roblox Studio (auto-installed plugin, zero external processes): pull/push Luau scripts, execute Luau, inspect DataModel tree, search, playtests & snapshots.",
                     perms.gojo,
                     p_gojo,
                     true,

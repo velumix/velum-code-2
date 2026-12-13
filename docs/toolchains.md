@@ -33,9 +33,12 @@ Once installation finishes, VelumCode clears the cached server slot and re-annou
 
 ## Native Gojo Roblox Studio Sync
 
-When a workspace contains `place.json` (or `gojo.exe` is detected on `PATH` / `%LOCALAPPDATA%\Programs\Gojo\gojo.exe` in a Luau workspace), a **Gojo** control chip appears in the title bar alongside the Git branch chip:
+Gojo is now a pure-Rust bridge inside Velum Code 2.0 — no `gojo.exe`, no `mcp.bat`, no `StudioMCP.exe`. Velum runs a loopback HTTP long-poll server (ports 48700–48709) and auto-installs a small Luau plugin (`%LOCALAPPDATA%\Roblox\Plugins\VelumGojo.rbxmx`) that connects each open Studio session to it. On first launch, open a place in Roblox Studio and leave the Velum Gojo plugin enabled in the Plugins tab.
 
-- **Pull from Studio** (`gojo --pull <workspace>`) — pulls scripts from Roblox Studio into `place.json` / `src/` and reloads Explorer & unmodified open tabs automatically.
-- **Push to Studio** (`gojo --push <workspace>`) — saves all dirty tabs first, then pushes `.server.luau`, `.client.luau`, and `.luau` scripts back to Studio.
-- **Dry-Run Push** (`gojo --push <workspace> --dry-run`) — previews resolved Studio targets without modifying Studio.
-- **Push & Create Missing** (`gojo --push <workspace> --create`) — pushes edits and creates missing Studio script instances.
+When a workspace contains `place.json` (or local `.luau` scripts in a Luau workspace), a **Gojo** control chip appears in the title bar alongside the Git branch chip:
+
+- **Pull from Studio** — pulls scripts from Roblox Studio into `place.json` / `src/` and reloads Explorer & unmodified open tabs automatically.
+- **Push to Studio** — saves all dirty tabs first, then pushes `.server.luau`, `.client.luau`, and `.luau` scripts back to Studio.
+- **Dry-Run Push** — previews resolved Studio targets without modifying Studio.
+- **Push & Create Missing** — pushes edits and creates missing Studio script instances.
+- **▶ Play / ■ Stop** — starts/stops a Studio playtest (`StudioTestService`); plus Snapshot, Inspect Tree, and Doctor (plugin install, bridge port, connected sessions).

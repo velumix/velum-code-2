@@ -1163,6 +1163,37 @@ pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<se
         .snapshot_scripts(std::path::Path::new(workspace), label)
 }
 
+pub fn gojo_playtest(app: &AppHandle, action: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>().playtest("", action)
+}
+
+pub fn gojo_read_output(app: &AppHandle, max_lines: usize) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .read_output("", max_lines)
+}
+
+pub fn gojo_create_instance(
+    app: &AppHandle,
+    class_name: &str,
+    parent_path: &str,
+    name: &str,
+    properties: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .create_instance("", class_name, parent_path, name, properties)
+}
+
+pub fn gojo_delete_instance(app: &AppHandle, path: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .delete_instance("", path)
+}
+
+/// True when the Velum Gojo plugin model is present (and current) in
+/// Studio's Plugins folder. The bridge server installs it automatically.
+pub fn gojo_plugin_installed() -> bool {
+    crate::gojo::plugin_installed()
+}
+
 pub fn forge_doctor(workspace: &str) -> ForgeDoctorReport {
     crate::velum_forge::doctor(std::path::Path::new(workspace))
 }

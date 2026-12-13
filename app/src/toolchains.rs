@@ -164,11 +164,11 @@ pub fn scan_workspace(workspace: &Path) -> Vec<ToolchainStatus> {
                 (Some(cmd), "luau") => {
                     let defs = luau_definitions_path().is_file();
                     let gojo_proj = workspace.join("place.json").is_file();
-                    let gojo_cli = find_gojo_binary().is_some();
-                    match (defs, gojo_proj || gojo_cli) {
+                    let gojo_plugin = crate::backend::gojo_plugin_installed();
+                    match (defs, gojo_proj || gojo_plugin) {
                         (true, true) => format!("{} · Roblox types + Gojo", cmd.source),
                         (true, false) => format!("{} · Roblox types ready", cmd.source),
-                        (false, true) => format!("{} · Gojo ready", cmd.source),
+                        (false, true) => format!("{} · Gojo bridge ready", cmd.source),
                         (false, false) => cmd.source.to_owned(),
                     }
                 }
@@ -455,20 +455,6 @@ pub fn resolve_command_for_key(key: &str, workspace: &Path) -> Option<ResolvedCo
     }
 }
 
-/// Locates Gojo (`gojo.exe`) on PATH or in `%LOCALAPPDATA%\Programs\Gojo`.
-pub fn find_gojo_binary() -> Option<PathBuf> {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        let installed = PathBuf::from(base)
-            .join("Programs")
-            .join("Gojo")
-            .join("gojo.exe");
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    find_on_path(&["gojo.exe", "gojo"])
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GojoAction {
     Pull,
@@ -487,37 +473,9 @@ impl GojoAction {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn cli_args(self, workspace: &Path) -> Vec<String> {
-        let dir = workspace.display().to_string();
-        match self {
-            Self::Pull => vec!["--pull".into(), dir],
-            Self::Push => vec!["--push".into(), dir],
-            Self::PushDryRun => vec!["--push".into(), dir, "--dry-run".into()],
-            Self::PushCreate => vec!["--push".into(), dir, "--create".into()],
-        }
-    }
 }
 
-/// Executes a Gojo Roblox Studio sync command (`--pull` or `--push`) cleanly off
-/// the UI thread with no console window flash.
-#[allow(dead_code)]
-pub fn run_gojo(workspace: &Path, action: GojoAction) -> Result<String, String> {
-    let exe = find_gojo_binary().ok_or_else(|| {
-        "Gojo (`gojo.exe`) not found on PATH or in %LOCALAPPDATA%\\Programs\\Gojo.".to_owned()
-    })?;
-    let args = action.cli_args(workspace);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_cmd_path(&exe, &arg_refs)?;
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        Ok(format!("Gojo {} finished.", action.label()))
-    } else {
-        // Keep the last meaningful lines concise for the popover notice.
-        let lines: Vec<&str> = trimmed.lines().collect();
-        Ok(lines[lines.len().saturating_sub(3)..].join(" · "))
-    }
-}
+
 
 /// Constructs `luau-lsp` launch arguments with Roblox API definitions and an
 /// optional workspace `sourcemap.json` when present.

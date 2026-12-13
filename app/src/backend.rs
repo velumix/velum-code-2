@@ -844,6 +844,18 @@ pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<Va
     headless::gojo_snapshot(app, workspace, label)
 }
 
+pub fn gojo_playtest(app: &AppHandle, action: &str) -> Result<Value, String> {
+    headless::gojo_playtest(app, action)
+}
+
+pub fn gojo_read_output(app: &AppHandle, max_lines: usize) -> Result<Value, String> {
+    headless::gojo_read_output(app, max_lines)
+}
+
+pub fn gojo_plugin_installed() -> bool {
+    headless::gojo_plugin_installed()
+}
+
 pub fn forge_doctor(workspace: &str) -> ForgeDoctorReport {
     headless::forge_doctor(workspace)
 }

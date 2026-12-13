@@ -558,7 +558,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Floating Gojo Roblox Studio sync popover (`gojo --pull` / `gojo --push`).
+    /// Floating Gojo Roblox Studio sync popover (native Rust bridge).
     pub(crate) fn gojo_menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.gojo_menu_open {
             return div().into_any_element();
@@ -676,12 +676,39 @@ impl Workspace {
                             .border_color(c::border())
                             .gap_1()
                             .child(
+                                Button::new("gojo-play-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("▶ Play")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_gojo_extra("playtest_start", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("gojo-stop-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("■ Stop")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_gojo_extra("playtest_stop", cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("gojo-snap-btn")
                                     .ghost()
                                     .xsmall()
                                     .label("Snapshot")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_gojo_extra("snapshot", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("gojo-output-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Output")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_gojo_extra("output", cx);
                                     })),
                             )
                             .child(

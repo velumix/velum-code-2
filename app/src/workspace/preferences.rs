@@ -473,6 +473,27 @@ impl Workspace {
                         .join("\n");
                     Ok(summary)
                 }
+                "output" => backend::gojo_read_output(&app, 12).map(|v| {
+                    let logs = v["logs"].as_array().cloned().unwrap_or_default();
+                    if logs.is_empty() {
+                        "No Studio output captured yet.".to_owned()
+                    } else {
+                        logs.iter()
+                            .map(|l| {
+                                format!(
+                                    "[{}] {}",
+                                    l["type"].as_str().unwrap_or("MessageOutput"),
+                                    l["message"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                }),
+                "playtest_start" => backend::gojo_playtest(&app, "start")
+                    .map(|v| v["message"].as_str().unwrap_or("Playtest starting.").to_owned()),
+                "playtest_stop" => backend::gojo_playtest(&app, "stop")
+                    .map(|v| v["message"].as_str().unwrap_or("Playtest stopping.").to_owned()),
                 "snapshot" => backend::gojo_snapshot(&app, &workspace, "manual")
                     .map(|v| v["message"].as_str().unwrap_or("Snapshot saved.").to_owned()),
                 "tree" => backend::gojo_inspect_tree(&app).map(|v| {

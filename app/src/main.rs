@@ -1672,7 +1672,7 @@ impl Workspace {
             toolchain_installing: HashSet::new(),
             toolchain_notice: None,
             toolchain_banner_dismissed: HashSet::new(),
-            gojo_installed: true,
+            gojo_installed: crate::backend::gojo_plugin_installed(),
             has_gojo_place_file,
             gojo_menu_open: false,
             gojo_busy: false,

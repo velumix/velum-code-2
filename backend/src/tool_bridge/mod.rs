@@ -477,7 +477,10 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "market_install" | "self_improve_status" | "self_improve_reflect" => true,
         "gojo_doctor" | "gojo_list_studios" | "gojo_execute_luau" | "gojo_pull_scripts"
         | "gojo_push_scripts" | "gojo_inspect_place_tree" | "gojo_search_scripts"
-        | "gojo_snapshot" | "gojo_restore" => scope.permissions.gojo && current.gojo,
+        | "gojo_snapshot" | "gojo_restore" | "gojo_playtest" | "gojo_read_output"
+        | "gojo_create_instance" | "gojo_delete_instance" => {
+            scope.permissions.gojo && current.gojo
+        }
         "forge_doctor" | "forge_list_assets" | "forge_new_asset" | "forge_generate"
         | "forge_qa" | "forge_bake" | "forge_inspect" | "forge_review"
         | "forge_run_blender" | "forge_retexture" | "forge_sync_skills" => {
@@ -597,16 +600,20 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("market_install","1-click install a Velum Market item (Skill, Routine Blueprint, Bot Pack, or MCP Preset) by `item_id`.",json!({"item_id":string}),vec!["item_id"],false),
         define("self_improve_status","Inspect VelumCode's closed-loop self-improvement config, evolved skill/memory stats, and recent learning ledger.",json!({}),vec![],true),
         define("self_improve_reflect","Trigger an isolated background Self-Improvement Curator pass over an excerpt to distill reusable skills and durable profile memory.",json!({"excerpt":code_string}),vec!["excerpt"],false),
-        // Built-in standalone Gojo Roblox Studio Engine tools
-        define("gojo_doctor","Check built-in Gojo Roblox Studio health: RobloxStudioBeta.exe, %LOCALAPPDATA%\\Roblox\\mcp.bat, open Studios, and local place.json.",json!({}),vec![],true),
-        define("gojo_list_studios","List all currently open Roblox Studio instances connected via the built-in Gojo MCP bridge.",json!({}),vec![],true),
-        define("gojo_execute_luau","Execute Luau code directly inside an open Roblox Studio instance via built-in Gojo.",json!({"code":code_string,"studio_id":string}),vec!["code"],false),
+        // Velum-native Gojo Roblox Studio bridge tools (pure Rust, no external processes)
+        define("gojo_doctor","Check Velum Gojo Roblox Studio health: RobloxStudioBeta.exe, the auto-installed VelumGojo plugin, the native Rust bridge port, connected Studios, and local place.json.",json!({}),vec![],true),
+        define("gojo_list_studios","List all Roblox Studio sessions connected to the Velum Gojo native bridge plugin.",json!({}),vec![],true),
+        define("gojo_execute_luau","Execute Luau code inside an open Roblox Studio (plugin context) via the Velum Gojo native bridge.",json!({"code":code_string,"studio_id":string}),vec!["code"],false),
         define("gojo_pull_scripts","Pull Roblox Studio scripts into the workspace's place.json and src/*.luau files via built-in Gojo.",json!({"studio_id":string,"services":{"type":"array","items":string},"max_depth":{"type":"integer"}}),vec![],false),
         define("gojo_push_scripts","Push local .server.luau/.client.luau/.luau scripts back into Roblox Studio via built-in Gojo (supports dry_run and create_missing; never deletes).",json!({"studio_id":string,"services":{"type":"array","items":string},"dry_run":{"type":"boolean"},"create_missing":{"type":"boolean"}}),vec![],false),
         define("gojo_inspect_place_tree","Inspect the live Roblox Studio DataModel hierarchy and class counts via built-in Gojo.",json!({"studio_id":string,"services":{"type":"array","items":string},"max_depth":{"type":"integer"},"max_nodes":{"type":"integer"},"scripts_only":{"type":"boolean"}}),vec![],true),
         define("gojo_search_scripts","Search across live Roblox Studio scripts for matching lines via built-in Gojo.",json!({"query":string,"studio_id":string,"services":{"type":"array","items":string},"max_matches":{"type":"integer"}}),vec!["query"],true),
         define("gojo_snapshot","Save a local .gojo/snapshots backup of src/ and place.json before risky edits or syncs.",json!({"label":string}),vec![],false),
         define("gojo_restore","Restore src/ and place.json from a saved .gojo/snapshots/<snapshot_id> backup.",json!({"snapshot_id":string}),vec!["snapshot_id"],false),
+        define("gojo_playtest","Start, stop, or check a Roblox Studio playtest via the Velum Gojo plugin (StudioTestService). Stop is best-effort from the edit DataModel; Shift+F5 in Studio always works.",json!({"action":{"enum":["start","stop","status"]},"studio_id":string}),vec!["action"],false),
+        define("gojo_read_output","Read recent Roblox Studio Output log entries captured by the Velum Gojo plugin (edit DataModel, last 300).",json!({"studio_id":string,"max_lines":{"type":"integer"}}),vec![],true),
+        define("gojo_create_instance","Create an instance in Roblox Studio under a dot-notation parent path (e.g. game.Workspace); properties are primitive string/number/boolean values.",json!({"class_name":string,"parent_path":string,"name":string,"properties":{"type":"object"},"studio_id":string}),vec!["class_name","parent_path","name"],false),
+        define("gojo_delete_instance","Destroy the instance at a dot-notation path in Roblox Studio (services and the DataModel root are refused).",json!({"path":string,"studio_id":string}),vec!["path"],false),
         // Built-in standalone Velum Forge 3D Engine tools
         define("forge_doctor","Check built-in Velum Forge 3D engine health: Blender 5.2+/5.3+, build123d CAD venv, bundled 3D skills, and discovered assets.",json!({}),vec![],true),
         define("forge_list_assets","Discover 3D assets (asset_spec.json, build/bake scripts, QA verdicts, renders, GLB/OBJ exports) in workspace and Velum Forge.",json!({}),vec![],true),
@@ -1433,6 +1440,31 @@ fn call(
             .app
             .state::<crate::gojo::GojoState>()
             .restore_scripts(&scope.workspace, string("snapshot_id")),
+        "gojo_playtest" => inner
+            .app
+            .state::<crate::gojo::GojoState>()
+            .playtest(string("studio_id"), string("action")),
+        "gojo_read_output" => inner.app.state::<crate::gojo::GojoState>().read_output(
+            string("studio_id"),
+            args["max_lines"].as_u64().unwrap_or(100) as usize,
+        ),
+        "gojo_create_instance" => {
+            let props = args["properties"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            inner.app.state::<crate::gojo::GojoState>().create_instance(
+                string("studio_id"),
+                string("class_name"),
+                string("parent_path"),
+                string("name"),
+                props,
+            )
+        }
+        "gojo_delete_instance" => inner
+            .app
+            .state::<crate::gojo::GojoState>()
+            .delete_instance(string("studio_id"), string("path")),
         // Built-in standalone Velum Forge 3D Engine handlers
         "forge_doctor" => serde_json::to_value(crate::velum_forge::doctor(&scope.workspace))
             .map_err(|e| e.to_string()),
