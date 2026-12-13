@@ -307,6 +307,13 @@ impl Workspace {
                         let col = running_phase.map(phase_color).unwrap_or_else(c::accent);
                         row.child(spinner("toolbar-live-spin", col))
                     })
+                    .when_some(running_phase, |row, phase| {
+                        // Ely-style live status: the current phase, shimmering.
+                        row.child(crate::motion::shimmer_label(
+                            phase.short_label(),
+                            phase_color(phase),
+                        ))
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -1532,9 +1539,12 @@ impl Workspace {
             .map(|(ix, item)| {
                 let is_done = matches!(item.status.as_str(), "done" | "completed");
                 let is_active = item.status == "in_progress";
+                // Ely-style plan rail: markers sit on a connecting line, done
+                // steps go quiet and struck through, the working step shimmers.
                 h_flex()
                     .id(("agent-todo", ix))
                     .gap_1p5()
+                    .items_center()
                     .text_xs()
                     .text_color(if is_done {
                         c::text_placeholder()
@@ -1543,22 +1553,50 @@ impl Workspace {
                     } else {
                         c::text_muted()
                     })
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(c::surface())
+                            .child(if is_done {
+                                Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(c::green())
+                                    .into_any_element()
+                            } else if is_active {
+                                spinner(("todo-spin", ix), c::accent()).into_any_element()
+                            } else {
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(c::border_strong())
+                                    .into_any_element()
+                            }),
+                    )
                     .child(if is_done {
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(c::green())
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .line_through()
+                            .child(item.text.clone())
                             .into_any_element()
                     } else if is_active {
-                        spinner(("todo-spin", ix), c::accent()).into_any_element()
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(crate::motion::shimmer_label(item.text.clone(), c::accent()))
+                            .into_any_element()
                     } else {
                         div()
-                            .size(px(6.))
-                            .mx_1()
-                            .rounded_full()
-                            .bg(c::border_strong())
+                            .flex_1()
+                            .truncate()
+                            .child(item.text.clone())
                             .into_any_element()
                     })
-                    .child(div().flex_1().truncate().child(item.text.clone()))
                     .into_any_element()
             })
             .collect();
@@ -1606,12 +1644,44 @@ impl Workspace {
                             }),
                     )
                     .child(
+                        div()
+                            .h(px(3.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(c::element())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(if total > 0 {
+                                        done as f32 / total as f32
+                                    } else {
+                                        0.
+                                    }))
+                                    .rounded_full()
+                                    .bg(if done == total && total > 0 {
+                                        c::green()
+                                    } else {
+                                        c::accent()
+                                    }),
+                            ),
+                    )
+                    .child(
                         v_flex()
                             .id("todos-list-scroll")
+                            .relative()
                             .gap_1()
                             .when(expanded && total > 8, |list| {
                                 list.max_h(px(200.)).overflow_y_scroll()
                             })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.5))
+                                    .top(px(7.))
+                                    .bottom(px(7.))
+                                    .w(px(1.))
+                                    .bg(c::border()),
+                            )
                             .children(items),
                     ),
             )
