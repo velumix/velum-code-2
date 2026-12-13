@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="gpui_surface">#121318</color>
+    <color name="gpui_accent">#E5A93C</color>
+</resources>

@@ -555,6 +555,7 @@ fn router(state: WebState) -> Router {
         .route("/api/projects", get(projects))
         .route("/api/sessions/{id}", get(replay))
         .route("/api/sessions/{id}/send", post(send))
+        .route("/api/sessions/{id}/steer", post(steer))
         .route("/api/sessions/{id}/respond", post(respond))
         .route("/api/sessions/{id}/queue", post(queue))
         .route("/api/sessions/{id}/stop", post(stop))
@@ -592,6 +593,12 @@ fn router(state: WebState) -> Router {
         .route("/api/swarm/enable", post(swarm_enable))
         .route("/api/updates", get(updates_get).post(updates_action))
         .route("/api/providers/{provider}/models", get(models))
+        .route("/api/routines", get(routines_get))
+        .route("/api/routines/run", post(routines_run))
+        .route("/api/market", get(market_get))
+        .route("/api/market/install", post(market_install))
+        .route("/api/self-improve", get(self_improve_get))
+        .route("/api/self-improve/reflect", post(self_improve_reflect))
         .route("/api/events", get(events))
         .route("/api/webhooks/{route_id}", post(inbound_webhook))
         .fallback(asset)
@@ -689,6 +696,15 @@ async fn boundary(
 }
 
 fn credential(headers: &HeaderMap, transport: Transport) -> Option<&str> {
+    if let Some(bearer) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(bearer);
+    }
     headers.get_all("cookie").iter().find_map(|value| {
         value.to_str().ok()?.split(';').find_map(|part| {
             let (name, val) = part.trim().split_once('=')?;
@@ -818,7 +834,12 @@ async fn finish(
         )
         .into_response());
     };
-    let mut response = Json(json!({"status": "paired", "device": device.public()})).into_response();
+    let mut response = Json(json!({
+        "status": "paired",
+        "device": device.public(),
+        "token": token,
+    }))
+    .into_response();
     response.headers_mut().insert(
         "set-cookie",
         HeaderValue::from_str(

@@ -361,6 +361,143 @@ pub(super) async fn send(
     Ok(Json(json!(result)))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SteerBody {
+    message: String,
+}
+pub(super) async fn steer(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SteerBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let msg = body.message.trim();
+    if msg.is_empty() || msg.chars().count() > 8_000 {
+        return Err(bad("Enter a steering note of up to 8,000 characters."));
+    }
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    crate::headless::steer_session(&app, &id, msg.to_owned()).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(super) async fn routines_get(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult {
+    authenticate(&state, &headers, false)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let snap = crate::headless::routines_snapshot(&app);
+    let running = crate::headless::routines_running_ids(&app);
+    Ok(Json(json!({
+        "routines": snap.routines,
+        "runs": snap.runs,
+        "running_ids": running,
+        "enabled": snap.enabled,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct RoutineRunBody {
+    id: String,
+}
+pub(super) async fn routines_run(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<RoutineRunBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let out = crate::headless::run_routine_now(&app, &body.id).map_err(bad)?;
+    Ok(Json(out))
+}
+
+pub(super) async fn market_get(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult {
+    authenticate(&state, &headers, false)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let items = crate::headless::market_catalog(&app);
+    Ok(Json(json!({ "items": items, "count": items.len() })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct MarketInstallBody {
+    item_id: String,
+    #[serde(default)]
+    workspace: String,
+}
+pub(super) async fn market_install(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<MarketInstallBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let ws = if body.workspace.trim().is_empty() {
+        app.state::<SessionLog>()
+            .summaries()
+            .into_iter()
+            .next()
+            .map(|s| s.workspace)
+            .unwrap_or_default()
+    } else {
+        body.workspace
+    };
+    let out = crate::headless::market_install(&app, &body.item_id, &ws).map_err(bad)?;
+    Ok(Json(out))
+}
+
+pub(super) async fn self_improve_get(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult {
+    authenticate(&state, &headers, false)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let snap = crate::headless::self_improve_snapshot(&app);
+    Ok(Json(json!(snap)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SelfImproveReflectBody {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    workspace: String,
+    #[serde(default)]
+    excerpt: String,
+}
+pub(super) async fn self_improve_reflect(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<SelfImproveReflectBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let ws = if body.workspace.trim().is_empty() {
+        app.state::<SessionLog>()
+            .summaries()
+            .into_iter()
+            .next()
+            .map(|s| s.workspace)
+            .unwrap_or_default()
+    } else {
+        body.workspace
+    };
+    let out = crate::headless::self_improve_reflect_now(
+        &app,
+        body.session_id,
+        ws,
+        crate::providers::Provider::Codex,
+        None,
+        body.excerpt,
+    )
+    .map_err(bad)?;
+    Ok(Json(out))
+}
+
 pub(super) async fn queue(
     State(state): State<WebState>,
     headers: HeaderMap,

@@ -1,0 +1,32 @@
+[workspace]
+
+[package]
+name = "velum-mobile-gpui"
+version = "0.1.0"
+edition = "2024"
+description = "Native GPU-accelerated Android Remote app for VelumCode 2.0 built with GPUI"
+
+[lib]
+name = "velum_mobile_gpui"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile.git", default-features = false, features = ["vibration"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+jni = "0.22"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
