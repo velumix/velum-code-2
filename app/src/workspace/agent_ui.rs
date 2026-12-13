@@ -162,38 +162,39 @@ impl Workspace {
         let is_full_chat = self.view == ViewKind::Chat;
         let open_count = self.threads.len();
 
-        let toolbar_frame_btn = |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
-            div()
-                .id(id)
-                .w(px(28.))
-                .h(px(26.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if active {
-                    c::accent().opacity(0.55)
-                } else {
-                    c::border()
-                })
-                .bg(if active {
-                    c::element_selected()
-                } else {
-                    c::surface()
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(if active { c::accent() } else { c::text_muted() })
-                .hover(|s| {
-                    s.bg(c::element_hover())
-                        .border_color(c::border_strong())
-                        .text_color(c::text())
-                })
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                })
-                .child(Icon::new(icon).xsmall())
-        };
+        let toolbar_frame_btn =
+            |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
+                div()
+                    .id(id)
+                    .w(px(28.))
+                    .h(px(26.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if active {
+                        c::accent().opacity(0.55)
+                    } else {
+                        c::border()
+                    })
+                    .bg(if active {
+                        c::element_selected()
+                    } else {
+                        c::surface()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(if active { c::accent() } else { c::text_muted() })
+                    .hover(|s| {
+                        s.bg(c::element_hover())
+                            .border_color(c::border_strong())
+                            .text_color(c::text())
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                    })
+                    .child(Icon::new(icon).xsmall())
+            };
 
         h_flex()
             .h(px(44.))
@@ -273,15 +274,10 @@ impl Workspace {
                         c::surface()
                     })
                     .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(c::element_hover())
-                            .border_color(c::border_strong())
-                    })
+                    .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
                     .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(
-                            "Switch chat (Right-click to rename)",
-                        )
-                        .build(window, cx)
+                        gpui_component::tooltip::Tooltip::new("Switch chat (Right-click to rename)")
+                            .build(window, cx)
                     })
                     .on_mouse_down(
                         MouseButton::Right,
@@ -2464,9 +2460,10 @@ impl Workspace {
                                     } else if key.eq_ignore_ascii_case("down") {
                                         this.suggestion_ix = (this.suggestion_ix + 1) % len;
                                         true
-                                    } else if key.eq_ignore_ascii_case("tab") && !shift {
-                                        this.accept_composer_suggestion(window, cx)
-                                    } else if key.eq_ignore_ascii_case("enter") && !shift {
+                                    } else if (key.eq_ignore_ascii_case("tab")
+                                        || key.eq_ignore_ascii_case("enter"))
+                                        && !shift
+                                    {
                                         this.accept_composer_suggestion(window, cx)
                                     } else if key.eq_ignore_ascii_case("escape") {
                                         this.suggestion_dismissed = true;
@@ -2899,7 +2896,13 @@ impl Workspace {
             .unwrap_or_default()
             .to_owned();
 
-        let starter_card = |ix: usize, (title, sub, prompt, icon): (&'static str, &'static str, &'static str, IconName)| {
+        let starter_card = |ix: usize,
+                            (title, sub, prompt, icon): (
+            &'static str,
+            &'static str,
+            &'static str,
+            IconName,
+        )| {
             v_flex()
                 .id(("welcome-starter", ix))
                 .flex_1()
@@ -2943,12 +2946,7 @@ impl Workspace {
                                 .text_color(c::text_subtle()),
                         ),
                 )
-                .child(
-                    div()
-                        .text_caption()
-                        .text_color(c::text_subtle())
-                        .child(sub),
-                )
+                .child(div().text_caption().text_color(c::text_subtle()).child(sub))
         };
 
         let quick_pill = |id: &'static str, label: &'static str, view: ViewKind| {

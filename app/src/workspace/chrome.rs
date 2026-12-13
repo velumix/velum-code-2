@@ -763,11 +763,7 @@ impl Workspace {
                             .map(|p| bot_color(&p.color))
                     })
                     .unwrap_or_else(c::accent);
-                (
-                    t.bot.to_string(),
-                    col,
-                    Some(bot_initials(t.bot.as_ref())),
-                )
+                (t.bot.to_string(), col, Some(bot_initials(t.bot.as_ref())))
             } else {
                 let provider_name = self.active_provider().label();
                 (format!("Velum · {provider_name}"), c::accent(), None)
@@ -924,10 +920,9 @@ impl Workspace {
             .collect();
 
         let history_rows = self.history_section(&thread_filter, filter_mode, &active_ws, cx);
-        let empty_search =
-            (!thread_filter.is_empty() || filter_mode != ChatsFilter::All)
-                && active_rows.is_empty()
-                && history_rows.is_empty();
+        let empty_search = (!thread_filter.is_empty() || filter_mode != ChatsFilter::All)
+            && active_rows.is_empty()
+            && history_rows.is_empty();
 
         let keycap = |label: &'static str| {
             div()
@@ -944,38 +939,39 @@ impl Workspace {
                 .child(label)
         };
 
-        let header_icon_btn = |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
-            div()
-                .id(id)
-                .w(px(26.))
-                .h(px(26.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if active {
-                    c::accent().opacity(0.6)
-                } else {
-                    c::border()
-                })
-                .bg(if active {
-                    c::element_selected()
-                } else {
-                    c::surface()
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(if active { c::accent() } else { c::text_muted() })
-                .hover(|s| {
-                    s.bg(c::element_hover())
-                        .border_color(c::border_strong())
-                        .text_color(c::text())
-                })
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                })
-                .child(Icon::new(icon).xsmall())
-        };
+        let header_icon_btn =
+            |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
+                div()
+                    .id(id)
+                    .w(px(26.))
+                    .h(px(26.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if active {
+                        c::accent().opacity(0.6)
+                    } else {
+                        c::border()
+                    })
+                    .bg(if active {
+                        c::element_selected()
+                    } else {
+                        c::surface()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(if active { c::accent() } else { c::text_muted() })
+                    .hover(|s| {
+                        s.bg(c::element_hover())
+                            .border_color(c::border_strong())
+                            .text_color(c::text())
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                    })
+                    .child(Icon::new(icon).xsmall())
+            };
 
         let filter_tip = match filter_mode {
             ChatsFilter::All => "Filter chats (All — click for Working)",
@@ -1015,10 +1011,12 @@ impl Workspace {
                                     filter_mode != ChatsFilter::All,
                                     filter_tip,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chats_filter = this.chats_filter.next();
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.chats_filter = this.chats_filter.next();
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 header_icon_btn(
@@ -1027,18 +1025,20 @@ impl Workspace {
                                     search_visible,
                                     "Search chats",
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.chats_search_open
-                                        && this.thread_search.read(cx).value().trim().is_empty()
-                                    {
-                                        this.chats_search_open = false;
-                                    } else {
-                                        this.chats_search_open = true;
-                                        this.thread_search
-                                            .update(cx, |s, cx| s.focus(window, cx));
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if this.chats_search_open
+                                            && this.thread_search.read(cx).value().trim().is_empty()
+                                        {
+                                            this.chats_search_open = false;
+                                        } else {
+                                            this.chats_search_open = true;
+                                            this.thread_search
+                                                .update(cx, |s, cx| s.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -1195,10 +1195,14 @@ impl Workspace {
                             .child(agent_count.to_string()),
                     )
                     .child(
-                        icon_button("chats-open-bots", IconName::Bot, "Open Bots & Agents Studio")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_view(ViewKind::Bots, cx);
-                            })),
+                        icon_button(
+                            "chats-open-bots",
+                            IconName::Bot,
+                            "Open Bots & Agents Studio",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_view(ViewKind::Bots, cx);
+                        })),
                     ),
             )
             // 5. Scrollable Workspace/Device Card + Nested Agent Card + Chat Rows + History
@@ -1354,13 +1358,11 @@ impl Workspace {
                                             .text_color(c::text_muted()),
                                         ),
                                 )
-                                .when(!self.chats_agent_collapsed, |c_box| {
-                                    c_box.child(
-                                        v_flex()
-                                            .w_full()
-                                            .gap_0p5()
-                                            .children(active_rows)
-                                            .when(
+                                .when(
+                                    !self.chats_agent_collapsed,
+                                    |c_box| {
+                                        c_box.child(
+                                            v_flex().w_full().gap_0p5().children(active_rows).when(
                                                 self.threads.is_empty()
                                                     && filter_mode == ChatsFilter::All
                                                     && thread_filter.is_empty(),
@@ -1375,8 +1377,9 @@ impl Workspace {
                                                     )
                                                 },
                                             ),
-                                    )
-                                })
+                                        )
+                                    },
+                                )
                             }),
                     )
                     .children(history_rows)
@@ -1517,7 +1520,11 @@ impl Workspace {
         }
 
         let mut section = Vec::new();
-        for (label, rows) in [("TODAY", today), ("YESTERDAY", yesterday), ("EARLIER", earlier)] {
+        for (label, rows) in [
+            ("TODAY", today),
+            ("YESTERDAY", yesterday),
+            ("EARLIER", earlier),
+        ] {
             if rows.is_empty() {
                 continue;
             }
@@ -1641,25 +1648,28 @@ impl Workspace {
                         .child(label),
                 )
             })
-            .when_some(self.colab_mcp.telemetry_snapshot().active_phase, |d, phase| {
-                d.child(
-                    h_flex()
-                        .id("status-colab-ephemeral-phase")
-                        .gap_1()
-                        .px_1p5()
-                        .h(px(20.))
-                        .rounded_sm()
-                        .bg(c::element())
-                        .cursor_pointer()
-                        .text_color(c::on_status_bar(c::accent()))
-                        .hover(|s| s.bg(c::element_hover()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_view(ViewKind::Colab, cx);
-                        }))
-                        .child(pulse_dot("colab-eph-dot", c::on_status_bar(c::accent())))
-                        .child(div().max_w(px(220.)).truncate().child(phase)),
-                )
-            })
+            .when_some(
+                self.colab_mcp.telemetry_snapshot().active_phase,
+                |d, phase| {
+                    d.child(
+                        h_flex()
+                            .id("status-colab-ephemeral-phase")
+                            .gap_1()
+                            .px_1p5()
+                            .h(px(20.))
+                            .rounded_sm()
+                            .bg(c::element())
+                            .cursor_pointer()
+                            .text_color(c::on_status_bar(c::accent()))
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_view(ViewKind::Colab, cx);
+                            }))
+                            .child(pulse_dot("colab-eph-dot", c::on_status_bar(c::accent())))
+                            .child(div().max_w(px(220.)).truncate().child(phase)),
+                    )
+                },
+            )
             .when_some(self.notebook.read(cx).active_server_label(), |d, label| {
                 let state = self.notebook.read(cx).kernel_state();
                 let color = match state {

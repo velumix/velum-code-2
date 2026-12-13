@@ -257,7 +257,11 @@ impl Workspace {
             "View",
             PaletteItem::ToggleAgentDock,
         );
-        push("New chat (Ctrl+N)".into(), "Command", PaletteItem::NewThread);
+        push(
+            "New chat (Ctrl+N)".into(),
+            "Command",
+            PaletteItem::NewThread,
+        );
         push(
             "Open Kanban board".into(),
             "Command",

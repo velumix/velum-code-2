@@ -678,7 +678,13 @@ impl Workspace {
                         PathBuf::from(this.workspace_path()).join(candidate)
                     };
                     if path.exists() {
-                        this.open_in_editor(path, Some((*line).min(u32::MAX as usize) as u32), Some(1), window, cx);
+                        this.open_in_editor(
+                            path,
+                            Some((*line).min(u32::MAX as usize) as u32),
+                            Some(1),
+                            window,
+                            cx,
+                        );
                     } else {
                         this.toast(
                             format!("Couldn't open {}: file not found.", path.display()),
@@ -1147,7 +1153,8 @@ impl Workspace {
                 .map_err(|_| "VelumCode UI bridge timed out.".to_string())?
         }));
         let ui_bridge_pump = cx.spawn_in(window, async move |this, cx| {
-            while let Some((tool, ws, args, reply_tx)) = futures::StreamExt::next(&mut ui_rx).await {
+            while let Some((tool, ws, args, reply_tx)) = futures::StreamExt::next(&mut ui_rx).await
+            {
                 let res = this.update_in(cx, |this, window, cx| {
                     this.handle_ui_bridge_call(&tool, &ws, &args, window, cx)
                 });
@@ -1175,8 +1182,7 @@ impl Workspace {
                         cx.notify();
                     }
                     colab_mcp::ColabUiEvent::AutoShutdown { labels } => {
-                        this.notebook
-                            .update(cx, |nb, cx| nb.disconnect_kernel(cx));
+                        this.notebook.update(cx, |nb, cx| nb.disconnect_kernel(cx));
                         this.notifications.push(Notification {
                             tab: None,
                             text: format!(
@@ -1836,15 +1842,30 @@ impl Workspace {
             _tray: tray,
             _ui_bridge_pump: ui_bridge_pump,
             market_filter: None,
-            profile_mem_input: input("Add a durable fact (e.g. 'Prefer concise Rust diffs')", 1, window, cx),
+            profile_mem_input: input(
+                "Add a durable fact (e.g. 'Prefer concise Rust diffs')",
+                1,
+                window,
+                cx,
+            ),
             gw_name_input: input("Gateway name (e.g. Team Discord)", 1, window, cx),
-            gw_secret_input: input("Webhook URL (Discord/Slack) or Telegram Bot Token", 1, window, cx),
+            gw_secret_input: input(
+                "Webhook URL (Discord/Slack) or Telegram Bot Token",
+                1,
+                window,
+                cx,
+            ),
             gw_kind: backend::GatewayKind::Discord,
             wh_name_input: input("Webhook route name (e.g. GitHub CI Alert)", 1, window, cx),
             routine_name_input: input("Routine name (e.g. Morning Health Check)", 1, window, cx),
             routine_cron_input: input("Cron (e.g. 0 9 * * 1-5)", 1, window, cx),
             routine_tz_input: input("Timezone (e.g. America/New_York)", 1, window, cx),
-            routine_prompt_input: input("What should this routine check and report?", 2, window, cx),
+            routine_prompt_input: input(
+                "What should this routine check and report?",
+                2,
+                window,
+                cx,
+            ),
             routine_auto_approve: false,
             routine_expanded_notepad: None,
             _subscriptions: vec![
@@ -2310,8 +2331,7 @@ impl Workspace {
         self.preview_open = true;
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let url = preview::normalize_url(trimmed);
-            self.preview
-                .update(cx, |p, cx| p.open_web(url, window, cx));
+            self.preview.update(cx, |p, cx| p.open_web(url, window, cx));
         } else {
             let candidate = PathBuf::from(trimmed);
             let path = if candidate.is_absolute() {
@@ -2330,8 +2350,7 @@ impl Workspace {
                     .update(cx, |p, cx| p.open_html_file(&path, window, cx));
             } else {
                 let url = preview::normalize_url(trimmed);
-                self.preview
-                    .update(cx, |p, cx| p.open_web(url, window, cx));
+                self.preview.update(cx, |p, cx| p.open_web(url, window, cx));
             }
         }
         cx.notify();
@@ -2378,7 +2397,10 @@ impl Workspace {
                     "editor" => self.show_view(ViewKind::Editor, cx),
                     other => return Err(format!("Unknown pane '{other}'.")),
                 }
-                if let Some(raw_path) = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(raw_path) = args["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     let candidate = PathBuf::from(raw_path);
                     let full = if candidate.is_absolute() {
@@ -2666,7 +2688,13 @@ fn render_code_edit_diff_shell(diff: &str, max_lines: usize) -> AnyElement {
                     .w_full()
                     .px_2()
                     .gap_2()
-                    .child(div().w(px(12.)).flex_none().text_color(c::text_subtle()).child(" "))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .text_color(c::text_subtle())
+                            .child(" "),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2688,7 +2716,10 @@ fn render_code_edit_diff_shell(diff: &str, max_lines: usize) -> AnyElement {
                 .border_color(c::border())
                 .text_caption()
                 .text_color(c::text_subtle())
-                .child(format!("… {} more lines (click to expand or open Diff)", total - max_lines)),
+                .child(format!(
+                    "… {} more lines (click to expand or open Diff)",
+                    total - max_lines
+                )),
         );
     }
     rows.into_any_element()
@@ -2833,10 +2864,7 @@ pub(crate) fn render_entry(
                                 )
                                 .when_some(card.subtitle.clone(), |el, sub| {
                                     el.child(
-                                        div()
-                                            .text_meta()
-                                            .text_color(c::text_subtle())
-                                            .child(sub),
+                                        div().text_meta().text_color(c::text_subtle()).child(sub),
                                     )
                                 }),
                         )
@@ -3043,7 +3071,9 @@ pub(crate) fn render_entry(
         } => {
             let has_body = !body.trim().is_empty();
             let in_progress = duration_ms.is_none();
-            let summary = (!in_progress).then(|| transcript::thinking_summary(body)).flatten();
+            let summary = (!in_progress)
+                .then(|| transcript::thinking_summary(body))
+                .flatten();
             let toggle_tx = transcript.clone();
             v_flex()
                 .pt_1()
@@ -3071,8 +3101,7 @@ pub(crate) fn render_entry(
                         })
                         .child(if in_progress {
                             // The label shimmers while the model is still reasoning.
-                            motion::shimmer_label(label.clone(), c::purple())
-                                .into_any_element()
+                            motion::shimmer_label(label.clone(), c::purple()).into_any_element()
                         } else {
                             div()
                                 .flex_none()
@@ -3240,17 +3269,13 @@ pub(crate) fn render_entry(
                                             .text_color(c::text_subtle()),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .flex_none()
-                                            .bg(match *state {
-                                                ToolState::Running => c::accent(),
-                                                ToolState::Done => c::green(),
-                                                ToolState::Failed => c::red(),
-                                            }),
-                                    )
+                                    .child(div().size(px(6.)).rounded_full().flex_none().bg(
+                                        match *state {
+                                            ToolState::Running => c::accent(),
+                                            ToolState::Done => c::green(),
+                                            ToolState::Failed => c::red(),
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .px_1p5()
@@ -3552,11 +3577,7 @@ pub(crate) fn render_entry(
                                         cx.stop_propagation();
                                         if let Some(t) = copy_tx.upgrade() {
                                             t.update(cx, |t, cx| {
-                                                t.copy_text(
-                                                    copy_payload.clone(),
-                                                    "tool output",
-                                                    cx,
-                                                )
+                                                t.copy_text(copy_payload.clone(), "tool output", cx)
                                             });
                                         }
                                     })
@@ -3614,9 +3635,8 @@ pub(crate) fn render_entry(
                                 )
                             })
                             .when(!detail.is_empty(), |box_el| {
-                                box_el.child(
-                                    div().text_color(c::text_muted()).child(detail.clone()),
-                                )
+                                box_el
+                                    .child(div().text_color(c::text_muted()).child(detail.clone()))
                             })
                             .into_any_element(),
                     };
@@ -3663,9 +3683,7 @@ pub(crate) fn render_entry(
                                 Some((path, line)) => {
                                     if let Some(t) = link_tx.upgrade() {
                                         t.update(cx, |t, cx| match line {
-                                            Some(line) => {
-                                                t.emit_open_file_at(path, line, cx)
-                                            }
+                                            Some(line) => t.emit_open_file_at(path, line, cx),
                                             None => t.emit_open_file(path, cx),
                                         });
                                     }

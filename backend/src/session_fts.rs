@@ -137,7 +137,10 @@ impl SessionFtsState {
         state
     }
 
-    fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
+    fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
         let _guard = self
             .lock
             .lock()
@@ -340,7 +343,12 @@ impl SessionFtsState {
     }
 
     /// Read a window of messages from one indexed session by `session_id` (tab).
-    pub fn read_session(&self, session_id: &str, offset: usize, limit: usize) -> Result<Value, String> {
+    pub fn read_session(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
         let limit = limit.clamp(1, 40) as i64;
         let offset = offset as i64;
         self.with_conn(|conn| {
@@ -426,7 +434,9 @@ mod tests {
         ];
         fts.index_saved("tab-1", "C:/repo/velum", "Claude", None, &events);
 
-        let found = fts.search("frame_waker vsync", Some("C:/repo/velum"), 5).unwrap();
+        let found = fts
+            .search("frame_waker vsync", Some("C:/repo/velum"), 5)
+            .unwrap();
         let matches = found["matches"].as_array().unwrap();
         assert!(!matches.is_empty());
         assert_eq!(matches[0]["session_id"], "tab-1");

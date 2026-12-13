@@ -824,20 +824,20 @@ impl Workspace {
                                                     .child(if is_running {
                                                         "Running now…".to_string()
                                                     } else {
-                                                        format!("Next: {next_str} · {} runs", r.run_count)
+                                                        format!(
+                                                            "Next: {next_str} · {} runs",
+                                                            r.run_count
+                                                        )
                                                     }),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_meta()
-                                            .text_color(c::text_muted())
-                                            .child(if r.description.is_empty() {
-                                                r.prompt.chars().take(120).collect::<String>()
-                                            } else {
-                                                r.description.clone()
-                                            }),
-                                    ),
+                                    .child(div().text_meta().text_color(c::text_muted()).child(
+                                        if r.description.is_empty() {
+                                            r.prompt.chars().take(120).collect::<String>()
+                                        } else {
+                                            r.description.clone()
+                                        },
+                                    )),
                             )
                             .child(
                                 Button::new(("rtn-run", ri))
@@ -893,7 +893,11 @@ impl Workspace {
                                     .label(if r.enabled { "Pause" } else { "Resume" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(app) = this.app_handle() {
-                                            match backend::toggle_routine(&app, &r_id_tog, next_enabled) {
+                                            match backend::toggle_routine(
+                                                &app,
+                                                &r_id_tog,
+                                                next_enabled,
+                                            ) {
                                                 Ok(_) => {
                                                     this.auto_notice = None;
                                                 }
@@ -911,7 +915,9 @@ impl Workspace {
                                     .xsmall()
                                     .label(if note_open { "Hide Notepad" } else { "Notepad" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.routine_expanded_notepad.as_deref() == Some(r_id_note.as_str()) {
+                                        if this.routine_expanded_notepad.as_deref()
+                                            == Some(r_id_note.as_str())
+                                        {
                                             this.routine_expanded_notepad = None;
                                         } else {
                                             this.routine_expanded_notepad = Some(r_id_note.clone());
@@ -992,12 +998,8 @@ impl Workspace {
                                         .text_color(c::text())
                                         .child(run.routine_name.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(c::text_muted())
-                                        .child(format!(
+                                .child(div().flex_1().min_w_0().text_color(c::text_muted()).child(
+                                    format!(
                                             "{} ({:.1}s)",
                                             run.summary
                                                 .lines()
@@ -1007,8 +1009,8 @@ impl Workspace {
                                                 .take(90)
                                                 .collect::<String>(),
                                             run.elapsed_ms as f64 / 1000.0
-                                        )),
-                                )
+                                        ),
+                                ))
                         })),
                 );
             }

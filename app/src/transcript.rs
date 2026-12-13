@@ -346,8 +346,8 @@ pub(crate) fn thinking_summary(body: &str) -> Option<String> {
             continue;
         }
         let cleaned = trimmed
-            .trim_start_matches(|ch: char| matches!(ch, '#' | '*' | '-' | '>' | '`' | ' '))
-            .trim_end_matches(|ch: char| matches!(ch, '*' | '`' | ' '))
+            .trim_start_matches(|ch: char| ['#', '*', '-', '>', '`', ' '].contains(&ch))
+            .trim_end_matches(|ch: char| ['*', '`', ' '].contains(&ch))
             .trim();
         if cleaned.is_empty() {
             continue;
@@ -366,7 +366,10 @@ pub(crate) fn thinking_summary(body: &str) -> Option<String> {
 /// compact single-line activity rows while leaving commands and URLs intact.
 pub(crate) fn shorten_display_path(target: &str) -> String {
     let trimmed = target.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains(' ') && !trimmed.contains('\\') && !trimmed.starts_with('/') {
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains(' ') && !trimmed.contains('\\') && !trimmed.starts_with('/')
+    {
         return trimmed.to_owned();
     }
     let normalized = trimmed.replace('\\', "/");
@@ -472,48 +475,44 @@ impl Render for Transcript {
         rows.padding.left = Some(px(0.).into());
         rows.padding.right = Some(px(0.).into());
         rows.padding.bottom = Some(px(0.).into());
-        div()
-            .relative()
-            .size_full()
-            .bg(c::bg())
-            .child(
-                MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, _| {
-                    let expanded = expanded_rows.contains(&ix);
-                    let is_last = ix + 1 == entries.len();
-                    let body = div()
-                        .w_full()
-                        .max_w(px(CONTENT_WIDTH))
-                        .child(render_entry(
-                            ix,
-                            &entries[ix],
-                            expanded,
-                            &md_style,
-                            entity.clone(),
-                        ))
-                        .when(is_last && show_working, |d| {
-                            d.child(
-                                div()
-                                    .pt_3()
-                                    .text_size(px(13.))
-                                    .child(motion::shimmer_label("Working…", c::accent())),
-                            )
-                        });
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .px_6()
-                        .when(is_last, |d| d.pb_4())
-                        .child(if is_last {
-                            // The newest row fades in; earlier ones are already settled.
-                            motion::fade_in(("transcript-row-in", ix), body).into_any_element()
-                        } else {
-                            body.into_any_element()
-                        })
-                })
-                .with_row_style(rows)
-                .with_bottom_fade(c::bg()),
-            )
+        div().relative().size_full().bg(c::bg()).child(
+            MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, _| {
+                let expanded = expanded_rows.contains(&ix);
+                let is_last = ix + 1 == entries.len();
+                let body = div()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .child(render_entry(
+                        ix,
+                        &entries[ix],
+                        expanded,
+                        &md_style,
+                        entity.clone(),
+                    ))
+                    .when(is_last && show_working, |d| {
+                        d.child(
+                            div()
+                                .pt_3()
+                                .text_size(px(13.))
+                                .child(motion::shimmer_label("Working…", c::accent())),
+                        )
+                    });
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px_6()
+                    .when(is_last, |d| d.pb_4())
+                    .child(if is_last {
+                        // The newest row fades in; earlier ones are already settled.
+                        motion::fade_in(("transcript-row-in", ix), body).into_any_element()
+                    } else {
+                        body.into_any_element()
+                    })
+            })
+            .with_row_style(rows)
+            .with_bottom_fade(c::bg()),
+        )
     }
 }
 
@@ -521,8 +520,8 @@ impl Render for Transcript {
 mod tests {
     use super::{
         bracket_spaced_link_targets, extract_first_code_block, extract_tool_target,
-        humanize_tool_label, local_link_target, shorten_display_path,
-        thinking_summary, titled_with_target,
+        humanize_tool_label, local_link_target, shorten_display_path, thinking_summary,
+        titled_with_target,
     };
 
     #[test]
@@ -636,7 +635,9 @@ mod tests {
         assert_eq!(thinking_summary("   \n```\n"), None);
 
         assert_eq!(
-            shorten_display_path(r"C:\Users\c0dec\OneDrive\Desktop\VelumCode 2.0\app\src\workspace\chrome.rs"),
+            shorten_display_path(
+                r"C:\Users\c0dec\OneDrive\Desktop\VelumCode 2.0\app\src\workspace\chrome.rs"
+            ),
             "src/workspace/chrome.rs"
         );
         assert_eq!(

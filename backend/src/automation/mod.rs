@@ -227,10 +227,7 @@ pub fn sync(app: &crate::AppHandle, workspace: &str, board: &kanban::Board) -> R
 }
 /// Pause schedules whose bot was just removed. Returns how many were paused.
 pub fn pause_jobs_for_bot(app: &crate::AppHandle, bot_id: &str) -> usize {
-    let count = app
-        .state::<Store>()
-        .pause_for_bot(bot_id)
-        .unwrap_or(0);
+    let count = app.state::<Store>().pause_for_bot(bot_id).unwrap_or(0);
     if count > 0 {
         changed(app);
     }
@@ -783,8 +780,7 @@ pub fn finish(
                         "The provider run failed. Open its result for details.".into()
                     }
                 });
-                if (matches!(status, "cancelled" | "review" | "blocked")
-                    && !run.stop_requested)
+                if (matches!(status, "cancelled" | "review" | "blocked") && !run.stop_requested)
                     || j.failures >= 3
                 {
                     j.paused = true;

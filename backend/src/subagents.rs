@@ -2,10 +2,7 @@
 //! `stop`, and `continue`, with isolated sessions, steering queues, and
 //! optional JSON output schema validation.
 use crate::{
-    events::AgentEvent,
-    provider_events::Stream,
-    provider_models::RunOptions,
-    providers::Provider,
+    events::AgentEvent, provider_events::Stream, provider_models::RunOptions, providers::Provider,
     AppHandle,
 };
 use serde::{Deserialize, Serialize};
@@ -13,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -122,7 +119,9 @@ pub fn validate_output_schema(text: &str, schema: &Value) -> (bool, Vec<String>)
     // Extract JSON from ```json ... ``` fences if present.
     let candidate = if let Some(start) = trimmed.find("```json") {
         let rest = &trimmed[start + 7..];
-        rest.find("```").map(|end| rest[..end].trim()).unwrap_or(trimmed)
+        rest.find("```")
+            .map(|end| rest[..end].trim())
+            .unwrap_or(trimmed)
     } else if let Some(start) = trimmed.find('{') {
         if let Some(end) = trimmed.rfind('}') {
             &trimmed[start..=end]
@@ -180,6 +179,7 @@ fn validate_value(val: &Value, schema: &Value, path: &str, errors: &mut Vec<Stri
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_one_child(
     children: Arc<Mutex<HashMap<String, ChildRecord>>>,
     id: String,
@@ -195,7 +195,16 @@ fn run_one_child(
     let started = Instant::now();
     let Some(exe) = provider.resolve() else {
         let err = provider.missing();
-        return finish_child(&children, &id, "failed", None, String::new(), Some(err), started, None);
+        return finish_child(
+            &children,
+            &id,
+            "failed",
+            None,
+            String::new(),
+            Some(err),
+            started,
+            None,
+        );
     };
 
     let prompt_file = std::env::temp_dir().join(format!(
@@ -236,7 +245,16 @@ fn run_one_child(
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&prompt_file);
-            return finish_child(&children, &id, "failed", None, String::new(), Some(e), started, None);
+            return finish_child(
+                &children,
+                &id,
+                "failed",
+                None,
+                String::new(),
+                Some(e),
+                started,
+                None,
+            );
         }
     };
     cmd.env("VELUM_SWARM_DEPTH", "1");
@@ -251,7 +269,10 @@ fn run_one_child(
                 "failed",
                 None,
                 String::new(),
-                Some(format!("Failed to start {} subagent: {e}", provider.label())),
+                Some(format!(
+                    "Failed to start {} subagent: {e}",
+                    provider.label()
+                )),
                 started,
                 None,
             );
@@ -281,7 +302,11 @@ fn run_one_child(
     if let Some(err_pipe) = stderr {
         let stderr_buf = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            for line in BufReader::new(err_pipe).lines().take(40).map_while(Result::ok) {
+            for line in BufReader::new(err_pipe)
+                .lines()
+                .take(40)
+                .map_while(Result::ok)
+            {
                 if let Ok(mut buf) = stderr_buf.lock() {
                     if buf.len() < 4096 {
                         buf.push_str(&line);
@@ -320,7 +345,11 @@ fn run_one_child(
                                 accumulated.push_str(&text);
                             }
                         }
-                        AgentEvent::TurnEnd { status, text, reason } => {
+                        AgentEvent::TurnEnd {
+                            status,
+                            text,
+                            reason,
+                        } => {
                             if let Some(t) = text {
                                 final_text = Some(t);
                             }
@@ -341,7 +370,12 @@ fn run_one_child(
                                 if accumulated.len() < MAX_SUMMARY_CHARS {
                                     accumulated.push_str(&text);
                                 }
-                            } else if let AgentEvent::TurnEnd { text, reason, status } = ev {
+                            } else if let AgentEvent::TurnEnd {
+                                text,
+                                reason,
+                                status,
+                            } = ev
+                            {
                                 if let Some(t) = text {
                                     final_text = Some(t);
                                 }
@@ -365,9 +399,9 @@ fn run_one_child(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(accumulated);
     let summary: String = summary.chars().take(MAX_SUMMARY_CHARS).collect();
-    let resume_id = stream.session_id.or_else(|| {
-        (!resume_session.is_empty()).then_some(resume_session)
-    });
+    let resume_id = stream
+        .session_id
+        .or_else(|| (!resume_session.is_empty()).then_some(resume_session));
 
     let (status, error) = if cancelled {
         ("stopped", Some("Subagent stopped by parent.".into()))
@@ -510,7 +544,7 @@ impl SubagentState {
     /// Spawn one or more isolated subagents in parallel and join their results.
     pub fn spawn_batch(
         &self,
-        workspace: &PathBuf,
+        workspace: &Path,
         tasks: &[Value],
         default_provider: &str,
         timeout_secs: u64,
@@ -562,7 +596,7 @@ impl SubagentState {
                     id.clone(),
                     ChildRecord {
                         id: id.clone(),
-                        workspace: workspace.clone(),
+                        workspace: workspace.to_path_buf(),
                         provider,
                         model: options.model.clone(),
                         goal: goal.clone(),
@@ -586,7 +620,7 @@ impl SubagentState {
                 format!("Context:\n{context}\n\nGoal:\n{goal}")
             };
             let children = Arc::clone(&self.children);
-            let ws = workspace.clone();
+            let ws = workspace.to_path_buf();
             handles.push(std::thread::spawn(move || {
                 run_one_child(
                     children,
@@ -690,7 +724,8 @@ mod tests {
                 "count": { "type": "integer" }
             }
         });
-        let (valid, errs) = validate_output_schema("```json\n{\"ok\": true, \"count\": 3}\n```", &schema);
+        let (valid, errs) =
+            validate_output_schema("```json\n{\"ok\": true, \"count\": 3}\n```", &schema);
         assert!(valid, "errors: {errs:?}");
 
         let (valid2, errs2) = validate_output_schema("{\"ok\": \"nope\"}", &schema);

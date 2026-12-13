@@ -349,10 +349,7 @@ impl ColabMcpBridge {
     }
 
     pub fn config(&self) -> ColabGuardrailsConfig {
-        self.config
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_default()
+        self.config.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
     pub fn set_config(&self, cfg: ColabGuardrailsConfig) {
@@ -367,22 +364,19 @@ impl ColabMcpBridge {
     pub fn telemetry_snapshot(&self) -> ColabTelemetrySnapshot {
         let cfg = self.config();
         let in_flight = self.in_flight_ops.load(Ordering::Acquire);
-        let guard = self
-            .telemetry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let (idle_elapsed_secs, idle_remaining_secs) = if guard.has_tracked_runtime && in_flight == 0
-        {
-            let elapsed = guard.last_activity.elapsed().as_secs();
-            let rem = if cfg.idle_shutdown_secs > 0 {
-                Some(cfg.idle_shutdown_secs.saturating_sub(elapsed))
+        let guard = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
+        let (idle_elapsed_secs, idle_remaining_secs) =
+            if guard.has_tracked_runtime && in_flight == 0 {
+                let elapsed = guard.last_activity.elapsed().as_secs();
+                let rem = if cfg.idle_shutdown_secs > 0 {
+                    Some(cfg.idle_shutdown_secs.saturating_sub(elapsed))
+                } else {
+                    None
+                };
+                (Some(elapsed), rem)
             } else {
-                None
+                (None, None)
             };
-            (Some(elapsed), rem)
-        } else {
-            (None, None)
-        };
         ColabTelemetrySnapshot {
             config: cfg,
             in_flight_ops: in_flight,
@@ -446,7 +440,9 @@ impl ColabMcpBridge {
         if let Ok(mut t) = self.telemetry.lock() {
             if record.kind == "ephemeral" {
                 t.ephemeral_runs_total = t.ephemeral_runs_total.saturating_add(1);
-                t.boots_saved_total = t.boots_saved_total.saturating_add(record.boots_saved as u64);
+                t.boots_saved_total = t
+                    .boots_saved_total
+                    .saturating_add(record.boots_saved as u64);
             } else if record.kind == "auto_shutdown" {
                 t.auto_shutdowns = t.auto_shutdowns.saturating_add(1);
             }
@@ -515,10 +511,7 @@ impl ColabMcpBridge {
                         break;
                     }
                     {
-                        let guard = bridge
-                            .reaper_lock
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let guard = bridge.reaper_lock.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = bridge
                             .reaper_cv
                             .wait_timeout(guard, Duration::from_secs(15));
@@ -549,7 +542,7 @@ impl ColabMcpBridge {
             (t.has_tracked_runtime, t.last_activity.elapsed().as_secs())
         };
         // Only poll Node when we know a runtime exists, or once per ~60s as a safety sweep.
-        if !tracked && tick % 4 != 0 {
+        if !tracked && !tick.is_multiple_of(4) {
             return;
         }
         let Ok((status, servers)) = self.current_servers() else {
@@ -633,7 +626,12 @@ impl ColabMcpBridge {
         })
     }
 
-    pub fn handle(self: &Arc<Self>, name: &str, workspace: &Path, args: &Value) -> Result<Value, String> {
+    pub fn handle(
+        self: &Arc<Self>,
+        name: &str,
+        workspace: &Path,
+        args: &Value,
+    ) -> Result<Value, String> {
         match name {
             "colab_status" => self.tool_status(),
             "colab_policy" => self.tool_policy(),
@@ -834,7 +832,10 @@ impl ColabMcpBridge {
 
         // 2. Re-use an already-assigned server when matching or under single-flight.
         if explicit_cmd.is_none() && !servers.is_empty() {
-            if let Some(acc) = accelerator.map(normalize_accelerator).filter(|s| !s.is_empty()) {
+            if let Some(acc) = accelerator
+                .map(normalize_accelerator)
+                .filter(|s| !s.is_empty())
+            {
                 let low = acc.to_ascii_lowercase();
                 if let Some(existing) = servers
                     .iter()
@@ -1089,10 +1090,7 @@ impl ColabMcpBridge {
             .or_else(|| args.get("label").and_then(Value::as_str));
         let target = self.resolve_server(requested)?;
         let method = self.teardown_server_guaranteed(&target)?;
-        let remaining = self
-            .current_servers()
-            .map(|(_, s)| s.len())
-            .unwrap_or(0);
+        let remaining = self.current_servers().map(|(_, s)| s.len()).unwrap_or(0);
         self.mark_runtime_tracked(remaining > 0);
         Ok(json!({
             "removed": true,
@@ -1129,10 +1127,7 @@ impl ColabMcpBridge {
                 Err(err) => errors.push(format!("{}: {err}", srv.label)),
             }
         }
-        let remaining = self
-            .current_servers()
-            .map(|(_, s)| s.len())
-            .unwrap_or(0);
+        let remaining = self.current_servers().map(|(_, s)| s.len()).unwrap_or(0);
         self.mark_runtime_tracked(remaining > 0);
         if !terminated.is_empty() {
             self.record_run(ColabRunRecord {
@@ -1143,7 +1138,12 @@ impl ColabMcpBridge {
                 cache_profile: None,
                 batch_size: terminated.len(),
                 boots_saved: 0,
-                status: if errors.is_empty() { "terminated" } else { "partial" }.into(),
+                status: if errors.is_empty() {
+                    "terminated"
+                } else {
+                    "partial"
+                }
+                .into(),
                 phase: "Stopped".into(),
                 runtime_terminated: remaining == 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -1155,7 +1155,10 @@ impl ColabMcpBridge {
             });
         }
         if !errors.is_empty() && terminated.is_empty() {
-            return Err(format!("Failed stopping Colab runtimes: {}", errors.join("; ")));
+            return Err(format!(
+                "Failed stopping Colab runtimes: {}",
+                errors.join("; ")
+            ));
         }
         Ok(json!({
             "terminated_count": terminated.len(),
@@ -1356,10 +1359,7 @@ impl ColabMcpBridge {
                     .unwrap_or_else(|p| p.into_inner());
                 buckets = next_guard;
             }
-            let batch_items = buckets
-                .remove(&key)
-                .map(|b| b.items)
-                .unwrap_or_default();
+            let batch_items = buckets.remove(&key).map(|b| b.items).unwrap_or_default();
             drop(buckets);
 
             if !batch_items.is_empty() {
@@ -1452,11 +1452,8 @@ impl ColabMcpBridge {
                 None => "Mounting Google Drive cache…".into(),
             };
             set_all_phase(&phase_lbl);
-            let boot_py = build_cache_bootstrap_py(
-                &cfg.drive_cache_root,
-                key.cache_profile.as_deref(),
-                true,
-            );
+            let boot_py =
+                build_cache_bootstrap_py(&cfg.drive_cache_root, key.cache_profile.as_deref(), true);
             match self.run_monitored_exec(&server, &boot_py, 300) {
                 Ok(val) => {
                     if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
@@ -1505,7 +1502,10 @@ impl ColabMcpBridge {
                 }
                 per_item_results.push(item_res.map(|mut v| {
                     if let Some(obj) = v.as_object_mut() {
-                        obj.insert("item_elapsed_ms".into(), json!(item_started.elapsed().as_millis() as u64));
+                        obj.insert(
+                            "item_elapsed_ms".into(),
+                            json!(item_started.elapsed().as_millis() as u64),
+                        );
                     }
                     v
                 }));
@@ -1520,10 +1520,7 @@ impl ColabMcpBridge {
             set_all_phase("Terminating Colab runtime (0 idle billing)…");
             match self.teardown_server_guaranteed(&server) {
                 Ok(method) => {
-                    let remaining = self
-                        .current_servers()
-                        .map(|(_, s)| s.len())
-                        .unwrap_or(0);
+                    let remaining = self.current_servers().map(|(_, s)| s.len()).unwrap_or(0);
                     self.mark_runtime_tracked(remaining > 0);
                     (true, method, None)
                 }
@@ -1569,7 +1566,7 @@ impl ColabMcpBridge {
             ),
         });
 
-        for (item, res) in items.into_iter().zip(per_item_results.into_iter()) {
+        for (item, res) in items.into_iter().zip(per_item_results) {
             let final_res = res.map(|mut v| {
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("server_id".into(), json!(server.server_id));
@@ -1831,11 +1828,7 @@ impl ColabMcpBridge {
         Ok(bytes.len())
     }
 
-    fn tool_cache_setup(
-        self: &Arc<Self>,
-        workspace: &Path,
-        args: &Value,
-    ) -> Result<Value, String> {
+    fn tool_cache_setup(self: &Arc<Self>, workspace: &Path, args: &Value) -> Result<Value, String> {
         let validated = validate_cache_setup_request(workspace, args)?;
         let async_run = args
             .get("async_run")
@@ -1892,7 +1885,10 @@ impl ColabMcpBridge {
 
         self.update_ephemeral_job_phase(
             async_job_id.as_deref(),
-            &format!("Provisioning {} for cache '{}'…", req.accelerator, req.profile),
+            &format!(
+                "Provisioning {} for cache '{}'…",
+                req.accelerator, req.profile
+            ),
         );
         let (server, _, _) = self.provision_or_attach_server_inner(
             None,
@@ -1957,9 +1953,7 @@ impl ColabMcpBridge {
         });
 
         let mut res = exec_outcome?;
-        let summary = parse_last_json_line(
-            res.get("stdout").and_then(Value::as_str).unwrap_or(""),
-        );
+        let summary = parse_last_json_line(res.get("stdout").and_then(Value::as_str).unwrap_or(""));
         if let Some(obj) = res.as_object_mut() {
             obj.insert("profile".into(), json!(req.profile));
             obj.insert("drive_cache_root".into(), json!(cfg.drive_cache_root));
@@ -2050,12 +2044,7 @@ impl ColabMcpBridge {
             let mut val =
                 serde_json::to_value(job).map_err(|e| format!("Failed encoding job state: {e}"))?;
             // Bubble rendered images from nested `result` up to top level so tool_bridge returns them natively.
-            if let Some(imgs) = job
-                .result
-                .as_ref()
-                .and_then(|r| r.get("images"))
-                .cloned()
-            {
+            if let Some(imgs) = job.result.as_ref().and_then(|r| r.get("images")).cloned() {
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("images".into(), imgs);
                 }
@@ -2580,19 +2569,26 @@ fn validate_safe_spec_token(tok: &str, label: &str) -> Result<String, String> {
         || trimmed.contains('`')
         || trimmed.contains("$(")
     {
-        return Err(format!("Invalid {label} '{trimmed}': disallowed shell characters."));
+        return Err(format!(
+            "Invalid {label} '{trimmed}': disallowed shell characters."
+        ));
     }
     Ok(trimmed.to_owned())
 }
 
 fn validate_remote_rel_path(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_start_matches("/content/").trim_start_matches('/');
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("/content/")
+        .trim_start_matches('/');
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(format!("Invalid remote Colab path: '{raw}'."));
     }
     for seg in trimmed.split('/') {
         if seg == ".." || seg == "." {
-            return Err(format!("Remote Colab path '{raw}' cannot contain '.' or '..'."));
+            return Err(format!(
+                "Remote Colab path '{raw}' cannot contain '.' or '..'."
+            ));
         }
     }
     Ok(trimmed.to_owned())
@@ -2619,7 +2615,9 @@ fn validate_ephemeral_request(
             let path = resolve_workspace_path(workspace, rel, true)
                 .map_err(|e| format!("Pre-flight failed (0 Colab credits used): {e}"))?;
             let meta = std::fs::metadata(&path).map_err(|e| {
-                format!("Pre-flight failed (0 Colab credits used): cannot inspect script '{rel}': {e}")
+                format!(
+                    "Pre-flight failed (0 Colab credits used): cannot inspect script '{rel}': {e}"
+                )
             })?;
             if !meta.is_file() {
                 return Err(format!(
@@ -2633,7 +2631,9 @@ fn validate_ephemeral_request(
                 ));
             }
             std::fs::read_to_string(&path).map_err(|e| {
-                format!("Pre-flight failed (0 Colab credits used): failed reading script '{rel}': {e}")
+                format!(
+                    "Pre-flight failed (0 Colab credits used): failed reading script '{rel}': {e}"
+                )
             })?
         }
         (Some(_), Some(_)) => {
@@ -2678,9 +2678,9 @@ fn validate_ephemeral_request(
     let mut pip_packages = Vec::new();
     if let Some(arr) = args.get("pip_packages").and_then(Value::as_array) {
         for item in arr {
-            let s = item
-                .as_str()
-                .ok_or("Pre-flight failed (0 Colab credits used): pip_packages entries must be strings.")?;
+            let s = item.as_str().ok_or(
+                "Pre-flight failed (0 Colab credits used): pip_packages entries must be strings.",
+            )?;
             pip_packages.push(
                 validate_safe_spec_token(s, "pip package")
                     .map_err(|e| format!("Pre-flight failed (0 Colab credits used): {e}"))?,
@@ -2798,7 +2798,11 @@ fn validate_ephemeral_request(
         .unwrap_or(false);
     let alias = {
         let s = sanitize_colab_alias(args.get("alias").and_then(Value::as_str));
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     };
 
     Ok(ValidatedEphemeralRequest {
@@ -2848,7 +2852,9 @@ fn validate_cache_setup_request(
         if let Some(arr) = args.get(key).and_then(Value::as_array) {
             for item in arr {
                 let s = item.as_str().ok_or_else(|| {
-                    format!("Pre-flight failed (0 Colab credits used): {key} entries must be strings.")
+                    format!(
+                        "Pre-flight failed (0 Colab credits used): {key} entries must be strings."
+                    )
                 })?;
                 out.push(
                     validate_safe_spec_token(s, label)
@@ -2923,7 +2929,10 @@ fn build_connect_auto_picks(
     alias: Option<&str>,
 ) -> Vec<Value> {
     let mut picks = Vec::new();
-    if let Some(acc) = accelerator.map(normalize_accelerator).filter(|s| !s.is_empty()) {
+    if let Some(acc) = accelerator
+        .map(normalize_accelerator)
+        .filter(|s| !s.is_empty())
+    {
         if acc == "CPU" || acc == "NONE" {
             picks.push(json!({
                 "kind": "quickPick",
@@ -3197,7 +3206,11 @@ fn extract_exec_error(exec: &Value) -> String {
         let evalue = err.get("evalue").and_then(Value::as_str).unwrap_or("");
         return format!("{ename}: {evalue}");
     }
-    let stderr = exec.get("stderr").and_then(Value::as_str).unwrap_or("").trim();
+    let stderr = exec
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if !stderr.is_empty() {
         return stderr.chars().take(400).collect();
     }
@@ -3459,10 +3472,8 @@ mod tests {
 
     #[test]
     fn preflight_validates_scripts_images_and_rejects_corrupt_inputs_before_boot() {
-        let dir = std::env::temp_dir().join(format!(
-            "velum-colab-preflight-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("velum-colab-preflight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("worker.py"), "print('ok')\n").unwrap();
@@ -3485,12 +3496,8 @@ mod tests {
         assert!(bad_img.is_err());
         assert!(bad_img.unwrap_err().contains("0 Colab credits used"));
 
-        let missing_script = validate_ephemeral_request(
-            &dir,
-            &json!({ "script_path": "missing.py" }),
-            "T4",
-            5,
-        );
+        let missing_script =
+            validate_ephemeral_request(&dir, &json!({ "script_path": "missing.py" }), "T4", 5);
         assert!(missing_script.is_err());
 
         let good = validate_ephemeral_request(
@@ -3521,10 +3528,7 @@ mod tests {
 
     #[test]
     fn preflight_blocks_shell_injection_and_bad_profiles() {
-        let dir = std::env::temp_dir().join(format!(
-            "velum-colab-sanitize-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("velum-colab-sanitize-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

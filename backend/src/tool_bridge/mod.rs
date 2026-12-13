@@ -469,21 +469,50 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
                 && current.swarm
                 && std::env::var("VELUM_SWARM_DEPTH").unwrap_or_default() != "1"
         }
-        "inspect_file" | "workspace_search" | "git_status" | "git_branches" | "git_diff"
-        | "git_log" | "turn_diagnostics" | "context_pack" | "memory_manage" | "skills_list"
-        | "skill_view" | "skill_manage" | "session_search" | "clarify" | "tool_search"
-        | "tool_describe" | "tool_call" | "ui_artifact" | "gateway_send" | "routine_list"
-        | "routine_create" | "routine_run" | "routine_stop" | "routine_notepad" | "market_browse"
-        | "market_install" | "self_improve_status" | "self_improve_reflect" => true,
-        "gojo_doctor" | "gojo_list_studios" | "gojo_execute_luau" | "gojo_pull_scripts"
-        | "gojo_push_scripts" | "gojo_inspect_place_tree" | "gojo_search_scripts"
-        | "gojo_snapshot" | "gojo_restore" | "gojo_playtest" | "gojo_read_output"
-        | "gojo_create_instance" | "gojo_delete_instance" => {
-            scope.permissions.gojo && current.gojo
-        }
+        "inspect_file"
+        | "workspace_search"
+        | "git_status"
+        | "git_branches"
+        | "git_diff"
+        | "git_log"
+        | "turn_diagnostics"
+        | "context_pack"
+        | "memory_manage"
+        | "skills_list"
+        | "skill_view"
+        | "skill_manage"
+        | "session_search"
+        | "clarify"
+        | "tool_search"
+        | "tool_describe"
+        | "tool_call"
+        | "ui_artifact"
+        | "gateway_send"
+        | "routine_list"
+        | "routine_create"
+        | "routine_run"
+        | "routine_stop"
+        | "routine_notepad"
+        | "market_browse"
+        | "market_install"
+        | "self_improve_status"
+        | "self_improve_reflect" => true,
+        "gojo_doctor"
+        | "gojo_list_studios"
+        | "gojo_execute_luau"
+        | "gojo_pull_scripts"
+        | "gojo_push_scripts"
+        | "gojo_inspect_place_tree"
+        | "gojo_search_scripts"
+        | "gojo_snapshot"
+        | "gojo_restore"
+        | "gojo_playtest"
+        | "gojo_read_output"
+        | "gojo_create_instance"
+        | "gojo_delete_instance" => scope.permissions.gojo && current.gojo,
         "forge_doctor" | "forge_list_assets" | "forge_new_asset" | "forge_generate"
-        | "forge_qa" | "forge_bake" | "forge_inspect" | "forge_review"
-        | "forge_run_blender" | "forge_retexture" | "forge_sync_skills" => {
+        | "forge_qa" | "forge_bake" | "forge_inspect" | "forge_review" | "forge_run_blender"
+        | "forge_retexture" | "forge_sync_skills" => {
             scope.permissions.velum_forge && current.velum_forge
         }
         "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => crate::ui_bridge::available(),
@@ -997,7 +1026,10 @@ fn call(
                 .app
                 .state::<crate::profile_memory::ProfileMemoryState>()
                 .apply_batch(target, &ops)?;
-            if let Some(si) = inner.app.try_state::<crate::self_improve::SelfImproveState>() {
+            if let Some(si) = inner
+                .app
+                .try_state::<crate::self_improve::SelfImproveState>()
+            {
                 si.record_event(
                     "memory_updated",
                     string("target"),
@@ -1020,7 +1052,10 @@ fn call(
                 .app
                 .state::<crate::skills::SkillState>()
                 .manage_json(args)?;
-            if let Some(si) = inner.app.try_state::<crate::self_improve::SelfImproveState>() {
+            if let Some(si) = inner
+                .app
+                .try_state::<crate::self_improve::SelfImproveState>()
+            {
                 let act = string("action");
                 let kind = match act {
                     "create" => "skill_created",
@@ -1146,11 +1181,7 @@ fn call(
                 .collect();
             let schemas: Vec<Value> = all_definitions(scope, current)
                 .into_iter()
-                .filter(|d| {
-                    d["name"]
-                        .as_str()
-                        .is_some_and(|n| names.iter().any(|want| *want == n))
-                })
+                .filter(|d| d["name"].as_str().is_some_and(|n| names.contains(&n)))
                 .collect();
             Ok(json!({ "tools": schemas }))
         }
@@ -1321,7 +1352,10 @@ fn call(
                         || item.name.to_ascii_lowercase().contains(&q)
                         || item.tagline.to_ascii_lowercase().contains(&q)
                         || item.category.to_ascii_lowercase().contains(&q)
-                        || item.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+                        || item
+                            .tags
+                            .iter()
+                            .any(|t| t.to_ascii_lowercase().contains(&q));
                     kind_ok && q_ok
                 })
                 .collect();
@@ -1449,10 +1483,7 @@ fn call(
             args["max_lines"].as_u64().unwrap_or(100) as usize,
         ),
         "gojo_create_instance" => {
-            let props = args["properties"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
+            let props = args["properties"].as_object().cloned().unwrap_or_default();
             inner.app.state::<crate::gojo::GojoState>().create_instance(
                 string("studio_id"),
                 string("class_name"),
@@ -1525,9 +1556,7 @@ fn call(
             string("subcategory"),
             args["in_place"].as_bool().unwrap_or(false),
         ),
-        "forge_sync_skills" => {
-            crate::velum_forge::sync_forge_skills(&inner.app, &scope.workspace)
-        }
+        "forge_sync_skills" => crate::velum_forge::sync_forge_skills(&inner.app, &scope.workspace),
         _ => Err("Unknown tool.".into()),
     }
 }

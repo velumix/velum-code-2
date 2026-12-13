@@ -173,7 +173,9 @@ impl ProfileMemoryState {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| format!("Operation #{idx} ('add') requires non-empty content."))?;
+                        .ok_or_else(|| {
+                            format!("Operation #{idx} ('add') requires non-empty content.")
+                        })?;
                     if !list.iter().any(|existing| existing == content) {
                         list.push(content.to_owned());
                     }

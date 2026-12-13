@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     io::Read as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -38,19 +38,14 @@ fn default_timezone() -> String {
     "UTC".into()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryTarget {
+    #[default]
     TeamRoom,
     Toast,
     /// Forward to a configured gateway ID in `gateways::GatewayState`.
     Gateway(String),
-}
-
-impl Default for DeliveryTarget {
-    fn default() -> Self {
-        Self::TeamRoom
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -252,11 +247,7 @@ impl RoutinesState {
     }
 
     pub fn snapshot(&self) -> RoutinesSnapshot {
-        let mut snap = self
-            .data
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let mut snap = self.data.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let last_tick = self.last_tick.load(Ordering::Acquire);
         snap.scheduler_alive = last_tick > 0
             && !self.stop.load(Ordering::Acquire)
@@ -477,19 +468,18 @@ impl RoutinesState {
         };
         if let Some(state) = self.app.try_state::<crate::runner::AgentState>() {
             if state.work_blocked() {
-                return Err(
-                    "Velum is preparing an app update. Try again when it opens.".into(),
-                );
+                return Err("Velum is preparing an app update. Try again when it opens.".into());
             }
             if state.workspace_busy(&routine.workspace) {
                 return Err(
-                    "Another turn is working in this workspace. Try again when it finishes."
-                        .into(),
+                    "Another turn is working in this workspace. Try again when it finishes.".into(),
                 );
             }
             if let Some(bot_id) = routine.bot_id.as_deref().filter(|b| !b.trim().is_empty()) {
                 if state.bot_busy(bot_id) {
-                    return Err("This routine's bot is already working. Try again when it finishes.".into());
+                    return Err(
+                        "This routine's bot is already working. Try again when it finishes.".into(),
+                    );
                 }
             }
         }
@@ -703,7 +693,9 @@ fn launch_routine(
         }
     }
     if let Some(error) = early_error {
-        complete_run(&app, &data, &path, &routine, started_at, 0, "failed", &error, None);
+        complete_run(
+            &app, &data, &path, &routine, started_at, 0, "failed", &error, None,
+        );
         running
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -777,7 +769,9 @@ fn launch_routine(
             app.state::<crate::runner::AgentState>(),
             session_id,
         );
-        complete_run(&app, &data, &path, &routine, started_at, 0, "failed", &error, None);
+        complete_run(
+            &app, &data, &path, &routine, started_at, 0, "failed", &error, None,
+        );
         running
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -791,7 +785,7 @@ fn launch_routine(
 fn complete_run(
     app: &AppHandle,
     data: &Arc<Mutex<RoutinesSnapshot>>,
-    path: &PathBuf,
+    path: &Path,
     routine: &Routine,
     started_at: i64,
     elapsed_ms: u64,
@@ -987,7 +981,8 @@ mod tests {
 
     #[test]
     fn extracts_routine_notepad_and_validates_cron() {
-        let reply = "All 85 tests passed.\n\n<routine-notepad>\nLast green SHA: abc123\n</routine-notepad>";
+        let reply =
+            "All 85 tests passed.\n\n<routine-notepad>\nLast green SHA: abc123\n</routine-notepad>";
         let (clean, note) = extract_notepad_update(reply);
         assert_eq!(clean, "All 85 tests passed.");
         assert_eq!(note.as_deref(), Some("Last green SHA: abc123"));

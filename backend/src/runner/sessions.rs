@@ -186,7 +186,9 @@ pub fn clarify_via_broker(
                     let (status, user_response) = match ans {
                         Some(a) => {
                             let mut parts = a.selected.clone();
-                            if let Some(t) = a.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some(t) =
+                                a.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
                                 parts.push(t.to_owned());
                             }
                             if parts.is_empty() {

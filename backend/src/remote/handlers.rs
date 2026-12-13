@@ -382,10 +382,7 @@ pub(super) async fn steer(
     Ok(Json(json!({ "ok": true })))
 }
 
-pub(super) async fn routines_get(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> ApiResult {
+pub(super) async fn routines_get(State(state): State<WebState>, headers: HeaderMap) -> ApiResult {
     authenticate(&state, &headers, false)?;
     let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
     let snap = crate::headless::routines_snapshot(&app);
@@ -423,10 +420,7 @@ pub(super) async fn routines_stop(
     Ok(Json(out))
 }
 
-pub(super) async fn market_get(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> ApiResult {
+pub(super) async fn market_get(State(state): State<WebState>, headers: HeaderMap) -> ApiResult {
     authenticate(&state, &headers, false)?;
     let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
     let items = crate::headless::market_catalog(&app);

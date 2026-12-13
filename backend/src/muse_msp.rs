@@ -1064,12 +1064,13 @@ mod tests {
         client.run_id = None;
         client.prompt = "use gojo".into();
         client.display = "use gojo".into();
-        client.call(
-            "session/resume",
-            json!({"commandId": command_id(), "sessionId": SESSION, "excludeItems": true}),
-            Pending::Open,
-        )
-        .unwrap();
+        client
+            .call(
+                "session/resume",
+                json!({"commandId": command_id(), "sessionId": SESSION, "excludeItems": true}),
+                Pending::Open,
+            )
+            .unwrap();
         let _ = wire(&output);
         (client, output)
     }
@@ -1125,7 +1126,10 @@ mod tests {
             )
             .unwrap();
         assert!(events.is_empty());
-        assert_eq!(wire(&output), json!({"jsonrpc": "2.0", "id": 99, "result": {}}));
+        assert_eq!(
+            wire(&output),
+            json!({"jsonrpc": "2.0", "id": 99, "result": {}})
+        );
         assert!(client.broker.snapshot().requests.is_empty());
 
         // 3. Policy completes -> approval/listPending.

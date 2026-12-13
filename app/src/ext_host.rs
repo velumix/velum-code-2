@@ -882,11 +882,7 @@ impl ExtHostManager {
             .unwrap_or(false)
     }
 
-    pub fn evict_server_sync(
-        &self,
-        collection_id: &str,
-        server_id: &str,
-    ) -> Result<Value, String> {
+    pub fn evict_server_sync(&self, collection_id: &str, server_id: &str) -> Result<Value, String> {
         if !self.is_running() {
             return Ok(json!({ "evicted": 0 }));
         }

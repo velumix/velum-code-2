@@ -988,7 +988,9 @@ mod hermes_tests {
         let tool_use = s.fold_line(
             r#"{"type":"tool_use","name":"read_file","tool_call_id":"call_1","input":{"path":"Cargo.toml"}}"#,
         );
-        assert!(matches!(tool_use.first(), Some(Event::ToolStart { name, .. }) if name == "read_file"));
+        assert!(
+            matches!(tool_use.first(), Some(Event::ToolStart { name, .. }) if name == "read_file")
+        );
 
         let tool_res = s.fold_line(
             r#"{"type":"tool_result","name":"read_file","tool_call_id":"call_1","output":"ok","is_error":false}"#,

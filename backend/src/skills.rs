@@ -672,7 +672,11 @@ impl SkillState {
         serde_json::json!({ "skills": items, "count": items.len() })
     }
 
-    pub fn view_json(&self, id: &str, file_path: Option<&str>) -> Result<serde_json::Value, String> {
+    pub fn view_json(
+        &self,
+        id: &str,
+        file_path: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
         let skill = self
             .installed
             .lock()
@@ -979,7 +983,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("demand-driven vsync"));
-        assert_eq!(viewed["linked_files"], serde_json::json!(["references/vsync.md"]));
+        assert_eq!(
+            viewed["linked_files"],
+            serde_json::json!(["references/vsync.md"])
+        );
 
         let ref_view = state.view_json(&id, Some("references/vsync.md")).unwrap();
         assert_eq!(ref_view["content"], "Hook frame_waker on Windows.");

@@ -13,11 +13,11 @@ pub use velum_code_lib::headless::{
     AgentEvent, Answer, ArtifactAction, ArtifactCard, ArtifactMetric, AuthSnapshot,
     AutomationAssignment, AutomationRequest, AutomationView, BotProfile, BotsView, Catalog,
     ClaudeAuthStatus, CodexAuthStatus, Decision, ForgeAssetInfo, ForgeDoctorReport, GatewayConfig,
-    GatewayKind, GatewaySnapshot, GatewayStatus, GitHubIssue, GitHubPullRequest,
-    GitHubRepoDetails, GitHubUserProfile, GojoDoctorCheck, GojoDoctorReport, GojoStudioInfo,
-    KanbanBoard, KanbanCard, KanbanRequest, LearningEvent, LimitWindow, MarketItem, MarketKind,
-    MemoryRequest, MemoryView, NewInfo, PluginCatalogView, PluginInstalled, PluginPreview,
-    ProfileMemoryOp, ProfileMemorySnapshot, ProfileMemoryTarget, Provider, ProviderAccountStatus,
+    GatewayKind, GatewaySnapshot, GatewayStatus, GitHubIssue, GitHubPullRequest, GitHubRepoDetails,
+    GitHubUserProfile, GojoDoctorCheck, GojoDoctorReport, GojoStudioInfo, KanbanBoard, KanbanCard,
+    KanbanRequest, LearningEvent, LimitWindow, MarketItem, MarketKind, MemoryRequest, MemoryView,
+    NewInfo, PluginCatalogView, PluginInstalled, PluginPreview, ProfileMemoryOp,
+    ProfileMemorySnapshot, ProfileMemoryTarget, Provider, ProviderAccountStatus,
     ProviderAuthOverview, ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot,
     RemoteInvitation, RemoteStatus, Request, Routine, RoutineDelivery, RoutineRun,
     RoutinesSnapshot, RunOptions, SelfImproveConfig, SelfImproveSnapshot, SelfImproveStats,
@@ -1222,7 +1222,10 @@ mod tests {
             Update::Artifact(card) => {
                 assert_eq!(card.title, "Build Check");
                 assert_eq!(card.metrics.len(), 1);
-                assert_eq!(card.actions[0].send_prompt.as_deref(), Some("Run cargo test"));
+                assert_eq!(
+                    card.actions[0].send_prompt.as_deref(),
+                    Some("Run cargo test")
+                );
             }
             _ => panic!("expected Artifact"),
         }

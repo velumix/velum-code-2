@@ -95,12 +95,9 @@ pub fn find_forge_root(workspace: Option<&Path>) -> Option<PathBuf> {
                 .join("VelumForge"),
         );
     }
-    for dir in candidates {
-        if dir.join("velum_forge").join("cli.py").is_file() {
-            return Some(dir);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("velum_forge").join("cli.py").is_file())
 }
 
 pub fn find_forge_python(forge_root: Option<&Path>) -> Option<PathBuf> {
@@ -237,7 +234,14 @@ fn run_vforge_args(workspace: &Path, args: &[String]) -> Result<Value, String> {
     };
 
     if !output.status.success() {
-        let tail: String = combined.chars().rev().take(2400).collect::<String>().chars().rev().collect();
+        let tail: String = combined
+            .chars()
+            .rev()
+            .take(2400)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         return Err(format!("vforge exited with code {code}:\n{tail}"));
     }
 
@@ -250,7 +254,11 @@ fn run_vforge_args(workspace: &Path, args: &[String]) -> Result<Value, String> {
 }
 
 pub fn discover_assets(workspace: &Path) -> Vec<ForgeAssetInfo> {
-    let mut scan_roots = vec![workspace.to_path_buf(), workspace.join("assets"), workspace.join("examples")];
+    let mut scan_roots = vec![
+        workspace.to_path_buf(),
+        workspace.join("assets"),
+        workspace.join("examples"),
+    ];
     if let Some(forge) = find_forge_root(Some(workspace)) {
         scan_roots.push(forge.join("examples"));
         scan_roots.push(forge.join("assets"));
@@ -297,7 +305,10 @@ pub fn discover_assets(workspace: &Path) -> Vec<ForgeAssetInfo> {
                 })
                 .unwrap_or_else(|| "asset".into());
             let kind = spec["kind"].as_str().unwrap_or("prop").to_string();
-            let detail_tier = spec["detail_tier"].as_str().unwrap_or("standard").to_string();
+            let detail_tier = spec["detail_tier"]
+                .as_str()
+                .unwrap_or("standard")
+                .to_string();
             let bake_script = find_matching_script(&canon, "bake", ".py");
             let model_preview_path = find_preview_mesh(&canon);
 
@@ -332,7 +343,11 @@ pub fn discover_assets(workspace: &Path) -> Vec<ForgeAssetInfo> {
             });
         }
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
     out
 }
 
@@ -357,7 +372,10 @@ fn find_preview_mesh(dir: &Path) -> Option<PathBuf> {
             for ent in entries.flatten() {
                 let p = ent.path();
                 if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if matches!(ext.to_ascii_lowercase().as_str(), "obj" | "glb" | "gltf" | "fbx") {
+                    if matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "obj" | "glb" | "gltf" | "fbx"
+                    ) {
                         return Some(p);
                     }
                 }
@@ -408,13 +426,22 @@ pub fn doctor(workspace: &Path) -> ForgeDoctorReport {
 pub fn sync_forge_skills(app: &AppHandle, workspace: &Path) -> Result<Value, String> {
     let forge_root = find_forge_root(Some(workspace))
         .ok_or_else(|| "VelumForge folder not found to sync skills from.".to_string())?;
-    let skills_dir = forge_root.join("plugins").join("velum-forge").join("skills");
+    let skills_dir = forge_root
+        .join("plugins")
+        .join("velum-forge")
+        .join("skills");
     if !skills_dir.is_dir() {
-        return Err(format!("No skills directory found at {}", skills_dir.display()));
+        return Err(format!(
+            "No skills directory found at {}",
+            skills_dir.display()
+        ));
     }
     let state = app.state::<crate::skills::SkillState>();
     let mut synced = Vec::new();
-    for ent in fs::read_dir(&skills_dir).map_err(|e| e.to_string())?.flatten() {
+    for ent in fs::read_dir(&skills_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
         let dir = ent.path();
         if !dir.is_dir() {
             continue;
@@ -431,7 +458,12 @@ pub fn sync_forge_skills(app: &AppHandle, workspace: &Path) -> Result<Value, Str
             id: Some(format!("local.{slug}")),
             name: slug.replace('-', " "),
             description: format!("Velum Forge 3D engineering skill ({slug})."),
-            tags: vec!["velum-forge".into(), "3d".into(), "blender".into(), "cad".into()],
+            tags: vec![
+                "velum-forge".into(),
+                "3d".into(),
+                "blender".into(),
+                "cad".into(),
+            ],
             body: content,
         };
         if state.save_local(draft).is_ok() {
@@ -446,6 +478,7 @@ pub fn sync_forge_skills(app: &AppHandle, workspace: &Path) -> Result<Value, Str
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn new_asset(
     workspace: &Path,
     kind: &str,
@@ -458,10 +491,20 @@ pub fn new_asset(
 ) -> Result<Value, String> {
     let mut args = vec![
         "new".into(),
-        if kind.trim().is_empty() { "prop" } else { kind.trim() }.into(),
+        if kind.trim().is_empty() {
+            "prop"
+        } else {
+            kind.trim()
+        }
+        .into(),
         name.trim().to_string(),
         "--detail-tier".into(),
-        if detail_tier.trim().is_empty() { "standard" } else { detail_tier.trim() }.into(),
+        if detail_tier.trim().is_empty() {
+            "standard"
+        } else {
+            detail_tier.trim()
+        }
+        .into(),
     ];
     if botanics {
         args.push("--botanics".into());
@@ -488,7 +531,10 @@ pub fn generate_asset(workspace: &Path, params: &Value) -> Result<Value, String>
     if let Some(kind) = params["kind"].as_str().filter(|s| !s.trim().is_empty()) {
         args.extend(["--kind".into(), kind.into()]);
     }
-    if let Some(tier) = params["detail_tier"].as_str().filter(|s| !s.trim().is_empty()) {
+    if let Some(tier) = params["detail_tier"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
         args.extend(["--detail-tier".into(), tier.into()]);
     }
     if let Some(len) = params["length"].as_f64() {
@@ -531,7 +577,9 @@ pub fn run_qa(
     high_poly: bool,
 ) -> Result<Value, String> {
     if asset_script.trim().is_empty() {
-        return Err("Provide `asset_script` path (e.g. examples/my_asset/build_my_asset.py).".into());
+        return Err(
+            "Provide `asset_script` path (e.g. examples/my_asset/build_my_asset.py).".into(),
+        );
     }
     let mut args = vec!["qa".into(), asset_script.trim().into()];
     if !profile.trim().is_empty() {
@@ -579,11 +627,20 @@ pub fn inspect_mesh(workspace: &Path, mesh_path: &str) -> Result<Value, String> 
     run_vforge_args(workspace, &["inspect".into(), mesh_path.trim().into()])
 }
 
-pub fn run_review(workspace: &Path, subcommand: &str, asset_dir: &str, extra_args: &[String]) -> Result<Value, String> {
+pub fn run_review(
+    workspace: &Path,
+    subcommand: &str,
+    asset_dir: &str,
+    extra_args: &[String],
+) -> Result<Value, String> {
     if asset_dir.trim().is_empty() {
         return Err("Provide `asset_dir`.".into());
     }
-    let sub = if subcommand.trim().is_empty() { "status" } else { subcommand.trim() };
+    let sub = if subcommand.trim().is_empty() {
+        "status"
+    } else {
+        subcommand.trim()
+    };
     let mut args = vec!["review".into(), sub.into(), asset_dir.trim().into()];
     args.extend(extra_args.iter().cloned());
     run_vforge_args(workspace, &args)
@@ -636,7 +693,9 @@ mod tests {
         .unwrap();
         fs::write(asset_dir.join("build_test_boat.py"), "# build").unwrap();
         let found = discover_assets(&dir);
-        assert!(found.iter().any(|a| a.name == "Test Boat" && a.kind == "boat" && a.detail_tier == "high"));
+        assert!(found
+            .iter()
+            .any(|a| a.name == "Test Boat" && a.kind == "boat" && a.detail_tier == "high"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

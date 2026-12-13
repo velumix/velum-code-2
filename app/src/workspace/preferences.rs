@@ -490,12 +490,24 @@ impl Workspace {
                             .join("\n")
                     }
                 }),
-                "playtest_start" => backend::gojo_playtest(&app, "start")
-                    .map(|v| v["message"].as_str().unwrap_or("Playtest starting.").to_owned()),
-                "playtest_stop" => backend::gojo_playtest(&app, "stop")
-                    .map(|v| v["message"].as_str().unwrap_or("Playtest stopping.").to_owned()),
-                "snapshot" => backend::gojo_snapshot(&app, &workspace, "manual")
-                    .map(|v| v["message"].as_str().unwrap_or("Snapshot saved.").to_owned()),
+                "playtest_start" => backend::gojo_playtest(&app, "start").map(|v| {
+                    v["message"]
+                        .as_str()
+                        .unwrap_or("Playtest starting.")
+                        .to_owned()
+                }),
+                "playtest_stop" => backend::gojo_playtest(&app, "stop").map(|v| {
+                    v["message"]
+                        .as_str()
+                        .unwrap_or("Playtest stopping.")
+                        .to_owned()
+                }),
+                "snapshot" => backend::gojo_snapshot(&app, &workspace, "manual").map(|v| {
+                    v["message"]
+                        .as_str()
+                        .unwrap_or("Snapshot saved.")
+                        .to_owned()
+                }),
                 "tree" => backend::gojo_inspect_tree(&app).map(|v| {
                     let total = v["totalNodes"].as_u64().unwrap_or(0);
                     let name = v["studioName"].as_str().unwrap_or("Studio");

@@ -427,12 +427,14 @@ pub fn install(app: &AppHandle, item_id: &str, workspace: &str) -> Result<Value,
             },
         )?;
         if let Some((path, content)) = s.ref_file {
-            let _ = app.state::<crate::skills::SkillState>().manage_json(&json!({
-                "action": "write_file",
-                "id": saved.manifest.id,
-                "file_path": path,
-                "file_content": content,
-            }));
+            let _ = app
+                .state::<crate::skills::SkillState>()
+                .manage_json(&json!({
+                    "action": "write_file",
+                    "id": saved.manifest.id,
+                    "file_path": path,
+                    "file_content": content,
+                }));
         }
         return Ok(json!({
             "ok": true,

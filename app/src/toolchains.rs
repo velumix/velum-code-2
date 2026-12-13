@@ -472,10 +472,7 @@ impl GojoAction {
             Self::PushCreate => "Push & Create Missing",
         }
     }
-
 }
-
-
 
 /// Constructs `luau-lsp` launch arguments with Roblox API definitions and an
 /// optional workspace `sourcemap.json` when present.

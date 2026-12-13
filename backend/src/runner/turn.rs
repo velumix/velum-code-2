@@ -426,7 +426,12 @@ pub(super) fn spawn_reader(
                                     .filter(|d| !d.trim().is_empty())
                                     .map(|d| format!("Running {name}: {d}"))
                                     .unwrap_or_else(|| format!("Running {name}…"));
-                                crate::automation::update_live(&app, &id, Some(&status), Some(&answer));
+                                crate::automation::update_live(
+                                    &app,
+                                    &id,
+                                    Some(&status),
+                                    Some(&answer),
+                                );
                             }
                         }
                         AgentEvent::ToolEnd { status, .. } => {
@@ -914,14 +919,9 @@ pub(super) fn spawn_reader(
                     },
                 );
             }
-            if let Err(error) = crate::routines::finish(
-                &app,
-                &id,
-                &status,
-                &answer,
-                reason,
-                run_usage.as_ref(),
-            ) {
+            if let Err(error) =
+                crate::routines::finish(&app, &id, &status, &answer, reason, run_usage.as_ref())
+            {
                 emit(
                     &app,
                     &id,
@@ -939,7 +939,11 @@ pub(super) fn spawn_reader(
                 pending_wakes,
             );
             if status == "completed" {
-                if !is_bot_run && probe_id.is_none() && !id.starts_with("subagent-") && !id.starts_with("routine-") {
+                if !is_bot_run
+                    && probe_id.is_none()
+                    && !id.starts_with("subagent-")
+                    && !id.starts_with("routine-")
+                {
                     crate::self_improve::observe_completed_turn(
                         &app,
                         crate::self_improve::TurnObservation {

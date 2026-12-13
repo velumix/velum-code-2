@@ -547,11 +547,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn terminate_colab_server(
-        &mut self,
-        srv: ExtJupyterServer,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn terminate_colab_server(&mut self, srv: ExtJupyterServer, cx: &mut Context<Self>) {
         if self.colab_stopping {
             return;
         }
@@ -576,8 +572,7 @@ impl Workspace {
                 this.ext_progress = None;
                 match res {
                     Ok(_) => {
-                        this.notebook
-                            .update(cx, |nb, cx| nb.disconnect_kernel(cx));
+                        this.notebook.update(cx, |nb, cx| nb.disconnect_kernel(cx));
                         this.toast(
                             format!("Terminated \"{target_label}\" — billing stopped"),
                             crate::workspace::ToastKind::Success,
@@ -585,7 +580,9 @@ impl Workspace {
                         );
                         this.notifications.push(Notification {
                             tab: None,
-                            text: format!("Terminated Colab runtime \"{target_label}\" — billing stopped."),
+                            text: format!(
+                                "Terminated Colab runtime \"{target_label}\" — billing stopped."
+                            ),
                             error: false,
                         });
                         this.refresh_kernel_listing(cx);
@@ -598,7 +595,9 @@ impl Workspace {
                         );
                         this.notifications.push(Notification {
                             tab: None,
-                            text: format!("Couldn't terminate Colab runtime \"{target_label}\": {err}"),
+                            text: format!(
+                                "Couldn't terminate Colab runtime \"{target_label}\": {err}"
+                            ),
                             error: true,
                         });
                     }
@@ -636,8 +635,7 @@ impl Workspace {
                             .get("terminated_count")
                             .and_then(serde_json::Value::as_u64)
                             .unwrap_or(0);
-                        this.notebook
-                            .update(cx, |nb, cx| nb.disconnect_kernel(cx));
+                        this.notebook.update(cx, |nb, cx| nb.disconnect_kernel(cx));
                         let msg = if count == 0 {
                             "No active Colab runtimes to stop.".to_owned()
                         } else {
@@ -1487,12 +1485,7 @@ impl Workspace {
                                 .text_color(c::text())
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .text_meta()
-                                .text_color(c::text_subtle())
-                                .child(desc),
-                        ),
+                        .child(div().text_meta().text_color(c::text_subtle()).child(desc)),
                 )
                 .child(control)
         };
@@ -1531,14 +1524,22 @@ impl Workspace {
             .bg(c::bg())
             .child({
                 let b = Button::new("colab-sf-on").xsmall().label("On");
-                let b = if single_flight_on { b.primary() } else { b.ghost() };
+                let b = if single_flight_on {
+                    b.primary()
+                } else {
+                    b.ghost()
+                };
                 b.on_click(cx.listener(|this, _, _, cx| {
                     this.update_colab_guardrails(|g| g.single_flight = true, cx);
                 }))
             })
             .child({
                 let b = Button::new("colab-sf-off").xsmall().label("Off");
-                let b = if !single_flight_on { b.primary() } else { b.ghost() };
+                let b = if !single_flight_on {
+                    b.primary()
+                } else {
+                    b.ghost()
+                };
                 b.on_click(cx.listener(|this, _, _, cx| {
                     this.update_colab_guardrails(|g| g.single_flight = false, cx);
                 }))
@@ -1585,7 +1586,11 @@ impl Workspace {
             })
             .child({
                 let b = Button::new("colab-quit-off").xsmall().label("Off");
-                let b = if !quit_stop_on { b.primary() } else { b.ghost() };
+                let b = if !quit_stop_on {
+                    b.primary()
+                } else {
+                    b.ghost()
+                };
                 b.on_click(cx.listener(|this, _, _, cx| {
                     this.update_colab_guardrails(|g| g.shutdown_on_exit = false, cx);
                 }))

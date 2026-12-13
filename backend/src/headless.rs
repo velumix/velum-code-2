@@ -972,8 +972,12 @@ pub fn steer_session(app: &AppHandle, session_id: &str, text: String) -> Result<
     crate::runner::steer_session(app, session_id, text)
 }
 
-pub use crate::gateways::{GatewayConfig, GatewayKind, GatewaySnapshot, GatewayStatus, WebhookAction, WebhookRoute};
-pub use crate::profile_memory::{Operation as ProfileMemoryOp, Snapshot as ProfileMemorySnapshot, Target as ProfileMemoryTarget};
+pub use crate::gateways::{
+    GatewayConfig, GatewayKind, GatewaySnapshot, GatewayStatus, WebhookAction, WebhookRoute,
+};
+pub use crate::profile_memory::{
+    Operation as ProfileMemoryOp, Snapshot as ProfileMemorySnapshot, Target as ProfileMemoryTarget,
+};
 pub use crate::ui_bridge::{ArtifactAction, ArtifactCard, ArtifactMetric, UiHandler};
 
 pub fn register_ui_handler(handler: UiHandler) {
@@ -981,7 +985,8 @@ pub fn register_ui_handler(handler: UiHandler) {
 }
 
 pub fn profile_memory_snapshot(app: &AppHandle) -> ProfileMemorySnapshot {
-    app.state::<crate::profile_memory::ProfileMemoryState>().snapshot()
+    app.state::<crate::profile_memory::ProfileMemoryState>()
+        .snapshot()
 }
 
 pub fn profile_memory_apply(
@@ -1012,23 +1017,28 @@ pub fn gateways_statuses(app: &AppHandle) -> Vec<GatewayStatus> {
 }
 
 pub fn save_gateway(app: &AppHandle, gw: GatewayConfig) -> Result<GatewayConfig, String> {
-    app.state::<crate::gateways::GatewayState>().save_gateway(gw)
+    app.state::<crate::gateways::GatewayState>()
+        .save_gateway(gw)
 }
 
 pub fn delete_gateway(app: &AppHandle, id: &str) -> Result<(), String> {
-    app.state::<crate::gateways::GatewayState>().delete_gateway(id)
+    app.state::<crate::gateways::GatewayState>()
+        .delete_gateway(id)
 }
 
 pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String> {
-    app.state::<crate::gateways::GatewayState>().send_outbound(id, text)
+    app.state::<crate::gateways::GatewayState>()
+        .send_outbound(id, text)
 }
 
 pub fn save_webhook(app: &AppHandle, route: WebhookRoute) -> Result<WebhookRoute, String> {
-    app.state::<crate::gateways::GatewayState>().save_webhook(route)
+    app.state::<crate::gateways::GatewayState>()
+        .save_webhook(route)
 }
 
 pub fn delete_webhook(app: &AppHandle, id: &str) -> Result<(), String> {
-    app.state::<crate::gateways::GatewayState>().delete_webhook(id)
+    app.state::<crate::gateways::GatewayState>()
+        .delete_webhook(id)
 }
 
 pub fn subagents_list(app: &AppHandle) -> serde_json::Value {
@@ -1040,7 +1050,9 @@ pub fn subagents_stop(app: &AppHandle, id: &str) -> Result<serde_json::Value, St
 }
 
 pub use crate::market::{MarketItem, MarketKind};
-pub use crate::routines::{DeliveryTarget as RoutineDelivery, Routine, RoutineRun, RoutinesSnapshot};
+pub use crate::routines::{
+    DeliveryTarget as RoutineDelivery, Routine, RoutineRun, RoutinesSnapshot,
+};
 
 pub fn routines_snapshot(app: &AppHandle) -> RoutinesSnapshot {
     app.state::<crate::routines::RoutinesState>().snapshot()
@@ -1108,7 +1120,8 @@ pub fn market_install(
 }
 
 pub fn self_improve_snapshot(app: &AppHandle) -> SelfImproveSnapshot {
-    app.state::<crate::self_improve::SelfImproveState>().snapshot()
+    app.state::<crate::self_improve::SelfImproveState>()
+        .snapshot()
 }
 
 pub fn self_improve_update_config(
@@ -1119,7 +1132,9 @@ pub fn self_improve_update_config(
         .update_config(config)
 }
 
-pub use crate::gojo::{DoctorCheck as GojoDoctorCheck, DoctorReport as GojoDoctorReport, StudioInfo as GojoStudioInfo};
+pub use crate::gojo::{
+    DoctorCheck as GojoDoctorCheck, DoctorReport as GojoDoctorReport, StudioInfo as GojoStudioInfo,
+};
 pub use crate::velum_forge::{ForgeAssetInfo, ForgeDoctorReport};
 
 pub fn self_improve_reflect_now(
@@ -1130,7 +1145,14 @@ pub fn self_improve_reflect_now(
     model: Option<String>,
     excerpt: String,
 ) -> Result<serde_json::Value, String> {
-    crate::self_improve::spawn_reflection(app.clone(), session_id, workspace, provider, model, excerpt)
+    crate::self_improve::spawn_reflection(
+        app.clone(),
+        session_id,
+        workspace,
+        provider,
+        model,
+        excerpt,
+    )
 }
 
 pub fn gojo_doctor(app: &AppHandle, workspace: &str) -> GojoDoctorReport {
@@ -1139,8 +1161,12 @@ pub fn gojo_doctor(app: &AppHandle, workspace: &str) -> GojoDoctorReport {
 }
 
 pub fn gojo_pull(app: &AppHandle, workspace: &str) -> Result<serde_json::Value, String> {
-    app.state::<crate::gojo::GojoState>()
-        .pull_scripts(std::path::Path::new(workspace), "", Vec::new(), 25)
+    app.state::<crate::gojo::GojoState>().pull_scripts(
+        std::path::Path::new(workspace),
+        "",
+        Vec::new(),
+        25,
+    )
 }
 
 pub fn gojo_push(
@@ -1149,8 +1175,13 @@ pub fn gojo_push(
     dry_run: bool,
     create_missing: bool,
 ) -> Result<serde_json::Value, String> {
-    app.state::<crate::gojo::GojoState>()
-        .push_scripts(std::path::Path::new(workspace), "", Vec::new(), dry_run, create_missing)
+    app.state::<crate::gojo::GojoState>().push_scripts(
+        std::path::Path::new(workspace),
+        "",
+        Vec::new(),
+        dry_run,
+        create_missing,
+    )
 }
 
 pub fn gojo_inspect_tree(app: &AppHandle) -> Result<serde_json::Value, String> {
@@ -1158,7 +1189,11 @@ pub fn gojo_inspect_tree(app: &AppHandle) -> Result<serde_json::Value, String> {
         .inspect_place_tree("", Vec::new(), 4, 300, false)
 }
 
-pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<serde_json::Value, String> {
+pub fn gojo_snapshot(
+    app: &AppHandle,
+    workspace: &str,
+    label: &str,
+) -> Result<serde_json::Value, String> {
     app.state::<crate::gojo::GojoState>()
         .snapshot_scripts(std::path::Path::new(workspace), label)
 }
@@ -1179,8 +1214,13 @@ pub fn gojo_create_instance(
     name: &str,
     properties: serde_json::Map<String, serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    app.state::<crate::gojo::GojoState>()
-        .create_instance("", class_name, parent_path, name, properties)
+    app.state::<crate::gojo::GojoState>().create_instance(
+        "",
+        class_name,
+        parent_path,
+        name,
+        properties,
+    )
 }
 
 pub fn gojo_delete_instance(app: &AppHandle, path: &str) -> Result<serde_json::Value, String> {
@@ -1228,7 +1268,13 @@ pub fn forge_run_qa(workspace: &str, asset_script: &str) -> Result<serde_json::V
 }
 
 pub fn forge_run_bake(workspace: &str, bake_script: &str) -> Result<serde_json::Value, String> {
-    crate::velum_forge::run_bake(std::path::Path::new(workspace), bake_script, false, false, "auto")
+    crate::velum_forge::run_bake(
+        std::path::Path::new(workspace),
+        bake_script,
+        false,
+        false,
+        "auto",
+    )
 }
 
 pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<serde_json::Value, String> {

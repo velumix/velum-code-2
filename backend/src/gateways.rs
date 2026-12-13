@@ -253,8 +253,7 @@ impl GatewayState {
             .filter(|g| {
                 g.enabled
                     && g.mirror_team_room
-                    && (g.workspace.is_empty()
-                        || g.workspace.eq_ignore_ascii_case(workspace))
+                    && (g.workspace.is_empty() || g.workspace.eq_ignore_ascii_case(workspace))
             })
             .collect();
         if targets.is_empty() {
@@ -320,10 +319,7 @@ impl GatewayState {
                     .bot_id
                     .as_deref()
                     .ok_or("Webhook route has no target bot_id configured.")?;
-                let bot = self
-                    .app
-                    .state::<crate::bots::Store>()
-                    .get(bot_id)?;
+                let bot = self.app.state::<crate::bots::Store>().get(bot_id)?;
                 crate::team::record(
                     &self.app,
                     &workspace,
@@ -451,7 +447,10 @@ impl GatewayState {
                                         .or_else(|| msg["from"]["first_name"].as_str())
                                         .unwrap_or("Telegram");
                                     if let Ok(mut ev) = last_event.lock() {
-                                        *ev = Some(format!("@{sender}: {}", text.chars().take(60).collect::<String>()));
+                                        *ev = Some(format!(
+                                            "@{sender}: {}",
+                                            text.chars().take(60).collect::<String>()
+                                        ));
                                     }
                                     let workspace = if gw.workspace.trim().is_empty() {
                                         crate::pty::home_dir().display().to_string()
@@ -595,7 +594,7 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -629,9 +628,19 @@ mod tests {
         let tag = hmac::sign(&key, body);
         let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
 
-        assert!(verify_webhook_auth(secret, None, Some(&format!("sha256={hex}")), body));
+        assert!(verify_webhook_auth(
+            secret,
+            None,
+            Some(&format!("sha256={hex}")),
+            body
+        ));
         assert!(verify_webhook_auth(secret, Some(secret), None, body));
         assert!(!verify_webhook_auth(secret, Some("wrong"), None, body));
-        assert!(!verify_webhook_auth(secret, None, Some("sha256=deadbeef"), body));
+        assert!(!verify_webhook_auth(
+            secret,
+            None,
+            Some("sha256=deadbeef"),
+            body
+        ));
     }
 }

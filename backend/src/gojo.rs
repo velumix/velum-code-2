@@ -345,9 +345,7 @@ pub fn install_plugin() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(PLUGIN_FILE_NAME);
     let xml = plugin_xml();
-    let stale = fs::read_to_string(&path)
-        .map(|c| c != xml)
-        .unwrap_or(true);
+    let stale = fs::read_to_string(&path).map(|c| c != xml).unwrap_or(true);
     if stale {
         fs::write(&path, xml).map_err(|e| e.to_string())?;
     }
@@ -435,12 +433,14 @@ impl BridgeInner {
 
     fn touch_session(&self, session: &str, name: &str, place_id: i64) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = sessions.entry(session.to_string()).or_insert_with(|| SessionState {
-            name: String::new(),
-            place_id: 0,
-            last_seen: Instant::now(),
-            queue: VecDeque::new(),
-        });
+        let entry = sessions
+            .entry(session.to_string())
+            .or_insert_with(|| SessionState {
+                name: String::new(),
+                place_id: 0,
+                last_seen: Instant::now(),
+                queue: VecDeque::new(),
+            });
         if !name.trim().is_empty() {
             entry.name = name.to_string();
         }
@@ -568,17 +568,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
         }
     }
     body.truncate(content_length);
-    Some((
-        method,
-        path,
-        String::from_utf8_lossy(&body).to_string(),
-    ))
+    Some((method, path, String::from_utf8_lossy(&body).to_string()))
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn write_http_json(stream: &mut TcpStream, value: &Value) {
@@ -712,11 +706,7 @@ impl GojoState {
     pub fn shutdown(&self) {
         // The listener thread is process-lifetime; dropping pending callers
         // is enough for a clean exit.
-        let mut pending = self
-            .inner
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner());
         for (_, tx) in pending.drain() {
             let _ = tx.send(Err("Velum Gojo bridge is shutting down.".into()));
         }
@@ -748,21 +738,20 @@ impl GojoState {
         let req = requested.trim();
         let studios = self.list_studios()?;
         if studios.is_empty() {
-            return Err(
-                "No Roblox Studio is connected to the Velum Gojo bridge. \
+            return Err("No Roblox Studio is connected to the Velum Gojo bridge. \
                  Open a place in Roblox Studio and make sure the Velum Gojo \
                  plugin is enabled (Plugins tab), then retry."
-                    .into(),
-            );
+                .into());
         }
         if !req.is_empty() {
             if let Some(exact) = studios.iter().find(|s| s.id.eq_ignore_ascii_case(req)) {
                 return Ok(exact.clone());
             }
-            if let Some(by_name) = studios
-                .iter()
-                .find(|s| s.name.to_ascii_lowercase().contains(&req.to_ascii_lowercase()))
-            {
+            if let Some(by_name) = studios.iter().find(|s| {
+                s.name
+                    .to_ascii_lowercase()
+                    .contains(&req.to_ascii_lowercase())
+            }) {
                 return Ok(by_name.clone());
             }
             return Err(format!("No connected Roblox Studio matches '{req}'."));
@@ -777,9 +766,7 @@ impl GojoState {
         code: &str,
     ) -> Result<(StudioInfo, String), String> {
         let studio = self.resolve_studio(studio_id)?;
-        let text = self
-            .inner
-            .dispatch(&studio.id, kind, code, TOOL_TIMEOUT)?;
+        let text = self.inner.dispatch(&studio.id, kind, code, TOOL_TIMEOUT)?;
         Ok((studio, text))
     }
 
@@ -895,7 +882,8 @@ impl GojoState {
         } else {
             services
         };
-        let services_lit = lua_string_literal(&serde_json::to_string(&svcs).unwrap_or_else(|_| "[]".into()));
+        let services_lit =
+            lua_string_literal(&serde_json::to_string(&svcs).unwrap_or_else(|_| "[]".into()));
         let code = format!(
             r#"local HttpService = game:GetService("HttpService")
 local requested = HttpService:JSONDecode({services_lit})
@@ -974,7 +962,8 @@ return HttpService:JSONEncode({{
         } else {
             services
         };
-        let services_lit = lua_string_literal(&serde_json::to_string(&svcs).unwrap_or_else(|_| "[]".into()));
+        let services_lit =
+            lua_string_literal(&serde_json::to_string(&svcs).unwrap_or_else(|_| "[]".into()));
         let query_lit = lua_string_literal(&q.to_ascii_lowercase());
         let code = format!(
             r#"local HttpService = game:GetService("HttpService")
@@ -1033,13 +1022,18 @@ return HttpService:JSONEncode({{
         max_depth: usize,
     ) -> Result<Value, String> {
         let studio = self.resolve_studio(studio_id)?;
-        let depth = if max_depth == 0 { 25 } else { max_depth.min(25) };
+        let depth = if max_depth == 0 {
+            25
+        } else {
+            max_depth.min(25)
+        };
         let svcs = if services.is_empty() {
             DEFAULT_SERVICES.iter().map(|s| (*s).to_string()).collect()
         } else {
             services
         };
-        let services_lit = lua_string_literal(&serde_json::to_string(&svcs).unwrap_or_else(|_| "[]".into()));
+        let services_lit =
+            lua_string_literal(&serde_json::to_string(&svcs).unwrap_or_else(|_| "[]".into()));
         let code = format!(
             r#"local HttpService = game:GetService("HttpService")
 local requested = HttpService:JSONDecode({services_lit})
@@ -1196,7 +1190,9 @@ return HttpService:JSONEncode({{
         let mut skipped_unchanged = 0usize;
 
         for item in &local_files {
-            let segs_lit = lua_string_literal(&serde_json::to_string(&item.segments).unwrap_or_else(|_| "[]".into()));
+            let segs_lit = lua_string_literal(
+                &serde_json::to_string(&item.segments).unwrap_or_else(|_| "[]".into()),
+            );
             let cls_lit = lua_string_literal(&item.class_name);
             let chunks: Vec<&str> = split_utf8_chunks(&item.source, MAX_PUSH_CHUNK_BYTES);
             let total_chunks = chunks.len().max(1);
@@ -1265,7 +1261,8 @@ if isFirst then target.Source = chunk else target.Source = target.Source .. chun
 return HttpService:JSONEncode({{ status = if isLast then "updated" else "chunk" }})"#
                 );
                 let (_, raw) = self.run_command(&studio.id, "execute", &code)?;
-                let res: Value = serde_json::from_str(extract_json_payload(&raw)).unwrap_or(Value::Null);
+                let res: Value =
+                    serde_json::from_str(extract_json_payload(&raw)).unwrap_or(Value::Null);
                 let st = res["status"].as_str().unwrap_or("updated");
                 match st {
                     "updated" | "would_update" => updated += 1,
@@ -1368,11 +1365,8 @@ return HttpService:JSONEncode({{ status = if isLast then "updated" else "chunk" 
         }
         let props_json =
             serde_json::to_string(&Value::Object(properties)).unwrap_or_else(|_| "{}".into());
-        let code = format!(
-            "{resolver}\n{body}",
-            resolver = LUA_RESOLVE_PATH,
-            body = format!(
-                r#"local HttpService = game:GetService("HttpService")
+        let body = format!(
+            r#"local HttpService = game:GetService("HttpService")
 local parent = resolvePath({parent_lit})
 if not parent then return HttpService:JSONEncode({{ error = "parent_not_found" }}) end
 local inst = Instance.new({class_lit})
@@ -1384,12 +1378,12 @@ for k, v in pairs(props) do
 end
 inst.Parent = parent
 return HttpService:JSONEncode({{ path = inst:GetFullName(), className = inst.ClassName }})"#,
-                parent_lit = lua_string_literal(parent_path),
-                class_lit = lua_string_literal(class_name),
-                name_lit = lua_string_literal(name),
-                props_lit = lua_string_literal(&props_json),
-            )
+            parent_lit = lua_string_literal(parent_path),
+            class_lit = lua_string_literal(class_name),
+            name_lit = lua_string_literal(name),
+            props_lit = lua_string_literal(&props_json),
         );
+        let code = format!("{LUA_RESOLVE_PATH}\n{body}");
         let (studio, raw) = self.run_command(studio_id, "execute", &code)?;
         let parsed: Value = serde_json::from_str(extract_json_payload(&raw))
             .unwrap_or_else(|_| json!({ "raw": raw }));
@@ -1409,13 +1403,12 @@ return HttpService:JSONEncode({{ path = inst:GetFullName(), className = inst.Cla
     /// the DataModel root.
     pub fn delete_instance(&self, studio_id: &str, path: &str) -> Result<Value, String> {
         if path.trim().is_empty() || path.trim() == "game" {
-            return Err("Provide an instance path below a service, e.g. game.Workspace.OldPart.".into());
+            return Err(
+                "Provide an instance path below a service, e.g. game.Workspace.OldPart.".into(),
+            );
         }
-        let code = format!(
-            "{resolver}\n{body}",
-            resolver = LUA_RESOLVE_PATH,
-            body = format!(
-                r#"local HttpService = game:GetService("HttpService")
+        let body = format!(
+            r#"local HttpService = game:GetService("HttpService")
 local target = resolvePath({path_lit})
 if not target then return HttpService:JSONEncode({{ error = "not_found" }}) end
 if target == game or target.Parent == game then
@@ -1425,9 +1418,9 @@ local fullName = target:GetFullName()
 local className = target.ClassName
 target:Destroy()
 return HttpService:JSONEncode({{ path = fullName, className = className }})"#,
-                path_lit = lua_string_literal(path),
-            )
+            path_lit = lua_string_literal(path),
         );
+        let code = format!("{LUA_RESOLVE_PATH}\n{body}");
         let (studio, raw) = self.run_command(studio_id, "execute", &code)?;
         let parsed: Value = serde_json::from_str(extract_json_payload(&raw))
             .unwrap_or_else(|_| json!({ "raw": raw }));
@@ -1446,7 +1439,9 @@ return HttpService:JSONEncode({{ path = fullName, className = className }})"#,
     pub fn snapshot_scripts(&self, workspace: &Path, label: &str) -> Result<Value, String> {
         let src_dir = workspace.join("src");
         if !src_dir.is_dir() {
-            return Err("No local src/ directory found to snapshot. Pull from Studio first.".into());
+            return Err(
+                "No local src/ directory found to snapshot. Pull from Studio first.".into(),
+            );
         }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1454,7 +1449,13 @@ return HttpService:JSONEncode({{ path = fullName, className = className }})"#,
             .unwrap_or(0);
         let slug: String = label
             .chars()
-            .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' })
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let slug = slug.trim_matches('-');
         let snap_id = if slug.is_empty() {
@@ -1484,7 +1485,9 @@ return HttpService:JSONEncode({{ path = fullName, className = className }})"#,
         let snap_dir = workspace.join(SNAPSHOTS_REL_DIR).join(id);
         let snap_src = snap_dir.join("src");
         if !snap_src.is_dir() {
-            return Err(format!("Snapshot '{id}' not found under {SNAPSHOTS_REL_DIR}."));
+            return Err(format!(
+                "Snapshot '{id}' not found under {SNAPSHOTS_REL_DIR}."
+            ));
         }
         let count = copy_dir_recursive(&snap_src, &workspace.join("src"))?;
         if snap_dir.join("place.json").is_file() {
@@ -1537,7 +1540,10 @@ struct LocalScript {
     source: String,
 }
 
-fn collect_local_scripts(workspace: &Path, filter_services: &[String]) -> Result<Vec<LocalScript>, String> {
+fn collect_local_scripts(
+    workspace: &Path,
+    filter_services: &[String],
+) -> Result<Vec<LocalScript>, String> {
     let mut service_roots: Vec<(String, PathBuf)> = Vec::new();
     let place_path = workspace.join("place.json");
     if place_path.is_file() {
@@ -1624,11 +1630,20 @@ fn walk_luau_dir(
 }
 
 pub fn parse_luau_filename(name: &str) -> Option<(&str, &'static str)> {
-    if let Some(stem) = name.strip_suffix(".server.luau").or_else(|| name.strip_suffix(".server.lua")) {
+    if let Some(stem) = name
+        .strip_suffix(".server.luau")
+        .or_else(|| name.strip_suffix(".server.lua"))
+    {
         Some((stem, "Script"))
-    } else if let Some(stem) = name.strip_suffix(".client.luau").or_else(|| name.strip_suffix(".client.lua")) {
+    } else if let Some(stem) = name
+        .strip_suffix(".client.luau")
+        .or_else(|| name.strip_suffix(".client.lua"))
+    {
         Some((stem, "LocalScript"))
-    } else if let Some(stem) = name.strip_suffix(".luau").or_else(|| name.strip_suffix(".lua")) {
+    } else if let Some(stem) = name
+        .strip_suffix(".luau")
+        .or_else(|| name.strip_suffix(".lua"))
+    {
         Some((stem, "ModuleScript"))
     } else {
         None
@@ -1750,15 +1765,28 @@ mod tests {
 
     #[test]
     fn maps_luau_extensions_and_snapshots_cleanly() {
-        assert_eq!(parse_luau_filename("Main.server.luau"), Some(("Main", "Script")));
-        assert_eq!(parse_luau_filename("HUD.client.luau"), Some(("HUD", "LocalScript")));
-        assert_eq!(parse_luau_filename("Utils.luau"), Some(("Utils", "ModuleScript")));
+        assert_eq!(
+            parse_luau_filename("Main.server.luau"),
+            Some(("Main", "Script"))
+        );
+        assert_eq!(
+            parse_luau_filename("HUD.client.luau"),
+            Some(("HUD", "LocalScript"))
+        );
+        assert_eq!(
+            parse_luau_filename("Utils.luau"),
+            Some(("Utils", "ModuleScript"))
+        );
         assert_eq!(parse_luau_filename("README.md"), None);
 
         let dir = std::env::temp_dir().join("velum-gojo-unit-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/ServerScriptService/Boot")).unwrap();
-        fs::write(dir.join("src/ServerScriptService/Boot/init.server.luau"), "print('hi')").unwrap();
+        fs::write(
+            dir.join("src/ServerScriptService/Boot/init.server.luau"),
+            "print('hi')",
+        )
+        .unwrap();
         let scripts = collect_local_scripts(&dir, &[]).unwrap();
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].segments, vec!["ServerScriptService", "Boot"]);
@@ -1879,10 +1907,8 @@ mod tests {
                     poll_body
                 ),
             );
-            let v: Value = serde_json::from_str(
-                polled.split("\r\n\r\n").nth(1).unwrap_or("{}"),
-            )
-            .unwrap();
+            let v: Value =
+                serde_json::from_str(polled.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
             let id = v["command"]["id"].as_i64().unwrap();
             let result_body = json!({
                 "session": "tcp-1", "id": id, "ok": true, "output": "tcp-ok"
@@ -1904,6 +1930,3 @@ mod tests {
         handle.join().unwrap();
     }
 }
-
-
-

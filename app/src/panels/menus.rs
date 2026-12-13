@@ -768,7 +768,11 @@ impl Workspace {
         let active_tier = self.forge_tier;
         let kind_chip = |id: &'static str, lbl: &'static str, val: &'static str| {
             let btn = Button::new(id).xsmall().label(lbl);
-            let btn = if active_kind == val { btn.primary() } else { btn.ghost() };
+            let btn = if active_kind == val {
+                btn.primary()
+            } else {
+                btn.ghost()
+            };
             btn.on_click(cx.listener(move |this, _, _, cx| {
                 this.forge_kind = val;
                 cx.notify();
@@ -776,7 +780,11 @@ impl Workspace {
         };
         let tier_chip = |id: &'static str, lbl: &'static str, val: &'static str| {
             let btn = Button::new(id).xsmall().label(lbl);
-            let btn = if active_tier == val { btn.primary() } else { btn.ghost() };
+            let btn = if active_tier == val {
+                btn.primary()
+            } else {
+                btn.ghost()
+            };
             btn.on_click(cx.listener(move |this, _, _, cx| {
                 this.forge_tier = val;
                 cx.notify();
@@ -786,8 +794,16 @@ impl Workspace {
         let status_summary = match &report {
             Some(r) => format!(
                 "Blender: {} · CAD Venv: {} · {} asset(s) · {} skills",
-                if r.blender_exe.is_some() { "ready" } else { "missing" },
-                if r.python_exe.is_some() || r.vforge_cli.is_some() { "ready" } else { "missing" },
+                if r.blender_exe.is_some() {
+                    "ready"
+                } else {
+                    "missing"
+                },
+                if r.python_exe.is_some() || r.vforge_cli.is_some() {
+                    "ready"
+                } else {
+                    "missing"
+                },
                 r.assets.len(),
                 r.skills_bundled_count
             ),
@@ -888,21 +904,34 @@ impl Workspace {
                                     .xsmall()
                                     .label("Scaffold")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let name = this.forge_name_input.read(cx).value().trim().to_string();
+                                        let name = this
+                                            .forge_name_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
                                         if name.is_empty() {
-                                            this.forge_notice = Some(("Enter a 3D asset name first.".into(), true));
+                                            this.forge_notice =
+                                                Some(("Enter a 3D asset name first.".into(), true));
                                             cx.notify();
                                             return;
                                         }
                                         let ws = this.workspace_path();
                                         let kind = this.forge_kind;
                                         let tier = this.forge_tier;
-                                        this.forge_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.forge_name_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
                                         this.run_forge_op(
                                             "Scaffold 3D Asset",
                                             Box::new(move || {
-                                                crate::backend::forge_new_asset(&ws, kind, &name, tier)
-                                                    .map(|_| format!("Scaffolded {kind} '{name}' ({tier} tier)."))
+                                                crate::backend::forge_new_asset(
+                                                    &ws, kind, &name, tier,
+                                                )
+                                                .map(|_| {
+                                                    format!(
+                                                        "Scaffolded {kind} '{name}' ({tier} tier)."
+                                                    )
+                                                })
                                             }),
                                             cx,
                                         );
@@ -969,13 +998,12 @@ impl Workspace {
                                             .child(asset.name.clone()),
                                     )
                                     .child(
-                                        div()
-                                            .text_caption()
-                                            .text_color(c::text_subtle())
-                                            .child(format!(
+                                        div().text_caption().text_color(c::text_subtle()).child(
+                                            format!(
                                                 "{} · {} · {} renders",
                                                 asset.kind, asset.detail_tier, asset.render_count
-                                            )),
+                                            ),
+                                        ),
                                     ),
                             )
                             .when_some(build_path, |row, script| {
@@ -1010,8 +1038,9 @@ impl Workspace {
                                             this.run_forge_op(
                                                 "2K Cycles PBR Bake",
                                                 Box::new(move || {
-                                                    crate::backend::forge_run_bake(&ws, &sc)
-                                                        .map(|_| "2K Cycles PBR Bake finished.".into())
+                                                    crate::backend::forge_run_bake(&ws, &sc).map(
+                                                        |_| "2K Cycles PBR Bake finished.".into(),
+                                                    )
                                                 }),
                                                 cx,
                                             );

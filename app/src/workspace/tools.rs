@@ -837,72 +837,82 @@ impl Workspace {
                         )),
                 );
 
-            let mut inner = v_flex()
-                .px_3p5()
-                .py_3()
-                .gap_2p5()
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(kind_btn("gw-k-discord", "Discord", backend::GatewayKind::Discord))
-                        .child(kind_btn("gw-k-slack", "Slack", backend::GatewayKind::Slack))
-                        .child(kind_btn("gw-k-tg", "Telegram", backend::GatewayKind::Telegram))
-                        .child(
-                            div()
-                                .w(px(170.))
-                                .radius_control()
-                                .border_1()
-                                .border_color(c::border_strong())
-                                .bg(c::bg())
-                                .px_1p5()
-                                .child(Textarea::new(&self.gw_name_input).appearance(false)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .radius_control()
-                                .border_1()
-                                .border_color(c::border_strong())
-                                .bg(c::bg())
-                                .px_1p5()
-                                .child(Textarea::new(&self.gw_secret_input).appearance(false)),
-                        )
-                        .child(
-                            Button::new("gw-add-btn")
-                                .primary()
-                                .xsmall()
-                                .label("Add Gateway")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let Some(app) = this.app_handle() else {
-                                        return;
-                                    };
-                                    let name = this.gw_name_input.read(cx).value().trim().to_string();
-                                    let secret = this.gw_secret_input.read(cx).value().trim().to_string();
-                                    let cfg = backend::GatewayConfig {
-                                        name,
-                                        kind: this.gw_kind.clone(),
-                                        enabled: true,
-                                        workspace: this.workspace_path(),
-                                        secret,
-                                        mirror_team_room: true,
-                                        ..Default::default()
-                                    };
-                                    match backend::save_gateway(&app, cfg) {
-                                        Ok(saved) => {
-                                            this.gw_name_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.gw_secret_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.tools_notice = Some((
-                                                format!("Saved gateway '{}' (id: {}).", saved.name, saved.id),
-                                                false,
-                                            ));
-                                        }
-                                        Err(e) => this.tools_notice = Some((e, true)),
+            let mut inner = v_flex().px_3p5().py_3().gap_2p5().child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(kind_btn(
+                        "gw-k-discord",
+                        "Discord",
+                        backend::GatewayKind::Discord,
+                    ))
+                    .child(kind_btn("gw-k-slack", "Slack", backend::GatewayKind::Slack))
+                    .child(kind_btn(
+                        "gw-k-tg",
+                        "Telegram",
+                        backend::GatewayKind::Telegram,
+                    ))
+                    .child(
+                        div()
+                            .w(px(170.))
+                            .radius_control()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .px_1p5()
+                            .child(Textarea::new(&self.gw_name_input).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .radius_control()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .px_1p5()
+                            .child(Textarea::new(&self.gw_secret_input).appearance(false)),
+                    )
+                    .child(
+                        Button::new("gw-add-btn")
+                            .primary()
+                            .xsmall()
+                            .label("Add Gateway")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let Some(app) = this.app_handle() else {
+                                    return;
+                                };
+                                let name = this.gw_name_input.read(cx).value().trim().to_string();
+                                let secret =
+                                    this.gw_secret_input.read(cx).value().trim().to_string();
+                                let cfg = backend::GatewayConfig {
+                                    name,
+                                    kind: this.gw_kind.clone(),
+                                    enabled: true,
+                                    workspace: this.workspace_path(),
+                                    secret,
+                                    mirror_team_room: true,
+                                    ..Default::default()
+                                };
+                                match backend::save_gateway(&app, cfg) {
+                                    Ok(saved) => {
+                                        this.gw_name_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.gw_secret_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.tools_notice = Some((
+                                            format!(
+                                                "Saved gateway '{}' (id: {}).",
+                                                saved.name, saved.id
+                                            ),
+                                            false,
+                                        ));
                                     }
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                                    Err(e) => this.tools_notice = Some((e, true)),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
 
             for (gi, gw) in gw_snap.gateways.iter().enumerate() {
                 let id_test = gw.id.clone();
@@ -948,7 +958,8 @@ impl Workspace {
                                             "VelumCode 2.0 gateway test ping — connection healthy.",
                                         ) {
                                             Ok(()) => {
-                                                this.tools_notice = Some(("Test message delivered.".into(), false));
+                                                this.tools_notice =
+                                                    Some(("Test message delivered.".into(), false));
                                             }
                                             Err(e) => this.tools_notice = Some((e, true)),
                                         }

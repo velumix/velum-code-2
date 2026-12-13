@@ -93,7 +93,10 @@ impl Provider {
             if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
-                    if name.to_string_lossy().starts_with("NousResearchInc.HermesAgent_") {
+                    if name
+                        .to_string_lossy()
+                        .starts_with("NousResearchInc.HermesAgent_")
+                    {
                         paths.push(entry.path().join("app/resources/agent-payload/bin"));
                     }
                 }
@@ -384,18 +387,10 @@ pub fn exec_command(
             // Hermes Agent one-shot JSONL stream (`hermes chat --query-file <file> --oneshot --format stream-json`).
             // Session IDs are emitted on `system/init` and terminal `result`, and resumed with `--resume`.
             cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
-            cmd.args([
-                "chat",
-                "--query-file",
-            ])
-            .arg(prompt)
-            .args([
-                "--oneshot",
-                "--format",
-                "stream-json",
-                "--in",
-            ])
-            .arg(workspace);
+            cmd.args(["chat", "--query-file"])
+                .arg(prompt)
+                .args(["--oneshot", "--format", "stream-json", "--in"])
+                .arg(workspace);
             cmd.args(options.args(provider));
             if !session.is_empty() {
                 cmd.arg("--resume").arg(session);

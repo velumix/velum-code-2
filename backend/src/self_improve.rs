@@ -189,11 +189,7 @@ impl SelfImproveState {
     }
 
     pub fn snapshot(&self) -> SelfImproveSnapshot {
-        let disk = self
-            .disk
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let disk = self.disk.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
         let mut reflecting_sessions: Vec<String> = rt.reflecting.iter().cloned().collect();
         reflecting_sessions.sort();
@@ -257,13 +253,7 @@ impl SelfImproveState {
         }
     }
 
-    pub fn record_event(
-        &self,
-        kind: &str,
-        target: &str,
-        summary: &str,
-        session_id: &str,
-    ) {
+    pub fn record_event(&self, kind: &str, target: &str, summary: &str, session_id: &str) {
         let mut disk = self.disk.lock().unwrap_or_else(|p| p.into_inner());
         match kind {
             "skill_created" => disk.stats.skills_created += 1,
@@ -311,14 +301,20 @@ impl SelfImproveState {
         let complex = obs.tool_calls >= cfg.nudge_tool_threshold || obs.tool_errors > 0;
         if !complex {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
-            let counter = rt.turns_since_nudge.entry(obs.session_id.clone()).or_insert(0);
+            let counter = rt
+                .turns_since_nudge
+                .entry(obs.session_id.clone())
+                .or_insert(0);
             *counter = counter.saturating_add(1);
             return false;
         }
 
         let should_fire = {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
-            let turns = rt.turns_since_nudge.entry(obs.session_id.clone()).or_insert(cfg.min_turns_between_nudges);
+            let turns = rt
+                .turns_since_nudge
+                .entry(obs.session_id.clone())
+                .or_insert(cfg.min_turns_between_nudges);
             *turns = turns.saturating_add(1);
             if *turns >= cfg.min_turns_between_nudges {
                 *turns = 0;
@@ -504,10 +500,7 @@ mod tests {
 
     #[test]
     fn queues_nudge_on_complex_turn_and_resets_when_agent_learns() {
-        let dir = std::env::temp_dir().join(format!(
-            "velum-self-improve-test-{}",
-            now_secs()
-        ));
+        let dir = std::env::temp_dir().join(format!("velum-self-improve-test-{}", now_secs()));
         let _ = fs::remove_dir_all(&dir);
         let st = SelfImproveState::new(&dir);
 
