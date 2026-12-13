@@ -247,6 +247,7 @@ fn send_inner(
         &id,
         measurement.clone(),
         started,
+        Arc::clone(&session.steer_inbox),
     )?;
     if let Some(tools) = tools.as_ref() {
         tools.configure(&mut cmd, provider)?;

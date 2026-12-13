@@ -82,6 +82,7 @@ impl RunOptions {
                 Provider::Antigravity | Provider::Claude | Provider::Bonsai => {
                     ["--effort".into(), self.reasoning.clone()].to_vec()
                 }
+                Provider::Hermes => ["--reasoning".into(), self.reasoning.clone()].to_vec(),
                 // Unreachable: validate() rejects OpenCode/MiMo/SillyTavern reasoning.
                 Provider::OpenCode | Provider::MiMo | Provider::SillyTavern => vec![],
                 Provider::SubQ => ["--effort".into(), self.reasoning.clone()].to_vec(),

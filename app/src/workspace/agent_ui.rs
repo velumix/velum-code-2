@@ -2189,7 +2189,7 @@ impl Workspace {
                 let card = v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .radius_surface()
+                    .rounded(px(14.))
                     .border_1()
                     .border_color(if composer_focused {
                         c::border_focused()
@@ -2200,8 +2200,8 @@ impl Workspace {
                     .shadow_md()
                     .child(
                         div()
-                            .px_2()
-                            .pt_1p5()
+                            .px_3()
+                            .pt_2()
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                                 if event.keystroke.modifiers.control
                                     && !event.keystroke.modifiers.alt
@@ -2338,9 +2338,9 @@ impl Workspace {
                     // Single calm, non-wrapping minimalist footer bar
                     .child(
                         h_flex()
-                            .px_2()
-                            .pb_1p5()
-                            .pt_0p5()
+                            .px_2p5()
+                            .pb_2()
+                            .pt_1()
                             .gap_1()
                             .items_center()
                             // Left icon cluster: attach, paste image, skills, approval policy
@@ -2442,17 +2442,25 @@ impl Workspace {
                                 h_flex()
                                     .id("model-selector")
                                     .min_w_0()
-                                    .max_w(px(230.))
-                                    .h(px(24.))
-                                    .px_2()
+                                    .max_w(px(240.))
+                                    .h(px(26.))
+                                    .px_2p5()
                                     .gap_1()
                                     .items_center()
-                                    .radius_control()
-                                    .cursor_pointer()
-                                    .when(self.model_menu, |d| d.bg(c::element_selected()))
-                                    .when(!self.model_menu, |d| {
-                                        d.hover(|s| s.bg(c::element_hover()))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if self.model_menu {
+                                        c::accent()
+                                    } else {
+                                        c::border()
                                     })
+                                    .bg(if self.model_menu {
+                                        c::element_selected()
+                                    } else {
+                                        c::surface()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_hover()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model_menu = !this.model_menu;
                                         this.skills_menu = false;
@@ -2509,6 +2517,18 @@ impl Workspace {
                                         .text_color(c::text_subtle()),
                                     ),
                             )
+                            .when(running && !composer_empty && self.queue_edit.is_none(), |el| {
+                                el.child(
+                                    Button::new("composer-steer")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Steer")
+                                        .tooltip("Inject mid-turn steering without cancelling the active run")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.steer(window, cx);
+                                        })),
+                                )
+                            })
                             .child(if running && composer_empty && self.queue_edit.is_none() {
                                 Button::new("composer-stop")
                                     .danger()
@@ -2557,14 +2577,34 @@ impl Workspace {
         })
     }
 
-    /// Shown in place of an empty transcript: what the agent is connected to
-    /// and a few starting prompts that fill the composer.
+    /// Shown in place of an empty transcript: Hermes-inspired Command Stage with
+    /// live provider pill, 2x2 starter cards, and quick-launch workspace shortcuts.
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        const STARTERS: [(&str, &str); 4] = [
-            ("Explain this codebase", "Give me a tour of this codebase: its layout, main modules and how they fit together."),
-            ("Find and fix a bug", "Look for a bug in the open file, explain it, and propose a fix."),
-            ("Write tests", "Write tests for the code in the open file."),
-            ("Review my changes", "Review my uncommitted changes for bugs and anything that could be simpler."),
+        const STARTERS: [(&str, &str, &str, IconName); 4] = [
+            (
+                "Map this codebase",
+                "Architecture, core crates, and how everything connects",
+                "Give me a tour of this codebase: its layout, main modules and how they fit together.",
+                IconName::FolderOpen,
+            ),
+            (
+                "Hunt & fix a bug",
+                "Isolate root cause and patch cleanly with a test",
+                "Look for a bug in the open file, explain it, and propose a fix.",
+                IconName::Search,
+            ),
+            (
+                "Write tests first",
+                "Fast deterministic unit tests for the active file",
+                "Write tests for the code in the open file.",
+                IconName::Check,
+            ),
+            (
+                "Audit my git diff",
+                "Spot regressions, security gaps, and simplifications",
+                "Review my uncommitted changes for bugs and anything that could be simpler.",
+                IconName::Replace,
+            ),
         ];
         let notices: Vec<(SharedString, bool)> = self
             .threads
@@ -2590,6 +2630,77 @@ impl Workspace {
             .next()
             .unwrap_or_default()
             .to_owned();
+
+        let starter_card = |ix: usize, (title, sub, prompt, icon): (&'static str, &'static str, &'static str, IconName)| {
+            v_flex()
+                .id(("welcome-starter", ix))
+                .flex_1()
+                .min_w_0()
+                .p_3()
+                .gap_1()
+                .radius_surface()
+                .border_1()
+                .border_color(c::border())
+                .bg(c::surface())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.composer.update(cx, |s, cx| {
+                        s.set_value(prompt, window, cx);
+                        s.focus(window, cx);
+                    });
+                    this.send(window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(Icon::new(icon).xsmall().text_color(c::accent()))
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            Icon::new(IconName::ArrowRight)
+                                .xsmall()
+                                .text_color(c::text_subtle()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(c::text_subtle())
+                        .child(sub),
+                )
+        };
+
+        let quick_pill = |id: &'static str, label: &'static str, view: ViewKind| {
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(c::border())
+                .bg(c::surface())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::element_hover()).border_color(c::accent()))
+                .text_caption()
+                .font_medium()
+                .text_color(c::text_muted())
+                .on_click(cx.listener(move |this, _, _, cx| this.open_view(view, cx)))
+                .child(label)
+        };
+
         v_flex()
             .id("agent-welcome")
             .flex_1()
@@ -2607,82 +2718,94 @@ impl Workspace {
                     .gap_4()
                     .child(
                         v_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .gap_2()
                                     .items_center()
-                                    .child(dot(c::accent()))
                                     .child(
-                                        div()
-                                            .text_meta()
-                                            .text_color(c::text_subtle())
-                                            .child(format!(
-                                                "{} · {}",
-                                                self.active_provider().label(),
-                                                self.model_label()
-                                            )),
-                                    ),
+                                        h_flex()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .gap_1p5()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .bg(c::surface())
+                                            .items_center()
+                                            .child(dot(c::accent()))
+                                            .child(
+                                                div()
+                                                    .text_caption()
+                                                    .font_medium()
+                                                    .text_color(c::text_muted())
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        self.active_provider().label(),
+                                                        self.model_label()
+                                                    )),
+                                            ),
+                                    )
+                                    .when(!folder.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(c::element())
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .text_color(c::text_subtle())
+                                                .child(folder.clone()),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_xl()
                                     .font_semibold()
                                     .text_color(c::text())
-                                    .child("What should we work on?"),
+                                    .child("What are we building today?"),
                             )
                             .child(
                                 div()
                                     .text_label()
                                     .text_color(c::text_subtle())
-                                    .child(if folder.is_empty() {
-                                        "Ask the agent to read, edit, or run anything in your workspace.".to_string()
-                                    } else {
-                                        format!("Working in {folder}. Type @ to attach files or / for commands.")
-                                    }),
+                                    .child("Type @ to attach files, / for commands, or Steer mid-turn without interrupting."),
                             ),
                     )
                     .child(
                         v_flex()
-                            .radius_surface()
-                            .border_1()
-                            .border_color(c::border())
-                            .bg(c::surface())
-                            .overflow_hidden()
-                            .children(STARTERS.iter().enumerate().map(|(ix, (label, prompt))| {
-                                let prompt = *prompt;
-                                let mut row = h_flex()
-                                    .id(("welcome-starter", ix))
-                                    .px_3()
-                                    .py_2()
+                            .gap_2()
+                            .child(
+                                h_flex()
                                     .gap_2()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c::element_hover()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.composer.update(cx, |s, cx| {
-                                            s.set_value(prompt, window, cx);
-                                            s.focus(window, cx);
-                                        });
-                                        this.send(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_label()
-                                            .text_color(c::text_muted())
-                                            .child(*label),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::ArrowRight)
-                                            .xsmall()
-                                            .text_color(c::text_subtle()),
-                                    );
-                                if ix > 0 {
-                                    row = row.border_t_1().border_color(c::border());
-                                }
-                                row
-                            })),
+                                    .child(starter_card(0, STARTERS[0].clone()))
+                                    .child(starter_card(1, STARTERS[1].clone())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(starter_card(2, STARTERS[2].clone()))
+                                    .child(starter_card(3, STARTERS[3].clone())),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child("Quick open:"),
+                            )
+                            .child(quick_pill("welcome-market", "Velum Market", ViewKind::Extensions))
+                            .child(quick_pill("welcome-routines", "Routines", ViewKind::Automations))
+                            .child(quick_pill("welcome-bots", "Bots Studio", ViewKind::Bots))
+                            .child(quick_pill("welcome-team", "Team Room", ViewKind::Team)),
                     )
                     .children(notices.into_iter().map(|(text, error)| {
                         h_flex()

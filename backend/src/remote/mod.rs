@@ -593,6 +593,7 @@ fn router(state: WebState) -> Router {
         .route("/api/updates", get(updates_get).post(updates_action))
         .route("/api/providers/{provider}/models", get(models))
         .route("/api/events", get(events))
+        .route("/api/webhooks/{route_id}", post(inbound_webhook))
         .fallback(asset)
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
@@ -624,11 +625,46 @@ fn request_allowed(
     Ok(())
 }
 
+async fn inbound_webhook(
+    State(state): State<WebState>,
+    Path(route_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let sig = headers
+        .get("x-velum-signature")
+        .or_else(|| headers.get("x-hub-signature-256"))
+        .and_then(|v| v.to_str().ok());
+    let Some(gw) = state
+        .app
+        .as_ref()
+        .and_then(|app| app.try_state::<crate::gateways::GatewayState>())
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Gateway manager unavailable." })),
+        )
+            .into_response();
+    };
+    match gw.handle_inbound_webhook(&route_id, bearer, sig, &body) {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(err) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
 async fn boundary(
     State(state): State<WebState>,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    // Inbound webhooks authenticate with HMAC-SHA256 / Bearer secret instead of browser cookies.
+    if request.uri().path().starts_with("/api/webhooks/") {
+        return next.run(request).await;
+    }
     let origin = state.origin(
         &state
             .core

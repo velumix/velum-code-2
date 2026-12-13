@@ -511,6 +511,367 @@ impl Workspace {
             );
         }
 
+        // Standalone Routines & 1-Click Blueprints (Hermes-style scheduled tasks
+        // with persistent cross-run Notepads & Team Room / Gateway delivery).
+        if let Some(app) = self.app_handle() {
+            let rtn_snap = backend::routines_snapshot(&app);
+            let running_ids = backend::routines_running_ids(&app);
+            let blueprints: Vec<_> = backend::market_catalog(&app)
+                .into_iter()
+                .filter(|item| item.kind == backend::MarketKind::Routine)
+                .collect();
+            let expanded_note = self.routine_expanded_notepad.clone();
+
+            let mut rtn_card = v_flex()
+                .p_3()
+                .gap_2p5()
+                .radius_surface()
+                .bg(c::surface())
+                .border_1()
+                .border_color(c::border())
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(format!(
+                                            "Routines ({}) · Persistent Notepad & Delivery",
+                                            rtn_snap.routines.len()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child("Standalone scheduled workspace routines — no Kanban card required. Each run carries forward a persistent notepad."),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_caption()
+                                .text_color(c::text_subtle())
+                                .child("1-Click Blueprints:"),
+                        )
+                        .children(blueprints.into_iter().enumerate().map(|(bi, bp)| {
+                            let bp_id = bp.id.clone();
+                            let label = if bp.installed {
+                                format!("✓ {}", bp.name)
+                            } else {
+                                format!("+ {}", bp.name)
+                            };
+                            Button::new(("rtn-bp", bi))
+                                .xsmall()
+                                .ghost()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.install_market_item(bp_id.clone(), cx);
+                                }))
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(Textarea::new(&self.routine_name_input).appearance(false)),
+                        )
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .font_family(MONO)
+                                .child(Textarea::new(&self.routine_cron_input).appearance(false)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(Textarea::new(&self.routine_prompt_input).appearance(false)),
+                        )
+                        .child(
+                            Button::new("rtn-create-btn")
+                                .primary()
+                                .small()
+                                .label("Add Routine")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(app) = this.app_handle() else {
+                                        return;
+                                    };
+                                    let name = this.routine_name_input.read(cx).value().trim().to_string();
+                                    let cron_raw = this.routine_cron_input.read(cx).value().trim().to_string();
+                                    let cron = if cron_raw.is_empty() {
+                                        "0 9 * * 1-5".into()
+                                    } else {
+                                        cron_raw
+                                    };
+                                    let prompt = this.routine_prompt_input.read(cx).value().trim().to_string();
+                                    let res = backend::save_routine(
+                                        &app,
+                                        backend::Routine {
+                                            name,
+                                            cron,
+                                            prompt,
+                                            workspace: this.workspace_path(),
+                                            provider: this.provider,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    match res {
+                                        Ok(saved) => {
+                                            this.routine_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.routine_prompt_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.auto_notice = Some((
+                                                format!("Created routine '{}' ({}).", saved.name, saved.cron),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            this.auto_notice = Some((e, true));
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            for (ri, r) in rtn_snap.routines.iter().enumerate() {
+                let is_running = running_ids.iter().any(|id| id == &r.id);
+                let r_id_run = r.id.clone();
+                let r_id_tog = r.id.clone();
+                let r_id_note = r.id.clone();
+                let r_id_del = r.id.clone();
+                let next_enabled = !r.enabled;
+                let note_open = expanded_note.as_deref() == Some(r.id.as_str());
+                let next_str = r
+                    .next_run_at
+                    .map(|ts| format_next_run_countdown(ts.max(0) as u64, now_secs))
+                    .unwrap_or_else(|| "paused".into());
+                let mut row = v_flex()
+                    .p_2p5()
+                    .gap_1p5()
+                    .radius_control()
+                    .bg(c::bg())
+                    .border_1()
+                    .border_color(if is_running { c::accent() } else { c::border() })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_label()
+                                                    .font_semibold()
+                                                    .text_color(c::text())
+                                                    .child(r.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO)
+                                                    .text_caption()
+                                                    .text_color(c::accent())
+                                                    .child(r.cron.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_caption()
+                                                    .text_color(if is_running {
+                                                        c::green()
+                                                    } else {
+                                                        c::text_subtle()
+                                                    })
+                                                    .child(if is_running {
+                                                        "Running now…".to_string()
+                                                    } else {
+                                                        format!("Next: {next_str} · {} runs", r.run_count)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(c::text_muted())
+                                            .child(if r.description.is_empty() {
+                                                r.prompt.chars().take(120).collect::<String>()
+                                            } else {
+                                                r.description.clone()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("rtn-run", ri))
+                                    .primary()
+                                    .xsmall()
+                                    .disabled(is_running)
+                                    .label("Run Now")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(app) = this.app_handle() {
+                                            match backend::run_routine_now(&app, &r_id_run) {
+                                                Ok(_) => {
+                                                    this.auto_notice = Some((
+                                                        "Routine started in background.".into(),
+                                                        false,
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    this.auto_notice = Some((e, true));
+                                                }
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("rtn-toggle", ri))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if r.enabled { "Pause" } else { "Resume" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(app) = this.app_handle() {
+                                            let _ = backend::toggle_routine(&app, &r_id_tog, next_enabled);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("rtn-note", ri))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if note_open { "Hide Notepad" } else { "Notepad" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.routine_expanded_notepad.as_deref() == Some(r_id_note.as_str()) {
+                                            this.routine_expanded_notepad = None;
+                                        } else {
+                                            this.routine_expanded_notepad = Some(r_id_note.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("rtn-del", ri))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(app) = this.app_handle() {
+                                            let _ = backend::delete_routine(&app, &r_id_del);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    );
+                if note_open {
+                    row = row.child(
+                        div()
+                            .p_2()
+                            .radius_control()
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(c::border())
+                            .font_family(MONO)
+                            .text_caption()
+                            .text_color(c::text_muted())
+                            .child(if r.notepad.trim().is_empty() {
+                                "Notepad empty — the agent can persist cross-run state here using <routine-notepad> or `routine_notepad`.".to_string()
+                            } else {
+                                r.notepad.clone()
+                            }),
+                    );
+                }
+                rtn_card = rtn_card.child(row);
+            }
+
+            if !rtn_snap.runs.is_empty() {
+                rtn_card = rtn_card.child(
+                    v_flex()
+                        .pt_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_caption()
+                                .font_semibold()
+                                .text_color(c::text_subtle())
+                                .child("Recent Routine Runs"),
+                        )
+                        .children(rtn_snap.runs.iter().take(5).map(|run| {
+                            h_flex()
+                                .gap_2()
+                                .text_caption()
+                                .child(
+                                    div()
+                                        .text_color(if run.status == "completed" {
+                                            c::green()
+                                        } else {
+                                            c::red()
+                                        })
+                                        .child(format!("[{}]", run.status)),
+                                )
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(run.routine_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(c::text_muted())
+                                        .child(format!(
+                                            "{} ({:.1}s)",
+                                            run.summary
+                                                .lines()
+                                                .next()
+                                                .unwrap_or("")
+                                                .chars()
+                                                .take(90)
+                                                .collect::<String>(),
+                                            run.elapsed_ms as f64 / 1000.0
+                                        )),
+                                )
+                        })),
+                );
+            }
+            body = body.child(rtn_card);
+        }
+
         if self.auto_create_open {
             let presets = [
                 ("Every 30m", "*/30 * * * *"),

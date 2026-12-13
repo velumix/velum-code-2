@@ -1647,6 +1647,9 @@ pub async fn providers_auth_overview() -> serde_json::Value {
             "mimo": {
                 "installed": Provider::MiMo.resolve().is_some(),
             },
+            "hermes": {
+                "installed": Provider::Hermes.resolve().is_some(),
+            },
         })
     })
     .await

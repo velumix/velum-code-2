@@ -10,12 +10,14 @@ mod codex_control;
 mod context_pack;
 mod desktop;
 mod events;
+mod gateways;
 mod github;
 pub mod headless;
 mod history;
 mod interactions;
 mod kanban;
 mod lan;
+mod market;
 mod memory;
 mod memory_v2;
 mod message_queue;
@@ -27,6 +29,7 @@ mod plugin_catalog;
 mod plugin_github;
 mod plugins;
 mod preferences;
+mod profile_memory;
 mod provider_auth;
 mod provider_control;
 mod provider_events;
@@ -37,13 +40,17 @@ mod providers;
 mod pty;
 mod remote;
 mod remote_auth;
+mod routines;
 mod runner;
 mod secret;
+mod self_improve;
+mod session_fts;
 mod session_log;
 mod skill_catalog;
 mod skill_github;
 mod skills;
 mod storage;
+mod subagents;
 mod subq;
 mod tailscale;
 mod team;
@@ -51,6 +58,7 @@ mod terminal_links;
 mod tool_bridge;
 mod tool_control;
 mod tunnel;
+pub mod ui_bridge;
 pub mod updates;
 mod usb;
 mod workspace_access;
@@ -123,20 +131,26 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
     }
     updates::setup(&app)?;
     memory::setup(&app);
+    profile_memory::setup(&app);
     bots::setup(&app);
     plugins::setup(&app);
     plugin_catalog::setup(&app);
     skills::setup(&app);
     skill_catalog::setup(&app);
     kanban::setup(&app);
+    session_fts::setup(&app);
     history::setup(&app);
     team::setup(&app);
+    subagents::setup(&app);
     automation::setup(&app);
     desktop::setup(&app)?;
     preferences::setup(&app)?;
     subq::setup(&app)?;
     tool_bridge::setup(&app)?;
     remote::setup(&app)?;
+    gateways::setup(&app);
+    routines::setup(&app);
+    self_improve::setup(&app);
     github::setup(&app)?;
     Ok(app)
 }
@@ -144,6 +158,8 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
 // The Windows updater exits directly after launching the installer. Its
 // pre-exit cleanup must match a normal process shutdown.
 fn shutdown(app: &AppHandle) {
+    routines::shutdown(app);
+    gateways::shutdown(app);
     automation::shutdown(app);
     remote::shutdown(app);
     desktop::shutdown(app);

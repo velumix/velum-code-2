@@ -25,6 +25,7 @@ const ONE_DARK_JSON: &str = include_str!("../assets/themes/one-dark.json");
 const ONE_LIGHT_JSON: &str = include_str!("../assets/themes/one-light.json");
 const TOKYO_NIGHT_JSON: &str = include_str!("../assets/themes/tokyo-night.json");
 const CATPPUCCIN_MOCHA_JSON: &str = include_str!("../assets/themes/catppuccin-mocha.json");
+const HERMES_OBSIDIAN_JSON: &str = include_str!("../assets/themes/hermes-obsidian.json");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppTheme {
@@ -32,6 +33,7 @@ pub enum AppTheme {
     OneLight = 1,
     TokyoNight = 2,
     CatppuccinMocha = 3,
+    HermesObsidian = 4,
 }
 
 impl AppTheme {
@@ -40,6 +42,7 @@ impl AppTheme {
         AppTheme::OneLight,
         AppTheme::TokyoNight,
         AppTheme::CatppuccinMocha,
+        AppTheme::HermesObsidian,
     ];
 
     pub fn id(self) -> &'static str {
@@ -48,6 +51,7 @@ impl AppTheme {
             Self::OneLight => "one-light",
             Self::TokyoNight => "tokyo-night",
             Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::HermesObsidian => "hermes-obsidian",
         }
     }
 
@@ -56,6 +60,7 @@ impl AppTheme {
             "one-light" => Self::OneLight,
             "tokyo-night" => Self::TokyoNight,
             "catppuccin-mocha" => Self::CatppuccinMocha,
+            "hermes-obsidian" => Self::HermesObsidian,
             _ => Self::OneDark,
         }
     }
@@ -66,6 +71,7 @@ impl AppTheme {
             Self::OneLight => "One Light",
             Self::TokyoNight => "Tokyo Night",
             Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::HermesObsidian => "Hermes Obsidian",
         }
     }
 
@@ -83,6 +89,7 @@ impl AppTheme {
             Self::OneLight => ONE_LIGHT_JSON,
             Self::TokyoNight => TOKYO_NIGHT_JSON,
             Self::CatppuccinMocha => CATPPUCCIN_MOCHA_JSON,
+            Self::HermesObsidian => HERMES_OBSIDIAN_JSON,
         }
     }
 
@@ -609,7 +616,7 @@ mod tests {
     /// moving built-ins onto the shared converter changes nothing on screen.
     /// (One exception: `purple` now follows the theme's terminal magenta, the
     /// same rule imported themes use.)
-    const LEGACY: [(Palette, [u32; 16], u32, u32); 4] = [
+    const LEGACY: [(Palette, [u32; 16], u32, u32); 5] = [
         (
             Palette {
                 bg: 0x282c33,
@@ -713,6 +720,32 @@ mod tests {
             ],
             0xcdd6f4,
             0x1e1e2e,
+        ),
+        (
+            Palette {
+                bg: 0x121318,
+                surface: 0x181a21,
+                editor_dark: 0x0e0f14,
+                element: 0x222530,
+                element_hover: 0x2c3040,
+                element_selected: 0x342c1d,
+                border: 0x212430,
+                border_strong: 0x2d3140,
+                text: 0xececf1,
+                text_muted: 0xa3a7b8,
+                text_placeholder: 0x6e7388,
+                accent: 0xe5a93c,
+                green: 0x7ec48c,
+                purple: 0xb892f0,
+                red: 0xe06c75,
+                yellow: 0xf0c068,
+            },
+            [
+                0x121318, 0xe06c75, 0x7ec48c, 0xe5a93c, 0x74ade8, 0xb892f0, 0x68c7c1, 0xc6c9d6,
+                0x52576b, 0xf28b93, 0x9bdca8, 0xffd166, 0x94c4f7, 0xcfaef7, 0x89ded8, 0xf5f6fa,
+            ],
+            0xececf1,
+            0x121318,
         ),
     ];
 
@@ -825,6 +858,7 @@ mod tests {
             AppTheme::OneDark,
             AppTheme::TokyoNight,
             AppTheme::CatppuccinMocha,
+            AppTheme::HermesObsidian,
         ] {
             let p = BUILTIN_COLORS[theme as usize].base;
             assert!(

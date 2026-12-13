@@ -97,6 +97,8 @@ pub(crate) fn restored_entries(events: &[AgentEvent]) -> Vec<Entry> {
                 entries.push(Entry::User(prompt.clone().into()))
             }
             AgentEvent::UserMessage { text } => entries.push(Entry::User(text.clone().into())),
+            AgentEvent::SteerInjected { text } => entries.push(Entry::Steer(text.clone().into())),
+            AgentEvent::Artifact { card } => entries.push(Entry::Artifact(Box::new(card.clone()))),
             AgentEvent::AssistantDelta { text } => match entries.last_mut() {
                 Some(Entry::Assistant(previous)) => {
                     *previous = format!("{previous}{text}").into();
@@ -448,14 +450,24 @@ pub(crate) fn activity_item(
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(8.))
-                    .bottom(px(8.))
-                    .w(px(2.))
+                    .top(px(9.))
+                    .bottom(px(9.))
+                    .w(px(2.5))
                     .rounded_full()
                     .bg(c::tab_indicator()),
             )
         })
-        .child(Icon::new(icon).size(px(20.)))
+        .child(
+            div()
+                .size(px(32.))
+                .rounded(px(9.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(active, |d| d.bg(c::element_selected()))
+                .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                .child(Icon::new(icon).size(px(18.))),
+        )
         .when_some(badge.filter(|b| b != "0"), |d, b| {
             d.child(
                 div()

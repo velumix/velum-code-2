@@ -70,6 +70,8 @@ pub struct Permissions {
     pub swarm: bool,
     #[serde(default = "default_true")]
     pub colab: bool,
+    #[serde(default)]
+    pub deferred_tool_loading: bool,
 }
 impl Default for Permissions {
     fn default() -> Self {
@@ -82,6 +84,7 @@ impl Default for Permissions {
             native_control: false,
             swarm: true,
             colab: true,
+            deferred_tool_loading: false,
         }
     }
 }
@@ -146,6 +149,7 @@ pub struct Scope {
     pub measurement: Arc<Mutex<Measurement>>,
     started: Mutex<Instant>,
     searches: Mutex<HashMap<String, crate::workspace_tools::Search>>,
+    steer_inbox: Arc<Mutex<Vec<String>>>,
 }
 
 struct Inner {
@@ -335,6 +339,7 @@ pub fn begin(
     session: &str,
     measurement: Arc<Mutex<Measurement>>,
     started: Instant,
+    steer_inbox: Arc<Mutex<Vec<String>>>,
 ) -> Result<Option<Registration>, String> {
     let inner = app.state::<Bridge>().0.clone();
     let permissions = inner
@@ -372,6 +377,7 @@ pub fn begin(
         measurement,
         started: Mutex::new(started),
         searches: Mutex::new(HashMap::new()),
+        steer_inbox,
     });
     inner
         .scopes
@@ -450,19 +456,45 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         "native_input" => {
             cfg!(windows) && scope.permissions.native_control && current.native_control
         }
-        "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" => {
+        "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" | "subagent" => {
             scope.permissions.swarm
                 && current.swarm
                 && std::env::var("VELUM_SWARM_DEPTH").unwrap_or_default() != "1"
         }
         "inspect_file" | "workspace_search" | "git_status" | "git_branches" | "git_diff"
-        | "git_log" | "turn_diagnostics" | "context_pack" => true,
+        | "git_log" | "turn_diagnostics" | "context_pack" | "memory_manage" | "skills_list"
+        | "skill_view" | "skill_manage" | "session_search" | "clarify" | "tool_search"
+        | "tool_describe" | "tool_call" | "ui_artifact" | "gateway_send" | "routine_list"
+        | "routine_create" | "routine_run" | "routine_notepad" | "market_browse"
+        | "market_install" | "self_improve_status" | "self_improve_reflect" => true,
+        "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => crate::ui_bridge::available(),
         "team_read" | "team_post" => scope.bot.is_some(),
         _ => false,
     }
 }
 
+fn is_deferred_tool(name: &str) -> bool {
+    name.starts_with("browser_")
+        || name.starts_with("native_")
+        || name.starts_with("colab_")
+        || matches!(
+            name,
+            "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" | "gateway_send"
+        )
+}
+
 fn definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
+    let all = all_definitions(scope, current);
+    if current.deferred_tool_loading {
+        all.into_iter()
+            .filter(|v| !is_deferred_tool(v["name"].as_str().unwrap_or_default()))
+            .collect()
+    } else {
+        all
+    }
+}
+
+fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
     let string = json!({"type":"string"});
     let boolean = json!({"type":"boolean"});
     let integer = json!({"type":"integer","minimum":1,"maximum":50});
@@ -512,6 +544,29 @@ fn definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("colab_notebook_read","Read cells (index, id, cell_type, source, execution_count, and summarized outputs) from a workspace `.ipynb` notebook.",json!({"path":string,"include_outputs":boolean}),vec!["path"],true),
         define("colab_notebook_edit","Create or modify cells in a workspace `.ipynb` notebook. Supports actions: `create` (new notebook), `add` (insert/append cell), `replace` (update cell source/type), `delete` (remove cell), or `clear_outputs`.",json!({"path":string,"action":{"enum":["create","add","replace","delete","clear_outputs"]},"index":cell_index,"cell_type":{"enum":["code","markdown","raw"]},"source":code_string}),vec!["path","action"],false),
         define("colab_notebook_run_cell","Execute one code cell (by `index`), a range (`index`..=`end_index`), or all code cells (`run_all: true`) of a workspace `.ipynb` notebook on the connected Google Colab kernel, saving outputs and execution counts back into the `.ipynb` file.",json!({"path":string,"index":cell_index,"end_index":cell_index,"run_all":boolean,"server_id":string,"timeout_sec":timeout_sec}),vec!["path"],false),
+        define("memory_manage","Update compact always-on durable memory (`user` profile: 1500 chars, `memory` notes: 2500 chars) atomically in one batch. Budget is checked only on the FINAL result so remove+add succeeds together.",json!({"target":{"enum":["user","memory"]},"operations":{"type":"array","items":{"type":"object","properties":{"action":{"enum":["add","patch","remove"]},"content":string,"old_text":string},"required":["action"]}}}),vec!["target","operations"],false),
+        define("skills_list","List installed Velum procedural skills with descriptions, tags, enabled state, and linked supporting files.",json!({}),vec![],true),
+        define("skill_view","Load a skill's full SKILL.md and linked supporting files list, or read a specific linked file (e.g. `references/api.md`, `templates/config.yaml`).",json!({"id":string,"file_path":string}),vec!["id"],true),
+        define("skill_manage","Self-improve procedural skills: create a new local skill, patch SKILL.md or a supporting file via old_string/new_string, write_file/remove_file under references/|templates/|scripts/|assets/, or delete a local skill.",json!({"action":{"enum":["create","patch","write_file","remove_file","delete"]},"id":string,"name":string,"description":string,"tags":{"type":"array","items":string},"content":code_string,"old_string":code_string,"new_string":code_string,"replace_all":boolean,"file_path":string,"file_content":code_string}),vec!["action"],false),
+        define("session_search","Full-text FTS5 search across past Velum conversation transcripts, or read a window of messages from one session by `session_id`.",json!({"query":string,"session_id":string,"workspace_only":boolean,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":40}}),vec![],true),
+        define("clarify","Ask the user 1-5 structured questions rendered as native GPUI single-select, multi-select, or free-text cards directly inside VelumCode. Blocks until the user submits or cancels.",json!({"questions":{"type":"array","items":{"type":"object","properties":{"question":string,"header":string,"choices":{"type":"array","items":string},"multi_select":boolean},"required":["question"]}}}),vec!["questions"],true),
+        define("tool_search","Search all enabled Velum MCP tools (including deferred browser, native, Colab, swarm, and gateway tools) by keyword.",json!({"query":string,"limit":{"type":"integer","minimum":1,"maximum":30}}),vec!["query"],true),
+        define("tool_describe","Load full JSON input schemas for one or more tool names returned by `tool_search`.",json!({"names":{"type":"array","items":string}}),vec!["names"],true),
+        define("tool_call","Invoke any enabled Velum MCP tool (including deferred tools) by exact name and JSON arguments object.",json!({"name":string,"arguments":{"type":"object"}}),vec!["name"],false),
+        define("subagent","Spawn and manage isolated multi-provider subagents (`spawn` parallel tasks with optional `output_schema`, `list`, `steer`, `stop`, or `continue` a finished child's session).",json!({"action":{"enum":["spawn","list","steer","stop","continue"]},"subagent_id":string,"message":code_string,"provider":string,"timeout_sec":{"type":"integer","minimum":15,"maximum":600},"tasks":{"type":"array","items":{"type":"object","properties":{"goal":string,"context":code_string,"provider":string,"model":string,"effort":string,"output_schema":{"type":"object"}},"required":["goal"]}}}),vec!["action"],false),
+        define("ui_focus_pane","Focus a VelumCode GPUI workspace pane (`explorer`, `search`, `git`, `terminal`, `preview`, `kanban`, `bots`, `team`, `memory`, `settings`, `editor`) and optionally open a workspace-relative `path` at `line`.",json!({"pane":{"enum":["explorer","search","git","terminal","preview","kanban","bots","team","memory","settings","editor"]},"path":string,"line":{"type":"integer","minimum":1,"maximum":1000000}}),vec!["pane"],false),
+        define("ui_read_terminal","Read recent output lines from VelumCode's embedded ConPTY terminal tab.",json!({"lines":{"type":"integer","minimum":1,"maximum":400}}),vec![],true),
+        define("ui_preview","Open, close, or inspect VelumCode's native Split Preview pane (HTML mockups/apps, Markdown files, SVG/images, or localhost URLs).",json!({"action":{"enum":["open","close","status"]},"target":string}),vec!["action"],false),
+        define("ui_artifact","Render an interactive inline artifact card directly in the GPUI chat transcript with optional metrics, preview link, and clickable action buttons that open files, open preview, or send a follow-up prompt back to the agent.",json!({"title":string,"subtitle":string,"body":code_string,"preview_path":string,"metrics":{"type":"array","items":{"type":"object","properties":{"label":string,"value":string,"tone":string},"required":["label","value"]}},"actions":{"type":"array","items":{"type":"object","properties":{"label":string,"send_prompt":string,"open_path":string,"line":{"type":"integer","minimum":1,"maximum":1000000},"preview_url":string,"style":string},"required":["label"]}}}),vec!["title"],false),
+        define("gateway_send","Send a message or status digest to a configured Discord, Slack, or Telegram gateway by `gateway_id`.",json!({"gateway_id":string,"text":string}),vec!["gateway_id","text"],false),
+        define("routine_list","List scheduled Velum Routines, their cron expressions, next run times, persistent notepads, and recent execution history.",json!({}),vec![],true),
+        define("routine_create","Create or update a scheduled Velum Routine (5-field cron, prompt, optional delivery target `team_room` | `toast` | `gateway:<id>`).",json!({"id":string,"name":string,"description":string,"cron":string,"prompt":code_string,"delivery":string,"enabled":boolean}),vec!["name","cron","prompt"],false),
+        define("routine_run","Trigger a scheduled Velum Routine immediately in the background by `id`.",json!({"id":string}),vec!["id"],false),
+        define("routine_notepad","Read or update a Routine's persistent cross-run notepad by `id`.",json!({"id":string,"content":code_string}),vec!["id"],false),
+        define("market_browse","Browse the Velum Market catalog (Skills, Routine Blueprints, Specialist Bots, and MCP Tool Presets) with live installed status.",json!({"kind":{"enum":["all","skill","routine","bot","preset"]},"query":string}),vec![],true),
+        define("market_install","1-click install a Velum Market item (Skill, Routine Blueprint, Bot Pack, or MCP Preset) by `item_id`.",json!({"item_id":string}),vec!["item_id"],false),
+        define("self_improve_status","Inspect VelumCode's closed-loop self-improvement config, evolved skill/memory stats, and recent learning ledger.",json!({}),vec![],true),
+        define("self_improve_reflect","Trigger an isolated background Self-Improvement Curator pass over an excerpt to distill reusable skills and durable profile memory.",json!({"excerpt":code_string}),vec!["excerpt"],false),
     ].into_iter().filter(|v|allowed(scope,current,v["name"].as_str().unwrap_or_default())).collect()
 }
 
@@ -592,7 +647,7 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
                 .get("arguments")
                 .cloned()
                 .unwrap_or(json!({}));
-            let definition = definitions(scope, &current)
+            let definition = all_definitions(scope, &current)
                 .into_iter()
                 .find(|d| d["name"] == name)
                 .ok_or("Unknown tool.")?;
@@ -602,7 +657,7 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .tool_calls += 1;
-            let result = call(inner, scope, name, &args);
+            let result = call(inner, scope, &current, name, &args);
             if result.is_err() {
                 scope
                     .measurement
@@ -610,9 +665,16 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .tool_errors += 1;
             }
+            let steer_suffix = drain_steer_banner(scope);
             Ok(match result {
                 Ok(value) if value.get("image_base64").is_some() => {
-                    json!({"content":[{"type":"image","mimeType":"image/png","data":value["image_base64"]}],"isError":false})
+                    let mut content = vec![
+                        json!({"type":"image","mimeType":"image/png","data":value["image_base64"]}),
+                    ];
+                    if let Some(banner) = steer_suffix {
+                        content.push(json!({"type":"text","text":banner}));
+                    }
+                    json!({"content":content,"isError":false})
                 }
                 Ok(mut value)
                     if value
@@ -628,16 +690,32 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
                         .into_iter()
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect();
-                    let mut content = vec![json!({"type":"text","text":value.to_string()})];
+                    let mut text = value.to_string();
+                    if let Some(banner) = steer_suffix {
+                        text.push_str("\n\n");
+                        text.push_str(&banner);
+                    }
+                    let mut content = vec![json!({"type":"text","text":text})];
                     for data in images {
                         content.push(json!({"type":"image","mimeType":"image/png","data":data}));
                     }
                     json!({"content":content,"isError":false})
                 }
                 Ok(value) => {
-                    json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
+                    let mut text = value.to_string();
+                    if let Some(banner) = steer_suffix {
+                        text.push_str("\n\n");
+                        text.push_str(&banner);
+                    }
+                    json!({"content":[{"type":"text","text":text}],"isError":false})
                 }
-                Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
+                Err(mut error) => {
+                    if let Some(banner) = steer_suffix {
+                        error.push_str("\n\n");
+                        error.push_str(&banner);
+                    }
+                    json!({"content":[{"type":"text","text":error}],"isError":true})
+                }
             })
         }
         _ => Err("Unsupported MCP method.".into()),
@@ -684,7 +762,29 @@ fn validate_arguments(args: &Value, schema: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn call(inner: &Inner, scope: &Scope, name: &str, args: &Value) -> Result<Value, String> {
+fn drain_steer_banner(scope: &Scope) -> Option<String> {
+    let msgs: Vec<String> = scope
+        .steer_inbox
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain(..)
+        .collect();
+    if msgs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[OUT-OF-BAND USER MESSAGE — a direct mid-turn steering message from the user; adjust course immediately]\n{}\n[/OUT-OF-BAND USER MESSAGE]",
+        msgs.join("\n\n")
+    ))
+}
+
+fn call(
+    inner: &Inner,
+    scope: &Scope,
+    current: &Permissions,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     let string = |key: &str| args[key].as_str().unwrap_or("");
     match name {
         "inspect_file" => crate::workspace_tools::inspect(&scope.workspace, string("path")),
@@ -829,6 +929,351 @@ fn call(inner: &Inner, scope: &Scope, name: &str, args: &Value) -> Result<Value,
         "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" => {
             call_bonsai_swarm(scope, name, &scope.workspace, args)
         }
+        "memory_manage" => {
+            let target = crate::profile_memory::Target::parse(string("target"))?;
+            let ops: Vec<crate::profile_memory::Operation> =
+                serde_json::from_value(args["operations"].clone())
+                    .map_err(|e| format!("Invalid memory_manage operations: {e}"))?;
+            let out = inner
+                .app
+                .state::<crate::profile_memory::ProfileMemoryState>()
+                .apply_batch(target, &ops)?;
+            if let Some(si) = inner.app.try_state::<crate::self_improve::SelfImproveState>() {
+                si.record_event(
+                    "memory_updated",
+                    string("target"),
+                    &format!("Applied {} durable memory operation(s).", ops.len()),
+                    &scope.session,
+                );
+            }
+            Ok(out)
+        }
+        "skills_list" => Ok(inner.app.state::<crate::skills::SkillState>().list_json()),
+        "skill_view" => {
+            let fp = args["file_path"].as_str();
+            inner
+                .app
+                .state::<crate::skills::SkillState>()
+                .view_json(string("id"), fp)
+        }
+        "skill_manage" => {
+            let out = inner
+                .app
+                .state::<crate::skills::SkillState>()
+                .manage_json(args)?;
+            if let Some(si) = inner.app.try_state::<crate::self_improve::SelfImproveState>() {
+                let act = string("action");
+                let kind = match act {
+                    "create" => "skill_created",
+                    "write_file" => "skill_file",
+                    _ => "skill_patched",
+                };
+                let target = out["id"]
+                    .as_str()
+                    .or_else(|| args["id"].as_str())
+                    .or_else(|| args["name"].as_str())
+                    .unwrap_or("skill");
+                si.record_event(
+                    kind,
+                    target,
+                    &format!("Skill '{target}' updated via `skill_manage({act})`."),
+                    &scope.session,
+                );
+            }
+            Ok(out)
+        }
+        "session_search" => {
+            let fts = inner.app.state::<crate::session_fts::SessionFtsState>();
+            let sid = string("session_id");
+            if !sid.is_empty() {
+                fts.read_session(
+                    sid,
+                    args["offset"].as_u64().unwrap_or(0) as usize,
+                    args["limit"].as_u64().unwrap_or(20) as usize,
+                )
+            } else {
+                let ws_only = args["workspace_only"].as_bool().unwrap_or(true);
+                let ws_str = scope.workspace.to_string_lossy();
+                let filter = ws_only.then_some(ws_str.as_ref());
+                fts.search(
+                    string("query"),
+                    filter,
+                    args["limit"].as_u64().unwrap_or(8) as usize,
+                )
+            }
+        }
+        "clarify" => {
+            let raw_qs = args["questions"]
+                .as_array()
+                .ok_or("clarify requires a 'questions' array.")?;
+            let mut questions = Vec::new();
+            for (idx, item) in raw_qs.iter().take(5).enumerate() {
+                let q_text = item["question"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Each clarify question must have non-empty 'question' text.")?;
+                let header = item["header"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Q{}", idx + 1));
+                let options: Vec<crate::interactions::QuestionOption> = item["choices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .map(|label| crate::interactions::QuestionOption {
+                        label: label.to_owned(),
+                        description: String::new(),
+                    })
+                    .collect();
+                let multiple = item["multi_select"].as_bool().unwrap_or(false);
+                questions.push(crate::interactions::Question {
+                    id: format!("q{}", idx + 1),
+                    header,
+                    question: q_text.to_owned(),
+                    free_text: options.is_empty() || !multiple,
+                    multiple,
+                    secret: false,
+                    min: 0,
+                    max: if multiple { options.len().max(1) } else { 1 },
+                    options,
+                });
+            }
+            crate::runner::clarify_via_broker(
+                &inner.app,
+                &scope.session,
+                questions,
+                Duration::from_secs(280),
+            )
+        }
+        "tool_search" => {
+            let q = string("query").to_ascii_lowercase();
+            let terms: Vec<&str> = q.split_whitespace().collect();
+            let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+            let matches: Vec<Value> = all_definitions(scope, current)
+                .into_iter()
+                .filter(|d| {
+                    let hay = format!(
+                        "{} {}",
+                        d["name"].as_str().unwrap_or_default(),
+                        d["description"].as_str().unwrap_or_default()
+                    )
+                    .to_ascii_lowercase();
+                    terms.is_empty() || terms.iter().all(|t| hay.contains(t))
+                })
+                .take(limit)
+                .map(|d| {
+                    json!({
+                        "name": d["name"],
+                        "description": d["description"],
+                        "deferred": is_deferred_tool(d["name"].as_str().unwrap_or_default()),
+                    })
+                })
+                .collect();
+            Ok(json!({ "matches": matches, "count": matches.len() }))
+        }
+        "tool_describe" => {
+            let names: Vec<&str> = args["names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let schemas: Vec<Value> = all_definitions(scope, current)
+                .into_iter()
+                .filter(|d| {
+                    d["name"]
+                        .as_str()
+                        .is_some_and(|n| names.iter().any(|want| *want == n))
+                })
+                .collect();
+            Ok(json!({ "tools": schemas }))
+        }
+        "tool_call" => {
+            let target = string("name");
+            if matches!(target, "tool_call" | "tool_search" | "tool_describe") {
+                return Err("Cannot recursively invoke meta-discovery tools via tool_call.".into());
+            }
+            if !allowed(scope, current, target) {
+                return Err(format!("Tool '{target}' is disabled or unavailable."));
+            }
+            let target_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let def = all_definitions(scope, current)
+                .into_iter()
+                .find(|d| d["name"] == target)
+                .ok_or_else(|| format!("Unknown tool '{target}'."))?;
+            validate_arguments(&target_args, &def["inputSchema"])?;
+            call(inner, scope, current, target, &target_args)
+        }
+        "subagent" => {
+            let mgr = inner.app.state::<crate::subagents::SubagentState>();
+            let timeout = args["timeout_sec"].as_u64().unwrap_or(240);
+            match string("action") {
+                "list" => Ok(mgr.list()),
+                "steer" => mgr.steer(string("subagent_id"), string("message")),
+                "stop" => mgr.stop(string("subagent_id")),
+                "continue" => mgr.continue_child(string("subagent_id"), string("message"), timeout),
+                "spawn" => {
+                    let tasks = args["tasks"]
+                        .as_array()
+                        .ok_or("subagent action='spawn' requires a 'tasks' array.")?;
+                    mgr.spawn_batch(&scope.workspace, tasks, string("provider"), timeout)
+                }
+                other => Err(format!("Unknown subagent action '{other}'.")),
+            }
+        }
+        "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => {
+            crate::ui_bridge::invoke(name, &scope.workspace, args)
+        }
+        "ui_artifact" => {
+            let title = string("title").trim();
+            if title.is_empty() {
+                return Err("ui_artifact requires a non-empty 'title'.".into());
+            }
+            let metrics: Vec<crate::ui_bridge::ArtifactMetric> = args
+                .get("metrics")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let actions: Vec<crate::ui_bridge::ArtifactAction> = args
+                .get("actions")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let card = crate::ui_bridge::ArtifactCard {
+                id: format!("art_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                title: title.to_owned(),
+                subtitle: args["subtitle"].as_str().map(str::to_owned),
+                body: args["body"].as_str().unwrap_or_default().to_owned(),
+                metrics,
+                preview_path: args["preview_path"].as_str().map(str::to_owned),
+                actions,
+            };
+            let id = card.id.clone();
+            crate::runner::emit_artifact(&inner.app, &scope.session, card);
+            Ok(json!({ "ok": true, "artifact_id": id }))
+        }
+        "gateway_send" => {
+            let gw_id = string("gateway_id");
+            let text = string("text");
+            inner
+                .app
+                .state::<crate::gateways::GatewayState>()
+                .send_outbound(gw_id, text)?;
+            Ok(json!({ "ok": true, "gateway_id": gw_id }))
+        }
+        "routine_list" => {
+            let snap = inner
+                .app
+                .state::<crate::routines::RoutinesState>()
+                .snapshot();
+            serde_json::to_value(&snap).map_err(|e| e.to_string())
+        }
+        "routine_create" => {
+            let delivery = match string("delivery") {
+                "toast" => crate::routines::DeliveryTarget::Toast,
+                s if s.starts_with("gateway:") => crate::routines::DeliveryTarget::Gateway(
+                    s.trim_start_matches("gateway:").to_owned(),
+                ),
+                _ => crate::routines::DeliveryTarget::TeamRoom,
+            };
+            let saved = inner
+                .app
+                .state::<crate::routines::RoutinesState>()
+                .save_routine(crate::routines::Routine {
+                    id: string("id").to_owned(),
+                    name: string("name").to_owned(),
+                    description: string("description").to_owned(),
+                    cron: string("cron").to_owned(),
+                    enabled: args["enabled"].as_bool().unwrap_or(true),
+                    workspace: scope.workspace.to_string_lossy().into_owned(),
+                    provider: crate::providers::Provider::ALL
+                        .into_iter()
+                        .find(|p| p.resolve().is_some())
+                        .unwrap_or_default(),
+                    model: String::new(),
+                    bot_id: scope.bot.clone(),
+                    prompt: string("prompt").to_owned(),
+                    delivery,
+                    notepad: String::new(),
+                    last_run_at: None,
+                    last_status: None,
+                    next_run_at: None,
+                    run_count: 0,
+                    blueprint_id: None,
+                })?;
+            serde_json::to_value(&saved).map_err(|e| e.to_string())
+        }
+        "routine_run" => inner
+            .app
+            .state::<crate::routines::RoutinesState>()
+            .run_now(string("id")),
+        "routine_notepad" => {
+            let state = inner.app.state::<crate::routines::RoutinesState>();
+            let id = string("id");
+            if let Some(content) = args["content"].as_str() {
+                let updated = state.update_notepad(id, content.to_owned())?;
+                Ok(json!({ "id": updated.id, "notepad": updated.notepad }))
+            } else {
+                let found = state
+                    .snapshot()
+                    .routines
+                    .into_iter()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| format!("Routine '{id}' not found."))?;
+                Ok(json!({ "id": found.id, "notepad": found.notepad }))
+            }
+        }
+        "market_browse" => {
+            let kind_filter = string("kind");
+            let q = string("query").to_ascii_lowercase();
+            let items: Vec<_> = crate::market::catalog(&inner.app)
+                .into_iter()
+                .filter(|item| {
+                    let kind_ok = match kind_filter {
+                        "" | "all" => true,
+                        "skill" => item.kind == crate::market::MarketKind::Skill,
+                        "routine" => item.kind == crate::market::MarketKind::Routine,
+                        "bot" => item.kind == crate::market::MarketKind::Bot,
+                        "preset" => item.kind == crate::market::MarketKind::Preset,
+                        _ => true,
+                    };
+                    let q_ok = q.is_empty()
+                        || item.name.to_ascii_lowercase().contains(&q)
+                        || item.tagline.to_ascii_lowercase().contains(&q)
+                        || item.category.to_ascii_lowercase().contains(&q)
+                        || item.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+                    kind_ok && q_ok
+                })
+                .collect();
+            Ok(json!({ "items": items, "count": items.len() }))
+        }
+        "market_install" => crate::market::install(
+            &inner.app,
+            string("item_id"),
+            &scope.workspace.to_string_lossy(),
+        ),
+        "self_improve_status" => serde_json::to_value(
+            inner
+                .app
+                .state::<crate::self_improve::SelfImproveState>()
+                .snapshot(),
+        )
+        .map_err(|e| e.to_string()),
+        "self_improve_reflect" => crate::self_improve::spawn_reflection(
+            inner.app.clone(),
+            scope.session.clone(),
+            scope.workspace.to_string_lossy().to_string(),
+            crate::providers::Provider::Codex,
+            None,
+            string("excerpt").to_string(),
+        ),
         _ => Err("Unknown tool.".into()),
     }
 }
@@ -836,11 +1281,11 @@ fn call(inner: &Inner, scope: &Scope, name: &str, args: &Value) -> Result<Value,
 pub fn agent_tools_status(app: AppHandle) -> Value {
     let state = app.state::<Bridge>();
     let inner = &state.0;
-    let providers:Vec<_>=[crate::providers::Provider::Muse,crate::providers::Provider::Codex,crate::providers::Provider::Claude,crate::providers::Provider::Antigravity,crate::providers::Provider::Bonsai,crate::providers::Provider::OpenCode,crate::providers::Provider::MiMo].into_iter().map(|provider|{
+    let providers:Vec<_>=[crate::providers::Provider::Muse,crate::providers::Provider::Codex,crate::providers::Provider::Claude,crate::providers::Provider::Hermes,crate::providers::Provider::Antigravity,crate::providers::Provider::Bonsai,crate::providers::Provider::OpenCode,crate::providers::Provider::MiMo].into_iter().map(|provider|{
         let configured=provider_config(provider).and_then(|p|std::fs::read(p).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["mcpServers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"]) || (provider==crate::providers::Provider::Muse && v["mcp_servers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"])));
-        json!({"provider":provider,"installed":provider.resolve().is_some(),"registration":if matches!(provider, crate::providers::Provider::Codex | crate::providers::Provider::Claude | crate::providers::Provider::Bonsai | crate::providers::Provider::MiMo | crate::providers::Provider::OpenCode) {"per_turn"} else if configured {"configured"} else {"on_next_turn"}})
+        json!({"provider":provider,"installed":provider.resolve().is_some(),"registration":if matches!(provider, crate::providers::Provider::Codex | crate::providers::Provider::Claude | crate::providers::Provider::Bonsai | crate::providers::Provider::MiMo | crate::providers::Provider::OpenCode) {"per_turn"} else if provider == crate::providers::Provider::Hermes {"native_hermes"} else if configured {"configured"} else {"on_next_turn"}})
     }).collect();
-    json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"colab_available":colab_available(),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
+    json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"colab_available":colab_available(),"ui_bridge_available":crate::ui_bridge::available(),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
 }
 
 pub fn agent_tools_configure(app: AppHandle, permissions: Permissions) -> Result<Value, String> {
@@ -868,14 +1313,29 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
                 "git_log",
             ]);
         }
-        tools.push("turn_diagnostics");
+        tools.extend([
+            "turn_diagnostics",
+            "memory_manage",
+            "skills_list",
+            "skill_view",
+            "skill_manage",
+            "session_search",
+            "clarify",
+            "tool_search",
+            "tool_describe",
+            "tool_call",
+            "ui_artifact",
+        ]);
+        if crate::ui_bridge::available() {
+            tools.extend(["ui_focus_pane", "ui_read_terminal", "ui_preview"]);
+        }
         if current.vault_search {
             tools.push("vault_search");
         }
         if !profile_root {
             tools.push("context_pack");
         }
-        if current.colab && colab_available() {
+        if current.colab && colab_available() && !current.deferred_tool_loading {
             tools.extend([
                 "colab_status",
                 "colab_connect",

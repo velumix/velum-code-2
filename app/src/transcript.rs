@@ -14,6 +14,9 @@ use crate::{markdown_style, palette as c, render_entry, sample::Entry, CONTENT_W
 /// Emitted when the user interacts with a transcript entry (open file, diff, copy notice).
 pub enum TranscriptEvent {
     OpenFile(String),
+    OpenFileAt(String, usize),
+    OpenPreview(String),
+    SendPrompt(String),
     OpenDiff,
     /// Put an earlier prompt back into the composer for editing.
     EditMessage(String),
@@ -116,6 +119,18 @@ impl Transcript {
 
     pub(crate) fn emit_open_file(&mut self, path: String, cx: &mut Context<Self>) {
         cx.emit(TranscriptEvent::OpenFile(path));
+    }
+
+    pub(crate) fn emit_open_file_at(&mut self, path: String, line: usize, cx: &mut Context<Self>) {
+        cx.emit(TranscriptEvent::OpenFileAt(path, line));
+    }
+
+    pub(crate) fn emit_open_preview(&mut self, target: String, cx: &mut Context<Self>) {
+        cx.emit(TranscriptEvent::OpenPreview(target));
+    }
+
+    pub(crate) fn emit_send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        cx.emit(TranscriptEvent::SendPrompt(prompt));
     }
 
     pub(crate) fn emit_open_diff(&mut self, cx: &mut Context<Self>) {

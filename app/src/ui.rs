@@ -21,8 +21,8 @@ use gpui::{px, rems, Pixels, Styled};
 pub const ROW_COMPACT: Pixels = px(22.);
 pub const ROW: Pixels = px(28.);
 pub const ROW_TALL: Pixels = px(34.);
-pub const RADIUS_CONTROL: Pixels = px(6.);
-pub const RADIUS_SURFACE: Pixels = px(8.);
+pub const RADIUS_CONTROL: Pixels = px(8.);
+pub const RADIUS_SURFACE: Pixels = px(12.);
 
 pub trait UiStyled: Styled + Sized {
     fn text_body(self) -> Self {

@@ -8,6 +8,8 @@ use crate::status_monitor::RunMonitor;
 #[derive(Clone)]
 pub enum Entry {
     User(SharedString),
+    Steer(SharedString),
+    Artifact(Box<crate::backend::ArtifactCard>),
     Thinking {
         label: SharedString,
         body: SharedString,

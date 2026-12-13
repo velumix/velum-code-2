@@ -12,6 +12,7 @@ pub enum Provider {
     Muse,
     Codex,
     Claude,
+    Hermes,
     Antigravity,
     Bonsai,
     OpenCode,
@@ -22,10 +23,11 @@ pub enum Provider {
 
 impl Provider {
     /// Every provider, in picker display order.
-    pub const ALL: [Provider; 9] = [
+    pub const ALL: [Provider; 10] = [
         Provider::Muse,
         Provider::Codex,
         Provider::Claude,
+        Provider::Hermes,
         Provider::Antigravity,
         Provider::Bonsai,
         Provider::OpenCode,
@@ -39,6 +41,7 @@ impl Provider {
             Self::Muse => "muse",
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Hermes => "hermes",
             Self::Antigravity => "agy",
             Self::Bonsai => "bonsai",
             Self::OpenCode => "opencode",
@@ -52,6 +55,7 @@ impl Provider {
             Self::Muse => "Muse",
             Self::Codex => "Codex",
             Self::Claude => "Claude",
+            Self::Hermes => "Hermes",
             Self::Antigravity => "Antigravity",
             Self::Bonsai => "Bonsai",
             Self::OpenCode => "OpenCode",
@@ -81,6 +85,20 @@ impl Provider {
         paths.push(crate::pty::home_dir().join(".local/bin"));
         // MiMo Code's installer drops `mimo.exe` here without touching PATH.
         paths.push(crate::pty::home_dir().join(".mimocode/bin"));
+        if self == Self::Hermes {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                paths.push(PathBuf::from(&local).join("Microsoft/WindowsApps"));
+                paths.push(PathBuf::from(&local).join("hermes/bin"));
+            }
+            if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("NousResearchInc.HermesAgent_") {
+                        paths.push(entry.path().join("app/resources/agent-payload/bin"));
+                    }
+                }
+            }
+        }
         let extensions = if cfg!(windows) {
             vec![".exe", ".cmd", ".bat", ".com", ".ps1", ""]
         } else {
@@ -123,6 +141,9 @@ impl Provider {
         if self == Self::SillyTavern {
             return "SillyTavern bridge was not found. Run scripts/install-sillytavern.ps1 from the Velum Code repo, start SillyTavern, then refresh.".into();
         }
+        if self == Self::Hermes {
+            return "Hermes Agent CLI was not found. Install Hermes (https://hermes-agent.nousresearch.com/docs) and refresh.".into();
+        }
         format!("{} CLI was not found. Install `{}` and sign in using the Terminal view, then try again.", self.label(), self.command())
     }
     pub fn input(self, prompt: &str) -> String {
@@ -140,6 +161,7 @@ impl Provider {
             Provider::Muse => "https://github.com/velumix/VelumCode#providers",
             Provider::Codex => "https://developers.openai.com/codex/cli/",
             Provider::Claude => "https://code.claude.com/docs/en/overview",
+            Provider::Hermes => "https://hermes-agent.nousresearch.com/docs",
             Provider::Antigravity => "https://antigravity.google/docs/getting-started?tab=cli",
             Provider::Bonsai => "http://localhost:8080",
             Provider::OpenCode => "https://opencode.ai/docs",
@@ -154,6 +176,7 @@ impl Provider {
             Provider::Muse => Some("muse login"),
             Provider::Codex => Some("codex login"),
             Provider::Claude => Some("claude auth login"),
+            Provider::Hermes => Some("hermes login"),
             Provider::Antigravity => Some("agy"),
             Provider::OpenCode => Some("opencode auth login"),
             Provider::MiMo => Some("mimo auth login"),
@@ -166,6 +189,7 @@ impl Provider {
             Provider::Muse => Some("muse logout"),
             Provider::Codex => Some("codex logout"),
             Provider::Claude => Some("claude auth logout"),
+            Provider::Hermes => Some("hermes logout"),
             Provider::OpenCode => Some("opencode auth logout"),
             Provider::MiMo => Some("mimo auth logout"),
             Provider::Antigravity | Provider::Bonsai | Provider::SubQ | Provider::SillyTavern => {
@@ -177,6 +201,7 @@ impl Provider {
     pub fn auth_kind_label(self) -> &'static str {
         match self {
             Provider::Claude => "OAuth",
+            Provider::Hermes => "Multi-Provider / Portal",
             Provider::Antigravity => "Google OAuth",
             Provider::Codex => "ChatGPT OAuth",
             Provider::Muse => "Meta OAuth",
@@ -354,6 +379,31 @@ pub fn exec_command(
                 cmd.env("VELUM_SUBQ_KEY_FILE", file);
             }
             cmd.stdin(std::fs::File::open(prompt).map_err(|e| e.to_string())?);
+        }
+        Provider::Hermes => {
+            // Hermes Agent one-shot JSONL stream (`hermes chat --query-file <file> --oneshot --format stream-json`).
+            // Session IDs are emitted on `system/init` and terminal `result`, and resumed with `--resume`.
+            cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+            cmd.args([
+                "chat",
+                "--query-file",
+            ])
+            .arg(prompt)
+            .args([
+                "--oneshot",
+                "--format",
+                "stream-json",
+                "--in",
+            ])
+            .arg(workspace);
+            cmd.args(options.args(provider));
+            if !session.is_empty() {
+                cmd.arg("--resume").arg(session);
+            }
+            if yolo {
+                cmd.arg("--yolo");
+            }
+            cmd.stdin(Stdio::null());
         }
         Provider::SillyTavern => {
             // The bridge (`sillytavern run --format json`, prompt on stdin)

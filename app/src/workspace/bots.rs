@@ -561,6 +561,9 @@ fn supported_efforts_for(provider: Provider, catalog_efforts: Option<&[String]>)
         Provider::Claude | Provider::Antigravity => {
             vec!["low", "medium", "high", "xhigh", "max"]
         }
+        Provider::Hermes => {
+            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        }
         Provider::SubQ => vec!["low", "high", "max"],
         Provider::Bonsai => vec!["none", "low", "medium", "xhigh"],
         _ => vec!["low", "medium", "high"],

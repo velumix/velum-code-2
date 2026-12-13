@@ -448,6 +448,52 @@ impl Workspace {
         }
     }
 
+    /// Injects the composer text into the currently running turn as an out-of-band
+    /// steering message without cancelling or resetting the turn.
+    pub(crate) fn steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().trim().to_string();
+        if text.is_empty() || self.threads.is_empty() {
+            return;
+        }
+        let Some(thread) = self.threads.get(self.active) else {
+            return;
+        };
+        let (Backend::Ready { app, .. }, Some(session)) = (&self.backend, thread.session.clone())
+        else {
+            return;
+        };
+        match backend::steer_session(app, &session, text) {
+            Ok(()) => {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                if let Some(active_thread) = self.threads.get_mut(self.active) {
+                    active_thread.draft.clear();
+                }
+                self.toast(
+                    "Steer queued — arrives after current tool call.",
+                    super::ToastKind::Info,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.toast(err, super::ToastKind::Error, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Sends a prompt directly (e.g. from an interactive Artifact Card button).
+    pub(crate) fn send_direct_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer
+            .update(cx, |state, cx| state.set_value(prompt, window, cx));
+        self.send(window, cx);
+    }
+
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
         // While editing a queued message, Enter updates it in place instead
@@ -844,6 +890,12 @@ impl Workspace {
                     self.threads[ix].title = title_from(&prompt).into();
                 }
                 self.push(ix, Entry::User(prompt.into()), cx);
+            }
+            Update::SteerInjected(text) => {
+                self.push(ix, Entry::Steer(text.into()), cx);
+            }
+            Update::Artifact(card) => {
+                self.push(ix, Entry::Artifact(card), cx);
             }
             Update::ProviderProgress {
                 phase,

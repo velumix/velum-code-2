@@ -88,6 +88,12 @@ pub enum AgentEvent {
     UserMessage {
         text: String,
     },
+    SteerInjected {
+        text: String,
+    },
+    Artifact {
+        card: crate::ui_bridge::ArtifactCard,
+    },
     AssistantDelta {
         text: String,
     },

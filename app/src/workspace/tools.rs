@@ -3,7 +3,9 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    h_flex,
+    input::Textarea,
+    v_flex, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
 
 use crate::backend::{self, Provider, ToolBridgePermissions};
@@ -392,12 +394,19 @@ impl Workspace {
         p_swarm.swarm = !perms.swarm;
         let mut p_colab = perms.clone();
         p_colab.colab = !perms.colab;
+        let mut p_deferred = perms.clone();
+        p_deferred.deferred_tool_loading = !perms.deferred_tool_loading;
 
+        let ui_ok = status
+            .as_ref()
+            .and_then(|s| s["ui_bridge_available"].as_bool())
+            .unwrap_or(false);
         let caps_summary = format!(
-            "Browser: {} · Native OS: {} · Google Colab MCP: {}",
+            "Browser: {} · Native OS: {} · Colab: {} · UI Bridge: {}",
             if browser_ok { "ready" } else { "unavailable" },
             if native_ok { "ready" } else { "unavailable" },
-            if colab_ok { "ready" } else { "unavailable" }
+            if colab_ok { "ready" } else { "unavailable" },
+            if ui_ok { "ready" } else { "off" }
         );
 
         root = root.child(
@@ -546,6 +555,14 @@ impl Workspace {
                     "Allow OS-level pointer and keyboard automation via native bridge.",
                     perms.native_control,
                     p_ctrl,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-deferred",
+                    "Deferred Tool Loading",
+                    "Keep base MCP schema lean for prompt caching; load Browser, Colab, Native & Swarm tools on demand via tool_search.",
+                    perms.deferred_tool_loading,
+                    p_deferred,
                     true,
                 )),
         );
@@ -758,6 +775,288 @@ impl Workspace {
                         }),
                 ),
         );
+
+        // Card 4: Interactive Omnichannel Gateways & Inbound Webhooks Manager
+        if let crate::Backend::Ready { app, .. } = &self.backend {
+            let gw_snap = backend::gateways_snapshot(app);
+            let active_kind = self.gw_kind.clone();
+            let kind_btn = |id: &'static str, label: &'static str, kind: backend::GatewayKind| {
+                let on = active_kind == kind;
+                let btn = Button::new(id).xsmall().label(label);
+                let btn = if on { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.gw_kind = kind.clone();
+                    cx.notify();
+                }))
+            };
+
+            let mut gw_card = v_flex()
+                .radius_surface()
+                .bg(c::surface())
+                .border_1()
+                .border_color(c::border())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px_3p5()
+                        .py_2p5()
+                        .bg(c::panel())
+                        .border_b_1()
+                        .border_color(c::border())
+                        .text_label()
+                        .font_semibold()
+                        .text_color(c::text())
+                        .child(format!(
+                            "Omnichannel Gateways ({}) & Inbound Webhooks ({})",
+                            gw_snap.gateways.len(),
+                            gw_snap.webhooks.len()
+                        )),
+                );
+
+            let mut inner = v_flex()
+                .px_3p5()
+                .py_3()
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(kind_btn("gw-k-discord", "Discord", backend::GatewayKind::Discord))
+                        .child(kind_btn("gw-k-slack", "Slack", backend::GatewayKind::Slack))
+                        .child(kind_btn("gw-k-tg", "Telegram", backend::GatewayKind::Telegram))
+                        .child(
+                            div()
+                                .w(px(170.))
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(Textarea::new(&self.gw_name_input).appearance(false)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(Textarea::new(&self.gw_secret_input).appearance(false)),
+                        )
+                        .child(
+                            Button::new("gw-add-btn")
+                                .primary()
+                                .xsmall()
+                                .label("Add Gateway")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(app) = this.app_handle() else {
+                                        return;
+                                    };
+                                    let name = this.gw_name_input.read(cx).value().trim().to_string();
+                                    let secret = this.gw_secret_input.read(cx).value().trim().to_string();
+                                    let cfg = backend::GatewayConfig {
+                                        name,
+                                        kind: this.gw_kind.clone(),
+                                        enabled: true,
+                                        workspace: this.workspace_path(),
+                                        secret,
+                                        mirror_team_room: true,
+                                        ..Default::default()
+                                    };
+                                    match backend::save_gateway(&app, cfg) {
+                                        Ok(saved) => {
+                                            this.gw_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.gw_secret_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.tools_notice = Some((
+                                                format!("Saved gateway '{}' (id: {}).", saved.name, saved.id),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => this.tools_notice = Some((e, true)),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            for (gi, gw) in gw_snap.gateways.iter().enumerate() {
+                let id_test = gw.id.clone();
+                let id_del = gw.id.clone();
+                let kind_label = format!("{:?}", gw.kind);
+                inner = inner.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .radius_control()
+                        .bg(c::bg())
+                        .border_1()
+                        .border_color(c::border())
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(c::surface())
+                                .text_caption()
+                                .text_color(c::accent())
+                                .child(kind_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_meta()
+                                .text_color(c::text())
+                                .child(format!("{} ({})", gw.name, gw.id)),
+                        )
+                        .child(
+                            Button::new(("gw-test", gi))
+                                .ghost()
+                                .xsmall()
+                                .label("Test")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        match backend::test_gateway(
+                                            &app,
+                                            &id_test,
+                                            "VelumCode 2.0 gateway test ping — connection healthy.",
+                                        ) {
+                                            Ok(()) => {
+                                                this.tools_notice = Some(("Test message delivered.".into(), false));
+                                            }
+                                            Err(e) => this.tools_notice = Some((e, true)),
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("gw-del", gi))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        let _ = backend::delete_gateway(&app, &id_del);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+            }
+
+            // Inbound Webhooks creator + list
+            inner = inner.child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(c::border())
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .radius_control()
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::bg())
+                            .px_1p5()
+                            .child(Textarea::new(&self.wh_name_input).appearance(false)),
+                    )
+                    .child(
+                        Button::new("wh-add-btn")
+                            .xsmall()
+                            .label("+ Create Webhook Route")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let Some(app) = this.app_handle() else {
+                                    return;
+                                };
+                                let name = this.wh_name_input.read(cx).value().trim().to_string();
+                                let route = backend::WebhookRoute {
+                                    name,
+                                    workspace: this.workspace_path(),
+                                    ..Default::default()
+                                };
+                                match backend::save_webhook(&app, route) {
+                                    Ok(saved) => {
+                                        this.wh_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.tools_notice = Some((
+                                            format!(
+                                                "Created webhook POST /api/webhooks/{} (Bearer {}).",
+                                                saved.id, saved.secret
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => this.tools_notice = Some((e, true)),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+            for (wi, wh) in gw_snap.webhooks.iter().enumerate() {
+                let copy_cmd = format!(
+                    "curl -X POST http://127.0.0.1/api/webhooks/{} -H 'Authorization: Bearer {}' -H 'Content-Type: application/json' -d '{{\"event\":\"ping\"}}'",
+                    wh.id, wh.secret
+                );
+                let id_del = wh.id.clone();
+                inner = inner.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .radius_control()
+                        .bg(c::bg())
+                        .border_1()
+                        .border_color(c::border())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(MONO)
+                                .text_caption()
+                                .text_color(c::text_muted())
+                                .child(format!("{} · POST /api/webhooks/{}", wh.name, wh.id)),
+                        )
+                        .child(
+                            Button::new(("wh-copy", wi))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label("Copy curl")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_cmd.clone(),
+                                    ));
+                                    this.tools_notice = Some((
+                                        "Copied webhook curl command with Bearer secret.".into(),
+                                        false,
+                                    ));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(("wh-del", wi))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        let _ = backend::delete_webhook(&app, &id_del);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+            }
+
+            gw_card = gw_card.child(inner);
+            root = root.child(gw_card);
+        }
 
         root.into_any_element()
     }

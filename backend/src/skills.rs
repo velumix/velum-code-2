@@ -582,3 +582,413 @@ pub fn skills_remove(state: State<SkillState>, id: String) -> Result<(), String>
 pub fn skills_save_local(state: State<SkillState>, draft: LocalDraft) -> Result<Installed, String> {
     state.save_local(draft)
 }
+
+fn valid_supporting_path(rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim().replace('\\', "/");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.len() > 160
+    {
+        return Err("Invalid supporting file path.".into());
+    }
+    let allowed_prefix = ["references/", "templates/", "scripts/", "assets/"]
+        .iter()
+        .any(|p| trimmed.starts_with(p));
+    if !allowed_prefix {
+        return Err(
+            "Supporting files must live under references/, templates/, scripts/, or assets/."
+                .into(),
+        );
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+impl SkillState {
+    fn files_dir(&self, id: &str) -> PathBuf {
+        self.root.join("files").join(id)
+    }
+
+    fn list_linked_files(&self, id: &str) -> Vec<String> {
+        let base = self.files_dir(id);
+        let mut found = Vec::new();
+        for sub in ["references", "templates", "scripts", "assets"] {
+            let dir = base.join(sub);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten().take(32) {
+                    if entry.path().is_file() {
+                        found.push(format!("{sub}/{}", entry.file_name().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Compact progressive-disclosure index injected into turn prompts so the
+    /// agent discovers available skills without dumping every SKILL.md upfront.
+    pub fn index_block(&self) -> String {
+        let installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut enabled: Vec<&Installed> = installed.values().filter(|s| s.enabled).collect();
+        if enabled.is_empty() {
+            return String::new();
+        }
+        enabled.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        let mut out = String::from(
+            "<velum-skills-index>\nAvailable procedural skills (call `skill_view(id)` to load full instructions when relevant; update or add procedures with `skill_manage`):\n",
+        );
+        for s in enabled.iter().take(48) {
+            let desc: String = s.manifest.description.chars().take(100).collect();
+            out.push_str(&format!("- `{}` — {}\n", s.manifest.id, desc));
+        }
+        out.push_str("</velum-skills-index>\n\n");
+        out
+    }
+
+    pub fn list_json(&self) -> serde_json::Value {
+        let installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut items: Vec<_> = installed
+            .values()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.manifest.id,
+                    "name": s.manifest.name,
+                    "description": s.manifest.description,
+                    "tags": s.manifest.tags,
+                    "enabled": s.enabled,
+                    "linked_files": self.list_linked_files(&s.manifest.id),
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        serde_json::json!({ "skills": items, "count": items.len() })
+    }
+
+    pub fn view_json(&self, id: &str, file_path: Option<&str>) -> Result<serde_json::Value, String> {
+        let skill = self
+            .installed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Skill '{id}' is not installed."))?;
+        let linked = self.list_linked_files(id);
+        if let Some(rel) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = valid_supporting_path(rel)?;
+            let full = self.files_dir(id).join(&safe);
+            let content = read_bounded(&full, MAX_SKILL_FILE)?;
+            return Ok(serde_json::json!({
+                "id": skill.manifest.id,
+                "file_path": rel,
+                "content": content,
+                "linked_files": linked,
+            }));
+        }
+        let body = self.body(&skill)?;
+        Ok(serde_json::json!({
+            "id": skill.manifest.id,
+            "name": skill.manifest.name,
+            "description": skill.manifest.description,
+            "tags": skill.manifest.tags,
+            "enabled": skill.enabled,
+            "content": body,
+            "linked_files": linked,
+        }))
+    }
+
+    /// Agent-driven skill self-improvement (`create`, `patch`, `write_file`, `remove_file`, `delete`).
+    pub fn manage_json(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let action = args["action"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "create" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("create requires a non-empty 'name'.")?;
+                let content = args["content"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("create requires non-empty 'content'.")?;
+                let (fm, _) = frontmatter(content);
+                let description = args["description"]
+                    .as_str()
+                    .or_else(|| fm.get("description").map(String::as_str))
+                    .unwrap_or("Procedural workflow skill")
+                    .chars()
+                    .take(500)
+                    .collect();
+                let id = args["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let tags: Vec<String> = args["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+                    .filter(|t| valid_tag(t))
+                    .take(8)
+                    .collect();
+                let saved = self.save_local(LocalDraft {
+                    id,
+                    name: name.to_owned(),
+                    description,
+                    tags,
+                    body: content.to_owned(),
+                })?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "create",
+                    "id": saved.manifest.id,
+                    "name": saved.manifest.name,
+                }))
+            }
+            "patch" => {
+                let id = args["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("patch requires 'id'.")?;
+                let old_string = args["old_string"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("patch requires non-empty 'old_string'.")?;
+                let new_string = args["new_string"]
+                    .as_str()
+                    .ok_or("patch requires 'new_string'.")?;
+                let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+
+                if let Some(rel) = args["file_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let safe = valid_supporting_path(rel)?;
+                    let full = self.files_dir(id).join(&safe);
+                    let current = read_bounded(&full, MAX_SKILL_FILE)?;
+                    let count = current.matches(old_string).count();
+                    if count == 0 {
+                        return Err(format!("old_string not found in {rel}."));
+                    }
+                    if !replace_all && count > 1 {
+                        return Err(format!(
+                            "old_string matched {count} times in {rel}; pass more context or replace_all=true."
+                        ));
+                    }
+                    let updated = if replace_all {
+                        current.replace(old_string, new_string)
+                    } else {
+                        current.replacen(old_string, new_string, 1)
+                    };
+                    if updated.len() > MAX_SKILL_FILE {
+                        return Err("Updated supporting file exceeds 32 KB limit.".into());
+                    }
+                    crate::storage::write_bytes(&full, updated.as_bytes())?;
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "patch",
+                        "id": id,
+                        "file_path": rel,
+                    }));
+                }
+
+                let skill = self
+                    .installed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| format!("Skill '{id}' is not installed."))?;
+                if skill.origin.is_some() {
+                    return Err(
+                        "Cannot patch a GitHub-managed skill in place; create a local skill copy instead."
+                            .into(),
+                    );
+                }
+                let current = self.body(&skill)?;
+                let count = current.matches(old_string).count();
+                if count == 0 {
+                    return Err("old_string not found in SKILL.md.".into());
+                }
+                if !replace_all && count > 1 {
+                    return Err(format!(
+                        "old_string matched {count} times in SKILL.md; pass more context or replace_all=true."
+                    ));
+                }
+                let updated = if replace_all {
+                    current.replace(old_string, new_string)
+                } else {
+                    current.replacen(old_string, new_string, 1)
+                };
+                let saved = self.save_local(LocalDraft {
+                    id: Some(skill.manifest.id),
+                    name: skill.manifest.name,
+                    description: skill.manifest.description,
+                    tags: skill.manifest.tags,
+                    body: updated,
+                })?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "patch",
+                    "id": saved.manifest.id,
+                }))
+            }
+            "write_file" => {
+                let id = args["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("write_file requires 'id'.")?;
+                let rel = args["file_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("write_file requires 'file_path'.")?;
+                let content = args["file_content"]
+                    .as_str()
+                    .or_else(|| args["content"].as_str())
+                    .ok_or("write_file requires 'file_content'.")?;
+                if content.len() > MAX_SKILL_FILE {
+                    return Err("Supporting file exceeds 32 KB limit.".into());
+                }
+                if !self
+                    .installed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains_key(id)
+                {
+                    return Err(format!("Skill '{id}' is not installed."));
+                }
+                let safe = valid_supporting_path(rel)?;
+                let full = self.files_dir(id).join(&safe);
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                crate::storage::write_bytes(&full, content.as_bytes())?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "write_file",
+                    "id": id,
+                    "file_path": rel,
+                }))
+            }
+            "remove_file" => {
+                let id = args["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("remove_file requires 'id'.")?;
+                let rel = args["file_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("remove_file requires 'file_path'.")?;
+                let safe = valid_supporting_path(rel)?;
+                let full = self.files_dir(id).join(&safe);
+                if full.is_file() {
+                    fs::remove_file(&full).map_err(|e| e.to_string())?;
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "remove_file",
+                    "id": id,
+                    "file_path": rel,
+                }))
+            }
+            "delete" => {
+                let id = args["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("delete requires 'id'.")?;
+                let mut installed = self
+                    .installed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let skill = installed
+                    .get(id)
+                    .ok_or_else(|| format!("Skill '{id}' is not installed."))?;
+                let _ = fs::remove_file(self.root.join(format!("{id}.json")));
+                let _ = fs::remove_file(self.root.join(format!("{}.md", skill.digest)));
+                let _ = fs::remove_dir_all(self.files_dir(id));
+                installed.remove(id);
+                Ok(serde_json::json!({ "ok": true, "action": "delete", "id": id }))
+            }
+            other => Err(format!(
+                "Unknown skill_manage action '{other}'. Use create, patch, write_file, remove_file, or delete."
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_improving_skills_create_patch_supporting_files_and_index() {
+        let dir = std::env::temp_dir().join(format!("velum-skills-{}", uuid::Uuid::new_v4()));
+        let state = SkillState::load(dir.clone());
+
+        let created = state
+            .manage_json(&serde_json::json!({
+                "action": "create",
+                "name": "GPUI Perf",
+                "description": "Use when optimizing GPUI frame budgets.",
+                "tags": ["gpui", "rust"],
+                "content": "# GPUI Perf\n\nKeep idle CPU at 0%.\n"
+            }))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert!(state.index_block().contains(&id));
+
+        state
+            .manage_json(&serde_json::json!({
+                "action": "patch",
+                "id": id,
+                "old_string": "Keep idle CPU at 0%.",
+                "new_string": "Keep idle CPU at 0.0% via demand-driven vsync."
+            }))
+            .unwrap();
+
+        state
+            .manage_json(&serde_json::json!({
+                "action": "write_file",
+                "id": id,
+                "file_path": "references/vsync.md",
+                "file_content": "Hook frame_waker on Windows."
+            }))
+            .unwrap();
+
+        let viewed = state.view_json(&id, None).unwrap();
+        assert!(viewed["content"]
+            .as_str()
+            .unwrap()
+            .contains("demand-driven vsync"));
+        assert_eq!(viewed["linked_files"], serde_json::json!(["references/vsync.md"]));
+
+        let ref_view = state.view_json(&id, Some("references/vsync.md")).unwrap();
+        assert_eq!(ref_view["content"], "Hook frame_waker on Windows.");
+
+        state
+            .manage_json(&serde_json::json!({ "action": "delete", "id": id }))
+            .unwrap();
+        assert!(state.index_block().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

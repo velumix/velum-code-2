@@ -73,6 +73,177 @@ pub fn respond_interaction(
     Ok(snapshot)
 }
 
+/// Queue an out-of-band steering message onto a running turn. Delivered on the
+/// next Velum MCP tool response (or promoted into a follow-up turn if the model
+/// finishes without making another tool call).
+pub fn steer_session(app: &AppHandle, id: &str, text: String) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a steering message.".into());
+    }
+    let state = app.state::<AgentState>();
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "Agent state unavailable.")?;
+    let session = sessions.get(id).ok_or("Conversation is unavailable.")?;
+    let running = *session
+        .running
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !running {
+        return Err("No turn is currently running; send a normal message instead.".into());
+    }
+    session
+        .steer_inbox
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(trimmed.to_owned());
+    drop(sessions);
+    emit(
+        app,
+        id,
+        AgentEvent::SteerInjected {
+            text: trimmed.to_owned(),
+        },
+    );
+    Ok(())
+}
+
+/// Emit an interactive inline artifact card into the active session transcript.
+pub fn emit_artifact(app: &AppHandle, id: &str, card: crate::ui_bridge::ArtifactCard) {
+    emit(app, id, AgentEvent::Artifact { card });
+}
+
+/// Present structured multi-question clarify cards via the session's native
+/// interaction broker and block until the user answers, cancels, or times out.
+pub fn clarify_via_broker(
+    app: &AppHandle,
+    id: &str,
+    questions: Vec<crate::interactions::Question>,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    if questions.is_empty() {
+        return Err("Provide at least one question for clarify.".into());
+    }
+    let state = app.state::<AgentState>();
+    let session = state
+        .sessions
+        .lock()
+        .map_err(|_| "Agent state unavailable.")?
+        .get(id)
+        .cloned()
+        .ok_or("Conversation is unavailable.")?;
+
+    let req_id = format!("clarify-{}", uuid::Uuid::new_v4().simple());
+    let generation = format!("clarify-gen-{}", uuid::Uuid::new_v4().simple());
+    let (broker, rx) = crate::interactions::Broker::new(generation);
+
+    // Preserve any existing provider broker (e.g. Claude/Codex) while clarify is pending.
+    let previous_broker = {
+        let mut slot = session
+            .interactions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.replace(Arc::clone(&broker))
+    };
+
+    let request = crate::interactions::Request {
+        id: req_id.clone(),
+        revision: 1,
+        kind: "question".into(),
+        title: "Agent needs clarification".into(),
+        tool: "clarify".into(),
+        details: String::new(),
+        choices: Vec::new(),
+        questions: questions.clone(),
+        status: "pending".into(),
+        message: None,
+        source: None,
+    };
+    broker.present(request, serde_json::json!({ "kind": "clarify" }))?;
+    publish_interactions(app, id, &broker);
+
+    let outcome = match rx.recv_timeout(timeout) {
+        Ok(cmd) => {
+            if cmd.decision.cancel {
+                broker.settle(&req_id, "cancelled", Some("Cancelled by user".into()));
+                publish_interactions(app, id, &broker);
+                serde_json::json!({
+                    "outcome": "cancelled",
+                    "responses": questions.iter().map(|q| serde_json::json!({
+                        "question": q.question,
+                        "status": "unanswered",
+                        "user_response": serde_json::Value::Null,
+                    })).collect::<Vec<_>>(),
+                })
+            } else {
+                broker.settle(&req_id, "answered", None);
+                publish_interactions(app, id, &broker);
+                let mut responses = Vec::new();
+                for q in &questions {
+                    let ans = cmd.decision.answers.iter().find(|a| a.question_id == q.id);
+                    let (status, user_response) = match ans {
+                        Some(a) => {
+                            let mut parts = a.selected.clone();
+                            if let Some(t) = a.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                parts.push(t.to_owned());
+                            }
+                            if parts.is_empty() {
+                                ("skipped", serde_json::Value::Null)
+                            } else if parts.len() == 1 && !q.multiple {
+                                ("answered", serde_json::json!(parts[0]))
+                            } else {
+                                ("answered", serde_json::json!(parts))
+                            }
+                        }
+                        None => ("skipped", serde_json::Value::Null),
+                    };
+                    responses.push(serde_json::json!({
+                        "question": q.question,
+                        "status": status,
+                        "user_response": user_response,
+                    }));
+                }
+                serde_json::json!({
+                    "outcome": "submitted",
+                    "responses": responses,
+                })
+            }
+        }
+        Err(_) => {
+            broker.settle(&req_id, "timed_out", Some("Clarification timed out".into()));
+            publish_interactions(app, id, &broker);
+            serde_json::json!({
+                "outcome": "timed_out",
+                "responses": questions.iter().map(|q| serde_json::json!({
+                    "question": q.question,
+                    "status": "unanswered",
+                    "user_response": serde_json::Value::Null,
+                })).collect::<Vec<_>>(),
+            })
+        }
+    };
+
+    broker.close("Clarify finished");
+    {
+        let mut slot = session
+            .interactions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = previous_broker;
+    }
+    if let Some(prev) = session
+        .interactions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        publish_interactions(app, id, prev);
+    }
+    Ok(outcome)
+}
+
 /// Resolve the workspace for a new agent session: an explicit directory
 /// must exist, otherwise the tab falls back to the user's home directory
 /// (the historical default).
@@ -271,6 +442,7 @@ pub fn agent_new(
                 child: Mutex::new(None),
                 running: Mutex::new(false),
                 queue: Mutex::new(saved.as_ref().map(|s| s.queue.clone()).unwrap_or_default()),
+                steer_inbox: Arc::new(Mutex::new(Vec::new())),
                 prompt: Mutex::new(None),
             }),
         );

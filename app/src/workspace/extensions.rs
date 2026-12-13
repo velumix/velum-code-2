@@ -31,6 +31,7 @@ impl Workspace {
         self.extensions_tab = tab;
         self.extensions_notice = None;
         match tab {
+            ExtensionsTab::VelumMarket => {}
             ExtensionsTab::BrowseZed | ExtensionsTab::BrowseOpenVsx => {
                 let q = self.extensions_query.read(cx).value().to_string();
                 self.search_extensions(q, cx);
@@ -45,6 +46,32 @@ impl Workspace {
             ExtensionsTab::Skills => {
                 self.load_velum_skills(cx);
                 self.load_skill_catalog(false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn install_market_item(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let ws = self.workspace_path();
+        match backend::market_install(&app, &item_id, &ws) {
+            Ok(val) => {
+                let msg = val["message"]
+                    .as_str()
+                    .unwrap_or("Installed from Velum Market.")
+                    .to_owned();
+                self.extensions_notice = Some((msg.clone(), false));
+                self.toast(msg, ToastKind::Success, cx);
+                self.load_velum_skills(cx);
+                self.load_bots(cx);
+                self.load_automations(cx);
+                self.refresh_agent_tools(cx);
+            }
+            Err(err) => {
+                self.extensions_notice = Some((err.clone(), true));
+                self.toast(err, ToastKind::Error, cx);
             }
         }
         cx.notify();

@@ -2877,6 +2877,7 @@ impl Workspace {
             Provider::Bonsai | Provider::SillyTavern => {
                 ("Local ready · No OAuth".into(), c::green())
             }
+            Provider::Hermes => ("Hermes CLI · Config Auth".into(), c::green()),
         }
     }
 }

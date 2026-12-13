@@ -36,6 +36,11 @@ impl Workspace {
             .border_b_1()
             .border_color(c::border())
             .child(tab_btn(
+                "ext-tab-market",
+                "Velum Market".into(),
+                ExtensionsTab::VelumMarket,
+            ))
+            .child(tab_btn(
                 "ext-tab-zed",
                 "Zed Extensions".into(),
                 ExtensionsTab::BrowseZed,
@@ -95,6 +100,230 @@ impl Workspace {
         });
 
         let body: AnyElement = match self.extensions_tab {
+            ExtensionsTab::VelumMarket => {
+                let query = self.extensions_query.read(cx).value().trim().to_ascii_lowercase();
+                let filter_kind = self.market_filter;
+                let catalog = self
+                    .app_handle()
+                    .map(|app| crate::backend::market_catalog(&app))
+                    .unwrap_or_default();
+                let filtered: Vec<_> = catalog
+                    .into_iter()
+                    .filter(|item| {
+                        let kind_ok = filter_kind.is_none_or(|k| item.kind == k);
+                        let q_ok = query.is_empty()
+                            || item.name.to_ascii_lowercase().contains(&query)
+                            || item.tagline.to_ascii_lowercase().contains(&query)
+                            || item.category.to_ascii_lowercase().contains(&query)
+                            || item.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query));
+                        kind_ok && q_ok
+                    })
+                    .collect();
+
+                let filter_chip = |id: &'static str,
+                                   label: &'static str,
+                                   target: Option<crate::backend::MarketKind>| {
+                    let active = filter_kind == target;
+                    let btn = Button::new(id).xsmall().label(label);
+                    let btn = if active { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.market_filter = target;
+                        cx.notify();
+                    }))
+                };
+
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_meta()
+                            .text_color(c::text_subtle())
+                            .child("Velum Market — 1-click Procedural Skills, Scheduled Routine Blueprints, Specialist Bots, and MCP Tool Presets."),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .items_center()
+                            .child(filter_chip("mkt-all", "All", None))
+                            .child(filter_chip(
+                                "mkt-skills",
+                                "Skills",
+                                Some(crate::backend::MarketKind::Skill),
+                            ))
+                            .child(filter_chip(
+                                "mkt-routines",
+                                "Routines",
+                                Some(crate::backend::MarketKind::Routine),
+                            ))
+                            .child(filter_chip(
+                                "mkt-bots",
+                                "Bots",
+                                Some(crate::backend::MarketKind::Bot),
+                            ))
+                            .child(filter_chip(
+                                "mkt-presets",
+                                "MCP Presets",
+                                Some(crate::backend::MarketKind::Preset),
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .w(px(260.))
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(c::border_strong())
+                                    .bg(c::surface())
+                                    .px_1p5()
+                                    .child(Textarea::new(&self.extensions_query).appearance(false)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("velum-market-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_2p5()
+                            .children(filtered.chunks(2).enumerate().map(|(row_ix, pair)| {
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_stretch()
+                                    .children(pair.iter().enumerate().map(|(col_ix, item)| {
+                                        let ix = row_ix * 2 + col_ix;
+                                        let item_id = item.id.clone();
+                                        let action_label =
+                                            if item.kind == crate::backend::MarketKind::Preset {
+                                                "Apply Preset"
+                                            } else if item.installed {
+                                                "Reinstall"
+                                            } else {
+                                                "Install"
+                                            };
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_3p5()
+                                            .gap_2()
+                                            .justify_between()
+                                            .radius_surface()
+                                            .border_1()
+                                            .border_color(if item.installed {
+                                                c::green().opacity(0.65)
+                                            } else {
+                                                c::border()
+                                            })
+                                            .bg(c::surface())
+                                            .hover(|s| s.border_color(c::border_strong()))
+                                            .child(
+                                                v_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .px_2()
+                                                                            .py_0p5()
+                                                                            .rounded_full()
+                                                                            .bg(c::bg())
+                                                                            .border_1()
+                                                                            .border_color(c::border())
+                                                                            .text_caption()
+                                                                            .text_color(c::accent())
+                                                                            .child(item.badge.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_caption()
+                                                                            .text_color(c::text_subtle())
+                                                                            .child(item.category.clone()),
+                                                                    ),
+                                                            )
+                                                            .when(item.installed, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py_0p5()
+                                                                        .rounded_full()
+                                                                        .bg(c::bg())
+                                                                        .border_1()
+                                                                        .border_color(c::green())
+                                                                        .text_caption()
+                                                                        .text_color(c::green())
+                                                                        .child("Installed"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_body()
+                                                            .font_semibold()
+                                                            .text_color(c::text())
+                                                            .child(item.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_meta()
+                                                            .text_color(c::text_muted())
+                                                            .child(item.tagline.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .pt_1()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(h_flex().flex_wrap().gap_1().children(
+                                                        item.tags.iter().map(|tag| {
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_full()
+                                                                .bg(c::bg())
+                                                                .text_caption()
+                                                                .text_color(c::text_subtle())
+                                                                .child(format!("#{tag}"))
+                                                        }),
+                                                    ))
+                                                    .child(
+                                                        Button::new(("mkt-install", ix))
+                                                            .xsmall()
+                                                            .map(|b| {
+                                                                if item.installed {
+                                                                    b.ghost()
+                                                                } else {
+                                                                    b.primary()
+                                                                }
+                                                            })
+                                                            .label(action_label)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.install_market_item(
+                                                                        item_id.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    }))
+                                    .when(pair.len() == 1, |row| row.child(div().flex_1()))
+                                    .into_any_element()
+                            })),
+                    )
+                    .into_any_element()
+            }
             ExtensionsTab::BrowseZed | ExtensionsTab::BrowseOpenVsx => {
                 let quick_queries = [
                     "dracula",

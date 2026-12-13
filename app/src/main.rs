@@ -208,6 +208,7 @@ impl SettingsCategory {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtensionsTab {
+    VelumMarket,
     BrowseZed,
     BrowseOpenVsx,
     Installed,
@@ -576,6 +577,17 @@ struct Workspace {
     window_handle: AnyWindowHandle,
     /// Kept alive so the tray icon lives as long as the app.
     _tray: Option<tray::Tray>,
+    _ui_bridge_pump: Task<()>,
+    market_filter: Option<backend::MarketKind>,
+    profile_mem_input: Entity<TextareaState>,
+    gw_name_input: Entity<TextareaState>,
+    gw_secret_input: Entity<TextareaState>,
+    gw_kind: backend::GatewayKind,
+    wh_name_input: Entity<TextareaState>,
+    routine_name_input: Entity<TextareaState>,
+    routine_cron_input: Entity<TextareaState>,
+    routine_prompt_input: Entity<TextareaState>,
+    routine_expanded_notepad: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -605,6 +617,23 @@ impl Workspace {
                     if path.exists() {
                         this.open_in_editor(path, None, None, window, cx);
                     }
+                }
+                TranscriptEvent::OpenFileAt(raw, line) => {
+                    let candidate = PathBuf::from(raw);
+                    let path = if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        PathBuf::from(this.workspace_path()).join(candidate)
+                    };
+                    if path.exists() {
+                        this.open_in_editor(path, Some((*line).min(u32::MAX as usize) as u32), Some(1), window, cx);
+                    }
+                }
+                TranscriptEvent::OpenPreview(target) => {
+                    this.open_preview_target(target, window, cx);
+                }
+                TranscriptEvent::SendPrompt(prompt) => {
+                    this.send_direct_prompt(prompt.clone(), window, cx);
                 }
                 TranscriptEvent::OpenDiff => {
                     this.show_view(ViewKind::Diff, cx);
@@ -1033,6 +1062,33 @@ impl Workspace {
             ext_host::ExtHostManager::new(PathBuf::from(&initial_workspace));
         let colab_mcp = colab_mcp::ColabMcpBridge::new(ext_host.clone());
         backend::register_colab_handler(colab_mcp.into_handler());
+        let (ui_tx, mut ui_rx) = futures::channel::mpsc::unbounded::<(
+            String,
+            PathBuf,
+            serde_json::Value,
+            std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+        )>();
+        backend::register_ui_handler(std::sync::Arc::new(move |tool, ws, args| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            ui_tx
+                .unbounded_send((tool.to_owned(), ws.to_path_buf(), args.clone(), reply_tx))
+                .map_err(|_| "VelumCode UI window is closed.".to_string())?;
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| "VelumCode UI bridge timed out.".to_string())?
+        }));
+        let ui_bridge_pump = cx.spawn_in(window, async move |this, cx| {
+            while let Some((tool, ws, args, reply_tx)) = futures::StreamExt::next(&mut ui_rx).await {
+                let res = this.update_in(cx, |this, window, cx| {
+                    this.handle_ui_bridge_call(&tool, &ws, &args, window, cx)
+                });
+                let reply = match res {
+                    Ok(r) => r,
+                    Err(_) => Err("VelumCode workspace closed.".to_string()),
+                };
+                let _ = reply_tx.send(reply);
+            }
+        });
         let ext_host_pump = cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = futures::StreamExt::next(&mut ext_host_rx).await {
                 let alive = this.update_in(cx, |this, window, cx| {
@@ -1484,7 +1540,7 @@ impl Workspace {
             custom_theme_id: None,
             icon_theme_id: None,
             installed_extensions,
-            extensions_tab: ExtensionsTab::BrowseZed,
+            extensions_tab: ExtensionsTab::VelumMarket,
             extensions_query,
             installed_ext_query,
             expanded_extension_id: None,
@@ -1668,6 +1724,17 @@ impl Workspace {
             prefs_tx,
             window_handle: window.window_handle(),
             _tray: tray,
+            _ui_bridge_pump: ui_bridge_pump,
+            market_filter: None,
+            profile_mem_input: input("Add a durable fact (e.g. 'Prefer concise Rust diffs')", 1, window, cx),
+            gw_name_input: input("Gateway name (e.g. Team Discord)", 1, window, cx),
+            gw_secret_input: input("Webhook URL (Discord/Slack) or Telegram Bot Token", 1, window, cx),
+            gw_kind: backend::GatewayKind::Discord,
+            wh_name_input: input("Webhook route name (e.g. GitHub CI Alert)", 1, window, cx),
+            routine_name_input: input("Routine name (e.g. Morning Health Check)", 1, window, cx),
+            routine_cron_input: input("Cron (e.g. 0 9 * * 1-5)", 1, window, cx),
+            routine_prompt_input: input("What should this routine check and report?", 2, window, cx),
+            routine_expanded_notepad: None,
             _subscriptions: vec![
                 send_on_enter,
                 transcript_events,
@@ -2116,6 +2183,466 @@ impl Render for Workspace {
     }
 }
 
+impl Workspace {
+    fn open_preview_target(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.view = ViewKind::Editor;
+        self.preview_open = true;
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let url = preview::normalize_url(trimmed);
+            self.preview
+                .update(cx, |p, cx| p.open_web(url, window, cx));
+        } else {
+            let candidate = PathBuf::from(trimmed);
+            let path = if candidate.is_absolute() {
+                candidate
+            } else {
+                PathBuf::from(self.workspace_path()).join(candidate)
+            };
+            if preview::is_image_path(&path) {
+                self.preview.update(cx, |p, cx| p.open_image(path, cx));
+            } else if preview::is_markdown_path(&path) {
+                let src = std::fs::read_to_string(&path).unwrap_or_default();
+                self.preview
+                    .update(cx, |p, cx| p.open_markdown(path, src, cx));
+            } else if preview::is_html_path(&path) {
+                self.preview
+                    .update(cx, |p, cx| p.open_html_file(&path, window, cx));
+            } else {
+                let url = preview::normalize_url(trimmed);
+                self.preview
+                    .update(cx, |p, cx| p.open_web(url, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_ui_bridge_call(
+        &mut self,
+        tool: &str,
+        ws: &std::path::Path,
+        args: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        match tool {
+            "ui_focus_pane" => {
+                let pane = args["pane"].as_str().unwrap_or("");
+                match pane {
+                    "explorer" => {
+                        self.sidebar_open = true;
+                        self.sidebar_mode = SidebarMode::Files;
+                        self.show_view(ViewKind::Editor, cx);
+                    }
+                    "search" => {
+                        self.sidebar_open = true;
+                        self.sidebar_mode = SidebarMode::Search;
+                        self.show_view(ViewKind::Editor, cx);
+                    }
+                    "git" => self.show_view(ViewKind::Diff, cx),
+                    "terminal" => {
+                        self.terminal_open = true;
+                        if let Some(term) = &self.terminal {
+                            term.update(cx, |t, cx| t.focus_active(window, cx));
+                        }
+                    }
+                    "preview" => {
+                        self.view = ViewKind::Editor;
+                        self.preview_open = true;
+                    }
+                    "kanban" => self.show_view(ViewKind::Kanban, cx),
+                    "bots" => self.show_view(ViewKind::Bots, cx),
+                    "team" => self.show_view(ViewKind::Team, cx),
+                    "memory" => self.show_view(ViewKind::Memory, cx),
+                    "settings" => self.show_view(ViewKind::Settings, cx),
+                    "editor" => self.show_view(ViewKind::Editor, cx),
+                    other => return Err(format!("Unknown pane '{other}'.")),
+                }
+                if let Some(raw_path) = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let candidate = PathBuf::from(raw_path);
+                    let full = if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        ws.join(candidate)
+                    };
+                    if full.is_file() {
+                        let line = args["line"].as_u64().map(|n| n.min(u32::MAX as u64) as u32);
+                        self.open_in_editor(full, line, Some(1), window, cx);
+                    }
+                }
+                cx.notify();
+                Ok(serde_json::json!({ "ok": true, "focused": pane }))
+            }
+            "ui_read_terminal" => {
+                let limit = args["lines"].as_u64().unwrap_or(80) as usize;
+                let lines = self
+                    .terminal
+                    .as_ref()
+                    .map(|t| t.read(cx).recent_lines(limit, cx))
+                    .unwrap_or_default();
+                Ok(serde_json::json!({
+                    "open": self.terminal_open,
+                    "line_count": lines.len(),
+                    "output": lines.join("\n"),
+                }))
+            }
+            "ui_preview" => {
+                let action = args["action"].as_str().unwrap_or("status");
+                match action {
+                    "open" => {
+                        let target = args["target"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or("ui_preview action='open' requires a 'target' path or URL.")?;
+                        self.open_preview_target(target, window, cx);
+                        Ok(serde_json::json!({ "ok": true, "open": true, "target": target }))
+                    }
+                    "close" => {
+                        self.preview_open = false;
+                        cx.notify();
+                        Ok(serde_json::json!({ "ok": true, "open": false }))
+                    }
+                    "status" => {
+                        let url = self.preview.read(cx).current_web_url();
+                        Ok(serde_json::json!({ "open": self.preview_open, "url": url }))
+                    }
+                    other => Err(format!("Unknown ui_preview action '{other}'.")),
+                }
+            }
+            other => Err(format!("Unknown UI bridge tool '{other}'.")),
+        }
+    }
+}
+
+enum ToolShellKind {
+    CodeEdit {
+        added: usize,
+        removed: usize,
+        diff: String,
+    },
+    Terminal {
+        command: String,
+    },
+    Generic,
+}
+
+fn looks_like_unified_diff(text: &str) -> bool {
+    let mut has_hunk = false;
+    let mut has_change = false;
+    for line in text.lines().take(80) {
+        if line.starts_with("@@ ") || line.starts_with("diff --git ") || line.starts_with("--- ") {
+            has_hunk = true;
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            has_change = true;
+        }
+    }
+    has_hunk && has_change
+}
+
+fn count_diff_stats(diff: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+fn synthesize_patch_diff_from_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if let Some(d) = val["diff"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(d.to_string());
+    }
+    let old_s = val["old_string"]
+        .as_str()
+        .or_else(|| val["oldText"].as_str())
+        .or_else(|| val["old"].as_str());
+    let new_s = val["new_string"]
+        .as_str()
+        .or_else(|| val["newText"].as_str())
+        .or_else(|| val["new"].as_str());
+    if old_s.is_some() || new_s.is_some() {
+        let mut out = String::from("@@ edit @@\n");
+        if let Some(old) = old_s {
+            for line in old.lines() {
+                out.push('-');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if let Some(new) = new_s {
+            for line in new.lines() {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        return Some(out);
+    }
+    if let Some(content) = val["content"].as_str().filter(|s| !s.is_empty()) {
+        let mut out = String::from("@@ write @@\n");
+        for line in content.lines().take(120) {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn extract_shell_command(tool_target: Option<&str>, input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(cmd) = val["command"]
+                .as_str()
+                .or_else(|| val["cmd"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return cmd.to_string();
+            }
+        }
+    }
+    if let Some(t) = tool_target.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    trimmed.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn classify_tool_shell(
+    tool_name: &str,
+    tool_target: Option<&str>,
+    is_edit_target: bool,
+    input: &str,
+    detail: &str,
+) -> ToolShellKind {
+    let low = tool_name.to_ascii_lowercase();
+    let is_edit_name = is_edit_target
+        || low.contains("patch")
+        || low.contains("edit")
+        || low.contains("write")
+        || low.contains("replace")
+        || low.contains("update_file")
+        || low.contains("create_file");
+    if looks_like_unified_diff(detail) {
+        let (added, removed) = count_diff_stats(detail);
+        return ToolShellKind::CodeEdit {
+            added,
+            removed,
+            diff: detail.to_string(),
+        };
+    }
+    if is_edit_name {
+        if let Some(diff) = synthesize_patch_diff_from_json(detail)
+            .or_else(|| synthesize_patch_diff_from_json(input))
+        {
+            let (added, removed) = count_diff_stats(&diff);
+            return ToolShellKind::CodeEdit {
+                added,
+                removed,
+                diff,
+            };
+        }
+    }
+    let is_shell_name = low.contains("terminal")
+        || low.contains("shell")
+        || low.contains("bash")
+        || low.contains("exec")
+        || low.contains("run")
+        || low == "cmd"
+        || low.contains("command")
+        || low.contains("powershell");
+    if is_shell_name {
+        let command = extract_shell_command(tool_target, input);
+        return ToolShellKind::Terminal { command };
+    }
+    ToolShellKind::Generic
+}
+
+fn render_code_edit_diff_shell(diff: &str, max_lines: usize) -> AnyElement {
+    let all_lines: Vec<&str> = diff.lines().collect();
+    let total = all_lines.len();
+    let shown = all_lines.into_iter().take(max_lines);
+    let mut rows = v_flex().w_full().font_family(MONO).text_meta();
+    for line in shown {
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git") {
+            continue;
+        }
+        if line.starts_with("@@") {
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_0p5()
+                    .bg(c::surface())
+                    .text_caption()
+                    .text_color(c::accent())
+                    .child(line.to_string()),
+            );
+        } else if let Some(rest) = line.strip_prefix('+') {
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .gap_2()
+                    .bg(c::green().opacity(0.12))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .text_color(c::green())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(c::text())
+                            .child(rest.to_string()),
+                    ),
+            );
+        } else if let Some(rest) = line.strip_prefix('-') {
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .gap_2()
+                    .bg(c::red().opacity(0.12))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .text_color(c::red())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("-"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(c::text_muted())
+                            .child(rest.to_string()),
+                    ),
+            );
+        } else {
+            let rest = line.strip_prefix(' ').unwrap_or(line);
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .gap_2()
+                    .child(div().w(px(12.)).flex_none().text_color(c::text_subtle()).child(" "))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(c::text_subtle())
+                            .child(rest.to_string()),
+                    ),
+            );
+        }
+    }
+    if total > max_lines {
+        rows = rows.child(
+            div()
+                .w_full()
+                .px_2p5()
+                .py_1()
+                .bg(c::surface())
+                .border_t_1()
+                .border_color(c::border())
+                .text_caption()
+                .text_color(c::text_subtle())
+                .child(format!("… {} more lines (click to expand or open Diff)", total - max_lines)),
+        );
+    }
+    rows.into_any_element()
+}
+
+fn render_terminal_shell(command: &str, output: &str, max_lines: usize) -> AnyElement {
+    let mut rows = v_flex().w_full().gap_0p5().font_family(MONO).text_meta();
+    if !command.is_empty() {
+        rows = rows.child(
+            h_flex()
+                .w_full()
+                .px_2p5()
+                .py_1()
+                .gap_1p5()
+                .bg(c::surface().opacity(0.55))
+                .border_b_1()
+                .border_color(c::border())
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c::accent())
+                        .child("$"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(c::text())
+                        .child(command.to_string()),
+                ),
+        );
+    }
+    if !output.is_empty() {
+        let all_lines: Vec<&str> = output.lines().collect();
+        let total = all_lines.len();
+        let mut body = v_flex().w_full().px_2p5().py_1p5();
+        for line in all_lines.into_iter().take(max_lines) {
+            let low = line.to_ascii_lowercase();
+            let color = if low.contains("error[")
+                || low.starts_with("error:")
+                || low.contains("failed")
+                || low.contains("panicked")
+            {
+                c::red()
+            } else if low.starts_with("warning:") || low.contains("warning[") {
+                c::yellow()
+            } else if low.contains("test result: ok")
+                || low.trim_start().starts_with("finished ")
+                || low.ends_with("... ok")
+            {
+                c::green()
+            } else {
+                c::text_muted()
+            };
+            body = body.child(div().w_full().text_color(color).child(line.to_string()));
+        }
+        if total > max_lines {
+            body = body.child(
+                div()
+                    .pt_1()
+                    .text_caption()
+                    .text_color(c::text_subtle())
+                    .child(format!("… {} more output lines", total - max_lines)),
+            );
+        }
+        rows = rows.child(body);
+    }
+    rows.into_any_element()
+}
+
 pub(crate) fn render_entry(
     ix: usize,
     entry: &Entry,
@@ -2124,6 +2651,192 @@ pub(crate) fn render_entry(
     transcript: WeakEntity<Transcript>,
 ) -> AnyElement {
     match entry {
+        Entry::Steer(text) => h_flex()
+            .pt_3()
+            .gap_2()
+            .items_center()
+            .px_2p5()
+            .py_1p5()
+            .radius_control()
+            .border_1()
+            .border_color(c::accent())
+            .bg(c::element_selected())
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(c::accent())
+                    .text_caption()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c::bg())
+                    .child("STEER"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_body()
+                    .text_color(c::text())
+                    .child(text.clone()),
+            )
+            .into_any_element(),
+        Entry::Artifact(card) => {
+            let mut box_el = v_flex()
+                .mt_3()
+                .p_3()
+                .gap_2()
+                .radius_surface()
+                .border_1()
+                .border_color(c::border_strong())
+                .bg(c::surface())
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c::text())
+                                        .child(card.title.clone()),
+                                )
+                                .when_some(card.subtitle.clone(), |el, sub| {
+                                    el.child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
+                                            .child(sub),
+                                    )
+                                }),
+                        )
+                        .when_some(card.preview_path.clone(), |el, preview_target| {
+                            let tx = transcript.clone();
+                            el.child(
+                                div()
+                                    .id(("art-preview", ix))
+                                    .px_2()
+                                    .py_0p5()
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(c::accent())
+                                    .bg(c::element_selected())
+                                    .cursor_pointer()
+                                    .text_meta()
+                                    .text_color(c::accent())
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(t) = tx.upgrade() {
+                                            t.update(cx, |t, cx| {
+                                                t.emit_open_preview(preview_target.clone(), cx)
+                                            });
+                                        }
+                                    })
+                                    .child("Open Preview"),
+                            )
+                        }),
+                );
+
+            if !card.metrics.is_empty() {
+                box_el = box_el.child(h_flex().flex_wrap().gap_2().children(
+                    card.metrics.iter().map(|m| {
+                        let tone_color = match m.tone.as_deref() {
+                            Some("good" | "success" | "green") => c::green(),
+                            Some("warn" | "yellow") => c::yellow(),
+                            Some("bad" | "error" | "red") => c::red(),
+                            _ => c::text(),
+                        };
+                        v_flex()
+                            .px_2p5()
+                            .py_1()
+                            .radius_control()
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::bg())
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(m.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_label()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tone_color)
+                                    .child(m.value.clone()),
+                            )
+                    }),
+                ));
+            }
+
+            if !card.body.trim().is_empty() {
+                box_el = box_el.child(
+                    div()
+                        .text_body()
+                        .text_color(c::text_muted())
+                        .child(card.body.clone()),
+                );
+            }
+
+            if !card.actions.is_empty() {
+                box_el = box_el.child(h_flex().flex_wrap().gap_1p5().pt_1().children(
+                    card.actions.iter().enumerate().map(|(act_ix, act)| {
+                        let tx = transcript.clone();
+                        let act_clone = act.clone();
+                        let is_primary = act.style.as_deref() == Some("primary");
+                        let is_danger = act.style.as_deref() == Some("danger");
+                        div()
+                            .id(SharedString::from(format!("art-act-{ix}-{act_ix}")))
+                            .px_2p5()
+                            .py_1()
+                            .radius_control()
+                            .border_1()
+                            .border_color(if is_primary {
+                                c::accent()
+                            } else if is_danger {
+                                c::red()
+                            } else {
+                                c::border_strong()
+                            })
+                            .bg(if is_primary {
+                                c::element_selected()
+                            } else {
+                                c::bg()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()))
+                            .text_meta()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_danger { c::red() } else { c::text() })
+                            .on_click(move |_, _, cx| {
+                                if let Some(t) = tx.upgrade() {
+                                    t.update(cx, |t, cx| {
+                                        if let Some(prompt) = &act_clone.send_prompt {
+                                            t.emit_send_prompt(prompt.clone(), cx);
+                                        } else if let Some(url) = &act_clone.preview_url {
+                                            t.emit_open_preview(url.clone(), cx);
+                                        } else if let Some(path) = &act_clone.open_path {
+                                            if let Some(line) = act_clone.line {
+                                                t.emit_open_file_at(path.clone(), line, cx);
+                                            } else {
+                                                t.emit_open_file(path.clone(), cx);
+                                            }
+                                        }
+                                    });
+                                }
+                            })
+                            .child(act.label.clone())
+                    }),
+                ));
+            }
+            box_el.into_any_element()
+        }
         Entry::User(text) => {
             let copy_text = text.to_string();
             let copy_tx = transcript.clone();
@@ -2136,11 +2849,12 @@ pub(crate) fn render_entry(
                 .gap_0p5()
                 .child(
                     div()
-                        .px_3()
-                        .py_2()
+                        .px_3p5()
+                        .py_2p5()
                         .radius_surface()
                         .border_1()
                         .border_color(c::border_strong())
+                        .border_l_2()
                         .bg(c::surface())
                         .text_body()
                         .child(text.clone()),
@@ -2254,11 +2968,12 @@ pub(crate) fn render_entry(
                             .id(("thinking-body", ix))
                             .max_h(px(260.))
                             .overflow_y_scroll()
-                            .px_2p5()
+                            .pl_3()
+                            .pr_2p5()
                             .py_2()
                             .radius_control()
-                            .border_1()
-                            .border_color(c::border())
+                            .border_l_2()
+                            .border_color(c::purple().opacity(0.55))
                             .bg(c::surface())
                             .text_meta()
                             .text_color(c::text_muted())
@@ -2313,6 +3028,31 @@ pub(crate) fn render_entry(
                 ),
                 None => (title.clone(), None),
             };
+            let is_edit_target = target.as_ref().is_some_and(|(_, is_edit)| *is_edit);
+            let shell_kind = classify_tool_shell(
+                tool_name.as_ref(),
+                tool_target.as_deref(),
+                is_edit_target,
+                input.as_ref(),
+                detail.as_ref(),
+            );
+            let inline_diff_preview = match &shell_kind {
+                ToolShellKind::CodeEdit { diff, .. } if !expanded && !tool_running => {
+                    Some(diff.clone())
+                }
+                _ => None,
+            };
+            let diff_stats = match &shell_kind {
+                ToolShellKind::CodeEdit { added, removed, .. } if *added > 0 || *removed > 0 => {
+                    Some((*added, *removed))
+                }
+                _ => None,
+            };
+            let shell_badge = match &shell_kind {
+                ToolShellKind::CodeEdit { .. } => Some(("EDIT", c::accent())),
+                ToolShellKind::Terminal { .. } => Some(("SHELL", c::purple())),
+                ToolShellKind::Generic => None,
+            };
             div()
                 .group(group.clone())
                 .pt_2()
@@ -2329,7 +3069,7 @@ pub(crate) fn render_entry(
                         .child(
                             h_flex()
                                 .id(("tool-header", ix))
-                                .px_2()
+                                .px_2p5()
                                 .row()
                                 .gap_1p5()
                                 .bg(c::surface())
@@ -2354,7 +3094,33 @@ pub(crate) fn render_entry(
                                         .text_color(c::text_subtle()),
                                     )
                                 })
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .flex_none()
+                                        .bg(match *state {
+                                            ToolState::Running => c::accent(),
+                                            ToolState::Done => c::green(),
+                                            ToolState::Failed => c::red(),
+                                        }),
+                                )
                                 .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
+                                .when_some(shell_badge, |r, (lbl, col)| {
+                                    r.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(c::bg())
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .font_family(MONO)
+                                            .text_caption()
+                                            .text_color(col)
+                                            .child(lbl),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .flex_1()
@@ -2363,6 +3129,7 @@ pub(crate) fn render_entry(
                                         .child(
                                             div()
                                                 .flex_none()
+                                                .font_family(MONO)
                                                 .text_color(c::text_muted())
                                                 .child(tool_name),
                                         )
@@ -2376,6 +3143,34 @@ pub(crate) fn render_entry(
                                             )
                                         }),
                                 )
+                                .when_some(diff_stats, |r, (added, removed)| {
+                                    r.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .font_family(MONO)
+                                            .text_caption()
+                                            .when(added > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1()
+                                                        .rounded(px(4.))
+                                                        .bg(c::green().opacity(0.14))
+                                                        .text_color(c::green())
+                                                        .child(format!("+{added}")),
+                                                )
+                                            })
+                                            .when(removed > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1()
+                                                        .rounded(px(4.))
+                                                        .bg(c::red().opacity(0.14))
+                                                        .text_color(c::red())
+                                                        .child(format!("-{removed}")),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .when_some(target, |row, (file_path, is_edit)| {
                                     let open_tx = transcript.clone();
                                     let diff_tx = transcript.clone();
@@ -2492,18 +3287,27 @@ pub(crate) fn render_entry(
                                     .child(tail_lines(detail, 4)),
                             )
                         })
-                        .when(expanded && has_body, |d| {
+                        .when_some(inline_diff_preview, |d, diff| {
                             d.child(
-                                v_flex()
-                                    .id(("tool-body-scroll", ix))
-                                    .max_h(px(300.))
-                                    .overflow_y_scroll()
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_1p5()
+                                div()
                                     .bg(c::editor_dark())
                                     .border_t_1()
                                     .border_color(c::border())
+                                    .child(render_code_edit_diff_shell(&diff, 6)),
+                            )
+                        })
+                        .when(expanded && has_body, |d| {
+                            let body_el: AnyElement = match &shell_kind {
+                                ToolShellKind::CodeEdit { diff, .. } => {
+                                    render_code_edit_diff_shell(diff, 160)
+                                }
+                                ToolShellKind::Terminal { command } => {
+                                    render_terminal_shell(command, detail.as_ref(), 140)
+                                }
+                                ToolShellKind::Generic => v_flex()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .gap_1p5()
                                     .font_family(MONO)
                                     .text_meta()
                                     .when(!input.is_empty(), |box_el| {
@@ -2517,7 +3321,18 @@ pub(crate) fn render_entry(
                                         box_el.child(
                                             div().text_color(c::text_muted()).child(detail.clone()),
                                         )
-                                    }),
+                                    })
+                                    .into_any_element(),
+                            };
+                            d.child(
+                                div()
+                                    .id(("tool-body-scroll", ix))
+                                    .max_h(px(340.))
+                                    .overflow_y_scroll()
+                                    .bg(c::editor_dark())
+                                    .border_t_1()
+                                    .border_color(c::border())
+                                    .child(body_el),
                             )
                         }),
                 )

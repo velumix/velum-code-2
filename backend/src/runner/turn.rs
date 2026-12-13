@@ -195,6 +195,11 @@ pub(super) fn spawn_reader(
         let mut final_action = None;
         let mut invalid_action = false;
         let mut answer = String::new();
+        let mut si_tool_calls: usize = 0;
+        let mut si_tool_errors: usize = 0;
+        let mut si_did_skill_manage = false;
+        let mut si_did_memory_manage = false;
+        let mut si_skills_viewed: Vec<String> = Vec::new();
         let is_bot_run = id.starts_with("bot-run-");
         let mut last_live_push = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(2))
@@ -399,23 +404,45 @@ pub(super) fn spawn_reader(
                                 );
                             }
                         }
-                        AgentEvent::ToolStart { name, detail, .. } if is_bot_run => {
-                            last_live_push = std::time::Instant::now();
-                            let status = detail
-                                .as_deref()
-                                .filter(|d| !d.trim().is_empty())
-                                .map(|d| format!("Running {name}: {d}"))
-                                .unwrap_or_else(|| format!("Running {name}…"));
-                            crate::automation::update_live(&app, &id, Some(&status), Some(&answer));
+                        AgentEvent::ToolStart { name, detail, .. } => {
+                            si_tool_calls = si_tool_calls.saturating_add(1);
+                            let low = name.to_ascii_lowercase();
+                            if low.contains("skill_manage") {
+                                si_did_skill_manage = true;
+                            } else if low.contains("memory_manage") {
+                                si_did_memory_manage = true;
+                            } else if low.contains("skill_view") {
+                                if let Some(d) = detail.as_deref() {
+                                    let trimmed = d.trim();
+                                    if !trimmed.is_empty() && si_skills_viewed.len() < 8 {
+                                        si_skills_viewed.push(trimmed.chars().take(48).collect());
+                                    }
+                                }
+                            }
+                            if is_bot_run {
+                                last_live_push = std::time::Instant::now();
+                                let status = detail
+                                    .as_deref()
+                                    .filter(|d| !d.trim().is_empty())
+                                    .map(|d| format!("Running {name}: {d}"))
+                                    .unwrap_or_else(|| format!("Running {name}…"));
+                                crate::automation::update_live(&app, &id, Some(&status), Some(&answer));
+                            }
                         }
-                        AgentEvent::ToolEnd { .. } if is_bot_run => {
-                            last_live_push = std::time::Instant::now();
-                            crate::automation::update_live(
-                                &app,
-                                &id,
-                                Some("Thinking…"),
-                                Some(&answer),
-                            );
+                        AgentEvent::ToolEnd { status, .. } => {
+                            let low = status.to_ascii_lowercase();
+                            if low == "failed" || low == "error" || low == "denied" {
+                                si_tool_errors = si_tool_errors.saturating_add(1);
+                            }
+                            if is_bot_run {
+                                last_live_push = std::time::Instant::now();
+                                crate::automation::update_live(
+                                    &app,
+                                    &id,
+                                    Some("Thinking…"),
+                                    Some(&answer),
+                                );
+                            }
                         }
                         AgentEvent::TurnEnd {
                             text: Some(text), ..
@@ -615,6 +642,7 @@ pub(super) fn spawn_reader(
                     Provider::SubQ => "SubQ step accounting for this turn",
                     Provider::MiMo => "MiMo Code step accounting for this turn",
                     Provider::SillyTavern => "SillyTavern step accounting for this turn",
+                    Provider::Hermes => "Hermes Agent stream-json result accounting for this turn",
                 }
             }.into();
         }
@@ -895,6 +923,54 @@ pub(super) fn spawn_reader(
                 pending_wakes,
             );
             if status == "completed" {
+                if !is_bot_run && probe_id.is_none() && !id.starts_with("subagent-") && !id.starts_with("routine-") {
+                    crate::self_improve::observe_completed_turn(
+                        &app,
+                        crate::self_improve::TurnObservation {
+                            session_id: id.clone(),
+                            workspace: session.workspace.display().to_string(),
+                            provider: session.provider,
+                            model: None,
+                            tool_calls: si_tool_calls,
+                            tool_errors: si_tool_errors,
+                            did_skill_manage: si_did_skill_manage,
+                            did_memory_manage: si_did_memory_manage,
+                            skills_viewed: si_skills_viewed,
+                            user_prompt: String::new(),
+                            assistant_answer: answer.clone(),
+                        },
+                    );
+                }
+                // If the user sent a mid-turn steer after the last tool call, promote
+                // it into the front of the queue so it runs immediately next.
+                let leftover_steers: Vec<String> = session
+                    .steer_inbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(..)
+                    .collect();
+                if !leftover_steers.is_empty() {
+                    let combined = leftover_steers.join("\n\n");
+                    let yolo = session
+                        .access
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .requested;
+                    let mut queue = session
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if queue.push(combined, yolo, false).is_ok() {
+                        emit(
+                            &app,
+                            &id,
+                            AgentEvent::QueueState {
+                                queue: queue.clone(),
+                                running: false,
+                            },
+                        );
+                    }
+                }
                 start_next(&app, &id);
             }
         }

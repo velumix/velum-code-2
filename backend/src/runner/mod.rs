@@ -44,6 +44,7 @@ pub struct AgentSession {
     child: Mutex<Option<Arc<SharedChild>>>,
     running: Mutex<bool>,
     queue: Mutex<crate::message_queue::Snapshot>,
+    steer_inbox: Arc<Mutex<Vec<String>>>,
     prompt: Mutex<Option<std::path::PathBuf>>,
 }
 

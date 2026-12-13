@@ -549,7 +549,7 @@ impl Workspace {
                 activity_item(
                     "activity-automations",
                     IconName::Settings2,
-                    "Automations",
+                    "Routines & Automations",
                     self.view == ViewKind::Automations,
                     self.automations_badge(),
                 )
@@ -589,7 +589,7 @@ impl Workspace {
                 activity_item(
                     "activity-extensions",
                     IconName::Globe,
-                    "Extensions (Ctrl+Shift+X)",
+                    "Velum Market & Extensions (Ctrl+Shift+X)",
                     self.view == ViewKind::Extensions,
                     self.extensions_badge(),
                 )

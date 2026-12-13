@@ -214,6 +214,27 @@ impl TerminalPanel {
         .unwrap_or_default()
     }
 
+    /// Reads the most recent non-trailing-empty lines from the terminal buffer.
+    pub fn recent_lines(&self, limit: usize) -> Vec<String> {
+        let limit = limit.clamp(1, 400);
+        self.with_term(|term| {
+            let top = -(term.grid().history_size() as i32);
+            let bottom = term.grid().screen_lines() as i32 - 1;
+            let mut lines: Vec<String> = (top..=bottom)
+                .map(|line| row_text(term, Line(line)).trim_end().to_owned())
+                .collect();
+            while lines.last().is_some_and(|l| l.is_empty()) {
+                lines.pop();
+            }
+            if lines.len() > limit {
+                lines.split_off(lines.len() - limit)
+            } else {
+                lines
+            }
+        })
+        .unwrap_or_default()
+    }
+
     pub fn scroll_to_grid_line(&mut self, target_line: i32, cx: &mut Context<Self>) {
         self.with_term(|term| {
             let current_offset = term.grid().display_offset() as i32;
@@ -1680,6 +1701,12 @@ impl TerminalDock {
         if let Some(panel) = self.active_panel() {
             panel.read(cx).focus_handle().focus(window, cx);
         }
+    }
+
+    pub fn recent_lines(&self, limit: usize, cx: &App) -> Vec<String> {
+        self.active_panel()
+            .map(|panel| panel.read(cx).recent_lines(limit))
+            .unwrap_or_default()
     }
 
     pub fn send_input_to_active(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

@@ -282,12 +282,32 @@ impl HistoryState {
                 failure = Some(error);
             }
         }
+        let mut flushed_tabs: Vec<(String, Saved)> = Vec::new();
         for (id, tab, snapshot) in pending {
             if let Err(error) =
                 crate::storage::write_json(&self.root.join(format!("{tab}.json")), &snapshot)
             {
                 self.mark(&id);
                 failure = Some(error);
+            } else {
+                flushed_tabs.push((tab, snapshot));
+            }
+        }
+        if !flushed_tabs.is_empty() {
+            let fts_path = self
+                .root
+                .parent()
+                .map(|p| p.join("sessions_fts.db"))
+                .unwrap_or_else(|| self.root.join("sessions_fts.db"));
+            let fts = crate::session_fts::SessionFtsState::open(fts_path);
+            for (tab, snap) in flushed_tabs {
+                fts.index_saved(
+                    &tab,
+                    &snap.workspace,
+                    snap.provider.label(),
+                    snap.bot_id.as_deref(),
+                    &snap.events,
+                );
             }
         }
         failure.map_or(Ok(()), Err)
@@ -455,6 +475,12 @@ impl HistoryState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|_, b| b.tab != tab_id);
+        let fts_path = self
+            .root
+            .parent()
+            .map(|p| p.join("sessions_fts.db"))
+            .unwrap_or_else(|| self.root.join("sessions_fts.db"));
+        crate::session_fts::SessionFtsState::open(fts_path).remove_tab(tab_id);
         match fs::remove_file(self.root.join(format!("{tab_id}.json"))) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

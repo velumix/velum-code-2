@@ -18,6 +18,12 @@ pub(super) struct PromptReuse {
     host_tools_sent_turn: u64,
     app_context_hash: String,
     app_context_sent_turn: u64,
+    profile_memory_hash: String,
+    profile_memory_sent_turn: u64,
+    skills_index_hash: String,
+    skills_index_sent_turn: u64,
+    learning_loop_hash: String,
+    learning_loop_sent_turn: u64,
     bot_identity_hash: String,
     bot_identity_sent_turn: u64,
     kanban_bot_id: String,
@@ -66,6 +72,54 @@ impl PromptReuse {
         }
         self.app_context_hash = hash;
         self.app_context_sent_turn = self.turn;
+        full_block.to_string()
+    }
+
+    pub(super) fn prepare_profile_memory(&mut self, full_block: &str, can_reuse: bool) -> String {
+        if full_block.is_empty() {
+            return String::new();
+        }
+        let hash = crate::memory::hash(full_block)[..16].to_string();
+        if can_reuse
+            && self.profile_memory_hash == hash
+            && self.within_window(self.profile_memory_sent_turn)
+        {
+            return String::new();
+        }
+        self.profile_memory_hash = hash;
+        self.profile_memory_sent_turn = self.turn;
+        full_block.to_string()
+    }
+
+    pub(super) fn prepare_skills_index(&mut self, full_block: &str, can_reuse: bool) -> String {
+        if full_block.is_empty() {
+            return String::new();
+        }
+        let hash = crate::memory::hash(full_block)[..16].to_string();
+        if can_reuse
+            && self.skills_index_hash == hash
+            && self.within_window(self.skills_index_sent_turn)
+        {
+            return String::new();
+        }
+        self.skills_index_hash = hash;
+        self.skills_index_sent_turn = self.turn;
+        full_block.to_string()
+    }
+
+    pub(super) fn prepare_learning_loop(&mut self, full_block: &str, can_reuse: bool) -> String {
+        if full_block.is_empty() {
+            return String::new();
+        }
+        let hash = crate::memory::hash(full_block)[..16].to_string();
+        if can_reuse
+            && self.learning_loop_hash == hash
+            && self.within_window(self.learning_loop_sent_turn)
+        {
+            return String::new();
+        }
+        self.learning_loop_hash = hash;
+        self.learning_loop_sent_turn = self.turn;
         full_block.to_string()
     }
 
@@ -336,7 +390,33 @@ pub(super) fn prepare_turn_prompt(
 
     let host_tools_json = crate::tool_bridge::context(app, Some(workspace)).to_string();
     let host_tools_block = next_reuse.prepare_host_tools(&host_tools_json, can_reuse);
-    prepared = format!("{host_tools_block}{prepared}");
+    let profile_mem_block = if check_access {
+        String::new()
+    } else {
+        app.try_state::<crate::profile_memory::ProfileMemoryState>()
+            .map(|s| next_reuse.prepare_profile_memory(&s.prompt_block(), can_reuse))
+            .unwrap_or_default()
+    };
+    let skills_idx_block = if check_access {
+        String::new()
+    } else {
+        let idx = app.state::<crate::skills::SkillState>().index_block();
+        next_reuse.prepare_skills_index(&idx, can_reuse)
+    };
+    let (learning_loop_block, learning_nudge_block) = if check_access {
+        (String::new(), String::new())
+    } else {
+        app.try_state::<crate::self_improve::SelfImproveState>()
+            .map(|s| {
+                let directive = next_reuse.prepare_learning_loop(&s.directive_block(), can_reuse);
+                let nudge = s.drain_nudge_block(id);
+                (directive, nudge)
+            })
+            .unwrap_or_default()
+    };
+    prepared = format!(
+        "{host_tools_block}{profile_mem_block}{skills_idx_block}{learning_loop_block}{learning_nudge_block}{prepared}"
+    );
 
     // Diagnostic probe turns skip bot/kanban/pack blocks; never retain partial
     // reuse state from a probe turn so the next chat turn starts clean.

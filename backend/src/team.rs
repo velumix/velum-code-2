@@ -442,6 +442,11 @@ pub fn record(
         .is_ok()
     {
         changed(app);
+        if !author_id.starts_with("telegram:") && !author_id.starts_with("webhook:") {
+            if let Some(gw) = app.try_state::<crate::gateways::GatewayState>() {
+                gw.mirror_team_message(workspace, author_name, text.trim());
+            }
+        }
     }
 }
 

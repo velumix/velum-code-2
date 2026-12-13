@@ -951,3 +951,162 @@ pub fn queue_request(
 ) -> Result<QueueSnapshot, String> {
     crate::runner::agent_queue(app.clone(), session_id.to_owned(), request)
 }
+
+/// Injects an out-of-band steering message into a running turn.
+pub fn steer_session(app: &AppHandle, session_id: &str, text: String) -> Result<(), String> {
+    crate::runner::steer_session(app, session_id, text)
+}
+
+pub use crate::gateways::{GatewayConfig, GatewayKind, GatewaySnapshot, GatewayStatus, WebhookAction, WebhookRoute};
+pub use crate::profile_memory::{Operation as ProfileMemoryOp, Snapshot as ProfileMemorySnapshot, Target as ProfileMemoryTarget};
+pub use crate::ui_bridge::{ArtifactAction, ArtifactCard, ArtifactMetric, UiHandler};
+
+pub fn register_ui_handler(handler: UiHandler) {
+    crate::ui_bridge::register_handler(handler);
+}
+
+pub fn profile_memory_snapshot(app: &AppHandle) -> ProfileMemorySnapshot {
+    app.state::<crate::profile_memory::ProfileMemoryState>().snapshot()
+}
+
+pub fn profile_memory_apply(
+    app: &AppHandle,
+    target: ProfileMemoryTarget,
+    ops: &[ProfileMemoryOp],
+) -> Result<serde_json::Value, String> {
+    app.state::<crate::profile_memory::ProfileMemoryState>()
+        .apply_batch(target, ops)
+}
+
+pub fn session_fts_search(
+    app: &AppHandle,
+    query: &str,
+    workspace: Option<&str>,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    app.state::<crate::session_fts::SessionFtsState>()
+        .search(query, workspace, limit)
+}
+
+pub fn gateways_snapshot(app: &AppHandle) -> GatewaySnapshot {
+    app.state::<crate::gateways::GatewayState>().snapshot()
+}
+
+pub fn gateways_statuses(app: &AppHandle) -> Vec<GatewayStatus> {
+    app.state::<crate::gateways::GatewayState>().statuses()
+}
+
+pub fn save_gateway(app: &AppHandle, gw: GatewayConfig) -> Result<GatewayConfig, String> {
+    app.state::<crate::gateways::GatewayState>().save_gateway(gw)
+}
+
+pub fn delete_gateway(app: &AppHandle, id: &str) -> Result<(), String> {
+    app.state::<crate::gateways::GatewayState>().delete_gateway(id)
+}
+
+pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String> {
+    app.state::<crate::gateways::GatewayState>().send_outbound(id, text)
+}
+
+pub fn save_webhook(app: &AppHandle, route: WebhookRoute) -> Result<WebhookRoute, String> {
+    app.state::<crate::gateways::GatewayState>().save_webhook(route)
+}
+
+pub fn delete_webhook(app: &AppHandle, id: &str) -> Result<(), String> {
+    app.state::<crate::gateways::GatewayState>().delete_webhook(id)
+}
+
+pub fn subagents_list(app: &AppHandle) -> serde_json::Value {
+    app.state::<crate::subagents::SubagentState>().list()
+}
+
+pub fn subagents_stop(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::subagents::SubagentState>().stop(id)
+}
+
+pub use crate::market::{MarketItem, MarketKind};
+pub use crate::routines::{DeliveryTarget as RoutineDelivery, Routine, RoutineRun, RoutinesSnapshot};
+
+pub fn routines_snapshot(app: &AppHandle) -> RoutinesSnapshot {
+    app.state::<crate::routines::RoutinesState>().snapshot()
+}
+
+pub fn routines_running_ids(app: &AppHandle) -> Vec<String> {
+    app.state::<crate::routines::RoutinesState>().running_ids()
+}
+
+pub fn routines_set_enabled(app: &AppHandle, enabled: bool) -> Result<RoutinesSnapshot, String> {
+    app.state::<crate::routines::RoutinesState>()
+        .set_scheduler_enabled(enabled)
+}
+
+pub fn save_routine(app: &AppHandle, routine: Routine) -> Result<Routine, String> {
+    app.state::<crate::routines::RoutinesState>()
+        .save_routine(routine)
+}
+
+pub fn toggle_routine(
+    app: &AppHandle,
+    id: &str,
+    enabled: bool,
+) -> Result<RoutinesSnapshot, String> {
+    app.state::<crate::routines::RoutinesState>()
+        .toggle_routine(id, enabled)
+}
+
+pub fn update_routine_notepad(
+    app: &AppHandle,
+    id: &str,
+    content: String,
+) -> Result<Routine, String> {
+    app.state::<crate::routines::RoutinesState>()
+        .update_notepad(id, content)
+}
+
+pub fn delete_routine(app: &AppHandle, id: &str) -> Result<RoutinesSnapshot, String> {
+    app.state::<crate::routines::RoutinesState>()
+        .delete_routine(id)
+}
+
+pub fn run_routine_now(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::routines::RoutinesState>().run_now(id)
+}
+
+pub fn market_catalog(app: &AppHandle) -> Vec<MarketItem> {
+    crate::market::catalog(app)
+}
+
+pub use crate::self_improve::{
+    LearningEvent, SelfImproveConfig, SelfImproveSnapshot, SelfImproveStats,
+};
+
+pub fn market_install(
+    app: &AppHandle,
+    item_id: &str,
+    workspace: &str,
+) -> Result<serde_json::Value, String> {
+    crate::market::install(app, item_id, workspace)
+}
+
+pub fn self_improve_snapshot(app: &AppHandle) -> SelfImproveSnapshot {
+    app.state::<crate::self_improve::SelfImproveState>().snapshot()
+}
+
+pub fn self_improve_update_config(
+    app: &AppHandle,
+    config: SelfImproveConfig,
+) -> SelfImproveSnapshot {
+    app.state::<crate::self_improve::SelfImproveState>()
+        .update_config(config)
+}
+
+pub fn self_improve_reflect_now(
+    app: &AppHandle,
+    session_id: String,
+    workspace: String,
+    provider: Provider,
+    model: Option<String>,
+    excerpt: String,
+) -> Result<serde_json::Value, String> {
+    crate::self_improve::spawn_reflection(app.clone(), session_id, workspace, provider, model, excerpt)
+}

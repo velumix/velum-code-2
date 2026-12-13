@@ -5,13 +5,14 @@ use gpui_component::{
     h_flex,
     input::Textarea,
     text::TextView,
-    v_flex, IconName, Sizable as _, StyledExt as _,
+    v_flex, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
 
 use super::{excerpt, COLUMNS};
 use crate::backend::{self, KanbanRequest, MemoryRequest};
 use crate::ui::UiStyled as _;
-use crate::{markdown_style, palette as c, Workspace};
+use crate::workspace::ToastKind;
+use crate::{markdown_style, palette as c, Entry, Workspace, MONO};
 
 impl Workspace {
     pub(crate) fn load_board(&mut self, cx: &mut Context<Self>) {
@@ -566,9 +567,393 @@ impl Workspace {
             ),
             None => "Vault loading…".into(),
         };
+        let profile_card = self.app_handle().map(|app| {
+            let snap = backend::profile_memory_snapshot(&app);
+            let user_chars: usize = if snap.user.is_empty() {
+                0
+            } else {
+                snap.user.join("\n§\n").chars().count()
+            };
+            let mem_chars: usize = if snap.memory.is_empty() {
+                0
+            } else {
+                snap.memory.join("\n§\n").chars().count()
+            };
+            let render_list = |prefix: &'static str,
+                               title: String,
+                               target: backend::ProfileMemoryTarget,
+                               items: Vec<String>| {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .p_2p5()
+                    .gap_1p5()
+                    .radius_control()
+                    .bg(c::bg())
+                    .border_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .text_meta()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child(title),
+                    )
+                    .child(if items.is_empty() {
+                        div()
+                            .text_caption()
+                            .text_color(c::text_subtle())
+                            .child("Empty — add a concise durable fact below or let the agent save via `memory_manage`.")
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap_1()
+                            .children(items.into_iter().enumerate().map(|(ix, entry)| {
+                                let entry_del = entry.clone();
+                                h_flex()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .radius_control()
+                                    .bg(c::surface())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_caption()
+                                            .text_color(c::text_muted())
+                                            .child(entry),
+                                    )
+                                    .child(
+                                        Button::new((prefix, ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(app) = this.app_handle() {
+                                                    let _ = backend::profile_memory_apply(
+                                                        &app,
+                                                        target,
+                                                        &[backend::ProfileMemoryOp {
+                                                            action: "remove".into(),
+                                                            content: None,
+                                                            old_text: Some(entry_del.clone()),
+                                                        }],
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            }))
+                            .into_any_element()
+                    })
+            };
+
+            v_flex()
+                .mx_3()
+                .mt_2()
+                .p_3()
+                .gap_2()
+                .flex_none()
+                .radius_surface()
+                .bg(c::surface())
+                .border_1()
+                .border_color(c::border())
+                .child(
+                    div()
+                        .text_label()
+                        .font_semibold()
+                        .text_color(c::text())
+                        .child("Always-On Durable Profile Memory (Hermes-style compact injection)"),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .child(render_list(
+                            "pm-u-del",
+                            format!("User Profile ({user_chars}/1500 chars)"),
+                            backend::ProfileMemoryTarget::User,
+                            snap.user,
+                        ))
+                        .child(render_list(
+                            "pm-m-del",
+                            format!("Durable Notes ({mem_chars}/2500 chars)"),
+                            backend::ProfileMemoryTarget::Memory,
+                            snap.memory,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(Textarea::new(&self.profile_mem_input).appearance(false)),
+                        )
+                        .child(
+                            Button::new("pm-add-user")
+                                .xsmall()
+                                .primary()
+                                .label("+ User")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let val = this.profile_mem_input.read(cx).value().trim().to_string();
+                                    if val.is_empty() {
+                                        return;
+                                    }
+                                    if let Some(app) = this.app_handle() {
+                                        match backend::profile_memory_apply(
+                                            &app,
+                                            backend::ProfileMemoryTarget::User,
+                                            &[backend::ProfileMemoryOp {
+                                                action: "add".into(),
+                                                content: Some(val),
+                                                old_text: None,
+                                            }],
+                                        ) {
+                                            Ok(_) => {
+                                                this.profile_mem_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                this.panel_error = None;
+                                            }
+                                            Err(e) => this.panel_error = Some(e),
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("pm-add-mem")
+                                .xsmall()
+                                .label("+ Note")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let val = this.profile_mem_input.read(cx).value().trim().to_string();
+                                    if val.is_empty() {
+                                        return;
+                                    }
+                                    if let Some(app) = this.app_handle() {
+                                        match backend::profile_memory_apply(
+                                            &app,
+                                            backend::ProfileMemoryTarget::Memory,
+                                            &[backend::ProfileMemoryOp {
+                                                action: "add".into(),
+                                                content: Some(val),
+                                                old_text: None,
+                                            }],
+                                        ) {
+                                            Ok(_) => {
+                                                this.profile_mem_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                this.panel_error = None;
+                                            }
+                                            Err(e) => this.panel_error = Some(e),
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+        });
+        let self_improve_card = self.app_handle().map(|app| {
+            let si = backend::self_improve_snapshot(&app);
+            let cfg_enabled = si.config.clone();
+            let cfg_nudge = si.config.clone();
+            let cfg_bg = si.config.clone();
+            let reflecting = !si.reflecting_sessions.is_empty();
+            let toggle_chip = |id: &'static str,
+                               label: &'static str,
+                               on: bool,
+                               next_cfg: backend::SelfImproveConfig| {
+                let btn = Button::new(id)
+                    .xsmall()
+                    .label(format!("{label}: {}", if on { "On" } else { "Off" }));
+                let btn = if on { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(app) = this.app_handle() {
+                        let _ = backend::self_improve_update_config(&app, next_cfg.clone());
+                        cx.notify();
+                    }
+                }))
+            };
+            let mut c_en = cfg_enabled;
+            c_en.enabled = !c_en.enabled;
+            let mut c_nu = cfg_nudge;
+            c_nu.auto_nudge = !c_nu.auto_nudge;
+            let mut c_bg = cfg_bg;
+            c_bg.auto_background_reflect = !c_bg.auto_background_reflect;
+
+            v_flex()
+                .mx_3()
+                .mt_2()
+                .p_3()
+                .gap_2()
+                .flex_none()
+                .radius_surface()
+                .bg(c::surface())
+                .border_1()
+                .border_color(if reflecting { c::accent() } else { c::border() })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child(format!(
+                                            "Closed-Loop Self-Improvement · {} skills evolved · {} memories · {} reflections",
+                                            si.stats.skills_created + si.stats.skills_patched,
+                                            si.stats.memories_updated,
+                                            si.stats.reflections_run
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::text_subtle())
+                                        .child("Hermes-style learning loop: injects skill/memory rules, nudges after complex turns, and runs an isolated Curator pass to distill skills & profile memory."),
+                                ),
+                        )
+                        .child(
+                            Button::new("si-reflect-now")
+                                .primary()
+                                .xsmall()
+                                .disabled(reflecting)
+                                .label(if reflecting {
+                                    "Reflecting…"
+                                } else {
+                                    "Reflect & Learn"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let Some(app) = this.app_handle() else {
+                                        return;
+                                    };
+                                    let Some(thread) = this.threads.get(this.active) else {
+                                        this.panel_error = Some("No active chat thread to reflect on.".into());
+                                        cx.notify();
+                                        return;
+                                    };
+                                    let mut excerpt = String::new();
+                                    for entry in thread.entries.iter().rev().take(16).rev() {
+                                        match entry {
+                                            Entry::User(t) => {
+                                                excerpt.push_str("USER:\n");
+                                                excerpt.push_str(t.as_ref());
+                                                excerpt.push_str("\n\n");
+                                            }
+                                            Entry::Assistant(t) => {
+                                                excerpt.push_str("ASSISTANT:\n");
+                                                excerpt.push_str(t.as_ref());
+                                                excerpt.push_str("\n\n");
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let sid = thread
+                                        .session
+                                        .clone()
+                                        .unwrap_or_else(|| format!("thread-{}", this.active));
+                                    let ws = thread.workspace.clone();
+                                    let prov = thread.provider;
+                                    let model = (!thread.options.model.trim().is_empty())
+                                        .then(|| thread.options.model.clone());
+                                    match backend::self_improve_reflect_now(
+                                        &app, sid, ws, prov, model, excerpt,
+                                    ) {
+                                        Ok(_) => {
+                                            this.panel_error = None;
+                                            this.toast(
+                                                "Self-improvement Curator started in background.",
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            this.panel_error = Some(e);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(toggle_chip("si-en", "Learning Loop", si.config.enabled, c_en))
+                        .child(toggle_chip("si-nu", "Auto-Nudge", si.config.auto_nudge, c_nu))
+                        .child(toggle_chip(
+                            "si-bg",
+                            "Background Auto-Reflect",
+                            si.config.auto_background_reflect,
+                            c_bg,
+                        ))
+                        .when(si.pending_nudges > 0, |row| {
+                            row.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(c::bg())
+                                    .border_1()
+                                    .border_color(c::accent())
+                                    .text_caption()
+                                    .text_color(c::accent())
+                                    .child(format!("{} nudge queued for next turn", si.pending_nudges)),
+                            )
+                        }),
+                )
+                .when(!si.events.is_empty(), |card| {
+                    card.child(
+                        v_flex()
+                            .gap_1()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(c::border())
+                            .children(si.events.iter().take(4).map(|ev| {
+                                h_flex()
+                                    .gap_2()
+                                    .text_caption()
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_color(match ev.kind.as_str() {
+                                                "skill_created" | "skill_patched" | "skill_file" => c::green(),
+                                                "memory_updated" => c::accent(),
+                                                "reflection_failed" => c::red(),
+                                                _ => c::text_subtle(),
+                                            })
+                                            .child(format!("[{}]", ev.kind)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(c::text_muted())
+                                            .child(ev.summary.clone()),
+                                    )
+                            })),
+                    )
+                })
+        });
         let content = v_flex()
             .flex_1()
             .min_h_0()
+            .when_some(self_improve_card, |el, card| el.child(card))
+            .when_some(profile_card, |el, card| el.child(card))
             .child(
                 h_flex()
                     .px_3()

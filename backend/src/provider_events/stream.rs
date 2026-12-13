@@ -17,8 +17,16 @@ impl Stream {
     }
     fn remember(&mut self, value: &Value) {
         if let Some(id) = value.as_str().filter(|id| {
-            // Muse/Codex use UUID session ids; OpenCode uses `ses_…`.
-            uuid::Uuid::parse_str(id).is_ok() || id.starts_with("ses_")
+            // Muse/Codex use UUID session ids; OpenCode uses `ses_…`; Hermes uses
+            // timestamped ids (`20261213_143052_a1b2c3`) or alphanumeric/underscore tokens.
+            uuid::Uuid::parse_str(id).is_ok()
+                || id.starts_with("ses_")
+                || (self.provider == Provider::Hermes
+                    && !id.is_empty()
+                    && id.len() <= 160
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
         }) {
             self.session_id = Some(id.into());
         }
@@ -62,6 +70,7 @@ impl Stream {
         match self.provider {
             Provider::Codex => self.codex(value),
             Provider::Claude => self.claude(value),
+            Provider::Hermes => self.hermes(value),
             Provider::Antigravity | Provider::Bonsai => self.antigravity(value),
             Provider::OpenCode | Provider::SubQ | Provider::MiMo | Provider::SillyTavern => {
                 self.opencode(value)
@@ -838,5 +847,164 @@ impl Stream {
             .values()
             .cloned()
             .reduce(|total, usage| total.add(&usage))
+    }
+
+    /// Fold one JSONL event from `hermes chat --format stream-json`.
+    fn hermes(&mut self, value: Value) -> Vec<Event> {
+        match value["type"].as_str().unwrap_or_default() {
+            "system" => {
+                self.remember(&value["session_id"]);
+                let model = value["model"].as_str().unwrap_or_default();
+                if model.is_empty() {
+                    vec![]
+                } else {
+                    vec![Event::Activity {
+                        text: format!("Hermes ({model})…"),
+                    }]
+                }
+            }
+            "text" => {
+                let delta = text(&value, "text");
+                if delta.is_empty() {
+                    vec![]
+                } else {
+                    vec![Event::AssistantDelta { text: delta }]
+                }
+            }
+            "tool_use" => {
+                let name = text(&value, "name");
+                let call_id = value["tool_call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("hermes-tool-{}", self.tools.len() + 1));
+                let input = &value["input"];
+                let detail = extract_antigravity_detail(
+                    &value["name"],
+                    &serde_json::json!({"args": input}),
+                    &serde_json::json!({"parameters": input}),
+                );
+                let mut events = Vec::new();
+                if self.tools.insert(call_id.clone()) {
+                    events.push(Event::ToolStart {
+                        task_id: call_id.clone(),
+                        name,
+                        detail: detail.clone(),
+                    });
+                    if input.is_object() {
+                        events.push(Event::ToolInput {
+                            task_id: call_id,
+                            detail,
+                            input: bounded_input(input),
+                            parent: None,
+                        });
+                    }
+                }
+                events
+            }
+            "tool_result" => {
+                let call_id = value["tool_call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("hermes-tool-{}", self.tools.len().max(1)));
+                let output = bounded(value["output"].as_str().unwrap_or_default());
+                let is_error = value["is_error"].as_bool().unwrap_or(false);
+                let mut events = Vec::new();
+                if !output.is_empty() {
+                    events.push(Event::ToolDelta {
+                        task_id: call_id.clone(),
+                        text: output.clone(),
+                    });
+                }
+                events.push(Event::ToolEnd {
+                    task_id: call_id,
+                    status: if is_error { "failed" } else { "completed" }.into(),
+                    reason: is_error.then_some(output),
+                });
+                events
+            }
+            "result" => {
+                self.remember(&value["session_id"]);
+                let mut events = Vec::new();
+                let tokens = &value["tokens"];
+                if tokens.is_object() {
+                    let input_tokens = tokens["input"].as_u64();
+                    let output_tokens = tokens["output"].as_u64();
+                    let cached_input_tokens = tokens["cache_read"].as_u64();
+                    let elapsed_ms = value["duration_ms"].as_u64();
+                    if input_tokens.is_some() || output_tokens.is_some() {
+                        events.push(Event::Usage {
+                            context: None,
+                            turn: Some(crate::provider_usage::TurnUsage {
+                                input_tokens,
+                                cached_input_tokens,
+                                output_tokens,
+                                reasoning_output_tokens: None,
+                                elapsed_ms,
+                            }),
+                        });
+                    }
+                }
+                let exit_code = value["exit_code"].as_i64().unwrap_or(0);
+                let err = error(&value["error"]);
+                let final_text = text(&value, "text");
+                let status = if exit_code != 0 || err.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                events.push(end(
+                    status,
+                    (!final_text.is_empty()).then_some(final_text),
+                    err,
+                ));
+                events
+            }
+            _ => vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod hermes_tests {
+    use super::*;
+
+    #[test]
+    fn folds_hermes_stream_json_events_and_tokens() {
+        let mut s = Stream::new(Provider::Hermes);
+        let init = s.fold_line(
+            r#"{"type":"system","subtype":"init","model":"gemini-4-neon","session_id":"20261213_143052_abc123"}"#,
+        );
+        assert_eq!(s.session_id.as_deref(), Some("20261213_143052_abc123"));
+        assert!(matches!(init.first(), Some(Event::Activity { .. })));
+
+        let delta = s.fold_line(r#"{"type":"text","text":"Hello from Hermes"}"#);
+        assert!(matches!(
+            delta.first(),
+            Some(Event::AssistantDelta { text }) if text == "Hello from Hermes"
+        ));
+
+        let tool_use = s.fold_line(
+            r#"{"type":"tool_use","name":"read_file","tool_call_id":"call_1","input":{"path":"Cargo.toml"}}"#,
+        );
+        assert!(matches!(tool_use.first(), Some(Event::ToolStart { name, .. }) if name == "read_file"));
+
+        let tool_res = s.fold_line(
+            r#"{"type":"tool_result","name":"read_file","tool_call_id":"call_1","output":"ok","is_error":false}"#,
+        );
+        assert!(tool_res
+            .iter()
+            .any(|e| matches!(e, Event::ToolEnd { status, .. } if status == "completed")));
+
+        let done = s.fold_line(
+            r#"{"type":"result","session_id":"20261213_143052_abc123","exit_code":0,"text":"Hello from Hermes","tokens":{"input":120,"output":45,"cache_read":60},"duration_ms":850}"#,
+        );
+        assert!(done
+            .iter()
+            .any(|e| matches!(e, Event::Usage { turn: Some(t), .. } if t.output_tokens == Some(45) && t.cached_input_tokens == Some(60))));
+        assert!(done
+            .iter()
+            .any(|e| matches!(e, Event::TurnEnd { status, .. } if status == "completed")));
     }
 }

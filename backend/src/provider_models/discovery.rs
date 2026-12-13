@@ -589,7 +589,76 @@ pub(super) fn discover_sillytavern() -> Result<Catalog, String> {
     })
 }
 
+fn discover_hermes() -> Result<Catalog, String> {
+    let mut configured = RunOptions::default();
+    let config_candidates = [
+        std::env::var_os("HERMES_HOME").map(|h| std::path::PathBuf::from(h).join("config.yaml")),
+        std::env::var_os("LOCALAPPDATA")
+            .map(|l| std::path::PathBuf::from(l).join("hermes/config.yaml")),
+        Some(crate::pty::home_dir().join(".hermes/config.yaml")),
+    ];
+    for path in config_candidates.into_iter().flatten() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let mut in_model = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !line.starts_with(' ') && !line.starts_with('\t') {
+                    in_model = trimmed == "model:";
+                    continue;
+                }
+                if in_model {
+                    if let Some(val) = trimmed.strip_prefix("default:") {
+                        let v = val.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if !v.is_empty() {
+                            configured.model = v.to_string();
+                        }
+                    }
+                }
+            }
+            if !configured.model.is_empty() {
+                break;
+            }
+        }
+    }
+    let efforts: Vec<String> = [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut models = Vec::new();
+    if !configured.model.is_empty() {
+        models.push(Model {
+            id: configured.model.clone(),
+            label: format!("{} (Hermes default)", configured.model),
+            description: "Configured default model from Hermes config.yaml".into(),
+            efforts: efforts.clone(),
+            default_effort: String::new(),
+            is_default: true,
+        });
+    } else {
+        models.push(Model {
+            id: String::new(),
+            label: "Hermes configured default".into(),
+            description: "Uses the active model and provider configured in Hermes Agent".into(),
+            efforts: efforts.clone(),
+            default_effort: String::new(),
+            is_default: true,
+        });
+    }
+    Ok(Catalog {
+        defaults: resolve_defaults(&models, configured),
+        notice: Some(
+            "Runs Hermes Agent via `hermes chat --format stream-json`. Supports Hermes skills, memory, multi-provider routing, and reasoning levels.".into(),
+        ),
+        models,
+    })
+}
+
 pub(super) fn discover(provider: Provider) -> Result<Catalog, String> {
+    if provider == Provider::Hermes {
+        return discover_hermes();
+    }
     if provider == Provider::SubQ {
         return discover_subq();
     }

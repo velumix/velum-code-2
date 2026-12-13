@@ -8,20 +8,26 @@ use futures::channel::{mpsc, oneshot};
 use serde_json::Value;
 use velum_code_lib::headless;
 
+#[allow(unused_imports)]
 pub use velum_code_lib::headless::{
-    AgentEvent, Answer, AuthSnapshot, AutomationAssignment, AutomationRequest, AutomationView,
-    BotProfile, BotsView, Catalog, ClaudeAuthStatus, CodexAuthStatus, Decision, GitHubIssue,
-    GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile, KanbanBoard, KanbanCard,
-    KanbanRequest, LimitWindow, MemoryRequest, MemoryView, NewInfo, PluginCatalogView,
-    PluginInstalled, PluginPreview, Provider, ProviderAccountStatus, ProviderAuthOverview,
-    ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot, RemoteInvitation, RemoteStatus,
-    Request, RunOptions, SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft,
-    SkillPreview, Snapshot, SubqKeyStatus, Summary, TeamMessage, TeamRequest, TeamView,
-    ToolBridgePermissions, UsbDevice, WorkspaceAccess,
+    AgentEvent, Answer, ArtifactAction, ArtifactCard, ArtifactMetric, AuthSnapshot,
+    AutomationAssignment, AutomationRequest, AutomationView, BotProfile, BotsView, Catalog,
+    ClaudeAuthStatus, CodexAuthStatus, Decision, GatewayConfig, GatewayKind, GatewaySnapshot,
+    GatewayStatus, GitHubIssue, GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile,
+    KanbanBoard, KanbanCard, KanbanRequest, LearningEvent, LimitWindow, MarketItem, MarketKind,
+    MemoryRequest, MemoryView, NewInfo, PluginCatalogView, PluginInstalled, PluginPreview,
+    ProfileMemoryOp, ProfileMemorySnapshot, ProfileMemoryTarget, Provider, ProviderAccountStatus,
+    ProviderAuthOverview, ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot,
+    RemoteInvitation, RemoteStatus, Request, Routine, RoutineDelivery, RoutineRun,
+    RoutinesSnapshot, RunOptions, SelfImproveConfig, SelfImproveSnapshot, SelfImproveStats,
+    SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot,
+    SubqKeyStatus, Summary, TeamMessage, TeamRequest, TeamView, ToolBridgePermissions, UiHandler,
+    UsbDevice, WebhookAction, WebhookRoute, WorkspaceAccess,
 };
 
 pub use velum_code_lib::headless::{
-    open_terminal_path, register_colab_handler, resolve_terminal_path, user_shell, ColabHandler,
+    open_terminal_path, register_colab_handler, register_ui_handler, resolve_terminal_path,
+    user_shell, ColabHandler,
 };
 
 pub type AppHandle = velum_code_lib::AppHandle;
@@ -690,6 +696,113 @@ pub enum Update {
         error: Option<String>,
     },
     Notice(String),
+    SteerInjected(String),
+    Artifact(Box<ArtifactCard>),
+}
+
+/// Injects an out-of-band steering message into a running turn.
+pub fn steer_session(app: &AppHandle, id: &str, text: String) -> Result<(), String> {
+    headless::steer_session(app, id, text)
+}
+
+#[allow(dead_code)]
+pub fn profile_memory_snapshot(app: &AppHandle) -> ProfileMemorySnapshot {
+    headless::profile_memory_snapshot(app)
+}
+
+#[allow(dead_code)]
+pub fn gateways_snapshot(app: &AppHandle) -> GatewaySnapshot {
+    headless::gateways_snapshot(app)
+}
+
+#[allow(dead_code)]
+pub fn save_gateway(app: &AppHandle, gw: GatewayConfig) -> Result<GatewayConfig, String> {
+    headless::save_gateway(app, gw)
+}
+
+#[allow(dead_code)]
+pub fn delete_gateway(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::delete_gateway(app, id)
+}
+
+#[allow(dead_code)]
+pub fn save_webhook(app: &AppHandle, route: WebhookRoute) -> Result<WebhookRoute, String> {
+    headless::save_webhook(app, route)
+}
+
+#[allow(dead_code)]
+pub fn delete_webhook(app: &AppHandle, id: &str) -> Result<(), String> {
+    headless::delete_webhook(app, id)
+}
+
+pub fn profile_memory_apply(
+    app: &AppHandle,
+    target: ProfileMemoryTarget,
+    ops: &[ProfileMemoryOp],
+) -> Result<Value, String> {
+    headless::profile_memory_apply(app, target, ops)
+}
+
+pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String> {
+    headless::test_gateway(app, id, text)
+}
+
+pub fn routines_snapshot(app: &AppHandle) -> RoutinesSnapshot {
+    headless::routines_snapshot(app)
+}
+
+pub fn routines_running_ids(app: &AppHandle) -> Vec<String> {
+    headless::routines_running_ids(app)
+}
+
+pub fn save_routine(app: &AppHandle, routine: Routine) -> Result<Routine, String> {
+    headless::save_routine(app, routine)
+}
+
+pub fn toggle_routine(
+    app: &AppHandle,
+    id: &str,
+    enabled: bool,
+) -> Result<RoutinesSnapshot, String> {
+    headless::toggle_routine(app, id, enabled)
+}
+
+pub fn delete_routine(app: &AppHandle, id: &str) -> Result<RoutinesSnapshot, String> {
+    headless::delete_routine(app, id)
+}
+
+pub fn run_routine_now(app: &AppHandle, id: &str) -> Result<Value, String> {
+    headless::run_routine_now(app, id)
+}
+
+pub fn market_catalog(app: &AppHandle) -> Vec<MarketItem> {
+    headless::market_catalog(app)
+}
+
+pub fn market_install(app: &AppHandle, item_id: &str, workspace: &str) -> Result<Value, String> {
+    headless::market_install(app, item_id, workspace)
+}
+
+pub fn self_improve_snapshot(app: &AppHandle) -> SelfImproveSnapshot {
+    headless::self_improve_snapshot(app)
+}
+
+pub fn self_improve_update_config(
+    app: &AppHandle,
+    config: SelfImproveConfig,
+) -> SelfImproveSnapshot {
+    headless::self_improve_update_config(app, config)
+}
+
+pub fn self_improve_reflect_now(
+    app: &AppHandle,
+    session_id: String,
+    workspace: String,
+    provider: Provider,
+    model: Option<String>,
+    excerpt: String,
+) -> Result<Value, String> {
+    headless::self_improve_reflect_now(app, session_id, workspace, provider, model, excerpt)
 }
 
 /// Decodes an `agent-event` payload into its session id and update.
@@ -703,6 +816,11 @@ pub fn decode(payload: &str) -> Option<(String, Update)> {
         "turn_start" => Update::TurnStart {
             prompt: text("prompt")?,
         },
+        "steer_injected" => Update::SteerInjected(text("text")?),
+        "artifact" => {
+            let card: ArtifactCard = serde_json::from_value(event.get("card")?.clone()).ok()?;
+            Update::Artifact(Box::new(card))
+        }
         "assistant_delta" => Update::AssistantDelta(text("text")?),
         "activity" => Update::Activity(text("text")?),
         "reasoning" => Update::Reasoning(text("text").unwrap_or_default()),
@@ -1009,6 +1127,28 @@ mod tests {
                 assert_eq!(windows[0].utilization, Some(0.87));
             }
             _ => panic!("expected RateLimit"),
+        }
+    }
+
+    #[test]
+    fn decodes_steer_and_artifact_events() {
+        let (_, st) = decode(
+            r#"{"id":"s1","event":{"kind":"steer_injected","text":"Focus on backend tests"}}"#,
+        )
+        .expect("steer");
+        assert!(matches!(st, Update::SteerInjected(ref t) if t == "Focus on backend tests"));
+
+        let (_, art) = decode(
+            r#"{"id":"s1","event":{"kind":"artifact","card":{"id":"art_1","title":"Build Check","body":"All green","metrics":[{"label":"Tests","value":"85/85","tone":"good"}],"actions":[{"label":"Re-run","send_prompt":"Run cargo test"}]}}}"#,
+        )
+        .expect("artifact");
+        match art {
+            Update::Artifact(card) => {
+                assert_eq!(card.title, "Build Check");
+                assert_eq!(card.metrics.len(), 1);
+                assert_eq!(card.actions[0].send_prompt.as_deref(), Some("Run cargo test"));
+            }
+            _ => panic!("expected Artifact"),
         }
     }
 }
