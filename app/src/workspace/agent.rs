@@ -334,6 +334,18 @@ impl Workspace {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        self.attach_clipboard_item(&item, cx)
+    }
+
+    /// Attaches the image/file entries of one clipboard payload into the
+    /// active thread's pending context; plain text is left alone so the
+    /// caller can fall through to normal text insertion. Returns `true` if
+    /// media/files were attached.
+    pub(crate) fn attach_clipboard_item(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut attached = 0usize;
         for entry in item.entries() {
             match entry {
@@ -350,7 +362,8 @@ impl Workspace {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0);
-                    let dest = std::env::temp_dir().join(format!("velum-clip-{ts}.{ext}"));
+                    let dest =
+                        std::env::temp_dir().join(format!("velum-clip-{ts}-{attached}.{ext}"));
                     if std::fs::write(&dest, img.bytes()).is_ok() {
                         self.attach_context_path(dest.display().to_string());
                         attached += 1;

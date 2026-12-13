@@ -259,6 +259,7 @@ impl Workspace {
                     .px_2p5()
                     .gap_1p5()
                     .items_center()
+                    .overflow_hidden()
                     .rounded(px(7.))
                     .border_1()
                     .border_color(if self.thread_picker_open {
@@ -2368,6 +2369,7 @@ impl Workspace {
     }
 
     pub(crate) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paste_target = cx.entity().clone();
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let live_color = self
             .threads
@@ -2426,16 +2428,6 @@ impl Workspace {
                         div()
                             .px_3p5()
                             .pt_2p5()
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                if event.keystroke.modifiers.control
-                                    && !event.keystroke.modifiers.alt
-                                    && !event.keystroke.modifiers.shift
-                                    && event.keystroke.key.eq_ignore_ascii_case("v")
-                                    && this.attach_clipboard_media(cx)
-                                {
-                                    cx.stop_propagation();
-                                }
-                            }))
                             // The popups own Up/Down, Enter/Tab and Esc while
                             // they are open, before the textarea sees them.
                             .capture_key_down(cx.listener(
@@ -2488,7 +2480,19 @@ impl Workspace {
                                     }
                                 },
                             ))
-                            .child(Textarea::new(&self.composer).appearance(false)),
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .appearance(false)
+                                    // Just paste: an image or copied file on the
+                                    // clipboard attaches to the message instead of
+                                    // inserting nothing; `true` consumes the paste,
+                                    // plain text falls through to normal insertion.
+                                    .on_paste(move |item, _, cx| {
+                                        paste_target.update(cx, |this, cx| {
+                                            this.attach_clipboard_item(item, cx)
+                                        })
+                                    }),
+                            ),
                     )
                     .when_some(self.queue_edit.clone(), |d, _| {
                         d.child(

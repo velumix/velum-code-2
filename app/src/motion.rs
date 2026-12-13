@@ -56,13 +56,18 @@ pub fn sweep_line(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
 /// work is in progress (thinking, a running tool, a turn with nothing new
 /// to show yet). The component honours reduced-motion on its own.
 ///
-/// Single-line by construction: `truncate()` is nowrap + ellipsis +
-/// overflow-hidden, so narrowing a panel on resize ellipsizes the label
-/// instead of wrapping it onto a second line and spreading the row
-/// vertically. Callers' sibling labels already use `flex_none`/`truncate`
-/// for the same reason; the shimmer variant must match them.
+/// Single-line by construction: `flex_none()` keeps a flex row from
+/// shrinking the label below its one-line width (status labels are short;
+/// the row's flexible sibling — title, target — absorbs the narrowing),
+/// and `truncate()` (nowrap + ellipsis + overflow-hidden) ellipsizes it
+/// in block contexts. Callers' sibling labels already use
+/// `flex_none`/`truncate` for the same reason; the shimmer variant must
+/// match them.
 pub fn shimmer_label(text: impl Into<SharedString>, color: Hsla) -> ShimmerText {
-    ShimmerText::new(text).text_color(color).truncate()
+    ShimmerText::new(text)
+        .text_color(color)
+        .flex_none()
+        .truncate()
 }
 
 /// Placeholder rows while a list loads, built from gpui-kit's `Skeleton`
