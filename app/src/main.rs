@@ -521,6 +521,12 @@ struct Workspace {
     model_menu: bool,
     skills_menu: bool,
     thread_picker_open: bool,
+    /// Keyboard selection inside the `/command` and `@file` composer popups.
+    suggestion_ix: usize,
+    /// Esc hides the composer popups until the text changes again.
+    suggestion_dismissed: bool,
+    /// Queued message id being edited in the composer, if any.
+    queue_edit: Option<String>,
     /// Saved conversations from earlier sessions.
     history: Vec<Summary>,
     /// Kanban board for the active workspace, once loaded.
@@ -603,6 +609,15 @@ impl Workspace {
                 TranscriptEvent::OpenDiff => {
                     this.show_view(ViewKind::Diff, cx);
                 }
+                TranscriptEvent::EditMessage(text) => {
+                    this.composer.update(cx, |s, cx| {
+                        s.set_value(text.clone(), window, cx);
+                        s.focus(window, cx);
+                    });
+                    this.suggestion_ix = 0;
+                    this.suggestion_dismissed = false;
+                    cx.notify();
+                }
                 TranscriptEvent::Notice(text) => {
                     // "Copied … to clipboard": confirm it briefly, don't file it.
                     this.toast(text.clone(), workspace::ToastKind::Success, cx);
@@ -621,6 +636,9 @@ impl Workspace {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 InputEvent::Change => {
+                    // Typing re-opens a dismissed popup and re-anchors the selection.
+                    this.suggestion_ix = 0;
+                    this.suggestion_dismissed = false;
                     this.persist_active_draft(cx);
                     cx.notify();
                 }
@@ -1618,6 +1636,9 @@ impl Workspace {
             model_menu: false,
             skills_menu: false,
             thread_picker_open: false,
+            suggestion_ix: 0,
+            suggestion_dismissed: false,
+            queue_edit: None,
             history: Vec::new(),
             board: None,
             bots_view: None,
@@ -2106,6 +2127,8 @@ pub(crate) fn render_entry(
         Entry::User(text) => {
             let copy_text = text.to_string();
             let copy_tx = transcript.clone();
+            let edit_text = text.to_string();
+            let edit_tx = transcript.clone();
             let group = SharedString::from(format!("entry-{ix}"));
             v_flex()
                 .group(group.clone())
@@ -2123,27 +2146,51 @@ pub(crate) fn render_entry(
                         .child(text.clone()),
                 )
                 .child(
-                    h_flex().justify_end().child(
-                        div()
-                            .id(("user-copy", ix))
-                            .px_1p5()
-                            .py_0p5()
-                            .radius_control()
-                            .cursor_pointer()
-                            .opacity(0.)
-                            .group_hover(group, |s| s.opacity(1.))
-                            .text_meta()
-                            .text_color(c::text_subtle())
-                            .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
-                            .on_click(move |_, _, cx| {
-                                if let Some(t) = copy_tx.upgrade() {
-                                    t.update(cx, |t, cx| {
-                                        t.copy_text(copy_text.clone(), "prompt", cx)
-                                    });
-                                }
-                            })
-                            .child("Copy"),
-                    ),
+                    h_flex()
+                        .justify_end()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("user-edit", ix))
+                                .px_1p5()
+                                .py_0p5()
+                                .radius_control()
+                                .cursor_pointer()
+                                .opacity(0.)
+                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                .text_meta()
+                                .text_color(c::text_subtle())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(t) = edit_tx.upgrade() {
+                                        t.update(cx, |t, cx| {
+                                            t.emit_edit_message(edit_text.clone(), cx)
+                                        });
+                                    }
+                                })
+                                .child("Edit"),
+                        )
+                        .child(
+                            div()
+                                .id(("user-copy", ix))
+                                .px_1p5()
+                                .py_0p5()
+                                .radius_control()
+                                .cursor_pointer()
+                                .opacity(0.)
+                                .group_hover(group, |s| s.opacity(1.))
+                                .text_meta()
+                                .text_color(c::text_subtle())
+                                .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(t) = copy_tx.upgrade() {
+                                        t.update(cx, |t, cx| {
+                                            t.copy_text(copy_text.clone(), "prompt", cx)
+                                        });
+                                    }
+                                })
+                                .child("Copy"),
+                        ),
                 )
                 .into_any_element()
         }

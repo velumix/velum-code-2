@@ -5,20 +5,18 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{prelude::FluentBuilder as _, *};
-use gpui_component::{
-    message_scroller::{MessageScroller, MessageScrollerState},
-    Icon, IconName, Sizable as _,
-};
+use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 
 use crate::motion;
 use crate::sample::ToolState;
-use crate::ui::UiStyled as _;
 use crate::{markdown_style, palette as c, render_entry, sample::Entry, CONTENT_WIDTH};
 
 /// Emitted when the user interacts with a transcript entry (open file, diff, copy notice).
 pub enum TranscriptEvent {
     OpenFile(String),
     OpenDiff,
+    /// Put an earlier prompt back into the composer for editing.
+    EditMessage(String),
     Notice(String),
 }
 
@@ -109,11 +107,6 @@ impl Transcript {
         cx.notify();
     }
 
-    pub(crate) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
-        cx.notify();
-    }
-
     pub(crate) fn copy_text(&mut self, text: String, label: &'static str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         cx.emit(TranscriptEvent::Notice(format!(
@@ -127,6 +120,10 @@ impl Transcript {
 
     pub(crate) fn emit_open_diff(&mut self, cx: &mut Context<Self>) {
         cx.emit(TranscriptEvent::OpenDiff);
+    }
+
+    pub(crate) fn emit_edit_message(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.emit(TranscriptEvent::EditMessage(text));
     }
 }
 
@@ -287,7 +284,6 @@ impl Render for Transcript {
         let md_style = Rc::new(markdown_style(cx));
         let entries = self.entries.clone();
         let expanded_rows = self.expanded_rows.clone();
-        let show_jump = self.entries.len() > 2;
         // Working dots only where nothing else shows activity: a running tool
         // or an unfinished thinking row already has its own spinner.
         let show_dots = self.busy
@@ -348,28 +344,6 @@ impl Render for Transcript {
                 .with_row_style(rows)
                 .with_bottom_fade(c::bg()),
             )
-            .when(show_jump, |d| {
-                d.child(
-                    div()
-                        .id("transcript-jump-bottom")
-                        .absolute()
-                        .right_4()
-                        .bottom_3()
-                        .px_2()
-                        .py_1()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(c::border_strong())
-                        .bg(c::elevated())
-                        .shadow_md()
-                        .cursor_pointer()
-                        .text_meta()
-                        .text_color(c::text_muted())
-                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
-                        .on_click(cx.listener(|this, _, _, cx| this.scroll_to_bottom(cx)))
-                        .child(Icon::new(IconName::ArrowDown).xsmall()),
-                )
-            })
     }
 }
 

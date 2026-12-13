@@ -60,6 +60,47 @@ pub(crate) fn phase_indicator(id: impl Into<ElementId>, phase: ModelPhase) -> An
     }
 }
 
+/// Slash commands offered by the composer popup.
+const SLASH_COMMANDS: [(&str, &str); 8] = [
+    ("/new", "Start a new agent thread"),
+    ("/diff", "Open Source Control & Git Diff"),
+    ("/terminal", "Toggle docked terminal"),
+    ("/search", "Open workspace search"),
+    ("/colab", "Open Built-in Google Colab Hub"),
+    ("/kernel", "Select Notebook Kernel (Google Colab / Jupyter)"),
+    ("/stop", "Stop the active agent turn"),
+    ("/checkpoint", "Restore the latest agent checkpoint"),
+];
+
+fn slash_matches(input: &str) -> Vec<(&'static str, &'static str)> {
+    let needle = input.trim_start().to_ascii_lowercase();
+    SLASH_COMMANDS
+        .into_iter()
+        .filter(|(cmd, _)| cmd.starts_with(&needle))
+        .collect()
+}
+
+/// The `@query` at the end of the composer text, when the file popup applies.
+fn at_query(raw: &str) -> Option<&str> {
+    let last = raw.split_whitespace().last()?;
+    let query = last.strip_prefix('@')?;
+    raw.ends_with(last).then_some(query)
+}
+
+/// Footer under a composer popup, teaching its keyboard controls.
+fn suggestion_hint() -> impl IntoElement {
+    h_flex()
+        .px_2()
+        .pt_1()
+        .pb_0p5()
+        .gap_2()
+        .text_caption()
+        .text_color(c::text_subtle())
+        .child("↑↓ move")
+        .child("Enter select")
+        .child("Esc dismiss")
+}
+
 impl Workspace {
     pub(crate) fn agent_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let thread = self.threads.get(self.active);
@@ -1480,6 +1521,34 @@ impl Workspace {
                     })
                     .child(
                         div()
+                            .id(("queue-edit", ix))
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(c::text_placeholder())
+                            .hover(|s| s.bg(c::element_hover()).text_color(c::accent()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let Some(item) = this
+                                    .threads
+                                    .get(this.active)
+                                    .and_then(|t| t.queue.items.get(ix))
+                                else {
+                                    return;
+                                };
+                                let prompt = item.prompt.clone();
+                                let id = item.id.clone();
+                                this.queue_edit = Some(id);
+                                this.composer.update(cx, |s, cx| {
+                                    s.set_value(prompt, window, cx);
+                                    s.focus(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(Icon::new(KitIcon::Pencil).xsmall()),
+                    )
+                    .child(
+                        div()
                             .id(("queue-remove", ix))
                             .px_1()
                             .py_0p5()
@@ -1867,29 +1936,72 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// How many rows the open composer popup has; 0 when none is open.
+    fn suggestion_len(&self, raw: &str) -> usize {
+        if self.suggestion_dismissed {
+            return 0;
+        }
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('/') && !trimmed.contains(' ') {
+            slash_matches(trimmed).len()
+        } else if let Some(query) = at_query(raw) {
+            explorer::filter_files(&self.workspace_files, query, 8).len()
+        } else {
+            0
+        }
+    }
+
+    /// Run the slash command, or attach the file, under the popup selection.
+    /// Returns false when no popup is open.
+    fn accept_composer_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let raw = self.composer.read(cx).value().to_string();
+        if self.suggestion_len(&raw) == 0 {
+            return false;
+        }
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('/') && !trimmed.contains(' ') {
+            let matches = slash_matches(trimmed);
+            let (cmd, _) = matches[self.suggestion_ix.min(matches.len() - 1)];
+            self.composer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.try_run_slash_command(cmd, window, cx);
+        } else {
+            let query = at_query(&raw).unwrap_or_default();
+            let hits = explorer::filter_files(&self.workspace_files, query, 8);
+            let Some(hit) = hits.get(self.suggestion_ix.min(hits.len() - 1)) else {
+                return false;
+            };
+            let full = hit.path.display().to_string();
+            let token = raw.split_whitespace().last().unwrap_or_default();
+            let next = raw
+                .strip_suffix(token)
+                .map(|prefix| prefix.trim_end().to_owned())
+                .unwrap_or_else(|| raw.clone());
+            self.attach_context_path(full);
+            self.composer.update(cx, |s, cx| {
+                s.set_value(next, window, cx);
+                s.focus(window, cx);
+            });
+        }
+        self.suggestion_ix = 0;
+        self.suggestion_dismissed = false;
+        cx.notify();
+        true
+    }
+
     /// Live `@file` and `/` slash command suggestions directly above the composer.
     pub(crate) fn composer_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.suggestion_dismissed {
+            return div().into_any_element();
+        }
         let raw = self.composer.read(cx).value().to_string();
         let trimmed = raw.trim_start();
         if trimmed.starts_with('/') && !trimmed.contains(' ') {
-            let needle = trimmed.to_ascii_lowercase();
-            let cmds: [(&str, &str); 8] = [
-                ("/new", "Start a new agent thread"),
-                ("/diff", "Open Source Control & Git Diff"),
-                ("/terminal", "Toggle docked terminal"),
-                ("/search", "Open workspace search"),
-                ("/colab", "Open Built-in Google Colab Hub"),
-                ("/kernel", "Select Notebook Kernel (Google Colab / Jupyter)"),
-                ("/stop", "Stop the active agent turn"),
-                ("/checkpoint", "Restore the latest agent checkpoint"),
-            ];
-            let matches: Vec<(&str, &str)> = cmds
-                .into_iter()
-                .filter(|(cmd, _)| cmd.starts_with(&needle))
-                .collect();
+            let matches = slash_matches(trimmed);
             if matches.is_empty() {
                 return div().into_any_element();
             }
+            let selected = self.suggestion_ix.min(matches.len() - 1);
             return div()
                 .flex_none()
                 .bg(c::bg())
@@ -1917,6 +2029,7 @@ impl Workspace {
                                 .gap_2()
                                 .radius_control()
                                 .cursor_pointer()
+                                .when(ix == selected, |d| d.bg(c::element_selected()))
                                 .hover(|s| s.bg(c::element_hover()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.composer
@@ -1940,21 +2053,20 @@ impl Workspace {
                                         .text_color(c::text_muted())
                                         .child(desc),
                                 )
-                        })),
+                        }))
+                        .child(suggestion_hint()),
                 )
                 .into_any_element();
         }
         let last_token = raw.split_whitespace().last().unwrap_or_default();
-        let Some(query) = last_token.strip_prefix('@') else {
+        let Some(query) = at_query(&raw) else {
             return div().into_any_element();
         };
-        if !raw.ends_with(last_token) {
-            return div().into_any_element();
-        }
         let hits = explorer::filter_files(&self.workspace_files, query, 8);
         if hits.is_empty() {
             return div().into_any_element();
         }
+        let selected = self.suggestion_ix.min(hits.len() - 1);
         let token_len = last_token.len();
         div()
             .flex_none()
@@ -1984,6 +2096,7 @@ impl Workspace {
                             .gap_2()
                             .radius_control()
                             .cursor_pointer()
+                            .when(ix == selected, |d| d.bg(c::element_selected()))
                             .hover(|s| s.bg(c::element_hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.attach_context_path(full.clone());
@@ -2024,7 +2137,8 @@ impl Workspace {
                                     .text_color(c::text())
                                     .child(rel),
                             )
-                    })),
+                    }))
+                    .child(suggestion_hint()),
             )
             .into_any_element()
     }
@@ -2044,6 +2158,12 @@ impl Workspace {
         let running = self.threads.get(self.active).is_some_and(|t| t.running);
         let composer_empty =
             self.composer.read(cx).value().trim().is_empty() && pending_context.is_empty();
+        // Occupancy chip for the footer; silent until the provider reports it.
+        let context_meter = self.threads.get(self.active).and_then(|t| {
+            let used = t.context_used?;
+            let window = t.context_window.filter(|w| *w > 0)?;
+            Some((used, window))
+        });
         div()
             .flex_none()
             .bg(c::bg())
@@ -2092,8 +2212,95 @@ impl Workspace {
                                     cx.stop_propagation();
                                 }
                             }))
+                            // The popups own Up/Down, Enter/Tab and Esc while
+                            // they are open, before the textarea sees them.
+                            .capture_key_down(cx.listener(
+                                |this, event: &KeyDownEvent, window, cx| {
+                                    let raw = this.composer.read(cx).value().to_string();
+                                    let len = this.suggestion_len(&raw);
+                                    if len == 0 {
+                                        // Esc leaves queue-edit mode before it
+                                        // reaches the global stop-turn binding.
+                                        if this.queue_edit.is_some()
+                                            && event
+                                                .keystroke
+                                                .key
+                                                .eq_ignore_ascii_case("escape")
+                                        {
+                                            this.queue_edit = None;
+                                            this.composer.update(cx, |s, cx| {
+                                                s.set_value("", window, cx)
+                                            });
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                        return;
+                                    }
+                                    let key = event.keystroke.key.as_str();
+                                    let shift = event.keystroke.modifiers.shift;
+                                    let handled = if key.eq_ignore_ascii_case("up") {
+                                        this.suggestion_ix = if this.suggestion_ix == 0 {
+                                            len - 1
+                                        } else {
+                                            this.suggestion_ix - 1
+                                        };
+                                        true
+                                    } else if key.eq_ignore_ascii_case("down") {
+                                        this.suggestion_ix = (this.suggestion_ix + 1) % len;
+                                        true
+                                    } else if key.eq_ignore_ascii_case("tab") && !shift {
+                                        this.accept_composer_suggestion(window, cx)
+                                    } else if key.eq_ignore_ascii_case("enter") && !shift {
+                                        this.accept_composer_suggestion(window, cx)
+                                    } else if key.eq_ignore_ascii_case("escape") {
+                                        this.suggestion_dismissed = true;
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if handled {
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .child(Textarea::new(&self.composer).appearance(false)),
                     )
+                    .when_some(self.queue_edit.clone(), |d, _| {
+                        d.child(
+                            h_flex()
+                                .px_2p5()
+                                .pt_1()
+                                .gap_1p5()
+                                .items_center()
+                                .child(Icon::new(IconName::Info).xsmall().text_color(c::yellow()))
+                                .child(
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::yellow())
+                                        .child("Editing a queued message"),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id("queue-edit-cancel")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_color(c::text_subtle())
+                                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.queue_edit = None;
+                                            this.composer.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                                s.focus(window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(KitIcon::X).xsmall()),
+                                ),
+                        )
+                    })
                     .when(!pending_context.is_empty(), |d| {
                         d.child(h_flex().flex_wrap().px_2p5().pb_1().gap_1().children(
                             pending_context.iter().enumerate().map(|(ix, path)| {
@@ -2204,6 +2411,31 @@ impl Workspace {
                                             })),
                                     ),
                             )
+                            .when_some(context_meter, |row, (used, window)| {
+                                let pct = (used as f64 / window as f64) * 100.0;
+                                let color = if pct >= 90.0 {
+                                    c::red()
+                                } else if pct >= 75.0 {
+                                    c::yellow()
+                                } else {
+                                    c::text_subtle()
+                                };
+                                row.child(
+                                    div()
+                                        .id("context-meter")
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(c::element())
+                                        .font_family(MONO)
+                                        .text_caption()
+                                        .text_color(color)
+                                        .child(format!(
+                                            "{} / {}",
+                                            format_tokens(used),
+                                            format_tokens(window)
+                                        )),
+                                )
+                            })
                             .child(div().flex_1().min_w_0())
                             // Unified compact Provider · Model · Reasoning trigger
                             .child(
@@ -2277,7 +2509,7 @@ impl Workspace {
                                         .text_color(c::text_subtle()),
                                     ),
                             )
-                            .child(if running && composer_empty {
+                            .child(if running && composer_empty && self.queue_edit.is_none() {
                                 Button::new("composer-stop")
                                     .danger()
                                     .xsmall()
@@ -2285,11 +2517,22 @@ impl Workspace {
                                     .tooltip("Stop current turn (Esc)")
                                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                             } else {
+                                let editing = self.queue_edit.is_some();
                                 Button::new("send")
                                     .primary()
                                     .xsmall()
-                                    .icon(IconName::ArrowUp)
-                                    .tooltip(if running { "Queue message" } else { "Send" })
+                                    .icon(if editing {
+                                        IconName::Check
+                                    } else {
+                                        IconName::ArrowUp
+                                    })
+                                    .tooltip(if editing {
+                                        "Update queued message (Enter)"
+                                    } else if running {
+                                        "Queue message (Enter) · Shift+Enter for newline"
+                                    } else {
+                                        "Send (Enter) · Shift+Enter for newline"
+                                    })
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.send(window, cx)),
                                     )
@@ -2421,7 +2664,7 @@ impl Workspace {
                                             s.set_value(prompt, window, cx);
                                             s.focus(window, cx);
                                         });
-                                        cx.notify();
+                                        this.send(window, cx);
                                     }))
                                     .child(
                                         div()
@@ -2482,6 +2725,22 @@ impl Workspace {
             .child(self.skills_menu(cx))
             .child(self.model_menu(cx))
             .child(self.composer(window, cx))
+            // Files dropped anywhere on the chat attach to the next message.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let mut added = 0;
+                for path in paths.paths() {
+                    this.attach_context_path(path.display().to_string());
+                    added += 1;
+                }
+                if added > 0 {
+                    this.toast(
+                        format!("Attached {added} item(s) to the message."),
+                        crate::workspace::ToastKind::Success,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }))
             .into_any_element()
     }
 }

@@ -450,6 +450,24 @@ impl Workspace {
 
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
+        // While editing a queued message, Enter updates it in place instead
+        // of starting a new turn.
+        if let Some(message_id) = self.queue_edit.clone() {
+            if text.is_empty() {
+                return;
+            }
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.queue_edit = None;
+            self.queue_action(
+                backend::QueueRequest::Edit {
+                    message_id,
+                    prompt: text,
+                },
+                cx,
+            );
+            return;
+        }
         if text.starts_with('/')
             && !text.contains(' ')
             && self.try_run_slash_command(&text, window, cx)
