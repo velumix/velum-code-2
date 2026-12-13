@@ -50,9 +50,18 @@ pub const DEFAULT_SERVICES: &[&str] = &[
     "TestService",
 ];
 
+fn null_or_missing_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StudioInfo {
     pub id: String,
+    // Roblox MCP reports `null` (or omits) the name while a place is loading.
+    #[serde(default, deserialize_with = "null_or_missing_as_empty")]
     pub name: String,
 }
 
@@ -403,8 +412,13 @@ impl GojoState {
             #[serde(default)]
             studios: Vec<StudioInfo>,
         }
-        let parsed: Listing = serde_json::from_str(&text)
+        let mut parsed: Listing = serde_json::from_str(&text)
             .map_err(|e| format!("Failed to parse Roblox Studios list: {e} (raw: {text})"))?;
+        for studio in &mut parsed.studios {
+            if studio.name.trim().is_empty() {
+                studio.name = studio.id.clone();
+            }
+        }
         Ok(parsed.studios)
     }
 
@@ -1227,6 +1241,23 @@ pub fn shutdown(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_studio_info_with_null_or_missing_name() {
+        // Exact payload Roblox MCP returns while a place is still loading.
+        let null_name: StudioInfo =
+            serde_json::from_str(r#"{"id":"69ecdd08-ff50-4bad-a662-6118e534a6d4","name":null}"#)
+                .unwrap();
+        assert_eq!(null_name.id, "69ecdd08-ff50-4bad-a662-6118e534a6d4");
+        assert_eq!(null_name.name, "");
+
+        let missing_name: StudioInfo = serde_json::from_str(r#"{"id":"abc"}"#).unwrap();
+        assert_eq!(missing_name.name, "");
+
+        let named: StudioInfo =
+            serde_json::from_str(r#"{"id":"abc","name":"Sun City RP"}"#).unwrap();
+        assert_eq!(named.name, "Sun City RP");
+    }
 
     #[test]
     fn maps_luau_extensions_and_snapshots_cleanly() {
