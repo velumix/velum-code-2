@@ -263,6 +263,9 @@ impl Registration {
         } else if provider == crate::providers::Provider::OpenCode {
             // OpenCode V2 merges `OPENCODE_CONFIG_CONTENT` over its config for
             // this process only, so nothing is written to the user's files.
+            // The shared background service does not inherit this turn's
+            // environment, so the MCP overlay needs a private server.
+            command.arg("--standalone");
             let exe = std::env::current_exe().map_err(|_| "Cannot locate Velum's tool adapter.")?;
             let existing = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
             command.env(

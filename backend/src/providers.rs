@@ -295,10 +295,7 @@ pub fn exec_command(
             // `opencode run --format json` on stdin (prompt file), sessions
             // resume by opencode's own id. No control client: tools run
             // under OpenCode's own permissions, `--auto` is YOLO.
-            // `--standalone` keeps this turn's MCP overlay in
-            // OPENCODE_CONFIG_CONTENT authoritative; the shared background
-            // service does not inherit the client's per-turn environment.
-            cmd.args(["run", "--format", "json", "--standalone"]);
+            cmd.args(["run", "--format", "json"]);
             if !options.model.is_empty() {
                 // `-m provider/model` (`opencode/...` from `opencode models`).
                 cmd.arg("--model").arg(&options.model);

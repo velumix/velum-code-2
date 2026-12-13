@@ -45,7 +45,7 @@ pub(super) fn opencode_mcp_overlay(exe: &Path, existing: Option<&str>) -> Result
             "timeout": {
                 "startup": 15000,
                 "catalog": 30000,
-                "execution": 240000,
+                "execution": 360000,
             },
         }),
     );
@@ -226,6 +226,7 @@ mod tests {
         assert_eq!(server["type"], json!("local"));
         assert_eq!(server["command"], json!([exe, "--velum-tool-stdio"]));
         assert_eq!(server["protocol"], json!("legacy"));
+        assert_eq!(server["timeout"]["execution"], json!(360000));
         assert!(!overlay.contains(TOKEN_ENV));
         assert!(!overlay.contains(URL_ENV));
     }
