@@ -658,6 +658,12 @@ impl Workspace {
                     };
                     if path.exists() {
                         this.open_in_editor(path, None, None, window, cx);
+                    } else {
+                        this.toast(
+                            format!("Couldn't open {}: file not found.", path.display()),
+                            workspace::ToastKind::Error,
+                            cx,
+                        );
                     }
                 }
                 TranscriptEvent::OpenFileAt(raw, line) => {
@@ -669,6 +675,12 @@ impl Workspace {
                     };
                     if path.exists() {
                         this.open_in_editor(path, Some((*line).min(u32::MAX as usize) as u32), Some(1), window, cx);
+                    } else {
+                        this.toast(
+                            format!("Couldn't open {}: file not found.", path.display()),
+                            workspace::ToastKind::Error,
+                            cx,
+                        );
                     }
                 }
                 TranscriptEvent::OpenPreview(target) => {
@@ -3598,13 +3610,22 @@ pub(crate) fn render_entry(
                     let link_tx = transcript.clone();
                     TextView::markdown(("assistant", ix), shown)
                         .style(md_style.clone())
-                        .selectable(true)
+                        // Not selectable: gpui-base only mounts its link-click
+                        // listener while no selection is active, so selectable
+                        // replies swallow every link click. The Copy button
+                        // below still copies the whole reply.
+                        .selectable(false)
                         // File links open in the editor; web links in the browser.
                         .on_link_click(move |url, _, _, cx| {
-                            match transcript::local_link_path(url) {
-                                Some(path) => {
+                            match transcript::local_link_target(url) {
+                                Some((path, line)) => {
                                     if let Some(t) = link_tx.upgrade() {
-                                        t.update(cx, |t, cx| t.emit_open_file(path, cx));
+                                        t.update(cx, |t, cx| match line {
+                                            Some(line) => {
+                                                t.emit_open_file_at(path, line, cx)
+                                            }
+                                            None => t.emit_open_file(path, cx),
+                                        });
                                     }
                                 }
                                 None => cx.open_url(url),

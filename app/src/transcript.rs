@@ -255,20 +255,63 @@ pub(crate) fn bracket_spaced_link_targets(md: &str) -> Option<String> {
 }
 
 /// The local file a clicked Markdown link points at, if it is one rather
-/// than a web address: `C:\…`, `/…`, `./…`, `src/x.rs`, `file:///…`, with
-/// any `#L12` anchor dropped.
-pub(crate) fn local_link_path(url: &str) -> Option<String> {
-    let url = url.trim();
+/// than a web address: `C:\…`, `/…`, `./…`, `src/x.rs`, `file:///…`, plus
+/// the 1-based line a `path:12`, `path:12:3`, or `path#L12` suffix names,
+/// if any. Agents emit
+/// all of these, plus the `/C:/…` form (leading slash before the drive
+/// letter) that Markdown link targets for absolute Windows paths take.
+pub(crate) fn local_link_target(url: &str) -> Option<(String, Option<usize>)> {
+    let url = url.trim().trim_start_matches('<').trim_end_matches('>');
     let path = match url.strip_prefix("file://") {
+        // `file:///C:/…` and `file://C:/…` both name the same local file.
         Some(rest) => rest.trim_start_matches('/'),
         None if url.contains("://") || url.starts_with("mailto:") => return None,
         None => url,
     };
-    let path = path.split('#').next()?.replace("%20", " ");
+    let (path, anchor_line) = match path.split_once('#') {
+        Some((head, anchor)) => {
+            let line = anchor
+                .trim_start_matches(['L', 'l'])
+                .split(':')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|n| *n > 0);
+            (head, line)
+        }
+        None => (path, None),
+    };
+    let mut path = path.replace("%20", " ");
+    // `/C:/…` (or `/C:\…`): the leading slash is link syntax, not the path.
+    if path.len() > 2
+        && path.starts_with('/')
+        && path.as_bytes()[2] == b':'
+        && path.as_bytes()[1].is_ascii_alphabetic()
+    {
+        path.remove(0);
+    }
+    // Trailing `:line` or `:line:col`, taking care not to eat the drive colon.
+    // Suffixes come off last-first (`:col` before `:line`), so keep them all.
+    let mut line = anchor_line;
+    let mut suffixes = Vec::new();
+    for _ in 0..2 {
+        let Some(colon) = path.rfind(':') else { break };
+        if colon <= 1 || path[colon + 1..].is_empty() {
+            break;
+        }
+        let Ok(n) = path[colon + 1..].parse::<usize>() else {
+            break;
+        };
+        suffixes.push(n);
+        path.truncate(colon);
+    }
+    if line.is_none() {
+        // One suffix is the line; with two, the earlier one is.
+        line = suffixes.last().copied().filter(|n| *n > 0);
+    }
     let drive =
         path.len() > 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic();
     let pathlike = drive || path.contains('/') || path.contains('\\') || path.contains('.');
-    (!path.is_empty() && pathlike).then_some(path)
+    (!path.is_empty() && pathlike).then_some((path, line))
 }
 
 pub(crate) fn extract_tool_target(title: &str) -> Option<(String, bool)> {
@@ -477,8 +520,8 @@ impl Render for Transcript {
 mod tests {
     use super::{
         bracket_spaced_link_targets, extract_first_code_block, extract_tool_target,
-        humanize_tool_label, local_link_path, shorten_display_path, thinking_summary,
-        titled_with_target,
+        humanize_tool_label, local_link_target, shorten_display_path,
+        thinking_summary, titled_with_target,
     };
 
     #[test]
@@ -497,21 +540,40 @@ mod tests {
 
     #[test]
     fn local_links_are_told_from_web_links() {
+        let path = |url: &str| local_link_target(url).map(|(path, _)| path);
+        assert_eq!(path("C:\\a b\\c.rs").as_deref(), Some("C:\\a b\\c.rs"));
+        assert_eq!(path("app/src/ui.rs#L12").as_deref(), Some("app/src/ui.rs"));
         assert_eq!(
-            local_link_path("C:\\a b\\c.rs").as_deref(),
-            Some("C:\\a b\\c.rs")
-        );
-        assert_eq!(
-            local_link_path("app/src/ui.rs#L12").as_deref(),
-            Some("app/src/ui.rs")
-        );
-        assert_eq!(
-            local_link_path("file:///C:/a%20b/c.rs").as_deref(),
+            path("file:///C:/a%20b/c.rs").as_deref(),
             Some("C:/a b/c.rs")
         );
-        assert_eq!(local_link_path("https://x.dev/a.rs"), None);
-        assert_eq!(local_link_path("mailto:a@b.c"), None);
-        assert_eq!(local_link_path("#section"), None);
+        assert_eq!(local_link_target("https://x.dev/a.rs"), None);
+        assert_eq!(local_link_target("mailto:a@b.c"), None);
+        assert_eq!(local_link_target("#section"), None);
+    }
+
+    #[test]
+    fn local_link_targets_carry_line_numbers() {
+        // The `/C:/…` absolute-path form agents link files with, percent
+        // encoding and all, with a `:line` suffix.
+        assert_eq!(
+            local_link_target("/C:/Velum%20Code%202.0/app/src/ui.rs:54"),
+            Some(("C:/Velum Code 2.0/app/src/ui.rs".into(), Some(54)))
+        );
+        assert_eq!(
+            local_link_target("C:\\a b\\c.rs:12:3"),
+            Some(("C:\\a b\\c.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            local_link_target("app/src/ui.rs#L12"),
+            Some(("app/src/ui.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            local_link_target("app/src/ui.rs"),
+            Some(("app/src/ui.rs".into(), None))
+        );
+        // A web commit link stays a web link, line-looking tail or not.
+        assert_eq!(local_link_target("https://x.dev/commit/3d855bd"), None);
     }
 
     #[test]
