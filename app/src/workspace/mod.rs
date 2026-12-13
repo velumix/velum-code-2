@@ -729,3 +729,46 @@ pub(crate) fn record_recent_workspace(list: &mut Vec<String>, path: &str) {
         list.truncate(12);
     }
 }
+
+/// Whether two workspace strings name the same folder. Paths arrive in
+/// different shapes - canonicalized by the backend, `\\?\`-prefixed, or as
+/// picked - so compare canonical forms when both exist and a normalized
+/// spelling otherwise.
+pub(crate) fn same_workspace(a: &str, b: &str) -> bool {
+    fn normalized(path: &str) -> String {
+        let mut text = path.trim().replace('/', "\\");
+        if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            text = rest.to_owned();
+        }
+        while text.len() > 3 && text.ends_with('\\') {
+            text.pop();
+        }
+        text
+    }
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let canonical = |p: &str| {
+        std::fs::canonicalize(p)
+            .map(|c| normalized(&c.display().to_string()))
+            .ok()
+    };
+    match (canonical(a), canonical(b)) {
+        (Some(ca), Some(cb)) => ca.eq_ignore_ascii_case(&cb),
+        _ => normalized(a).eq_ignore_ascii_case(&normalized(b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_workspace;
+
+    #[test]
+    fn workspace_spellings_compare_equal() {
+        assert!(same_workspace("C:\\Work\\Repo", "c:/work/repo/"));
+        assert!(same_workspace("\\\\?\\C:\\Work\\Repo", "C:\\Work\\Repo"));
+        assert!(!same_workspace("C:\\Work\\Repo", "C:\\Work\\Other"));
+        assert!(!same_workspace("", "C:\\Work\\Repo"));
+    }
+}

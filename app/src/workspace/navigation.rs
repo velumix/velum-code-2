@@ -362,6 +362,9 @@ impl Workspace {
         record_recent_workspace(&mut self.recent_workspaces, &dir);
         self.save_shell_preferences();
         self.sync_workspace_views(cx);
+        // The chat's sessions stay bound to their creation folder, so move
+        // the visible chat to the new folder too.
+        self.retarget_chat_to_workspace(&dir, cx);
         self.load_board(cx);
         self.load_memory(cx);
         cx.notify();

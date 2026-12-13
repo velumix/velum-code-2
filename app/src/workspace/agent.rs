@@ -11,7 +11,9 @@ use crate::status_monitor;
 use crate::terminal::{TerminalDock, TerminalEvent};
 use crate::transcript;
 use crate::tray;
-use crate::workspace::{relative_time, restored_entries, save_catalog_entry, ToastKind};
+use crate::workspace::{
+    relative_time, restored_entries, same_workspace, save_catalog_entry, ToastKind,
+};
 use crate::{title_from, Backend, Notification, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
@@ -206,6 +208,35 @@ impl Workspace {
             self.active += 1;
         }
         self.select(0, cx);
+    }
+
+    /// Moves the chat to a folder the user just switched to. Agent sessions
+    /// are bound to the workspace they were created in, so the visible chat
+    /// cannot simply change folders: select a live thread already bound to
+    /// the new folder when one exists, otherwise open a fresh thread there.
+    /// Without this, sending after a folder switch keeps working in the old
+    /// folder until the app restarts.
+    pub(crate) fn retarget_chat_to_workspace(&mut self, dir: &str, cx: &mut Context<Self>) {
+        if let Some(active) = self.threads.get(self.active) {
+            if same_workspace(&active.workspace, dir) {
+                return;
+            }
+        }
+        // Selecting a thread reveals the chat; a folder switch made from
+        // another panel should not yank the user away from it.
+        let view = self.view;
+        if let Some(ix) = self
+            .threads
+            .iter()
+            .position(|thread| same_workspace(&thread.workspace, dir))
+        {
+            self.select(ix, cx);
+        } else {
+            self.new_thread(cx);
+        }
+        if view != ViewKind::Chat && view != ViewKind::Editor {
+            self.view = view;
+        }
     }
 
     /// Starts a fresh chat (Ctrl+N or "New chat"), reveals the chat pane, and focuses the composer.
