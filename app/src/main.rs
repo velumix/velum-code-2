@@ -62,6 +62,7 @@ use workspace::{load_catalog_cache, spinner};
 actions!(
     velum,
     [
+        NewChat,
         ToggleTerminal,
         NewTerminalTab,
         ToggleSidebar,
@@ -243,6 +244,31 @@ pub(crate) enum ProblemsFilter {
     Warnings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatsFilter {
+    All,
+    Working,
+    Workspace,
+}
+
+impl ChatsFilter {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::All => Self::Working,
+            Self::Working => Self::Workspace,
+            Self::Workspace => Self::All,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All chats",
+            Self::Working => "Working",
+            Self::Workspace => "This workspace",
+        }
+    }
+}
+
 /// A surfaced notice, kept for the notifications panel.
 struct Notification {
     tab: Option<String>,
@@ -367,12 +393,20 @@ struct Workspace {
     toolchain_installing: HashSet<String>,
     toolchain_notice: Option<(String, bool)>,
     toolchain_banner_dismissed: HashSet<String>,
-    /// Native Gojo Roblox Studio sync state (`place.json` / `gojo.exe`).
+    /// Built-in standalone Gojo Roblox Studio sync state.
     gojo_installed: bool,
     has_gojo_place_file: bool,
     gojo_menu_open: bool,
     gojo_busy: bool,
     gojo_notice: Option<(String, bool)>,
+    /// Built-in standalone Velum Forge 3D Asset Studio state.
+    forge_menu_open: bool,
+    forge_busy: bool,
+    forge_notice: Option<(String, bool)>,
+    forge_report: Option<backend::ForgeDoctorReport>,
+    forge_name_input: Entity<TextareaState>,
+    forge_kind: &'static str,
+    forge_tier: &'static str,
     /// Cached open tab paths persisted per workspace in `settings.gpui`.
     saved_primary_tabs: Vec<String>,
     saved_split_tabs: Vec<String>,
@@ -471,6 +505,14 @@ struct Workspace {
     tools_notice: Option<(String, bool)>,
     /// Live filter input for the Threads & History sidebar.
     thread_search: Entity<TextareaState>,
+    /// Hermes-inspired Chats sidebar state (search visibility, filter mode, collapsibles).
+    chats_search_open: bool,
+    chats_filter: ChatsFilter,
+    chats_device_collapsed: bool,
+    chats_agent_collapsed: bool,
+    /// Inline chat title editor in the Chat top bar.
+    chat_title_editing: bool,
+    chat_title_input: Entity<TextareaState>,
     /// Persisted layout sizes for Sidebar, Agent dock, and Terminal dock.
     sidebar_width: f32,
     agent_width: f32,
@@ -656,7 +698,7 @@ impl Workspace {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
-                .placeholder("Message the Velum agent — @ to add context, / for commands")
+                .placeholder("Ask Velum anything — @ files, / commands")
         });
         // Enter sends, Shift+Enter keeps the newline; Change refreshes @// popups & draft.
         let send_on_enter = cx.subscribe_in(
@@ -913,13 +955,23 @@ impl Workspace {
         let auto_desc_input = input("Instructions for the bot on each run…", 4, window, cx);
         let auto_cron_input = input("5-field cron (e.g. 0 9 * * *)", 1, window, cx);
         let auto_tz_input = input("Timezone (e.g. UTC, America/Denver)", 1, window, cx);
-        let thread_search = input("Filter threads & history…", 1, window, cx);
+        let thread_search = input("Search chats…", 1, window, cx);
         let thread_search_events = cx.subscribe_in(
             &thread_search,
             window,
             |_this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        );
+        let chat_title_input = input("Chat title…", 1, window, cx);
+        let chat_title_events = cx.subscribe_in(
+            &chat_title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.commit_chat_title(window, cx);
                 }
             },
         );
@@ -1575,11 +1627,18 @@ impl Workspace {
             toolchain_installing: HashSet::new(),
             toolchain_notice: None,
             toolchain_banner_dismissed: HashSet::new(),
-            gojo_installed: toolchains::find_gojo_binary().is_some(),
+            gojo_installed: true,
             has_gojo_place_file,
             gojo_menu_open: false,
             gojo_busy: false,
             gojo_notice: None,
+            forge_menu_open: false,
+            forge_busy: false,
+            forge_notice: None,
+            forge_report: None,
+            forge_name_input: input("New 3D asset name (e.g. cyber_truck)", 1, window, cx),
+            forge_kind: "prop",
+            forge_tier: "standard",
             saved_primary_tabs: Vec::new(),
             saved_split_tabs: Vec::new(),
             saved_drafts: HashMap::new(),
@@ -1654,6 +1713,12 @@ impl Workspace {
             tools_loading: false,
             tools_notice: None,
             thread_search,
+            chats_search_open: false,
+            chats_filter: ChatsFilter::All,
+            chats_device_collapsed: false,
+            chats_agent_collapsed: false,
+            chat_title_editing: false,
+            chat_title_input,
             sidebar_width: 250.,
             agent_width: 430.,
             terminal_height: 280.,
@@ -1751,6 +1816,7 @@ impl Workspace {
                 github_repo_events,
                 team_input_events,
                 thread_search_events,
+                chat_title_events,
                 installed_ext_query_events,
                 problems_query_events,
                 inline_edit_events,
@@ -1936,6 +2002,9 @@ impl Render for Workspace {
             .text_color(c::text())
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_modal_capture_key))
+            .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+                this.start_new_chat(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
                     this.toggle_terminal(window, cx)
@@ -2171,6 +2240,7 @@ impl Render for Workspace {
             .child(self.symbol_picker_panel(cx))
             .child(self.branch_menu_panel(cx))
             .child(self.gojo_menu_panel(cx))
+            .child(self.forge_menu_panel(cx))
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))
@@ -2652,33 +2722,40 @@ pub(crate) fn render_entry(
 ) -> AnyElement {
     match entry {
         Entry::Steer(text) => h_flex()
+            .w_full()
             .pt_3()
-            .gap_2()
-            .items_center()
-            .px_2p5()
-            .py_1p5()
-            .radius_control()
-            .border_1()
-            .border_color(c::accent())
-            .bg(c::element_selected())
+            .justify_end()
             .child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.))
-                    .bg(c::accent())
-                    .text_caption()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c::bg())
-                    .child("STEER"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_body()
-                    .text_color(c::text())
-                    .child(text.clone()),
+                h_flex()
+                    .max_w(px(560.))
+                    .gap_2()
+                    .items_center()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(12.))
+                    .rounded_tr(px(4.))
+                    .border_1()
+                    .border_color(c::accent().opacity(0.55))
+                    .bg(c::accent().opacity(0.12))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(c::accent())
+                            .text_caption()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c::bg())
+                            .child("STEER"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_body()
+                            .text_color(c::text())
+                            .child(text.clone()),
+                    ),
             )
             .into_any_element(),
         Entry::Artifact(card) => {
@@ -2846,18 +2923,22 @@ pub(crate) fn render_entry(
             v_flex()
                 .group(group.clone())
                 .pt_5()
-                .gap_0p5()
+                .gap_1()
                 .child(
-                    div()
-                        .px_3p5()
-                        .py_2p5()
-                        .radius_surface()
-                        .border_1()
-                        .border_color(c::border_strong())
-                        .border_l_2()
-                        .bg(c::surface())
-                        .text_body()
-                        .child(text.clone()),
+                    h_flex().w_full().justify_end().child(
+                        div()
+                            .max_w(px(560.))
+                            .px_4()
+                            .py_2p5()
+                            .rounded(px(12.))
+                            .rounded_tr(px(4.))
+                            .border_1()
+                            .border_color(c::border_strong())
+                            .bg(c::elevated())
+                            .text_body()
+                            .text_color(c::text())
+                            .child(text.clone()),
+                    ),
                 )
                 .child(
                     h_flex()
@@ -2915,39 +2996,31 @@ pub(crate) fn render_entry(
         } => {
             let has_body = !body.trim().is_empty();
             let in_progress = duration_ms.is_none();
+            let summary = (!in_progress).then(|| transcript::thinking_summary(body)).flatten();
             let toggle_tx = transcript.clone();
             v_flex()
-                .pt_3()
+                .pt_1()
                 .gap_1()
                 .child(
                     h_flex()
                         .id(("thinking-toggle", ix))
+                        .px_1p5()
+                        .py_1()
                         .gap_1p5()
+                        .items_center()
+                        .rounded(px(6.))
                         .text_meta()
-                        .text_color(if in_progress {
-                            c::purple()
-                        } else {
-                            c::text_subtle()
-                        })
                         .when(has_body, |d| {
                             d.cursor_pointer()
-                                .hover(|s| s.text_color(c::text_muted()))
+                                .hover(|s| s.bg(c::element_hover().opacity(0.5)))
                                 .on_click(move |_, _, cx| {
                                     if let Some(t) = toggle_tx.upgrade() {
                                         t.update(cx, |t, cx| t.toggle_row(ix, cx));
                                     }
                                 })
                         })
-                        .child(if in_progress {
-                            spinner(("thinking-row-spin", ix), c::purple()).into_any_element()
-                        } else {
-                            Icon::new(if has_body && expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .xsmall()
-                            .into_any_element()
+                        .when(in_progress, |row| {
+                            row.child(spinner(("thinking-row-spin", ix), c::purple()))
                         })
                         .child(if in_progress {
                             // The label breathes while the model is still reasoning.
@@ -2959,19 +3032,45 @@ pub(crate) fn render_entry(
                             )
                             .into_any_element()
                         } else {
-                            label.clone().into_any_element()
+                            div()
+                                .flex_none()
+                                .text_color(c::text_subtle())
+                                .child(label.clone())
+                                .into_any_element()
+                        })
+                        .when_some(summary, |row, line| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(c::text_muted())
+                                    .child(line),
+                            )
+                        })
+                        .when(!in_progress && has_body, |row| {
+                            row.child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .flex_none()
+                                .text_color(c::text_subtle()),
+                            )
                         }),
                 )
                 .when(has_body && expanded, |d| {
                     d.child(
                         div()
                             .id(("thinking-body", ix))
+                            .ml_2()
                             .max_h(px(260.))
                             .overflow_y_scroll()
                             .pl_3()
                             .pr_2p5()
                             .py_2()
-                            .radius_control()
+                            .rounded(px(8.))
                             .border_l_2()
                             .border_color(c::purple().opacity(0.55))
                             .bg(c::surface())
@@ -3020,6 +3119,7 @@ pub(crate) fn render_entry(
                 detail.to_string()
             };
             let tool_running = *state == ToolState::Running;
+            let tool_failed = *state == ToolState::Failed;
             let group = SharedString::from(format!("entry-{ix}"));
             let (tool_name, tool_target) = match title.split_once("  ") {
                 Some((name, target)) => (
@@ -3036,55 +3136,385 @@ pub(crate) fn render_entry(
                 input.as_ref(),
                 detail.as_ref(),
             );
-            let inline_diff_preview = match &shell_kind {
-                ToolShellKind::CodeEdit { diff, .. } if !expanded && !tool_running => {
-                    Some(diff.clone())
-                }
-                _ => None,
-            };
-            let diff_stats = match &shell_kind {
-                ToolShellKind::CodeEdit { added, removed, .. } if *added > 0 || *removed > 0 => {
-                    Some((*added, *removed))
-                }
-                _ => None,
-            };
-            let shell_badge = match &shell_kind {
-                ToolShellKind::CodeEdit { .. } => Some(("EDIT", c::accent())),
-                ToolShellKind::Terminal { .. } => Some(("SHELL", c::purple())),
-                ToolShellKind::Generic => None,
-            };
-            div()
+            let (human_verb, human_target) =
+                transcript::humanize_tool_label(tool_name.as_ref(), tool_target.as_deref());
+            let is_code_edit = matches!(shell_kind, ToolShellKind::CodeEdit { .. });
+            let is_terminal = matches!(shell_kind, ToolShellKind::Terminal { .. });
+
+            // Code edits keep a structured inline diff card (EDIT badge + +/- stats + preview).
+            if is_code_edit {
+                let inline_diff_preview = match &shell_kind {
+                    ToolShellKind::CodeEdit { diff, .. } if !expanded && !tool_running => {
+                        Some(diff.clone())
+                    }
+                    _ => None,
+                };
+                let diff_stats = match &shell_kind {
+                    ToolShellKind::CodeEdit { added, removed, .. }
+                        if *added > 0 || *removed > 0 =>
+                    {
+                        Some((*added, *removed))
+                    }
+                    _ => None,
+                };
+                return div()
+                    .group(group.clone())
+                    .pt_2()
+                    .child(
+                        v_flex()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if tool_running {
+                                c::accent().opacity(0.55)
+                            } else {
+                                c::border()
+                            })
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .id(("tool-header", ix))
+                                    .px_2p5()
+                                    .row()
+                                    .gap_1p5()
+                                    .bg(c::surface())
+                                    .text_meta()
+                                    .when(has_body, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(c::element_hover()))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(t) = toggle_tx.upgrade() {
+                                                    t.update(cx, |t, cx| t.toggle_row(ix, cx));
+                                                }
+                                            })
+                                    })
+                                    .when(has_body, |d| {
+                                        d.child(
+                                            Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .xsmall()
+                                            .text_color(c::text_subtle()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .flex_none()
+                                            .bg(match *state {
+                                                ToolState::Running => c::accent(),
+                                                ToolState::Done => c::green(),
+                                                ToolState::Failed => c::red(),
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(c::bg())
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .font_family(MONO)
+                                            .text_caption()
+                                            .text_color(c::accent())
+                                            .child("EDIT"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(c::text_muted())
+                                                    .child(human_verb),
+                                            )
+                                            .when_some(human_target, |row, tgt| {
+                                                row.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(MONO)
+                                                        .text_color(c::text())
+                                                        .child(tgt),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(diff_stats, |r, (added, removed)| {
+                                        r.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .when(added > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_1()
+                                                            .rounded(px(4.))
+                                                            .bg(c::green().opacity(0.14))
+                                                            .text_color(c::green())
+                                                            .child(format!("+{added}")),
+                                                    )
+                                                })
+                                                .when(removed > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_1()
+                                                            .rounded(px(4.))
+                                                            .bg(c::red().opacity(0.14))
+                                                            .text_color(c::red())
+                                                            .child(format!("-{removed}")),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .when_some(target, |row, (file_path, is_edit)| {
+                                        let open_tx = transcript.clone();
+                                        let diff_tx = transcript.clone();
+                                        row.when(is_edit, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(("tool-diff", ix))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .radius_control()
+                                                    .bg(c::element())
+                                                    .text_color(c::accent())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(c::element_selected()))
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(t) = diff_tx.upgrade() {
+                                                            t.update(cx, |t, cx| {
+                                                                t.emit_open_diff(cx)
+                                                            });
+                                                        }
+                                                    })
+                                                    .child("Diff"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("tool-open", ix))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .radius_control()
+                                                .bg(c::element())
+                                                .text_color(c::text_muted())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(c::element_selected())
+                                                        .text_color(c::text())
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(t) = open_tx.upgrade() {
+                                                        t.update(cx, |t, cx| {
+                                                            t.emit_open_file(file_path.clone(), cx);
+                                                        });
+                                                    }
+                                                })
+                                                .child("Open"),
+                                        )
+                                    })
+                                    .when_some(*elapsed_ms, |r, ms| {
+                                        r.child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .text_color(c::text_subtle())
+                                                .child(status_monitor::format_duration_ms(ms)),
+                                        )
+                                    })
+                                    .child(match state {
+                                        ToolState::Done => Icon::new(IconName::Check)
+                                            .xsmall()
+                                            .text_color(c::green())
+                                            .into_any_element(),
+                                        ToolState::Failed => Icon::new(IconName::CircleX)
+                                            .xsmall()
+                                            .text_color(c::red())
+                                            .into_any_element(),
+                                        ToolState::Running => {
+                                            spinner(("tool-spin", ix), c::accent())
+                                                .into_any_element()
+                                        }
+                                    }),
+                            )
+                            .when(tool_running, |d| {
+                                d.child(motion::sweep_line(("tool-sweep", ix), c::accent()))
+                            })
+                            .when_some(inline_diff_preview, |d, diff| {
+                                d.child(
+                                    div()
+                                        .bg(c::editor_dark())
+                                        .border_t_1()
+                                        .border_color(c::border())
+                                        .child(render_code_edit_diff_shell(&diff, 6)),
+                                )
+                            })
+                            .when(expanded && has_body, |d| {
+                                let body_el: AnyElement = match &shell_kind {
+                                    ToolShellKind::CodeEdit { diff, .. } => {
+                                        render_code_edit_diff_shell(diff, 160)
+                                    }
+                                    _ => div().into_any_element(),
+                                };
+                                d.child(
+                                    div()
+                                        .id(("tool-body-scroll", ix))
+                                        .max_h(px(340.))
+                                        .overflow_y_scroll()
+                                        .bg(c::editor_dark())
+                                        .border_t_1()
+                                        .border_color(c::border())
+                                        .child(body_el),
+                                )
+                            }),
+                    )
+                    .into_any_element();
+            }
+
+            // Hermes-style borderless single-line execution log for reads, searches,
+            // terminal commands, web fetches, skills, and MCP tools (unfolds on click).
+            v_flex()
                 .group(group.clone())
-                .pt_2()
+                .pt_1()
                 .child(
-                    v_flex()
-                        .radius_control()
-                        .border_1()
-                        .border_color(if tool_running {
-                            c::accent().opacity(0.55)
-                        } else {
-                            c::border()
+                    h_flex()
+                        .id(("tool-header", ix))
+                        .px_1p5()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .when(expanded, |d| d.bg(c::surface().opacity(0.75)))
+                        .text_meta()
+                        .when(has_body, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover().opacity(0.55)))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(t) = toggle_tx.upgrade() {
+                                        t.update(cx, |t, cx| t.toggle_row(ix, cx));
+                                    }
+                                })
                         })
-                        .overflow_hidden()
+                        .child(match state {
+                            ToolState::Running => {
+                                spinner(("tool-spin", ix), c::accent()).into_any_element()
+                            }
+                            ToolState::Failed => Icon::new(IconName::CircleX)
+                                .xsmall()
+                                .text_color(c::red())
+                                .into_any_element(),
+                            ToolState::Done => Icon::new(icon.clone())
+                                .xsmall()
+                                .text_color(c::text_subtle())
+                                .into_any_element(),
+                        })
                         .child(
                             h_flex()
-                                .id(("tool-header", ix))
-                                .px_2p5()
-                                .row()
+                                .flex_1()
+                                .min_w_0()
                                 .gap_1p5()
-                                .bg(c::surface())
-                                .text_meta()
-                                .when(has_body, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.bg(c::element_hover()))
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(t) = toggle_tx.upgrade() {
-                                                t.update(cx, |t, cx| t.toggle_row(ix, cx));
-                                            }
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if tool_failed {
+                                            c::red()
+                                        } else {
+                                            c::text_muted()
                                         })
+                                        .child(human_verb),
+                                )
+                                .when_some(human_target, |row, tgt| {
+                                    row.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .when(is_terminal, |d| d.font_family(MONO))
+                                            .text_color(c::text_subtle())
+                                            .child(tgt),
+                                    )
                                 })
-                                .when(has_body, |d| {
-                                    d.child(
+                                .when_some(*elapsed_ms, |row, ms| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(MONO)
+                                            .text_caption()
+                                            .text_color(c::text_subtle().opacity(0.85))
+                                            .child(status_monitor::format_duration_ms(ms)),
+                                    )
+                                }),
+                        )
+                        .when_some(target, |row, (file_path, _)| {
+                            let open_tx = transcript.clone();
+                            row.child(
+                                div()
+                                    .id(("tool-open", ix))
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .bg(c::element())
+                                    .text_caption()
+                                    .text_color(c::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_selected()).text_color(c::text()))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(t) = open_tx.upgrade() {
+                                            t.update(cx, |t, cx| {
+                                                t.emit_open_file(file_path.clone(), cx);
+                                            });
+                                        }
+                                    })
+                                    .child("Open"),
+                            )
+                        })
+                        .when(!copy_payload.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .id(("tool-copy", ix))
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .bg(c::element())
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_selected()).text_color(c::text()))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(t) = copy_tx.upgrade() {
+                                            t.update(cx, |t, cx| {
+                                                t.copy_text(
+                                                    copy_payload.clone(),
+                                                    "tool output",
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    })
+                                    .child("Copy"),
+                            )
+                        })
+                        .when(has_body, |r| {
+                            r.child(
+                                div()
+                                    .opacity(if expanded { 1. } else { 0. })
+                                    .group_hover(group, |s| s.opacity(1.))
+                                    .child(
                                         Icon::new(if expanded {
                                             IconName::ChevronDown
                                         } else {
@@ -3092,250 +3522,64 @@ pub(crate) fn render_entry(
                                         })
                                         .xsmall()
                                         .text_color(c::text_subtle()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .flex_none()
-                                        .bg(match *state {
-                                            ToolState::Running => c::accent(),
-                                            ToolState::Done => c::green(),
-                                            ToolState::Failed => c::red(),
-                                        }),
-                                )
-                                .child(Icon::new(icon.clone()).xsmall().text_color(c::text_muted()))
-                                .when_some(shell_badge, |r, (lbl, col)| {
-                                    r.child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(4.))
-                                            .bg(c::bg())
-                                            .border_1()
-                                            .border_color(c::border())
-                                            .font_family(MONO)
-                                            .text_caption()
-                                            .text_color(col)
-                                            .child(lbl),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .font_family(MONO)
-                                                .text_color(c::text_muted())
-                                                .child(tool_name),
-                                        )
-                                        .when_some(tool_target, |row, target| {
-                                            row.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_color(c::text())
-                                                    .child(target),
-                                            )
-                                        }),
-                                )
-                                .when_some(diff_stats, |r, (added, removed)| {
-                                    r.child(
-                                        h_flex()
-                                            .gap_1()
-                                            .font_family(MONO)
-                                            .text_caption()
-                                            .when(added > 0, |row| {
-                                                row.child(
-                                                    div()
-                                                        .px_1()
-                                                        .rounded(px(4.))
-                                                        .bg(c::green().opacity(0.14))
-                                                        .text_color(c::green())
-                                                        .child(format!("+{added}")),
-                                                )
-                                            })
-                                            .when(removed > 0, |row| {
-                                                row.child(
-                                                    div()
-                                                        .px_1()
-                                                        .rounded(px(4.))
-                                                        .bg(c::red().opacity(0.14))
-                                                        .text_color(c::red())
-                                                        .child(format!("-{removed}")),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .when_some(target, |row, (file_path, is_edit)| {
-                                    let open_tx = transcript.clone();
-                                    let diff_tx = transcript.clone();
-                                    row.when(is_edit, |r| {
-                                        r.child(
-                                            div()
-                                                .id(("tool-diff", ix))
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .radius_control()
-                                                .bg(c::element())
-                                                .text_color(c::accent())
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(c::element_selected()))
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Some(t) = diff_tx.upgrade() {
-                                                        t.update(cx, |t, cx| t.emit_open_diff(cx));
-                                                    }
-                                                })
-                                                .child("Diff"),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(("tool-open", ix))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .radius_control()
-                                            .bg(c::element())
-                                            .text_color(c::text_muted())
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(c::element_selected()).text_color(c::text())
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(t) = open_tx.upgrade() {
-                                                    t.update(cx, |t, cx| {
-                                                        t.emit_open_file(file_path.clone(), cx);
-                                                    });
-                                                }
-                                            })
-                                            .child("Open"),
-                                    )
-                                })
-                                .when(!copy_payload.is_empty(), |r| {
-                                    r.child(
-                                        div()
-                                            .id(("tool-copy", ix))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .radius_control()
-                                            .opacity(0.)
-                                            .group_hover(group, |s| s.opacity(1.))
-                                            .bg(c::element())
-                                            .text_color(c::text_subtle())
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(c::element_selected()).text_color(c::text())
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(t) = copy_tx.upgrade() {
-                                                    t.update(cx, |t, cx| {
-                                                        t.copy_text(
-                                                            copy_payload.clone(),
-                                                            "tool output",
-                                                            cx,
-                                                        )
-                                                    });
-                                                }
-                                            })
-                                            .child("Copy"),
-                                    )
-                                })
-                                .when_some(*elapsed_ms, |r, ms| {
-                                    r.child(
-                                        div()
-                                            .font_family(MONO)
-                                            .text_meta()
-                                            .text_color(c::text_subtle())
-                                            .child(status_monitor::format_duration_ms(ms)),
-                                    )
-                                })
-                                .child(match state {
-                                    ToolState::Done => Icon::new(IconName::Check)
-                                        .xsmall()
-                                        .text_color(c::green())
-                                        .into_any_element(),
-                                    ToolState::Failed => Icon::new(IconName::CircleX)
-                                        .xsmall()
-                                        .text_color(c::red())
-                                        .into_any_element(),
-                                    ToolState::Running => {
-                                        spinner(("tool-spin", ix), c::accent()).into_any_element()
-                                    }
-                                }),
-                        )
-                        .when(tool_running, |d| {
-                            d.child(motion::sweep_line(("tool-sweep", ix), c::accent()))
-                        })
-                        .when(show_preview, |d| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .py_1p5()
-                                    .bg(c::editor_dark())
-                                    .border_t_1()
-                                    .border_color(c::border())
-                                    .font_family(MONO)
-                                    .text_meta()
-                                    .text_color(c::text_muted())
-                                    .child(tail_lines(detail, 4)),
-                            )
-                        })
-                        .when_some(inline_diff_preview, |d, diff| {
-                            d.child(
-                                div()
-                                    .bg(c::editor_dark())
-                                    .border_t_1()
-                                    .border_color(c::border())
-                                    .child(render_code_edit_diff_shell(&diff, 6)),
-                            )
-                        })
-                        .when(expanded && has_body, |d| {
-                            let body_el: AnyElement = match &shell_kind {
-                                ToolShellKind::CodeEdit { diff, .. } => {
-                                    render_code_edit_diff_shell(diff, 160)
-                                }
-                                ToolShellKind::Terminal { command } => {
-                                    render_terminal_shell(command, detail.as_ref(), 140)
-                                }
-                                ToolShellKind::Generic => v_flex()
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .gap_1p5()
-                                    .font_family(MONO)
-                                    .text_meta()
-                                    .when(!input.is_empty(), |box_el| {
-                                        box_el.child(
-                                            div()
-                                                .text_color(c::accent())
-                                                .child(format!("Input:\n{input}")),
-                                        )
-                                    })
-                                    .when(!detail.is_empty(), |box_el| {
-                                        box_el.child(
-                                            div().text_color(c::text_muted()).child(detail.clone()),
-                                        )
-                                    })
-                                    .into_any_element(),
-                            };
-                            d.child(
-                                div()
-                                    .id(("tool-body-scroll", ix))
-                                    .max_h(px(340.))
-                                    .overflow_y_scroll()
-                                    .bg(c::editor_dark())
-                                    .border_t_1()
-                                    .border_color(c::border())
-                                    .child(body_el),
+                                    ),
                             )
                         }),
                 )
+                .when(show_preview, |d| {
+                    d.child(
+                        div()
+                            .ml_5()
+                            .mt_0p5()
+                            .pl_2p5()
+                            .py_1()
+                            .border_l_2()
+                            .border_color(c::accent().opacity(0.45))
+                            .font_family(MONO)
+                            .text_caption()
+                            .text_color(c::text_muted())
+                            .child(tail_lines(detail, 4)),
+                    )
+                })
+                .when(expanded && has_body, |d| {
+                    let body_el: AnyElement = match &shell_kind {
+                        ToolShellKind::Terminal { command } => {
+                            render_terminal_shell(command, detail.as_ref(), 140)
+                        }
+                        _ => v_flex()
+                            .px_2p5()
+                            .py_2()
+                            .gap_1p5()
+                            .font_family(MONO)
+                            .text_meta()
+                            .when(!input.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .text_color(c::accent())
+                                        .child(format!("Input:\n{input}")),
+                                )
+                            })
+                            .when(!detail.is_empty(), |box_el| {
+                                box_el.child(
+                                    div().text_color(c::text_muted()).child(detail.clone()),
+                                )
+                            })
+                            .into_any_element(),
+                    };
+                    d.child(
+                        div()
+                            .id(("tool-body-scroll", ix))
+                            .mt_1()
+                            .ml_4()
+                            .max_h(px(340.))
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::editor_dark())
+                            .child(body_el),
+                    )
+                })
                 .into_any_element()
         }
         Entry::Assistant(md) => {
@@ -3346,7 +3590,7 @@ pub(crate) fn render_entry(
             v_flex()
                 .group(group.clone())
                 .pt_3()
-                .gap_0p5()
+                .gap_1()
                 .text_body()
                 .child({
                     let shown = transcript::bracket_spaced_link_targets(md)
@@ -3508,6 +3752,7 @@ fn main() {
     app.run(|cx: &mut App| {
         gpui_component::init(cx);
         cx.bind_keys([
+            KeyBinding::new("ctrl-n", NewChat, None),
             KeyBinding::new("ctrl-`", ToggleTerminal, None),
             KeyBinding::new("ctrl-shift-`", NewTerminalTab, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),

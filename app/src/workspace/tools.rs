@@ -274,7 +274,7 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s["browser_available"].as_bool())
             .unwrap_or(false);
-        let native_ok = status
+        let _native_ok = status
             .as_ref()
             .and_then(|s| s["native_available"].as_bool())
             .unwrap_or(false);
@@ -394,6 +394,10 @@ impl Workspace {
         p_swarm.swarm = !perms.swarm;
         let mut p_colab = perms.clone();
         p_colab.colab = !perms.colab;
+        let mut p_gojo = perms.clone();
+        p_gojo.gojo = !perms.gojo;
+        let mut p_forge = perms.clone();
+        p_forge.velum_forge = !perms.velum_forge;
         let mut p_deferred = perms.clone();
         p_deferred.deferred_tool_loading = !perms.deferred_tool_loading;
 
@@ -401,10 +405,14 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s["ui_bridge_available"].as_bool())
             .unwrap_or(false);
+        let forge_ok = status
+            .as_ref()
+            .and_then(|s| s["velum_forge_available"].as_bool())
+            .unwrap_or(false);
         let caps_summary = format!(
-            "Browser: {} · Native OS: {} · Colab: {} · UI Bridge: {}",
+            "Gojo: built-in · Forge 3D: {} · Browser: {} · Colab: {} · UI Bridge: {}",
+            if forge_ok { "ready" } else { "setup needed" },
             if browser_ok { "ready" } else { "unavailable" },
-            if native_ok { "ready" } else { "unavailable" },
             if colab_ok { "ready" } else { "unavailable" },
             if ui_ok { "ready" } else { "off" }
         );
@@ -558,9 +566,25 @@ impl Workspace {
                     true,
                 ))
                 .child(toggle_row(
+                    "mcp-gojo",
+                    "Gojo Roblox Studio (Built-in)",
+                    "Built-in standalone Roblox Studio MCP bridge: pull/push Luau scripts, execute Luau, inspect DataModel tree, search & snapshots.",
+                    perms.gojo,
+                    p_gojo,
+                    true,
+                ))
+                .child(toggle_row(
+                    "mcp-forge",
+                    "Velum Forge 3D Engine (Built-in)",
+                    "Built-in Blender 5.2+/5.3+ & build123d CAD MCP tools: scaffold, generate, 10-view QA, 2K Cycles PBR bake, in-place retexture & review.",
+                    perms.velum_forge,
+                    p_forge,
+                    true,
+                ))
+                .child(toggle_row(
                     "mcp-deferred",
                     "Deferred Tool Loading",
-                    "Keep base MCP schema lean for prompt caching; load Browser, Colab, Native & Swarm tools on demand via tool_search.",
+                    "Keep base MCP schema lean for prompt caching; load Gojo, Forge, Browser, Colab, Native & Swarm tools on demand via tool_search.",
                     perms.deferred_tool_loading,
                     p_deferred,
                     true,

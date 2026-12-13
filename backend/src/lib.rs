@@ -12,6 +12,7 @@ mod desktop;
 mod events;
 mod gateways;
 mod github;
+mod gojo;
 pub mod headless;
 mod history;
 mod interactions;
@@ -61,6 +62,7 @@ mod tunnel;
 pub mod ui_bridge;
 pub mod updates;
 mod usb;
+mod velum_forge;
 mod workspace_access;
 mod workspace_tools;
 
@@ -151,6 +153,7 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
     gateways::setup(&app);
     routines::setup(&app);
     self_improve::setup(&app);
+    gojo::setup(&app);
     github::setup(&app)?;
     Ok(app)
 }
@@ -158,6 +161,7 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
 // The Windows updater exits directly after launching the installer. Its
 // pre-exit cleanup must match a normal process shutdown.
 fn shutdown(app: &AppHandle) {
+    gojo::shutdown(app);
     routines::shutdown(app);
     gateways::shutdown(app);
     automation::shutdown(app);

@@ -9,16 +9,18 @@ use gpui_component::{
 };
 
 use crate::palette as c;
+use crate::panels::bot_color;
 use crate::sample::Entry;
 use crate::tray;
 use crate::ui::UiStyled as _;
 use crate::updater;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
+use crate::workspace::bots::bot_initials;
 use crate::workspace::{
-    activity_item, chip, chip_button, dot, icon_button, pulse_dot, relative_time,
+    activity_item, chip, chip_button, dot, icon_button, pulse_dot, relative_time, spinner,
     ACTIVITY_BAR_WIDTH,
 };
-use crate::{Backend, SidebarMode, ViewKind, Workspace};
+use crate::{Backend, ChatsFilter, SidebarMode, ViewKind, Workspace, MONO};
 
 impl Workspace {
     pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -139,29 +141,54 @@ impl Workspace {
                             )),
                         )
                     })
-                    .when(self.has_gojo_support(), |d| {
-                        d.child(
-                            chip(
-                                "gojo-chip",
-                                IconName::RefreshCw,
-                                if self.gojo_busy {
-                                    "Gojo…".into()
-                                } else {
-                                    "Gojo".into()
-                                },
-                                c::accent(),
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.gojo_menu_open = !this.gojo_menu_open;
-                                this.branch_menu_open = false;
-                                this.palette_open = false;
-                                this.quick_open_open = false;
-                                this.symbol_picker_open = false;
-                                cx.notify();
-                            })),
+                    .child(
+                        chip(
+                            "gojo-chip",
+                            IconName::RefreshCw,
+                            if self.gojo_busy {
+                                "Gojo…".into()
+                            } else {
+                                "Gojo".into()
+                            },
+                            c::accent(),
                         )
-                    })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gojo_menu_open = !this.gojo_menu_open;
+                            this.forge_menu_open = false;
+                            this.branch_menu_open = false;
+                            this.palette_open = false;
+                            this.quick_open_open = false;
+                            this.symbol_picker_open = false;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "forge-chip",
+                            IconName::LayoutDashboard,
+                            if self.forge_busy {
+                                "Forge…".into()
+                            } else {
+                                "Forge".into()
+                            },
+                            c::purple(),
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let opening = !this.forge_menu_open;
+                            this.forge_menu_open = opening;
+                            this.gojo_menu_open = false;
+                            this.branch_menu_open = false;
+                            this.palette_open = false;
+                            this.quick_open_open = false;
+                            this.symbol_picker_open = false;
+                            if opening {
+                                this.refresh_forge_status(cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
                     .when_some(
                         match &self.update_state {
                             updater::UpdateState::Available(info) => {
@@ -488,17 +515,24 @@ impl Workspace {
                 activity_item(
                     "activity-threads",
                     IconName::Inbox,
-                    "Agent Threads",
-                    sidebar_on(SidebarMode::Threads),
+                    "Chats",
+                    sidebar_on(SidebarMode::Threads)
+                        || (self.view == ViewKind::Chat && !self.sidebar_open),
                     self.running_threads_badge(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.view.is_studio_panel() {
-                        this.show_view(ViewKind::Editor, cx);
+                        this.show_view(ViewKind::Chat, cx);
                         this.sidebar_open = true;
                         this.sidebar_mode = SidebarMode::Threads;
+                    } else if this.sidebar_open && this.sidebar_mode == SidebarMode::Threads {
+                        this.sidebar_open = false;
                     } else {
-                        this.toggle_sidebar_mode(SidebarMode::Threads);
+                        this.sidebar_open = true;
+                        this.sidebar_mode = SidebarMode::Threads;
+                        if this.view != ViewKind::Chat {
+                            this.agent_dock_open = true;
+                        }
                     }
                     this.save_shell_preferences();
                     cx.notify();
@@ -639,10 +673,13 @@ impl Workspace {
 
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.sidebar_mode;
+        if mode == SidebarMode::Threads {
+            return self.chats_sidebar(cx).into_any_element();
+        }
         let title = match mode {
             SidebarMode::Files => "EXPLORER",
             SidebarMode::Search => "SEARCH",
-            SidebarMode::Threads => "AGENT THREADS",
+            SidebarMode::Threads => "CHATS",
         };
         v_flex()
             .size_full()
@@ -662,20 +699,7 @@ impl Workspace {
                             .font_semibold()
                             .text_color(c::text_muted())
                             .child(title),
-                    )
-                    .when(mode == SidebarMode::Threads, |d| {
-                        d.child(
-                            icon_button("new-thread", IconName::Plus, "New agent thread").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    if this.view != ViewKind::Chat {
-                                        this.agent_dock_open = true;
-                                    }
-                                    this.new_thread(cx);
-                                    this.composer.update(cx, |s, cx| s.focus(window, cx));
-                                }),
-                            ),
-                        )
-                    }),
+                    ),
             )
             .child(match mode {
                 SidebarMode::Files => div()
@@ -690,292 +714,826 @@ impl Workspace {
                     .w_full()
                     .child(self.search_panel.clone())
                     .into_any_element(),
-                SidebarMode::Threads => {
-                    let thread_filter = self
-                        .thread_search
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .to_ascii_lowercase();
-                    let active_rows: Vec<AnyElement> = self
-                        .threads
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ix, t)| {
-                            if !thread_filter.is_empty()
-                                && !t.title.to_ascii_lowercase().contains(&thread_filter)
-                                && !t.bot.to_ascii_lowercase().contains(&thread_filter)
-                                && !t
-                                    .provider
-                                    .label()
-                                    .to_ascii_lowercase()
-                                    .contains(&thread_filter)
-                            {
-                                return None;
-                            }
-                            let active = ix == self.active;
-                            let show_close = self.threads.len() > 1;
-                            Some(
-                                h_flex()
-                                    .id(("thread", ix))
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_2()
-                                    .items_center()
-                                    .radius_control()
-                                    .cursor_pointer()
-                                    .when(active, |d| d.bg(c::element_selected()))
-                                    .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.select(ix, cx)),
-                                    )
-                                    .child(if t.running {
-                                        pulse_dot(("thread-dot", ix), phase_color(t.monitor.phase))
-                                            .into_any_element()
-                                    } else if active {
-                                        dot(c::accent()).into_any_element()
-                                    } else {
-                                        dot(c::border_strong()).into_any_element()
-                                    })
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_label()
-                                                    .when(active, |d| d.font_medium())
-                                                    .text_color(if active {
-                                                        c::text()
-                                                    } else {
-                                                        c::text_muted()
-                                                    })
-                                                    .child(t.title.clone()),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    .text_caption()
-                                                    .text_color(if t.running {
-                                                        phase_color(t.monitor.phase)
-                                                    } else {
-                                                        c::text_subtle()
-                                                    })
-                                                    .child(t.provider.label())
-                                                    .child("·")
-                                                    .child(if t.running {
-                                                        t.monitor.compact_label().into()
-                                                    } else {
-                                                        t.when.clone()
-                                                    }),
-                                            ),
-                                    )
-                                    .when(show_close, |row| {
-                                        row.child(
-                                            div()
-                                                .id(("thread-close", ix))
-                                                .p_0p5()
-                                                .radius_control()
-                                                .text_color(c::text_subtle())
-                                                .hover(|s| s.bg(c::element()).text_color(c::text()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.close_thread_at(ix, cx);
-                                                }))
-                                                .child(Icon::new(IconName::Close).xsmall()),
-                                        )
-                                    })
-                                    .into_any_element(),
-                            )
-                        })
-                        .collect();
-                    let history_rows = self.history_section(&thread_filter, cx);
-                    let empty_search = !thread_filter.is_empty()
-                        && active_rows.is_empty()
-                        && history_rows.is_empty();
+                SidebarMode::Threads => div().into_any_element(),
+            })
+            .into_any_element()
+    }
 
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
+    /// Hermes-inspired Chats sidebar: bold Chats header + Filter/Search actions,
+    /// full-width New chat button with Ctrl+N keycaps, collapsible Workspace/Device
+    /// container with highlighted active Agent hero card, nested working/idle chat
+    /// rows, and calm Today / Yesterday / Earlier history below.
+    fn chats_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let thread_filter = self
+            .thread_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let search_visible = self.chats_search_open || !thread_filter.is_empty();
+        let filter_mode = self.chats_filter;
+        let active_ws = self.workspace_path();
+        let ws_folder = active_ws
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("This device")
+            .to_owned();
+
+        let (conn_dot_color, conn_label, conn_pulsing) = match &self.backend {
+            Backend::Ready { .. } => (c::green(), "Connected", false),
+            Backend::Starting => (c::accent(), "Starting…", true),
+            Backend::Failed(_) => (c::red(), "Offline", false),
+        };
+
+        // Determine active agent identity (Bot profile or active Provider).
+        let active_thread = self.threads.get(self.active);
+        let (agent_name, agent_accent, agent_initials): (String, Hsla, Option<String>) =
+            if let Some(t) = active_thread.filter(|t| t.bot_id.is_some() && !t.bot.is_empty()) {
+                let col = t
+                    .bot_id
+                    .as_deref()
+                    .and_then(|id| {
+                        self.bots_view
+                            .as_ref()?
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| bot_color(&p.color))
+                    })
+                    .unwrap_or_else(c::accent);
+                (
+                    t.bot.to_string(),
+                    col,
+                    Some(bot_initials(t.bot.as_ref())),
+                )
+            } else {
+                let provider_name = self.active_provider().label();
+                (format!("Velum · {provider_name}"), c::accent(), None)
+            };
+
+        let mut distinct_agents: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for t in &self.threads {
+            let key = t
+                .bot_id
+                .clone()
+                .unwrap_or_else(|| t.provider.label().to_owned());
+            distinct_agents.insert(key);
+        }
+        let agent_count = distinct_agents.len().max(1);
+        let total_open = self.threads.len();
+        let running_count = self.threads.iter().filter(|t| t.running).count();
+        let agent_sub = if running_count > 0 {
+            format!(
+                "{total_open} {} · {running_count} working",
+                if total_open == 1 { "chat" } else { "chats" }
+            )
+        } else {
+            format!(
+                "{total_open} {}",
+                if total_open == 1 { "chat" } else { "chats" }
+            )
+        };
+
+        let active_rows: Vec<AnyElement> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, t)| {
+                if filter_mode == ChatsFilter::Working && !t.running {
+                    return None;
+                }
+                if filter_mode == ChatsFilter::Workspace
+                    && !t.workspace.is_empty()
+                    && !t.workspace.eq_ignore_ascii_case(&active_ws)
+                {
+                    return None;
+                }
+                if !thread_filter.is_empty()
+                    && !t.title.to_ascii_lowercase().contains(&thread_filter)
+                    && !t.bot.to_ascii_lowercase().contains(&thread_filter)
+                    && !t
+                        .provider
+                        .label()
+                        .to_ascii_lowercase()
+                        .contains(&thread_filter)
+                {
+                    return None;
+                }
+                let active = ix == self.active;
+                let show_close = self.threads.len() > 1;
+                let row_group = SharedString::from(format!("sb-chat-{ix}"));
+                let bot_dot_color = t.bot_id.as_deref().and_then(|id| {
+                    self.bots_view
+                        .as_ref()?
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| bot_color(&p.color))
+                });
+                let live_status = if t.running {
+                    let phase_lbl = match t.monitor.phase {
+                        crate::status_monitor::ModelPhase::Thinking => "Thinking",
+                        crate::status_monitor::ModelPhase::RunningTools => "Working",
+                        crate::status_monitor::ModelPhase::WaitingApproval => "Approval",
+                        crate::status_monitor::ModelPhase::WaitingQuestion => "Question",
+                        crate::status_monitor::ModelPhase::Retrying => "Retrying",
+                        _ => "Working",
+                    };
+                    Some((phase_lbl, phase_color(t.monitor.phase)))
+                } else {
+                    None
+                };
+                Some(
+                    h_flex()
+                        .id(("thread", ix))
+                        .group(row_group.clone())
+                        .px_2p5()
+                        .py(if active { px(7.) } else { px(6.) })
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if active {
+                            c::accent().opacity(0.45)
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(c::element_selected()))
+                        .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
+                        .when(t.running, |row| {
+                            row.child(spinner(("thread-spin", ix), phase_color(t.monitor.phase)))
+                        })
+                        .when(!t.running, |row| {
+                            row.when_some(bot_dot_color, |r, col| r.child(dot(col)))
+                        })
                         .child(
-                            h_flex().flex_none().px_2().pt_1().pb_1p5().child(
-                                h_flex()
-                                    .flex_1()
-                                    .gap_1p5()
-                                    .px_2()
-                                    .py_0p5()
-                                    .items_center()
-                                    .radius_control()
-                                    .border_1()
-                                    .border_color(if thread_filter.is_empty() {
-                                        c::border()
-                                    } else {
-                                        c::accent()
-                                    })
-                                    .bg(c::bg())
-                                    .child(
-                                        Icon::new(IconName::Search)
-                                            .xsmall()
-                                            .text_color(c::text_subtle()),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Textarea::new(&self.thread_search)
-                                                .appearance(false)
-                                                .bordered(false),
-                                        ),
-                                    )
-                                    .when(!thread_filter.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .id("thread-search-clear")
-                                                .cursor_pointer()
-                                                .text_color(c::text_subtle())
-                                                .hover(|s| s.text_color(c::text()))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.thread_search.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx)
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child(Icon::new(IconName::Close).xsmall()),
-                                        )
-                                    }),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_label()
+                                .when(active, |d| d.font_semibold())
+                                .text_color(if active { c::text() } else { c::text_muted() })
+                                .child(t.title.clone()),
                         )
                         .child(
-                            v_flex()
-                                .id("thread-list")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .px_1p5()
-                                .pb_2()
-                                .gap_0p5()
-                                .when(!active_rows.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .px_2()
-                                            .pt_1()
-                                            .pb_0p5()
-                                            .text_caption()
-                                            .font_semibold()
-                                            .text_color(c::text_subtle())
-                                            .child(format!("ACTIVE · {}", active_rows.len())),
-                                    )
-                                    .children(active_rows)
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .child(if let Some((lbl, col)) = live_status {
+                                    div()
+                                        .text_caption()
+                                        .font_medium()
+                                        .text_color(col)
+                                        .child(lbl)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::text_subtle())
+                                        .child(t.when.clone())
+                                        .into_any_element()
                                 })
-                                .children(history_rows)
-                                .when(empty_search, |list| {
-                                    list.child(
+                                .when(show_close, |r| {
+                                    r.child(
                                         div()
-                                            .px_2()
-                                            .py_4()
-                                            .text_meta()
+                                            .id(("thread-close", ix))
+                                            .p_0p5()
+                                            .rounded(px(5.))
+                                            .opacity(0.)
+                                            .group_hover(row_group, |s| s.opacity(1.))
                                             .text_color(c::text_subtle())
-                                            .child("No matching threads."),
+                                            .hover(|s| s.bg(c::element()).text_color(c::text()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_thread_at(ix, cx);
+                                            }))
+                                            .child(Icon::new(IconName::Close).xsmall()),
                                     )
                                 }),
                         )
-                        .into_any_element()
-                }
+                        .into_any_element(),
+                )
             })
+            .collect();
+
+        let history_rows = self.history_section(&thread_filter, filter_mode, &active_ws, cx);
+        let empty_search =
+            (!thread_filter.is_empty() || filter_mode != ChatsFilter::All)
+                && active_rows.is_empty()
+                && history_rows.is_empty();
+
+        let keycap = |label: &'static str| {
+            div()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(c::element())
+                .border_1()
+                .border_color(c::border())
+                .font_family(MONO)
+                .text_size(px(10.))
+                .font_medium()
+                .text_color(c::text_subtle())
+                .child(label)
+        };
+
+        let header_icon_btn = |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
+            div()
+                .id(id)
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if active {
+                    c::accent().opacity(0.6)
+                } else {
+                    c::border()
+                })
+                .bg(if active {
+                    c::element_selected()
+                } else {
+                    c::surface()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if active { c::accent() } else { c::text_muted() })
+                .hover(|s| {
+                    s.bg(c::element_hover())
+                        .border_color(c::border_strong())
+                        .text_color(c::text())
+                })
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
+                .child(Icon::new(icon).xsmall())
+        };
+
+        let filter_tip = match filter_mode {
+            ChatsFilter::All => "Filter chats (All — click for Working)",
+            ChatsFilter::Working => "Filter chats (Working — click for This workspace)",
+            ChatsFilter::Workspace => "Filter chats (This workspace — click for All)",
+        };
+
+        v_flex()
+            .size_full()
+            .bg(c::panel())
+            .text_color(c::panel_fg())
+            // 1. Bold Hermes-style Chats header + Filter & Search icon buttons
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(rems(1.1875))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c::text())
+                            .child("Chats"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                header_icon_btn(
+                                    "chats-filter-btn",
+                                    IconName::Settings2,
+                                    filter_mode != ChatsFilter::All,
+                                    filter_tip,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chats_filter = this.chats_filter.next();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                header_icon_btn(
+                                    "chats-search-toggle",
+                                    IconName::Search,
+                                    search_visible,
+                                    "Search chats",
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.chats_search_open
+                                        && this.thread_search.read(cx).value().trim().is_empty()
+                                    {
+                                        this.chats_search_open = false;
+                                    } else {
+                                        this.chats_search_open = true;
+                                        this.thread_search
+                                            .update(cx, |s, cx| s.focus(window, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            // 2. Full-width New chat button with CTRL N keycaps
+            .child(
+                div().flex_none().px_2p5().pb_2p5().child(
+                    h_flex()
+                        .id("sidebar-new-chat-btn")
+                        .w_full()
+                        .h(px(36.))
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(9.))
+                        .bg(c::surface())
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(c::element_hover())
+                                .border_color(c::accent().opacity(0.65))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_new_chat(window, cx);
+                        }))
+                        .child(Icon::new(IconName::Plus).xsmall().text_color(c::accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_label()
+                                .font_medium()
+                                .text_color(c::text())
+                                .child("New chat"),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .child(keycap("CTRL"))
+                                .child(keycap("N")),
+                        ),
+                ),
+            )
+            // 3. Collapsible search bar & active filter chip
+            .when(search_visible, |col| {
+                col.child(
+                    div().flex_none().px_2p5().pb_2().child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_0p5()
+                            .items_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if thread_filter.is_empty() {
+                                c::border_strong()
+                            } else {
+                                c::accent()
+                            })
+                            .bg(c::bg())
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .text_color(c::text_subtle()),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.thread_search)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("thread-search-clear")
+                                    .cursor_pointer()
+                                    .text_color(c::text_subtle())
+                                    .hover(|s| s.text_color(c::text()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.thread_search
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.chats_search_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
+                            ),
+                    ),
+                )
+            })
+            .when(filter_mode != ChatsFilter::All, |col| {
+                col.child(
+                    h_flex()
+                        .flex_none()
+                        .px_3()
+                        .pb_2()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .id("chats-filter-clear")
+                                .px_2()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded_full()
+                                .bg(c::accent().opacity(0.14))
+                                .border_1()
+                                .border_color(c::accent().opacity(0.4))
+                                .cursor_pointer()
+                                .text_caption()
+                                .font_medium()
+                                .text_color(c::accent())
+                                .hover(|s| s.bg(c::accent().opacity(0.22)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chats_filter = ChatsFilter::All;
+                                    cx.notify();
+                                }))
+                                .child(format!("Filter: {}", filter_mode.label()))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+            })
+            // 4. Agents section divider & header (count badge + Bots shortcut)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .mx_2p5()
+                    .pt_2()
+                    .pb_1p5()
+                    .px_0p5()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_meta()
+                            .font_medium()
+                            .text_color(c::text_muted())
+                            .child("Agents"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(c::accent().opacity(0.18))
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::accent())
+                            .child(agent_count.to_string()),
+                    )
+                    .child(
+                        icon_button("chats-open-bots", IconName::Bot, "Open Bots & Agents Studio")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_view(ViewKind::Bots, cx);
+                            })),
+                    ),
+            )
+            // 5. Scrollable Workspace/Device Card + Nested Agent Card + Chat Rows + History
+            .child(
+                v_flex()
+                    .id("thread-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .pb_3()
+                    .gap_1p5()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .rounded(px(12.))
+                            .bg(c::bg())
+                            .border_1()
+                            .border_color(c::border())
+                            .p_2()
+                            .gap_1p5()
+                            // Device / Workspace header row
+                            .child(
+                                h_flex()
+                                    .id("chats-device-header")
+                                    .px_1()
+                                    .py_0p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c::element_hover().opacity(0.6)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chats_device_collapsed = !this.chats_device_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .child(if conn_pulsing {
+                                        pulse_dot("chats-conn-dot", conn_dot_color)
+                                            .into_any_element()
+                                    } else {
+                                        dot(conn_dot_color).into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_label()
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .child(ws_folder),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_caption()
+                                            .text_color(conn_dot_color)
+                                            .child(conn_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("chats-device-new")
+                                            .p_0p5()
+                                            .rounded(px(5.))
+                                            .text_color(c::text_subtle())
+                                            .hover(|s| s.bg(c::element()).text_color(c::accent()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.start_new_chat(window, cx);
+                                            }))
+                                            .child(Icon::new(IconName::Plus).xsmall()),
+                                    )
+                                    .child(
+                                        Icon::new(if self.chats_device_collapsed {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronUp
+                                        })
+                                        .xsmall()
+                                        .text_color(c::text_subtle()),
+                                    ),
+                            )
+                            // Active Agent Hero Card + nested chat rows
+                            .when(!self.chats_device_collapsed, |card| {
+                                card.child(
+                                    h_flex()
+                                        .id("chats-agent-hero")
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .gap_2p5()
+                                        .items_center()
+                                        .rounded(px(9.))
+                                        .bg(agent_accent.opacity(0.18))
+                                        .border_1()
+                                        .border_color(agent_accent.opacity(0.65))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(agent_accent.opacity(0.24)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.chats_agent_collapsed =
+                                                !this.chats_agent_collapsed;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(28.))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(agent_accent)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_caption()
+                                                .font_semibold()
+                                                .text_color(c::bg())
+                                                .child(if let Some(init) = agent_initials {
+                                                    init.into_any_element()
+                                                } else {
+                                                    Icon::new(IconName::Bot)
+                                                        .small()
+                                                        .text_color(c::bg())
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_label()
+                                                        .font_semibold()
+                                                        .text_color(c::text())
+                                                        .child(agent_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_caption()
+                                                        .text_color(c::text_muted())
+                                                        .child(agent_sub),
+                                                ),
+                                        )
+                                        .child(
+                                            Icon::new(if self.chats_agent_collapsed {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronUp
+                                            })
+                                            .xsmall()
+                                            .text_color(c::text_muted()),
+                                        ),
+                                )
+                                .when(!self.chats_agent_collapsed, |c_box| {
+                                    c_box.child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap_0p5()
+                                            .children(active_rows)
+                                            .when(
+                                                self.threads.is_empty()
+                                                    && filter_mode == ChatsFilter::All
+                                                    && thread_filter.is_empty(),
+                                                |rows| {
+                                                    rows.child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_2()
+                                                            .text_caption()
+                                                            .text_color(c::text_subtle())
+                                                            .child("No open chats yet."),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                })
+                            }),
+                    )
+                    .children(history_rows)
+                    .when(empty_search, |list| {
+                        list.child(
+                            div()
+                                .px_3()
+                                .py_4()
+                                .text_meta()
+                                .text_color(c::text_subtle())
+                                .child("No matching chats."),
+                        )
+                    }),
+            )
     }
 
-    /// Saved conversations from earlier sessions, below the live threads.
-    pub(crate) fn history_section(&self, filter: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Saved conversations grouped cleanly into Today / Yesterday / Earlier (Hermes-style).
+    pub(crate) fn history_section(
+        &self,
+        filter: &str,
+        mode: ChatsFilter,
+        active_ws: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if mode == ChatsFilter::Working {
+            return Vec::new();
+        }
         let open: std::collections::HashSet<&str> = self
             .threads
             .iter()
             .filter_map(|t| t.tab.as_deref())
             .collect();
-        let rows: Vec<AnyElement> = self
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut today = Vec::new();
+        let mut yesterday = Vec::new();
+        let mut earlier = Vec::new();
+
+        for (ix, saved) in self
             .history
             .iter()
             .filter(|saved| !open.contains(saved.tab.as_str()))
+            .filter(|saved| {
+                mode != ChatsFilter::Workspace || saved.workspace.eq_ignore_ascii_case(active_ws)
+            })
             .filter(|saved| {
                 filter.is_empty()
                     || saved.title.to_ascii_lowercase().contains(filter)
                     || saved.workspace.to_ascii_lowercase().contains(filter)
             })
-            .take(30)
-            .map(|saved| {
-                let tab = saved.tab.clone();
-                let forget_tab = saved.tab.clone();
-                let folder = saved
-                    .workspace
-                    .trim_end_matches(['\\', '/'])
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                h_flex()
-                    .id((ElementId::from("history"), tab.clone()))
-                    .px_2()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .radius_control()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c::element_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
+            .take(36)
+            .enumerate()
+        {
+            let tab = saved.tab.clone();
+            let forget_tab = saved.tab.clone();
+            let grp = SharedString::from(format!("hist-row-{ix}"));
+            let other_ws = !saved.workspace.eq_ignore_ascii_case(active_ws);
+            let folder = saved
+                .workspace
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let row = h_flex()
+                .id((ElementId::from("history"), tab.clone()))
+                .group(grp.clone())
+                .px_2p5()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c::element_hover()))
+                .on_click(cx.listener(move |this, _, _, cx| this.resume(tab.clone(), cx)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_label()
+                                .text_color(c::text_muted())
+                                .child(saved.title.clone()),
+                        )
+                        .when(other_ws && !folder.is_empty(), |col| {
+                            col.child(
                                 div()
                                     .truncate()
-                                    .text_label()
-                                    .text_color(c::text_muted())
-                                    .child(saved.title.clone()),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
                                     .text_caption()
                                     .text_color(c::text_subtle())
-                                    .child(folder)
-                                    .child("·")
-                                    .child(relative_time(saved.modified)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id((ElementId::from("history-forget"), forget_tab.clone()))
-                            .p_0p5()
-                            .radius_control()
-                            .text_color(c::text_subtle())
-                            .hover(|s| s.bg(c::element()).text_color(c::red()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.forget_history(forget_tab.clone(), cx);
-                            }))
-                            .child(Icon::new(IconName::Close).xsmall()),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        if rows.is_empty() {
-            return rows;
+                                    .child(folder),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_caption()
+                                .text_color(c::text_subtle())
+                                .child(relative_time(saved.modified)),
+                        )
+                        .child(
+                            div()
+                                .id((ElementId::from("history-forget"), forget_tab.clone()))
+                                .p_0p5()
+                                .rounded(px(5.))
+                                .opacity(0.)
+                                .group_hover(grp, |s| s.opacity(1.))
+                                .text_color(c::text_subtle())
+                                .hover(|s| s.bg(c::element()).text_color(c::red()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.forget_history(forget_tab.clone(), cx);
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+                .into_any_element();
+
+            let age = now_secs.saturating_sub(saved.modified);
+            if age < 86_400 {
+                today.push(row);
+            } else if age < 172_800 {
+                yesterday.push(row);
+            } else {
+                earlier.push(row);
+            }
         }
-        let mut section = vec![div()
-            .mt_2()
-            .pt_2()
-            .pb_0p5()
-            .px_2()
-            .border_t_1()
-            .border_color(c::border())
-            .text_caption()
-            .font_semibold()
-            .text_color(c::text_subtle())
-            .child("RECENT")
-            .into_any_element()];
-        section.extend(rows);
+
+        let mut section = Vec::new();
+        for (label, rows) in [("TODAY", today), ("YESTERDAY", yesterday), ("EARLIER", earlier)] {
+            if rows.is_empty() {
+                continue;
+            }
+            section.push(
+                div()
+                    .pt_2()
+                    .pb_0p5()
+                    .px_2p5()
+                    .text_caption()
+                    .font_semibold()
+                    .text_color(c::text_subtle())
+                    .child(label)
+                    .into_any_element(),
+            );
+            section.extend(rows);
+        }
         section
     }
 

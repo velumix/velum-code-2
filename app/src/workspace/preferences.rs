@@ -372,6 +372,9 @@ impl Workspace {
         if self.gojo_busy {
             return;
         }
+        let Some(app) = self.app_handle() else {
+            return;
+        };
         if matches!(
             action,
             toolchains::GojoAction::Push
@@ -384,10 +387,26 @@ impl Workspace {
         self.gojo_notice = None;
         cx.notify();
 
-        let workspace = PathBuf::from(self.workspace_path());
+        let workspace = self.workspace_path();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(toolchains::run_gojo(&workspace, action));
+            let res = match action {
+                toolchains::GojoAction::Pull => backend::gojo_pull(&app, &workspace),
+                toolchains::GojoAction::Push => backend::gojo_push(&app, &workspace, false, false),
+                toolchains::GojoAction::PushDryRun => {
+                    backend::gojo_push(&app, &workspace, true, false)
+                }
+                toolchains::GojoAction::PushCreate => {
+                    backend::gojo_push(&app, &workspace, false, true)
+                }
+            }
+            .map(|v| {
+                v["message"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            });
+            let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -414,6 +433,115 @@ impl Workspace {
                             text: err,
                             error: true,
                         });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_gojo_extra(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        if self.gojo_busy {
+            return;
+        }
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        self.gojo_busy = true;
+        self.gojo_notice = None;
+        cx.notify();
+        let workspace = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let res: Result<String, String> = match kind {
+                "doctor" => {
+                    let rep = backend::gojo_doctor(&app, &workspace);
+                    let summary = rep
+                        .checks
+                        .iter()
+                        .map(|c| format!("[{}] {}: {}", c.status.to_uppercase(), c.name, c.detail))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(summary)
+                }
+                "snapshot" => backend::gojo_snapshot(&app, &workspace, "manual")
+                    .map(|v| v["message"].as_str().unwrap_or("Snapshot saved.").to_owned()),
+                "tree" => backend::gojo_inspect_tree(&app).map(|v| {
+                    let total = v["totalNodes"].as_u64().unwrap_or(0);
+                    let name = v["studioName"].as_str().unwrap_or("Studio");
+                    format!("Inspected '{name}': {total} DataModel nodes scanned.")
+                }),
+                _ => Err("Unknown Gojo command.".into()),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.gojo_busy = false;
+                match result {
+                    Ok(msg) => this.gojo_notice = Some((msg, false)),
+                    Err(err) => this.gojo_notice = Some((err, true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_forge_status(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace_path();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::forge_doctor(&ws));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(rep) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.forge_report = Some(rep);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_forge_op(
+        &mut self,
+        label: &'static str,
+        work: Box<dyn FnOnce() -> Result<String, String> + Send>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forge_busy {
+            return;
+        }
+        self.forge_busy = true;
+        self.forge_notice = Some((format!("Running {label}…"), false));
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.forge_busy = false;
+                match result {
+                    Ok(msg) => {
+                        this.forge_notice = Some((msg.clone(), false));
+                        this.toast(msg, crate::workspace::ToastKind::Success, cx);
+                        this.refresh_forge_status(cx);
+                        this.load_velum_skills(cx);
+                    }
+                    Err(err) => {
+                        this.forge_notice = Some((err.clone(), true));
+                        this.toast(err, crate::workspace::ToastKind::Error, cx);
                     }
                 }
                 cx.notify();

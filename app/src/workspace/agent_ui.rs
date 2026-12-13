@@ -158,31 +158,137 @@ impl Workspace {
             None
         });
 
+        let chats_sidebar_open = self.sidebar_open && self.sidebar_mode == SidebarMode::Threads;
+        let is_full_chat = self.view == ViewKind::Chat;
+        let open_count = self.threads.len();
+
+        let toolbar_frame_btn = |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
+            div()
+                .id(id)
+                .w(px(28.))
+                .h(px(26.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if active {
+                    c::accent().opacity(0.55)
+                } else {
+                    c::border()
+                })
+                .bg(if active {
+                    c::element_selected()
+                } else {
+                    c::surface()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if active { c::accent() } else { c::text_muted() })
+                .hover(|s| {
+                    s.bg(c::element_hover())
+                        .border_color(c::border_strong())
+                        .text_color(c::text())
+                })
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
+                .child(Icon::new(icon).xsmall())
+        };
+
         h_flex()
-            .row_tall()
-            .px_2p5()
-            .gap_1p5()
+            .h(px(44.))
+            .px_3p5()
+            .gap_2()
             .items_center()
             .flex_none()
             .bg(c::bg())
             .border_b_1()
             .border_color(c::border())
-            // Minimalist inline thread picker trigger
-            .child(
+            // Left: Hermes-style framed active chat title pill (click switches chats, right-click or menu renames)
+            .child(if self.chat_title_editing {
+                h_flex()
+                    .w(px(260.))
+                    .h(px(28.))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(7.))
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(c::accent())
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Textarea::new(&self.chat_title_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("chat-title-save")
+                            .p_0p5()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(c::green())
+                            .hover(|s| s.bg(c::element_hover()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_chat_title(window, cx);
+                            }))
+                            .child(Icon::new(IconName::Check).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .id("chat-title-cancel")
+                            .p_0p5()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(c::text_subtle())
+                            .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_chat_title_edit(window, cx);
+                            }))
+                            .child(Icon::new(IconName::Close).xsmall()),
+                    )
+                    .into_any_element()
+            } else {
                 h_flex()
                     .id("agent-thread-picker")
-                    .flex_1()
+                    .max_w(px(320.))
                     .min_w_0()
-                    .h(px(26.))
-                    .px_2()
+                    .h(px(28.))
+                    .px_2p5()
                     .gap_1p5()
                     .items_center()
-                    .radius_control()
-                    .cursor_pointer()
-                    .when(self.thread_picker_open, |d| d.bg(c::element_selected()))
-                    .when(!self.thread_picker_open, |d| {
-                        d.hover(|s| s.bg(c::element_hover()))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if self.thread_picker_open {
+                        c::accent().opacity(0.65)
+                    } else {
+                        c::border()
                     })
+                    .bg(if self.thread_picker_open {
+                        c::element_selected()
+                    } else {
+                        c::surface()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(c::element_hover())
+                            .border_color(c::border_strong())
+                    })
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            "Switch chat (Right-click to rename)",
+                        )
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_chat_title_edit(window, cx);
+                        }),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         let opening = !this.thread_picker_open;
                         this.thread_picker_open = opening;
@@ -197,23 +303,31 @@ impl Workspace {
                         }
                         cx.notify();
                     }))
-                    .child(if let Some(phase) = running_phase {
-                        pulse_dot("toolbar-live-dot", phase_color(phase)).into_any_element()
-                    } else if running {
-                        pulse_dot("toolbar-live-dot", c::accent()).into_any_element()
-                    } else {
-                        dot(c::text_subtle()).into_any_element()
+                    .when(running, |row| {
+                        let col = running_phase.map(phase_color).unwrap_or_else(c::accent);
+                        row.child(spinner("toolbar-live-spin", col))
                     })
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_label()
-                            .font_medium()
+                            .font_semibold()
                             .text_color(c::text())
                             .child(title),
                     )
+                    .when(!chats_sidebar_open && open_count > 1, |row| {
+                        row.child(
+                            div()
+                                .px_1()
+                                .rounded(px(4.))
+                                .bg(c::element())
+                                .font_family(MONO)
+                                .text_size(px(10.))
+                                .text_color(c::text_subtle())
+                                .child(open_count.to_string()),
+                        )
+                    })
                     .child(
                         Icon::new(if self.thread_picker_open {
                             IconName::ChevronUp
@@ -222,8 +336,9 @@ impl Workspace {
                         })
                         .xsmall()
                         .text_color(c::text_subtle()),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            })
             .when_some(active_bot_badge, |d, (bot_id, bot_name, color)| {
                 d.child(
                     h_flex()
@@ -292,52 +407,98 @@ impl Workspace {
                         }),
                 )
             })
+            .child(div().flex_1().min_w_0())
+            // Right: Hermes-style framed workspace & chat controls
             .child(
-                icon_button("agent-new-thread", IconName::Plus, "New thread").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.thread_picker_open = false;
-                        this.more_menu = false;
-                        this.new_thread(cx);
-                        this.composer.update(cx, |s, cx| s.focus(window, cx));
-                    }),
-                ),
-            )
-            .child(
-                icon_button(
-                    "expand-agent",
-                    if self.view == ViewKind::Chat {
-                        IconName::Minimize
-                    } else {
-                        IconName::Maximize
-                    },
-                    if self.view == ViewKind::Chat {
-                        "Dock Agent beside Editor"
-                    } else {
-                        "Maximize Agent Chat"
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.thread_picker_open = false;
-                    this.more_menu = false;
-                    if this.view == ViewKind::Chat {
-                        this.view = ViewKind::Editor;
-                        this.agent_dock_open = true;
-                    } else {
-                        this.view = ViewKind::Chat;
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                icon_button("more", IconName::Ellipsis, "Thread actions").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.more_menu = !this.more_menu;
-                        this.thread_picker_open = false;
-                        this.model_menu = false;
-                        this.skills_menu = false;
-                        cx.notify();
-                    },
-                )),
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        toolbar_frame_btn(
+                            "toggle-chats-sidebar",
+                            if chats_sidebar_open {
+                                IconName::PanelLeftClose
+                            } else {
+                                IconName::PanelLeftOpen
+                            },
+                            chats_sidebar_open,
+                            if chats_sidebar_open {
+                                "Hide Chats sidebar"
+                            } else {
+                                "Show Chats sidebar"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.thread_picker_open = false;
+                            this.more_menu = false;
+                            if this.sidebar_open && this.sidebar_mode == SidebarMode::Threads {
+                                this.sidebar_open = false;
+                            } else {
+                                this.sidebar_open = true;
+                                this.sidebar_mode = SidebarMode::Threads;
+                            }
+                            this.save_shell_preferences();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toolbar_frame_btn(
+                            "expand-agent",
+                            if is_full_chat {
+                                IconName::PanelRightOpen
+                            } else {
+                                IconName::Maximize
+                            },
+                            is_full_chat,
+                            if is_full_chat {
+                                "Split with Code Editor"
+                            } else {
+                                "Focus full Chat view"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.thread_picker_open = false;
+                            this.more_menu = false;
+                            if this.view == ViewKind::Chat {
+                                this.view = ViewKind::Editor;
+                                this.agent_dock_open = true;
+                            } else {
+                                this.view = ViewKind::Chat;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toolbar_frame_btn(
+                            "agent-new-thread",
+                            IconName::Plus,
+                            false,
+                            "New chat (Ctrl+N)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_new_chat(window, cx);
+                        })),
+                    )
+                    .child(
+                        toolbar_frame_btn(
+                            "more",
+                            if self.more_menu {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            self.more_menu,
+                            "Chat actions",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.more_menu = !this.more_menu;
+                            this.thread_picker_open = false;
+                            this.model_menu = false;
+                            this.skills_menu = false;
+                            cx.notify();
+                        })),
+                    ),
             )
     }
 
@@ -382,7 +543,7 @@ impl Workspace {
                             this.select(ix, cx);
                         }))
                         .child(if t.running {
-                            pulse_dot(("picker-dot", ix), phase_color(t.monitor.phase))
+                            spinner(("picker-spin", ix), phase_color(t.monitor.phase))
                                 .into_any_element()
                         } else if active {
                             dot(c::accent()).into_any_element()
@@ -665,15 +826,13 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Plus)
-                                    .label("New")
+                                    .label("New chat")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.thread_picker_open = false;
-                                        this.new_thread(cx);
-                                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                                        this.start_new_chat(window, cx);
                                     })),
                             ),
                     )
-                    // Scrollable threads + history list
+                    // Scrollable chats + history list
                     .child(
                         v_flex()
                             .id("thread-picker-scroll")
@@ -689,7 +848,7 @@ impl Workspace {
                                         .text_caption()
                                         .font_semibold()
                                         .text_color(c::text_subtle())
-                                        .child(format!("ACTIVE · {}", active_rows.len())),
+                                        .child(format!("OPEN CHATS · {}", active_rows.len())),
                                 )
                                 .children(active_rows)
                             })
@@ -748,11 +907,11 @@ impl Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::PanelLeft)
-                                            .label("Pin in Sidebar")
+                                            .label("Pin Chats Sidebar")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.thread_picker_open = false;
                                                 if this.view.is_studio_panel() {
-                                                    this.show_view(ViewKind::Editor, cx);
+                                                    this.show_view(ViewKind::Chat, cx);
                                                 }
                                                 this.sidebar_open = true;
                                                 this.sidebar_mode = SidebarMode::Threads;
@@ -1673,36 +1832,32 @@ impl Workspace {
             return div()
                 .flex_none()
                 .bg(c::bg())
-                .px_3()
-                .pb_1p5()
+                .px_4()
+                .pb_1()
                 .flex()
                 .justify_center()
                 .child(
                     h_flex()
                         .w_full()
                         .max_w(px(CONTENT_WIDTH))
-                        .px_2p5()
-                        .py_1()
-                        .gap_2()
-                        .radius_surface()
-                        .border_1()
-                        .border_color(c::border())
-                        .bg(c::surface())
-                        .text_meta()
+                        .px_2()
+                        .py_0p5()
+                        .gap_1p5()
+                        .items_center()
+                        .text_caption()
                         .child(phase_indicator("monitor-done-icon", monitor.phase))
                         .child(
                             div()
                                 .flex_1()
                                 .truncate()
-                                .text_color(c::text_muted())
+                                .text_color(c::text_subtle())
                                 .child(summary),
                         )
                         .child(
                             div()
                                 .id("monitor-summary-dismiss")
-                                .px_1()
-                                .py_0p5()
-                                .radius_control()
+                                .p_0p5()
+                                .rounded(px(5.))
                                 .cursor_pointer()
                                 .text_color(c::text_subtle())
                                 .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
@@ -1712,7 +1867,7 @@ impl Workspace {
                                     }
                                     cx.notify();
                                 }))
-                                .child(Icon::new(KitIcon::X).xsmall()),
+                                .child(Icon::new(IconName::Close).xsmall()),
                         ),
                 )
                 .into_any_element();
@@ -1724,8 +1879,7 @@ impl Workspace {
             .then(|| monitor.live_subline())
             .flatten();
         let expanded = monitor.expanded;
-        let phase = monitor.phase;
-        let badge = phase.badge();
+        let phase_badge = monitor.phase.badge();
         let thinking_dur = monitor.thinking_duration();
         let active_tools = monitor.active_tools.clone();
         let completed_tools = monitor.completed_tools;
@@ -1750,91 +1904,78 @@ impl Workspace {
         div()
             .flex_none()
             .bg(c::bg())
-            .px_3()
-            .pb_1p5()
+            .px_4()
+            .pb_1()
             .flex()
             .justify_center()
             .child(
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .radius_surface()
-                    .border_1()
-                    .border_color(color.opacity(0.45))
-                    .bg(c::elevated())
-                    .overflow_hidden()
-                    .child(motion::sweep_line("status-monitor-sweep", color))
+                    .rounded(px(10.))
+                    .when(expanded, |card| {
+                        card.border_1()
+                            .border_color(c::border())
+                            .bg(c::surface())
+                            .overflow_hidden()
+                    })
                     .child(
-                        v_flex()
+                        h_flex()
                             .id("status-monitor-header")
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(8.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(c::element_hover()))
+                            .hover(|s| s.bg(c::element_hover().opacity(0.5)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(t) = this.threads.get_mut(this.active) {
                                     t.monitor.expanded = !t.monitor.expanded;
                                 }
                                 cx.notify();
                             }))
+                            .child(pulse_dot("monitor-live-dot", color))
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(phase_indicator("monitor-live-icon", phase))
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .radius_control()
-                                            .bg(c::element())
-                                            .text_meta()
-                                            .font_semibold()
-                                            .text_color(color)
-                                            .child(badge),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_meta()
-                                            .font_medium()
-                                            .text_color(c::text())
-                                            .child(headline),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .radius_control()
-                                            .bg(c::element())
-                                            .font_family(MONO)
-                                            .text_meta()
-                                            .font_semibold()
-                                            .text_color(color)
-                                            .child(elapsed_str.clone()),
-                                    )
-                                    .child(
-                                        Icon::new(if expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .xsmall()
-                                        .text_color(c::text_subtle()),
-                                    ),
+                                div()
+                                    .truncate()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child(headline),
                             )
-                            .when_some(subline, |card, line| {
-                                card.child(
+                            .when_some(subline, |row, line| {
+                                row.child(
                                     div()
-                                        .pl(px(20.))
+                                        .flex_1()
+                                        .min_w_0()
                                         .truncate()
-                                        .text_meta()
+                                        .text_caption()
                                         .text_color(c::text_subtle())
                                         .child(line),
                                 )
-                            }),
+                            })
+                            .when(
+                                !monitor.expanded && monitor.live_subline().is_none(),
+                                |row| row.child(div().flex_1()),
+                            )
+                            .when(expanded, |row| row.child(div().flex_1()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(MONO)
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(elapsed_str.clone()),
+                            )
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(c::text_subtle()),
+                            ),
                     )
                     .when(expanded, |card| {
                         let mut stats: Vec<String> = vec![format!("Elapsed {elapsed_str}")];
@@ -1889,9 +2030,22 @@ impl Workspace {
                                 .child(
                                     h_flex()
                                         .gap_1p5()
+                                        .items_center()
                                         .text_color(c::text_muted())
                                         .child(Icon::new(IconName::Cpu).xsmall().text_color(color))
-                                        .child(div().flex_1().truncate().child(model_line)),
+                                        .child(div().flex_1().truncate().child(model_line))
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(c::element())
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .font_semibold()
+                                                .text_color(color)
+                                                .child(phase_badge),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -2192,7 +2346,7 @@ impl Workspace {
                     .rounded(px(14.))
                     .border_1()
                     .border_color(if composer_focused {
-                        c::border_focused()
+                        c::accent().opacity(0.75)
                     } else {
                         c::border_strong()
                     })
@@ -2200,8 +2354,8 @@ impl Workspace {
                     .shadow_md()
                     .child(
                         div()
-                            .px_3()
-                            .pt_2()
+                            .px_3p5()
+                            .pt_2p5()
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                                 if event.keystroke.modifiers.control
                                     && !event.keystroke.modifiers.alt
@@ -2437,30 +2591,32 @@ impl Workspace {
                                 )
                             })
                             .child(div().flex_1().min_w_0())
-                            // Unified compact Provider · Model · Reasoning trigger
-                            .child(
+                            // Hermes-style inline Model + Effort trigger
+                            .child({
+                                let shown_model = if model_label == "Default model" {
+                                    provider_label.to_owned()
+                                } else {
+                                    model_label
+                                };
+                                let model_tip = format!(
+                                    "{provider_label} · {shown_model} — click to change provider, model, or effort"
+                                );
                                 h_flex()
                                     .id("model-selector")
                                     .min_w_0()
-                                    .max_w(px(240.))
-                                    .h(px(26.))
-                                    .px_2p5()
-                                    .gap_1()
+                                    .max_w(px(250.))
+                                    .h(px(28.))
+                                    .px_2()
+                                    .gap_1p5()
                                     .items_center()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(if self.model_menu {
-                                        c::accent()
-                                    } else {
-                                        c::border()
-                                    })
-                                    .bg(if self.model_menu {
-                                        c::element_selected()
-                                    } else {
-                                        c::surface()
-                                    })
+                                    .rounded(px(8.))
+                                    .when(self.model_menu, |el| el.bg(c::element_selected()))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c::element_hover()))
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(model_tip.clone())
+                                            .build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model_menu = !this.model_menu;
                                         this.skills_menu = false;
@@ -2470,40 +2626,19 @@ impl Workspace {
                                     }))
                                     .child(
                                         div()
-                                            .flex_none()
-                                            .text_meta()
-                                            .text_color(c::text_subtle())
-                                            .child(provider_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_meta()
-                                            .text_color(c::text_subtle())
-                                            .child("·"),
-                                    )
-                                    .child(
-                                        div()
                                             .min_w_0()
                                             .truncate()
                                             .text_meta()
-                                            .font_medium()
-                                            .text_color(if self.model_menu {
-                                                c::text()
-                                            } else {
-                                                c::text_muted()
-                                            })
-                                            .child(model_label),
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .child(shown_model),
                                     )
                                     .when_some(effort_label, |r, eff| {
                                         r.child(
                                             div()
                                                 .flex_none()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(c::element())
-                                                .text_caption()
-                                                .text_color(c::text_subtle())
+                                                .text_meta()
+                                                .text_color(c::text_muted())
                                                 .child(eff),
                                         )
                                     })
@@ -2515,47 +2650,106 @@ impl Workspace {
                                         })
                                         .xsmall()
                                         .text_color(c::text_subtle()),
-                                    ),
-                            )
+                                    )
+                            })
                             .when(running && !composer_empty && self.queue_edit.is_none(), |el| {
                                 el.child(
-                                    Button::new("composer-steer")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Steer")
-                                        .tooltip("Inject mid-turn steering without cancelling the active run")
+                                    div()
+                                        .id("composer-steer")
+                                        .h(px(28.))
+                                        .px_2p5()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(c::accent().opacity(0.5))
+                                        .bg(c::accent().opacity(0.14))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(c::accent())
+                                        .hover(|s| s.bg(c::accent().opacity(0.24)))
+                                        .tooltip(|window, cx| {
+                                            gpui_component::tooltip::Tooltip::new(
+                                                "Steer active turn without interrupting",
+                                            )
+                                            .build(window, cx)
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.steer(window, cx);
-                                        })),
+                                        }))
+                                        .child("Steer"),
                                 )
                             })
+                            // Iconic Hermes circular 30x30 Stop / Send action button
                             .child(if running && composer_empty && self.queue_edit.is_none() {
-                                Button::new("composer-stop")
-                                    .danger()
-                                    .xsmall()
-                                    .icon(IconName::Square)
-                                    .tooltip("Stop current turn (Esc)")
+                                div()
+                                    .id("composer-stop")
+                                    .size(px(30.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(c::text())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(
+                                            "Stop current turn (Esc)",
+                                        )
+                                        .build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                                    .child(Icon::new(IconName::Square).xsmall().text_color(c::bg()))
+                                    .into_any_element()
                             } else {
                                 let editing = self.queue_edit.is_some();
-                                Button::new("send")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(if editing {
-                                        IconName::Check
+                                let active_send = !composer_empty || editing;
+                                let tip = if editing {
+                                    "Update queued message (Enter)"
+                                } else if running {
+                                    "Queue message (Enter) · Shift+Enter for newline"
+                                } else {
+                                    "Send (Enter) · Shift+Enter for newline"
+                                };
+                                div()
+                                    .id("send")
+                                    .size(px(30.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(if editing {
+                                        c::accent()
+                                    } else if active_send {
+                                        c::text()
                                     } else {
-                                        IconName::ArrowUp
+                                        c::element()
                                     })
-                                    .tooltip(if editing {
-                                        "Update queued message (Enter)"
-                                    } else if running {
-                                        "Queue message (Enter) · Shift+Enter for newline"
-                                    } else {
-                                        "Send (Enter) · Shift+Enter for newline"
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(active_send, |el| el.hover(|s| s.opacity(0.88)))
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                                     })
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.send(window, cx)),
                                     )
+                                    .child(
+                                        Icon::new(if editing {
+                                            IconName::Check
+                                        } else {
+                                            IconName::ArrowUp
+                                        })
+                                        .xsmall()
+                                        .text_color(if active_send {
+                                            c::bg()
+                                        } else {
+                                            c::text_subtle()
+                                        }),
+                                    )
+                                    .into_any_element()
                             }),
                     );
                 match live_color {

@@ -70,6 +70,10 @@ pub struct Permissions {
     pub swarm: bool,
     #[serde(default = "default_true")]
     pub colab: bool,
+    #[serde(default = "default_true")]
+    pub gojo: bool,
+    #[serde(default = "default_true")]
+    pub velum_forge: bool,
     #[serde(default)]
     pub deferred_tool_loading: bool,
 }
@@ -84,6 +88,8 @@ impl Default for Permissions {
             native_control: false,
             swarm: true,
             colab: true,
+            gojo: true,
+            velum_forge: true,
             deferred_tool_loading: false,
         }
     }
@@ -467,6 +473,14 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "tool_describe" | "tool_call" | "ui_artifact" | "gateway_send" | "routine_list"
         | "routine_create" | "routine_run" | "routine_notepad" | "market_browse"
         | "market_install" | "self_improve_status" | "self_improve_reflect" => true,
+        "gojo_doctor" | "gojo_list_studios" | "gojo_execute_luau" | "gojo_pull_scripts"
+        | "gojo_push_scripts" | "gojo_inspect_place_tree" | "gojo_search_scripts"
+        | "gojo_snapshot" | "gojo_restore" => scope.permissions.gojo && current.gojo,
+        "forge_doctor" | "forge_list_assets" | "forge_new_asset" | "forge_generate"
+        | "forge_qa" | "forge_bake" | "forge_inspect" | "forge_review"
+        | "forge_run_blender" | "forge_retexture" | "forge_sync_skills" => {
+            scope.permissions.velum_forge && current.velum_forge
+        }
         "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => crate::ui_bridge::available(),
         "team_read" | "team_post" => scope.bot.is_some(),
         _ => false,
@@ -477,6 +491,8 @@ fn is_deferred_tool(name: &str) -> bool {
     name.starts_with("browser_")
         || name.starts_with("native_")
         || name.starts_with("colab_")
+        || name.starts_with("gojo_")
+        || name.starts_with("forge_")
         || matches!(
             name,
             "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" | "gateway_send"
@@ -567,6 +583,28 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("market_install","1-click install a Velum Market item (Skill, Routine Blueprint, Bot Pack, or MCP Preset) by `item_id`.",json!({"item_id":string}),vec!["item_id"],false),
         define("self_improve_status","Inspect VelumCode's closed-loop self-improvement config, evolved skill/memory stats, and recent learning ledger.",json!({}),vec![],true),
         define("self_improve_reflect","Trigger an isolated background Self-Improvement Curator pass over an excerpt to distill reusable skills and durable profile memory.",json!({"excerpt":code_string}),vec!["excerpt"],false),
+        // Built-in standalone Gojo Roblox Studio Engine tools
+        define("gojo_doctor","Check built-in Gojo Roblox Studio health: RobloxStudioBeta.exe, %LOCALAPPDATA%\\Roblox\\mcp.bat, open Studios, and local place.json.",json!({}),vec![],true),
+        define("gojo_list_studios","List all currently open Roblox Studio instances connected via the built-in Gojo MCP bridge.",json!({}),vec![],true),
+        define("gojo_execute_luau","Execute Luau code directly inside an open Roblox Studio instance via built-in Gojo.",json!({"code":code_string,"studio_id":string}),vec!["code"],false),
+        define("gojo_pull_scripts","Pull Roblox Studio scripts into the workspace's place.json and src/*.luau files via built-in Gojo.",json!({"studio_id":string,"services":{"type":"array","items":string},"max_depth":{"type":"integer"}}),vec![],false),
+        define("gojo_push_scripts","Push local .server.luau/.client.luau/.luau scripts back into Roblox Studio via built-in Gojo (supports dry_run and create_missing; never deletes).",json!({"studio_id":string,"services":{"type":"array","items":string},"dry_run":{"type":"boolean"},"create_missing":{"type":"boolean"}}),vec![],false),
+        define("gojo_inspect_place_tree","Inspect the live Roblox Studio DataModel hierarchy and class counts via built-in Gojo.",json!({"studio_id":string,"services":{"type":"array","items":string},"max_depth":{"type":"integer"},"max_nodes":{"type":"integer"},"scripts_only":{"type":"boolean"}}),vec![],true),
+        define("gojo_search_scripts","Search across live Roblox Studio scripts for matching lines via built-in Gojo.",json!({"query":string,"studio_id":string,"services":{"type":"array","items":string},"max_matches":{"type":"integer"}}),vec!["query"],true),
+        define("gojo_snapshot","Save a local .gojo/snapshots backup of src/ and place.json before risky edits or syncs.",json!({"label":string}),vec![],false),
+        define("gojo_restore","Restore src/ and place.json from a saved .gojo/snapshots/<snapshot_id> backup.",json!({"snapshot_id":string}),vec!["snapshot_id"],false),
+        // Built-in standalone Velum Forge 3D Engine tools
+        define("forge_doctor","Check built-in Velum Forge 3D engine health: Blender 5.2+/5.3+, build123d CAD venv, bundled 3D skills, and discovered assets.",json!({}),vec![],true),
+        define("forge_list_assets","Discover 3D assets (asset_spec.json, build/bake scripts, QA verdicts, renders, GLB/OBJ exports) in workspace and Velum Forge.",json!({}),vec![],true),
+        define("forge_new_asset","Scaffold a new Velum Forge 3D asset generator (`building`,`arch`,`ugc`,`prop`,`cad`,`vehicle`,`boat`,`organic`,`fish`) with detail tier & opt-in toggles.",json!({"kind":string,"name":string,"detail_tier":{"enum":["low","standard","high","ultra"]},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"}}),vec!["kind","name"],false),
+        define("forge_generate","Generate a 3D asset via Velum Forge (`vforge generate`) with prompt, kind, real-world length, detail tier, opt-in toggles, and optional reference images.",json!({"name":string,"kind":string,"prompt":code_string,"length":{"type":"number"},"detail_tier":{"enum":["low","standard","high","ultra"]},"high_poly":{"type":"boolean"},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"},"refs":{"type":"array","items":string}}),vec!["name"],false),
+        define("forge_qa","Run Velum Forge's 10-view visual & geometric QA gate (`vforge qa`) on an asset build script.",json!({"asset_script":string,"profile":{"enum":["auto","roblox","roblox-ugc","game"]},"detail_tier":{"enum":["low","standard","high","ultra"]},"fast":{"type":"boolean"},"high_poly":{"type":"boolean"}}),vec!["asset_script"],false),
+        define("forge_bake","Run Velum Forge's hardware-safe headless 2K Cycles GPU PBR bake (`vforge bake`) with opt-in variants and LODs.",json!({"bake_script":string,"variants":{"type":"boolean"},"lods":{"type":"boolean"},"device":{"enum":["auto","gpu","optix","cuda","cpu"]}}),vec!["bake_script"],false),
+        define("forge_inspect","Inspect a 3D mesh (.glb/.fbx/.obj/.blend) for watertightness, Euler number, meters/studs scale & tri cap.",json!({"mesh_path":string}),vec!["mesh_path"],true),
+        define("forge_review","Run Velum Forge's Iterative 10.0/10 Visual Critic Loop (`status`,`config`,`snapshot`,`log`,`prompt`).",json!({"subcommand":{"enum":["status","config","snapshot","log","prompt"]},"asset_dir":string,"extra_args":{"type":"array","items":string}}),vec!["asset_dir"],false),
+        define("forge_run_blender","Run any custom headless Blender script through Velum Forge's GPU-only & thermal guardrails (`vforge run`).",json!({"script_path":string}),vec!["script_path"],false),
+        define("forge_retexture","Run Velum Forge v2.1 in-place .blend UV unwrapping, 1:1 ridge-snapped engraving/decal tracing & Substance-grade PBR retexturing (`vforge retexture`).",json!({"source_blend":string,"object_name":string,"subcategory":{"enum":["stone_engraving","painted_decal","sculpt_bake","pbr_resurface"]},"in_place":{"type":"boolean"}}),vec!["source_blend"],false),
+        define("forge_sync_skills","Sync Velum Forge's official 3D Engineering Skills directly into VelumCode's local Skills library.",json!({}),vec![],false),
     ].into_iter().filter(|v|allowed(scope,current,v["name"].as_str().unwrap_or_default())).collect()
 }
 
@@ -1274,6 +1312,162 @@ fn call(
             None,
             string("excerpt").to_string(),
         ),
+        // Built-in standalone Gojo Roblox Studio Engine handlers
+        "gojo_doctor" => serde_json::to_value(
+            inner
+                .app
+                .state::<crate::gojo::GojoState>()
+                .doctor(&scope.workspace),
+        )
+        .map_err(|e| e.to_string()),
+        "gojo_list_studios" => {
+            let studios = inner.app.state::<crate::gojo::GojoState>().list_studios()?;
+            Ok(json!({ "studios": studios, "count": studios.len() }))
+        }
+        "gojo_execute_luau" => inner
+            .app
+            .state::<crate::gojo::GojoState>()
+            .execute_luau(string("code"), string("studio_id")),
+        "gojo_pull_scripts" => {
+            let svcs: Vec<String> = args["services"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            inner.app.state::<crate::gojo::GojoState>().pull_scripts(
+                &scope.workspace,
+                string("studio_id"),
+                svcs,
+                args["max_depth"].as_u64().unwrap_or(25) as usize,
+            )
+        }
+        "gojo_push_scripts" => {
+            let svcs: Vec<String> = args["services"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            inner.app.state::<crate::gojo::GojoState>().push_scripts(
+                &scope.workspace,
+                string("studio_id"),
+                svcs,
+                args["dry_run"].as_bool().unwrap_or(false),
+                args["create_missing"].as_bool().unwrap_or(false),
+            )
+        }
+        "gojo_inspect_place_tree" => {
+            let svcs: Vec<String> = args["services"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            inner
+                .app
+                .state::<crate::gojo::GojoState>()
+                .inspect_place_tree(
+                    string("studio_id"),
+                    svcs,
+                    args["max_depth"].as_u64().unwrap_or(4) as usize,
+                    args["max_nodes"].as_u64().unwrap_or(500) as usize,
+                    args["scripts_only"].as_bool().unwrap_or(false),
+                )
+        }
+        "gojo_search_scripts" => {
+            let svcs: Vec<String> = args["services"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            inner.app.state::<crate::gojo::GojoState>().search_scripts(
+                string("query"),
+                string("studio_id"),
+                svcs,
+                args["max_matches"].as_u64().unwrap_or(50) as usize,
+            )
+        }
+        "gojo_snapshot" => inner
+            .app
+            .state::<crate::gojo::GojoState>()
+            .snapshot_scripts(&scope.workspace, string("label")),
+        "gojo_restore" => inner
+            .app
+            .state::<crate::gojo::GojoState>()
+            .restore_scripts(&scope.workspace, string("snapshot_id")),
+        // Built-in standalone Velum Forge 3D Engine handlers
+        "forge_doctor" => serde_json::to_value(crate::velum_forge::doctor(&scope.workspace))
+            .map_err(|e| e.to_string()),
+        "forge_list_assets" => {
+            let assets = crate::velum_forge::discover_assets(&scope.workspace);
+            Ok(json!({ "assets": assets, "count": assets.len() }))
+        }
+        "forge_new_asset" => crate::velum_forge::new_asset(
+            &scope.workspace,
+            string("kind"),
+            string("name"),
+            string("detail_tier"),
+            args["botanics"].as_bool().unwrap_or(false),
+            args["roads"].as_bool().unwrap_or(false),
+            args["lods"].as_bool().unwrap_or(false),
+            args["variants"].as_bool().unwrap_or(false),
+        ),
+        "forge_generate" => crate::velum_forge::generate_asset(&scope.workspace, args),
+        "forge_qa" => crate::velum_forge::run_qa(
+            &scope.workspace,
+            string("asset_script"),
+            string("profile"),
+            string("detail_tier"),
+            args["fast"].as_bool().unwrap_or(false),
+            args["high_poly"].as_bool().unwrap_or(false),
+        ),
+        "forge_bake" => crate::velum_forge::run_bake(
+            &scope.workspace,
+            string("bake_script"),
+            args["variants"].as_bool().unwrap_or(false),
+            args["lods"].as_bool().unwrap_or(false),
+            string("device"),
+        ),
+        "forge_inspect" => crate::velum_forge::inspect_mesh(&scope.workspace, string("mesh_path")),
+        "forge_review" => {
+            let extra: Vec<String> = args["extra_args"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            crate::velum_forge::run_review(
+                &scope.workspace,
+                string("subcommand"),
+                string("asset_dir"),
+                &extra,
+            )
+        }
+        "forge_run_blender" => {
+            crate::velum_forge::run_blender_script(&scope.workspace, string("script_path"))
+        }
+        "forge_retexture" => crate::velum_forge::retexture_blend(
+            &scope.workspace,
+            string("source_blend"),
+            string("object_name"),
+            string("subcategory"),
+            args["in_place"].as_bool().unwrap_or(false),
+        ),
+        "forge_sync_skills" => {
+            crate::velum_forge::sync_forge_skills(&inner.app, &scope.workspace)
+        }
         _ => Err("Unknown tool.".into()),
     }
 }
@@ -1285,7 +1479,7 @@ pub fn agent_tools_status(app: AppHandle) -> Value {
         let configured=provider_config(provider).and_then(|p|std::fs::read(p).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["mcpServers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"]) || (provider==crate::providers::Provider::Muse && v["mcp_servers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"])));
         json!({"provider":provider,"installed":provider.resolve().is_some(),"registration":if matches!(provider, crate::providers::Provider::Codex | crate::providers::Provider::Claude | crate::providers::Provider::Bonsai | crate::providers::Provider::MiMo | crate::providers::Provider::OpenCode) {"per_turn"} else if provider == crate::providers::Provider::Hermes {"native_hermes"} else if configured {"configured"} else {"on_next_turn"}})
     }).collect();
-    json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"colab_available":colab_available(),"ui_bridge_available":crate::ui_bridge::available(),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
+    json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"colab_available":colab_available(),"gojo_available":true,"velum_forge_available":crate::velum_forge::find_forge_root(None).is_some() || crate::velum_forge::find_blender_exe().is_some(),"ui_bridge_available":crate::ui_bridge::available(),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
 }
 
 pub fn agent_tools_configure(app: AppHandle, permissions: Permissions) -> Result<Value, String> {

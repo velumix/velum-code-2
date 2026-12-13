@@ -273,7 +273,15 @@ impl Workspace {
             .bg(c::elevated())
             .shadow_lg()
             .p_1()
-            .gap_0p5();
+            .gap_0p5()
+            .child(
+                menu_row("more-rename-chat", IconName::Replace, "Rename chat", false).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.more_menu = false;
+                        this.begin_chat_title_edit(window, cx);
+                    }),
+                ),
+            );
 
         if has_reply {
             card = card.child(
@@ -326,23 +334,27 @@ impl Workspace {
                 menu_row(
                     "more-threads-sidebar",
                     IconName::PanelLeft,
-                    "Pin threads in sidebar",
+                    "Toggle Chats sidebar",
                     false,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.more_menu = false;
                     if this.view.is_studio_panel() {
-                        this.show_view(ViewKind::Editor, cx);
+                        this.show_view(ViewKind::Chat, cx);
                     }
-                    this.sidebar_open = true;
-                    this.sidebar_mode = SidebarMode::Threads;
+                    if this.sidebar_open && this.sidebar_mode == SidebarMode::Threads {
+                        this.sidebar_open = false;
+                    } else {
+                        this.sidebar_open = true;
+                        this.sidebar_mode = SidebarMode::Threads;
+                    }
                     this.save_shell_preferences();
                     cx.notify();
                 })),
             )
             .child(div().my_0p5().h(px(1.)).bg(c::border()))
             .child(
-                menu_row("more-close", IconName::Close, "Close this thread", false).on_click(
+                menu_row("more-close", IconName::Close, "Close this chat", false).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.more_menu = false;
                         this.close_thread(cx);
@@ -657,6 +669,40 @@ impl Workspace {
                                     ),
                             )
                     }))
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(c::border())
+                            .gap_1()
+                            .child(
+                                Button::new("gojo-snap-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Snapshot")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_gojo_extra("snapshot", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("gojo-tree-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Inspect Tree")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_gojo_extra("tree", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("gojo-doc-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Doctor")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_gojo_extra("doctor", cx);
+                                    })),
+                            ),
+                    )
                     .when(self.gojo_busy, |d| {
                         d.child(
                             div()
@@ -682,6 +728,320 @@ impl Workspace {
                         )
                     }),
             )
+            .into_any_element()
+    }
+
+    /// Floating Velum Forge 3D Asset Studio popover triggered by the title-bar `Forge` chip.
+    pub(crate) fn forge_menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.forge_menu_open {
+            return div().into_any_element();
+        }
+        let report = self.forge_report.clone();
+        let active_kind = self.forge_kind;
+        let active_tier = self.forge_tier;
+        let kind_chip = |id: &'static str, lbl: &'static str, val: &'static str| {
+            let btn = Button::new(id).xsmall().label(lbl);
+            let btn = if active_kind == val { btn.primary() } else { btn.ghost() };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.forge_kind = val;
+                cx.notify();
+            }))
+        };
+        let tier_chip = |id: &'static str, lbl: &'static str, val: &'static str| {
+            let btn = Button::new(id).xsmall().label(lbl);
+            let btn = if active_tier == val { btn.primary() } else { btn.ghost() };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.forge_tier = val;
+                cx.notify();
+            }))
+        };
+
+        let status_summary = match &report {
+            Some(r) => format!(
+                "Blender: {} · CAD Venv: {} · {} asset(s) · {} skills",
+                if r.blender_exe.is_some() { "ready" } else { "missing" },
+                if r.python_exe.is_some() || r.vforge_cli.is_some() { "ready" } else { "missing" },
+                r.assets.len(),
+                r.skills_bundled_count
+            ),
+            None => "Scanning Blender & Velum Forge assets…".into(),
+        };
+
+        let mut card = v_flex()
+            .w(px(420.))
+            .max_h(px(540.))
+            .radius_surface()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::elevated())
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::purple())
+                            .child("VELUM FORGE · BUILT-IN 3D ASSET STUDIO"),
+                    )
+                    .child(
+                        Button::new("forge-sync-skills")
+                            .ghost()
+                            .xsmall()
+                            .label("Sync Skills")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let Some(app) = this.app_handle() else {
+                                    return;
+                                };
+                                let ws = this.workspace_path();
+                                this.run_forge_op(
+                                    "Sync Forge Skills",
+                                    Box::new(move || {
+                                        crate::backend::forge_sync_skills(&app, &ws).map(|v| {
+                                            v["message"]
+                                                .as_str()
+                                                .unwrap_or("Synced Velum Forge skills.")
+                                                .to_owned()
+                                        })
+                                    }),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("forge-menu-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(KitIcon::X)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.forge_menu_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_caption()
+                    .text_color(c::text_subtle())
+                    .child(status_summary),
+            )
+            // Quick Scaffold New 3D Asset
+            .child(
+                v_flex()
+                    .p_2()
+                    .gap_1p5()
+                    .radius_control()
+                    .bg(c::surface())
+                    .border_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(c::border_strong())
+                                    .bg(c::bg())
+                                    .px_1p5()
+                                    .child(Textarea::new(&self.forge_name_input).appearance(false)),
+                            )
+                            .child(
+                                Button::new("forge-new-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Scaffold")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let name = this.forge_name_input.read(cx).value().trim().to_string();
+                                        if name.is_empty() {
+                                            this.forge_notice = Some(("Enter a 3D asset name first.".into(), true));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let ws = this.workspace_path();
+                                        let kind = this.forge_kind;
+                                        let tier = this.forge_tier;
+                                        this.forge_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.run_forge_op(
+                                            "Scaffold 3D Asset",
+                                            Box::new(move || {
+                                                crate::backend::forge_new_asset(&ws, kind, &name, tier)
+                                                    .map(|_| format!("Scaffolded {kind} '{name}' ({tier} tier)."))
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(kind_chip("fk-prop", "Prop", "prop"))
+                            .child(kind_chip("fk-bld", "Building", "building"))
+                            .child(kind_chip("fk-veh", "Vehicle", "vehicle"))
+                            .child(kind_chip("fk-org", "Organic", "organic"))
+                            .child(kind_chip("fk-cad", "CAD", "cad")),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(tier_chip("ft-low", "Low", "low"))
+                            .child(tier_chip("ft-std", "Standard", "standard"))
+                            .child(tier_chip("ft-hi", "High", "high"))
+                            .child(tier_chip("ft-ult", "Ultra", "ultra")),
+                    ),
+            );
+
+        if let Some(rep) = &report {
+            if !rep.assets.is_empty() {
+                let mut list = v_flex()
+                    .id("forge-assets-scroll")
+                    .max_h(px(230.))
+                    .overflow_y_scroll()
+                    .gap_1();
+                for (ix, asset) in rep.assets.iter().take(12).enumerate() {
+                    let build_path = asset.build_script.clone();
+                    let bake_path = asset.bake_script.clone();
+                    let open_path = asset
+                        .model_preview_path
+                        .clone()
+                        .or_else(|| asset.build_script.clone());
+                    let ws_qa = self.workspace_path();
+                    let ws_bake = self.workspace_path();
+                    list = list.child(
+                        h_flex()
+                            .px_2()
+                            .py_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .radius_control()
+                            .bg(c::bg())
+                            .border_1()
+                            .border_color(c::border())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .truncate()
+                                            .child(asset.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child(format!(
+                                                "{} · {} · {} renders",
+                                                asset.kind, asset.detail_tier, asset.render_count
+                                            )),
+                                    ),
+                            )
+                            .when_some(build_path, |row, script| {
+                                row.child(
+                                    Button::new(("fg-qa", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("QA")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let ws = ws_qa.clone();
+                                            let sc = script.clone();
+                                            this.run_forge_op(
+                                                "10-View QA",
+                                                Box::new(move || {
+                                                    crate::backend::forge_run_qa(&ws, &sc)
+                                                        .map(|_| "10-View QA completed.".into())
+                                                }),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when_some(bake_path, |row, script| {
+                                row.child(
+                                    Button::new(("fg-bake", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Bake")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let ws = ws_bake.clone();
+                                            let sc = script.clone();
+                                            this.run_forge_op(
+                                                "2K Cycles PBR Bake",
+                                                Box::new(move || {
+                                                    crate::backend::forge_run_bake(&ws, &sc)
+                                                        .map(|_| "2K Cycles PBR Bake finished.".into())
+                                                }),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when_some(open_path, |row, p| {
+                                row.child(
+                                    Button::new(("fg-open", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Open")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.forge_menu_open = false;
+                                            this.open_in_editor(
+                                                std::path::PathBuf::from(&p),
+                                                None,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    );
+                }
+                card = card.child(list);
+            }
+        }
+
+        if let Some((msg, is_err)) = self.forge_notice.clone() {
+            card = card.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .radius_control()
+                    .bg(c::bg())
+                    .border_1()
+                    .border_color(if is_err { c::red() } else { c::green() })
+                    .text_meta()
+                    .text_color(if is_err { c::red() } else { c::green() })
+                    .child(msg),
+            );
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .pt(px(38.))
+            .pl(px(310.))
+            .flex()
+            .items_start()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+            )
+            .child(card)
             .into_any_element()
     }
 

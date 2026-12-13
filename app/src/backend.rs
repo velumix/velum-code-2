@@ -12,8 +12,9 @@ use velum_code_lib::headless;
 pub use velum_code_lib::headless::{
     AgentEvent, Answer, ArtifactAction, ArtifactCard, ArtifactMetric, AuthSnapshot,
     AutomationAssignment, AutomationRequest, AutomationView, BotProfile, BotsView, Catalog,
-    ClaudeAuthStatus, CodexAuthStatus, Decision, GatewayConfig, GatewayKind, GatewaySnapshot,
-    GatewayStatus, GitHubIssue, GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile,
+    ClaudeAuthStatus, CodexAuthStatus, Decision, ForgeAssetInfo, ForgeDoctorReport, GatewayConfig,
+    GatewayKind, GatewaySnapshot, GatewayStatus, GitHubIssue, GitHubPullRequest,
+    GitHubRepoDetails, GitHubUserProfile, GojoDoctorCheck, GojoDoctorReport, GojoStudioInfo,
     KanbanBoard, KanbanCard, KanbanRequest, LearningEvent, LimitWindow, MarketItem, MarketKind,
     MemoryRequest, MemoryView, NewInfo, PluginCatalogView, PluginInstalled, PluginPreview,
     ProfileMemoryOp, ProfileMemorySnapshot, ProfileMemoryTarget, Provider, ProviderAccountStatus,
@@ -803,6 +804,56 @@ pub fn self_improve_reflect_now(
     excerpt: String,
 ) -> Result<Value, String> {
     headless::self_improve_reflect_now(app, session_id, workspace, provider, model, excerpt)
+}
+
+pub fn gojo_doctor(app: &AppHandle, workspace: &str) -> GojoDoctorReport {
+    headless::gojo_doctor(app, workspace)
+}
+
+pub fn gojo_pull(app: &AppHandle, workspace: &str) -> Result<Value, String> {
+    headless::gojo_pull(app, workspace)
+}
+
+pub fn gojo_push(
+    app: &AppHandle,
+    workspace: &str,
+    dry_run: bool,
+    create_missing: bool,
+) -> Result<Value, String> {
+    headless::gojo_push(app, workspace, dry_run, create_missing)
+}
+
+pub fn gojo_inspect_tree(app: &AppHandle) -> Result<Value, String> {
+    headless::gojo_inspect_tree(app)
+}
+
+pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<Value, String> {
+    headless::gojo_snapshot(app, workspace, label)
+}
+
+pub fn forge_doctor(workspace: &str) -> ForgeDoctorReport {
+    headless::forge_doctor(workspace)
+}
+
+pub fn forge_new_asset(
+    workspace: &str,
+    kind: &str,
+    name: &str,
+    detail_tier: &str,
+) -> Result<Value, String> {
+    headless::forge_new_asset(workspace, kind, name, detail_tier)
+}
+
+pub fn forge_run_qa(workspace: &str, asset_script: &str) -> Result<Value, String> {
+    headless::forge_run_qa(workspace, asset_script)
+}
+
+pub fn forge_run_bake(workspace: &str, bake_script: &str) -> Result<Value, String> {
+    headless::forge_run_bake(workspace, bake_script)
+}
+
+pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<Value, String> {
+    headless::forge_sync_skills(app, workspace)
 }
 
 /// Decodes an `agent-event` payload into its session id and update.

@@ -365,7 +365,7 @@ impl SkillState {
         Ok(())
     }
 
-    fn save_local(&self, draft: LocalDraft) -> Result<Installed, String> {
+    pub(crate) fn save_local(&self, draft: LocalDraft) -> Result<Installed, String> {
         let body = draft.body.trim();
         if body.is_empty() {
             return Err("Write the skill instructions before saving.".into());

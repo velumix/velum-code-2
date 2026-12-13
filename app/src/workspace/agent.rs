@@ -12,7 +12,7 @@ use crate::terminal::{TerminalDock, TerminalEvent};
 use crate::transcript;
 use crate::tray;
 use crate::workspace::{relative_time, restored_entries, save_catalog_entry, ToastKind};
-use crate::{title_from, Backend, Notification, ViewKind, Workspace};
+use crate::{title_from, Backend, Notification, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
     /// Shows a panel, or returns to the editor if it is already open.
@@ -206,6 +206,61 @@ impl Workspace {
             self.active += 1;
         }
         self.select(0, cx);
+    }
+
+    /// Starts a fresh chat (Ctrl+N or "New chat"), reveals the chat pane, and focuses the composer.
+    pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.thread_picker_open = false;
+        self.more_menu = false;
+        self.model_menu = false;
+        self.skills_menu = false;
+        self.chat_title_editing = false;
+        if self.view.is_studio_panel() {
+            self.view = ViewKind::Chat;
+            self.sidebar_open = true;
+            self.sidebar_mode = SidebarMode::Threads;
+            self.save_shell_preferences();
+        } else if self.view != ViewKind::Chat {
+            self.agent_dock_open = true;
+        }
+        self.new_thread(cx);
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Enters inline chat-title rename mode in the Chat top bar (Hermes-style title pill).
+    pub(crate) fn begin_chat_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.threads.get(self.active).map(|t| t.title.to_string()) else {
+            return;
+        };
+        self.thread_picker_open = false;
+        self.more_menu = false;
+        self.chat_title_editing = true;
+        self.chat_title_input.update(cx, |s, cx| {
+            s.set_value(current, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Saves the edited inline chat title and returns focus to the composer.
+    pub(crate) fn commit_chat_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.chat_title_input.read(cx).value().trim().to_owned();
+        if !next.is_empty() {
+            if let Some(thread) = self.threads.get_mut(self.active) {
+                thread.title = next.into();
+            }
+        }
+        self.chat_title_editing = false;
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Cancels inline chat-title editing without changing the title.
+    pub(crate) fn cancel_chat_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_title_editing = false;
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
     }
 
     /// Permanently deletes a saved conversation from history.
@@ -1813,6 +1868,7 @@ impl Workspace {
         }
         self.active = ix;
         self.todos_expanded = false;
+        self.chat_title_editing = false;
         if self.view == ViewKind::Editor {
             // Keep the code editor open and surface the selected thread in the
             // docked agent panel.

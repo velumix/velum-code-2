@@ -294,6 +294,117 @@ pub(crate) fn extract_tool_target(title: &str) -> Option<(String, bool)> {
     looks_like_path.then(|| (token.to_owned(), is_edit))
 }
 
+/// Extracts a concise single-line summary from a thinking block so collapsed
+/// thinking rows render like Hermes Desktop ("Thought for 6s  Summary…").
+pub(crate) fn thinking_summary(body: &str) -> Option<String> {
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches(|ch: char| matches!(ch, '#' | '*' | '-' | '>' | '`' | ' '))
+            .trim_end_matches(|ch: char| matches!(ch, '*' | '`' | ' '))
+            .trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let clipped: String = if cleaned.chars().count() > 74 {
+            cleaned.chars().take(73).chain(['…']).collect()
+        } else {
+            cleaned.to_owned()
+        };
+        return Some(clipped);
+    }
+    None
+}
+
+/// Shortens verbose absolute file paths to their trailing 3 segments for
+/// compact single-line activity rows while leaving commands and URLs intact.
+pub(crate) fn shorten_display_path(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains(' ') && !trimmed.contains('\\') && !trimmed.starts_with('/') {
+        return trimmed.to_owned();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() > 3 {
+        parts[parts.len() - 3..].join("/")
+    } else {
+        normalized
+    }
+}
+
+/// Maps raw tool names into natural Hermes-style activity verbs ("Read", "Ran",
+/// "Searched", "Edited", "Wrote", "Loaded skill", ...) plus a clean target.
+pub(crate) fn humanize_tool_label(
+    tool_name: &str,
+    tool_target: Option<&str>,
+) -> (String, Option<String>) {
+    let raw = tool_name.trim();
+    let lower = raw.to_ascii_lowercase();
+    let base = lower.rsplit("__").next().unwrap_or(&lower);
+    let clean_target = tool_target.map(str::trim).filter(|t| !t.is_empty());
+
+    let (verb, shorten_path) = match base {
+        "read_file" | "read" | "view_file" | "inspect_file" | "cat" => ("Read", true),
+        "write_file" | "create_file" | "write" => ("Wrote", true),
+        "patch" | "edit_file" | "edit" | "replace" | "update_file" | "apply_patch" => {
+            ("Edited", true)
+        }
+        "search_files" | "grep" | "ripgrep" | "glob" | "find_files" | "find" => ("Searched", false),
+        "terminal" | "bash" | "shell" | "run_command" | "exec" | "powershell" | "cmd" => {
+            ("Ran", false)
+        }
+        "web_search" => ("Searched web", false),
+        "web_extract" | "web_fetch" | "fetch_url" | "fetch" => ("Fetched", false),
+        "skill_view" | "load_skill" => ("Loaded skill", false),
+        "session_search" => ("Searched sessions", false),
+        "todo_list" => ("Updated plan", false),
+        _ if base.contains("read") || base.contains("view") => ("Read", true),
+        _ if base.contains("edit") || base.contains("patch") || base.contains("replace") => {
+            ("Edited", true)
+        }
+        _ if base.contains("write") || base.contains("create") => ("Wrote", true),
+        _ if base.contains("terminal")
+            || base.contains("bash")
+            || base.contains("shell")
+            || base.contains("command")
+            || base.contains("exec") =>
+        {
+            ("Ran", false)
+        }
+        _ if base.contains("search") || base.contains("grep") || base.contains("glob") => {
+            ("Searched", false)
+        }
+        _ => {
+            let pretty = base.replace('_', " ");
+            let mut chars = pretty.chars();
+            let titled = match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => raw.to_owned(),
+            };
+            let target = clean_target.map(|t| {
+                if t.contains('\\') || t.starts_with('/') {
+                    shorten_display_path(t)
+                } else {
+                    t.to_owned()
+                }
+            });
+            return (titled, target);
+        }
+    };
+
+    let target = clean_target.map(|t| {
+        if shorten_path {
+            shorten_display_path(t)
+        } else {
+            t.to_owned()
+        }
+    });
+    (verb.to_owned(), target)
+}
+
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let md_style = Rc::new(markdown_style(cx));
@@ -366,7 +477,8 @@ impl Render for Transcript {
 mod tests {
     use super::{
         bracket_spaced_link_targets, extract_first_code_block, extract_tool_target,
-        local_link_path, titled_with_target,
+        humanize_tool_label, local_link_path, shorten_display_path, thinking_summary,
+        titled_with_target,
     };
 
     #[test]
@@ -450,5 +562,36 @@ mod tests {
             Some(("rust".into(), "fn main() {}".into()))
         );
         assert_eq!(extract_first_code_block("Plain text only."), None);
+    }
+
+    #[test]
+    fn summarizes_thinking_and_humanizes_tools() {
+        assert_eq!(
+            thinking_summary("\n  **Inspecting VelumCode chat layout**\nSecond line"),
+            Some("Inspecting VelumCode chat layout".into())
+        );
+        assert_eq!(thinking_summary("   \n```\n"), None);
+
+        assert_eq!(
+            shorten_display_path(r"C:\Users\c0dec\OneDrive\Desktop\VelumCode 2.0\app\src\workspace\chrome.rs"),
+            "src/workspace/chrome.rs"
+        );
+        assert_eq!(
+            shorten_display_path("https://hermes-agent.nousresearch.com/docs"),
+            "https://hermes-agent.nousresearch.com/docs"
+        );
+
+        assert_eq!(
+            humanize_tool_label("read_file", Some(r"C:\repo\app\src\main.rs")),
+            ("Read".into(), Some("app/src/main.rs".into()))
+        );
+        assert_eq!(
+            humanize_tool_label("terminal", Some("cargo test --workspace")),
+            ("Ran".into(), Some("cargo test --workspace".into()))
+        );
+        assert_eq!(
+            humanize_tool_label("mcp__velum__gojo_pull_scripts", None),
+            ("Gojo pull scripts".into(), None)
+        );
     }
 }

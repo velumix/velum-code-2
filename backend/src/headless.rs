@@ -1100,6 +1100,9 @@ pub fn self_improve_update_config(
         .update_config(config)
 }
 
+pub use crate::gojo::{DoctorCheck as GojoDoctorCheck, DoctorReport as GojoDoctorReport, StudioInfo as GojoStudioInfo};
+pub use crate::velum_forge::{ForgeAssetInfo, ForgeDoctorReport};
+
 pub fn self_improve_reflect_now(
     app: &AppHandle,
     session_id: String,
@@ -1109,4 +1112,75 @@ pub fn self_improve_reflect_now(
     excerpt: String,
 ) -> Result<serde_json::Value, String> {
     crate::self_improve::spawn_reflection(app.clone(), session_id, workspace, provider, model, excerpt)
+}
+
+pub fn gojo_doctor(app: &AppHandle, workspace: &str) -> GojoDoctorReport {
+    app.state::<crate::gojo::GojoState>()
+        .doctor(std::path::Path::new(workspace))
+}
+
+pub fn gojo_pull(app: &AppHandle, workspace: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .pull_scripts(std::path::Path::new(workspace), "", Vec::new(), 25)
+}
+
+pub fn gojo_push(
+    app: &AppHandle,
+    workspace: &str,
+    dry_run: bool,
+    create_missing: bool,
+) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .push_scripts(std::path::Path::new(workspace), "", Vec::new(), dry_run, create_missing)
+}
+
+pub fn gojo_inspect_tree(app: &AppHandle) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .inspect_place_tree("", Vec::new(), 4, 300, false)
+}
+
+pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .snapshot_scripts(std::path::Path::new(workspace), label)
+}
+
+pub fn forge_doctor(workspace: &str) -> ForgeDoctorReport {
+    crate::velum_forge::doctor(std::path::Path::new(workspace))
+}
+
+pub fn forge_new_asset(
+    workspace: &str,
+    kind: &str,
+    name: &str,
+    detail_tier: &str,
+) -> Result<serde_json::Value, String> {
+    crate::velum_forge::new_asset(
+        std::path::Path::new(workspace),
+        kind,
+        name,
+        detail_tier,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+pub fn forge_run_qa(workspace: &str, asset_script: &str) -> Result<serde_json::Value, String> {
+    crate::velum_forge::run_qa(
+        std::path::Path::new(workspace),
+        asset_script,
+        "auto",
+        "",
+        false,
+        false,
+    )
+}
+
+pub fn forge_run_bake(workspace: &str, bake_script: &str) -> Result<serde_json::Value, String> {
+    crate::velum_forge::run_bake(std::path::Path::new(workspace), bake_script, false, false, "auto")
+}
+
+pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<serde_json::Value, String> {
+    crate::velum_forge::sync_forge_skills(app, std::path::Path::new(workspace))
 }

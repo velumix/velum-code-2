@@ -257,7 +257,7 @@ impl Workspace {
             "View",
             PaletteItem::ToggleAgentDock,
         );
-        push("New thread".into(), "Command", PaletteItem::NewThread);
+        push("New chat (Ctrl+N)".into(), "Command", PaletteItem::NewThread);
         push(
             "Open Kanban board".into(),
             "Command",
@@ -289,7 +289,7 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Settings),
         );
         push(
-            "Back to conversation".into(),
+            "Focus Chat view".into(),
             "Command",
             PaletteItem::Show(ViewKind::Chat),
         );

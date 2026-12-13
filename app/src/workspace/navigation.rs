@@ -440,6 +440,7 @@ impl Workspace {
             || self.notifications_open
             || self.more_menu
             || self.thread_picker_open
+            || self.chat_title_editing
             || self.model_menu
             || self.skills_menu
             || self.kernel_picker_open
@@ -461,10 +462,12 @@ impl Workspace {
         self.problems_open = false;
         self.branch_menu_open = false;
         self.gojo_menu_open = false;
+        self.forge_menu_open = false;
         self.workspace_menu_open = false;
         self.notifications_open = false;
         self.more_menu = false;
         self.thread_picker_open = false;
+        self.chat_title_editing = false;
         self.cancel_ext_host_modals(window, cx);
         self.model_menu = false;
         self.skills_menu = false;

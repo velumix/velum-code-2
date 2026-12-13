@@ -487,6 +487,7 @@ impl GojoAction {
         }
     }
 
+    #[allow(dead_code)]
     pub fn cli_args(self, workspace: &Path) -> Vec<String> {
         let dir = workspace.display().to_string();
         match self {
@@ -500,6 +501,7 @@ impl GojoAction {
 
 /// Executes a Gojo Roblox Studio sync command (`--pull` or `--push`) cleanly off
 /// the UI thread with no console window flash.
+#[allow(dead_code)]
 pub fn run_gojo(workspace: &Path, action: GojoAction) -> Result<String, String> {
     let exe = find_gojo_binary().ok_or_else(|| {
         "Gojo (`gojo.exe`) not found on PATH or in %LOCALAPPDATA%\\Programs\\Gojo.".to_owned()
