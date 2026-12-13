@@ -398,6 +398,15 @@ pub fn bots_save(app: &AppHandle, profile: BotProfile) -> Result<BotsView, Strin
     Ok(view)
 }
 
+/// Restores a previously removed bot registration.
+pub fn bots_restore(app: &AppHandle, id: &str) -> Result<BotsView, String> {
+    let view = app
+        .state::<crate::bots::Store>()
+        .request(crate::bots::Request::Restore { id: id.to_owned() })?;
+    crate::bots::changed(app);
+    Ok(view)
+}
+
 /// Removes a bot registration (keeping its Markdown/memory files on disk).
 pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView, String> {
     let view = app

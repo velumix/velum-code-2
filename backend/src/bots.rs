@@ -29,6 +29,11 @@ pub struct Profile {
     pub timezone: String,
     pub automatic: bool,
     pub allow_handoffs: bool,
+    /// When true, interactive turns may delete cards or clear the board
+    /// (`delete`/`clear_done`/`clear_all`). Defaults to `false` so a bot
+    /// cannot wipe a board without explicit opt-in.
+    #[serde(default)]
+    pub allow_destructive_board_actions: bool,
     /// When true, scheduled runs and newly opened chats with this bot start
     /// with tool auto-approval (`yolo`) enabled. Defaults to `false`.
     #[serde(default)]
@@ -65,9 +70,15 @@ impl Profile {
         }
     }
 }
+#[derive(Clone, Serialize)]
+pub struct RemovedBot {
+    pub id: String,
+    pub name: String,
+}
 #[derive(Serialize)]
 pub struct View {
     pub profiles: Vec<Profile>,
+    pub removed: Vec<RemovedBot>,
     pub root: String,
     pub warnings: Vec<String>,
 }
@@ -77,12 +88,24 @@ pub enum Request {
     List {},
     Save { profile: Box<Profile> },
     Delete { id: String, revision: String },
+    Restore { id: String },
+}
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+struct CachedProfile {
+    stamps: [FileStamp; 3],
+    profile: Profile,
 }
 pub struct Store {
     root: PathBuf,
     vault: PathBuf,
     lock: Mutex<()>,
     memories: Mutex<HashMap<String, Arc<memory::Store>>>,
+    cache: Mutex<HashMap<String, CachedProfile>>,
+}
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
 }
 pub fn valid_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
@@ -180,6 +203,7 @@ impl Store {
             vault,
             lock: Mutex::new(()),
             memories: Mutex::new(HashMap::new()),
+            cache: Mutex::new(HashMap::new()),
         }
     }
     fn folder(&self, id: &str) -> Result<PathBuf, String> {
@@ -191,19 +215,103 @@ impl Store {
         safe_path(&p)?;
         Ok(p)
     }
+    fn invalidate(&self, id: &str) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+    }
     fn read_profile(&self, id: &str) -> Result<Profile, String> {
         let dir = self.folder(id)?;
-        let mut p: Profile = serde_json::from_str(&read(&dir.join("profile.json"), 256_000)?)
+        let paths = [
+            dir.join("profile.json"),
+            dir.join("soul.md"),
+            dir.join("agent.md"),
+        ];
+        for path in &paths {
+            safe_path(path)?;
+        }
+        let stamps = [
+            file_stamp(&paths[0]),
+            file_stamp(&paths[1]),
+            file_stamp(&paths[2]),
+        ];
+        if stamps.iter().all(Option::is_some) {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = cache.get(id) {
+                if hit.stamps == stamps {
+                    return Ok(hit.profile.clone());
+                }
+            }
+        }
+        let mut p: Profile = serde_json::from_str(&read(&paths[0], 256_000)?)
             .map_err(|e| format!("Cannot read bot profile: {e}"))?;
         if p.id != id {
             return Err("Bot ID does not match its folder.".into());
         }
         // Markdown is authoritative so edits from Obsidian are picked up next turn.
-        p.soul = read(&dir.join("soul.md"), 12_000)?;
-        p.agent = read(&dir.join("agent.md"), 12_000)?;
+        p.soul = read(&paths[1], 12_000)?;
+        p.agent = read(&paths[2], 12_000)?;
         validate(&p)?;
         p.revision = revision(&p);
+        let stamps = [
+            file_stamp(&paths[0]),
+            file_stamp(&paths[1]),
+            file_stamp(&paths[2]),
+        ];
+        if stamps.iter().all(Option::is_some) {
+            self.cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
+                    id.into(),
+                    CachedProfile {
+                        stamps,
+                        profile: p.clone(),
+                    },
+                );
+        }
         Ok(p)
+    }
+    /// Finds the newest restorable `removed-*.json` registration in a bot folder.
+    fn removed_registration(&self, id: &str) -> Result<Option<(PathBuf, Profile)>, String> {
+        let dir = self.folder(id)?;
+        if dir.join("profile.json").exists() {
+            return Ok(None);
+        }
+        let mut candidates: Vec<PathBuf> = vec![];
+        if dir.exists() {
+            for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("removed-") && name.ends_with(".json") {
+                    candidates.push(entry.path());
+                }
+            }
+        }
+        candidates.sort();
+        // Newest filename last (UUID names are not ordered, so try each and
+        // keep the last one that parses for this bot).
+        let mut found = None;
+        for path in candidates {
+            safe_path(&path)?;
+            if let Ok(raw) = read(&path, 256_000) {
+                if let Ok(mut p) = serde_json::from_str::<Profile>(&raw) {
+                    if p.id == id {
+                        p.soul = read(&dir.join("soul.md"), 12_000).unwrap_or_default();
+                        p.agent = read(&dir.join("agent.md"), 12_000).unwrap_or_default();
+                        if validate(&p).is_ok() {
+                            p.revision = revision(&p);
+                            found = Some((path, p));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
     pub fn get(&self, id: &str) -> Result<Profile, String> {
         let _guard = self
@@ -223,13 +331,25 @@ impl Store {
     }
     fn list_inner(&self) -> Result<View, String> {
         let mut profiles = vec![];
+        let mut removed = vec![];
         let mut warnings = vec![];
         if self.root.exists() {
             safe_path(&self.root)?;
             for entry in fs::read_dir(&self.root).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let id = entry.file_name().to_string_lossy().into_owned();
-                if !valid_id(&id) || !entry.path().join("profile.json").exists() {
+                if !valid_id(&id) {
+                    continue;
+                }
+                if !entry.path().join("profile.json").exists() {
+                    if removed.len() < 32 {
+                        if let Ok(Some((_, p))) = self.removed_registration(&id) {
+                            removed.push(RemovedBot {
+                                id: p.id,
+                                name: p.name,
+                            });
+                        }
+                    }
                     continue;
                 }
                 if profiles.len() + warnings.len() >= 32 {
@@ -242,6 +362,7 @@ impl Store {
                 }
             }
         }
+        removed.sort_by_key(|r| r.name.to_lowercase());
         profiles.sort_by_key(|p| p.name.to_lowercase());
         let mut seen_names = std::collections::HashSet::new();
         let mut warned_names = std::collections::HashSet::new();
@@ -256,6 +377,7 @@ impl Store {
         }
         Ok(View {
             profiles,
+            removed,
             root: self.root.display().to_string(),
             warnings,
         })
@@ -307,8 +429,29 @@ impl Store {
                         let _ = storage::write_bytes(&dir.join("soul.md"), old.soul.as_bytes());
                         let _ = storage::write_bytes(&dir.join("agent.md"), old.agent.as_bytes());
                     }
+                    self.invalidate(&profile.id);
                     return Err(e);
                 }
+                self.invalidate(&profile.id);
+            }
+            Request::Restore { id } => {
+                let Some((removed_path, profile)) = self.removed_registration(&id)? else {
+                    return Err("This bot is not removed, or its registration is missing.".into());
+                };
+                let view = self.list_inner()?;
+                if view.profiles.len() >= 32 {
+                    return Err("Up to 32 bot profiles are supported.".into());
+                }
+                if view
+                    .profiles
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&profile.name))
+                {
+                    return Err("Another bot already uses this name.".into());
+                }
+                fs::rename(&removed_path, self.folder(&id)?.join("profile.json"))
+                    .map_err(|e| e.to_string())?;
+                self.invalidate(&id);
             }
             Request::Delete { id, revision } => {
                 let p = self.read_profile(&id)?;
@@ -322,6 +465,7 @@ impl Store {
                         .join(format!("removed-{}.json", uuid::Uuid::new_v4())),
                 )
                 .map_err(|e| e.to_string())?;
+                self.invalidate(&id);
                 self.memories
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -440,6 +584,7 @@ mod tests {
             timezone: "America/Los_Angeles".into(),
             automatic: false,
             allow_handoffs: true,
+            allow_destructive_board_actions: false,
             auto_approve_tools: false,
             max_minutes: 20,
             skill_ids: vec!["velum.review-checklist".into()],
@@ -496,6 +641,85 @@ mod tests {
         assert!(saved_on.auto_approve_tools);
         assert_ne!(saved_on.revision, legacy.revision);
         assert!(store.get(&id).unwrap().auto_approve_tools);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn destructive_actions_default_false_for_legacy_profiles() {
+        let root =
+            std::env::temp_dir().join(format!("velum-bots-destructive-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(root.join("profiles"), root.join("vault"));
+        let p = profile();
+        let id = p.id.clone();
+        store
+            .request(Request::Save {
+                profile: Box::new(p),
+            })
+            .unwrap();
+        let profile_path = store.folder(&id).unwrap().join("profile.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile_path).unwrap()).unwrap();
+        raw.as_object_mut()
+            .unwrap()
+            .remove("allow_destructive_board_actions");
+        fs::write(&profile_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        store.invalidate(&id);
+        assert!(!store.get(&id).unwrap().allow_destructive_board_actions);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn cached_profile_picks_up_external_markdown_edits() {
+        let root = std::env::temp_dir().join(format!("velum-bots-cache-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(root.join("profiles"), root.join("vault"));
+        let p = profile();
+        let id = p.id.clone();
+        store
+            .request(Request::Save {
+                profile: Box::new(p),
+            })
+            .unwrap();
+        // Prime the cache, then edit soul.md directly (as Obsidian would).
+        assert_eq!(store.get(&id).unwrap().soul, "You are {{name}}.");
+        let soul_path = store.folder(&id).unwrap().join("soul.md");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::write(&soul_path, "Edited externally for {{name}}.").unwrap();
+        // Ensure a distinct length so the stamp differs even on coarse mtimes.
+        assert_eq!(
+            store.get(&id).unwrap().soul,
+            "Edited externally for {{name}}."
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn delete_lists_removed_and_restore_brings_bot_back() {
+        let root =
+            std::env::temp_dir().join(format!("velum-bots-restore-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(root.join("profiles"), root.join("vault"));
+        let p = profile();
+        let id = p.id.clone();
+        let saved = store
+            .request(Request::Save {
+                profile: Box::new(p),
+            })
+            .unwrap()
+            .profiles
+            .remove(0);
+        let after_delete = store
+            .request(Request::Delete {
+                id: id.clone(),
+                revision: saved.revision.clone(),
+            })
+            .unwrap();
+        assert!(after_delete.profiles.is_empty());
+        assert_eq!(after_delete.removed.len(), 1);
+        assert_eq!(after_delete.removed[0].id, id);
+        assert_eq!(after_delete.removed[0].name, "Grokbot");
+        assert!(store.get(&id).is_err());
+        let restored = store.request(Request::Restore { id: id.clone() }).unwrap();
+        assert_eq!(restored.profiles.len(), 1);
+        assert!(restored.removed.is_empty());
+        assert_eq!(store.get(&id).unwrap().name, "Grokbot");
+        // Restoring an active bot fails closed.
+        assert!(store.request(Request::Restore { id }).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

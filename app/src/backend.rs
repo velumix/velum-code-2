@@ -246,6 +246,11 @@ pub fn bots_delete(app: &AppHandle, id: &str, revision: &str) -> Result<BotsView
     headless::bots_delete(app, id, revision)
 }
 
+/// Restores a removed bot registration; blocking file IO, worker only.
+pub fn bots_restore(app: &AppHandle, id: &str) -> Result<BotsView, String> {
+    headless::bots_restore(app, id)
+}
+
 /// Queries or mutates one bot's private memory vault; blocking file IO.
 pub fn bots_memory(
     app: &AppHandle,

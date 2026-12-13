@@ -18,6 +18,12 @@ use std::{
 pub fn now() -> u64 {
     Utc::now().timestamp().max(0) as u64
 }
+/// Maximum scheduled runs executing at once across all workspaces.
+/// Per-workspace and per-bot runs remain serialized (see `tick`/`start`).
+pub const MAX_CONCURRENT_RUNS: usize = 3;
+fn concurrent_slots(running: usize) -> usize {
+    MAX_CONCURRENT_RUNS.saturating_sub(running)
+}
 fn execution_limit_reached(
     now: u64,
     started: u64,
@@ -228,7 +234,7 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let snapshot = app.state::<Store>().view().snapshot;
-    if let Some(run) = snapshot.runs.iter().find(|r| r.status == "running") {
+    for run in snapshot.runs.iter().filter(|r| r.status == "running") {
         // When the provider process has finished and `spawn_reader` is applying
         // `bot_actions` (e.g., reassigning the card for a handoff) right before
         // `automation::finish`, do not misread the reassignment as cancellation.
@@ -236,7 +242,7 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
             .state::<crate::runner::AgentState>()
             .session_finishing(&run.session_id)
         {
-            return Ok(());
+            continue;
         }
         let (waiting, waited) = app
             .state::<crate::runner::AgentState>()
@@ -307,7 +313,6 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
             app.state::<crate::runner::AgentState>()
                 .stop_id(&run.session_id);
         }
-        return Ok(());
     }
     if !snapshot.enabled {
         return Ok(());
@@ -334,10 +339,25 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
             j.next_run,
         )
     });
+    let mut running_count = snapshot
+        .runs
+        .iter()
+        .filter(|r| r.status == "running")
+        .count();
     for job in eligible {
+        if concurrent_slots(running_count) == 0 {
+            break;
+        }
         if app
             .state::<crate::runner::AgentState>()
             .workspace_busy(&job.workspace)
+        {
+            continue;
+        }
+        // One active turn per bot, even across workspaces.
+        if app
+            .state::<crate::runner::AgentState>()
+            .bot_busy(&job.assignment.bot_id)
         {
             continue;
         }
@@ -356,16 +376,7 @@ fn tick(app: &crate::AppHandle) -> Result<(), String> {
             changed(app);
             continue;
         }
-        if app
-            .state::<Store>()
-            .view()
-            .snapshot
-            .runs
-            .iter()
-            .any(|r| r.status == "running")
-        {
-            break;
-        }
+        running_count += 1;
     }
     Ok(())
 }
@@ -433,7 +444,12 @@ fn start(app: &crate::AppHandle, id: &str, manual: bool) -> Result<(), String> {
     let prev_day = job.day;
     let prev_day_runs = job.day_runs;
     let launched = store.edit(|s| {
-        if s.runs.iter().any(|r| r.status == "running") {
+        let running: Vec<&Run> = s.runs.iter().filter(|r| r.status == "running").collect();
+        if concurrent_slots(running.len()) == 0
+            || running
+                .iter()
+                .any(|r| r.workspace == job.workspace || r.bot_id == job.assignment.bot_id)
+        {
             return Err("Another scheduled run is already active.".into());
         }
         let live = s

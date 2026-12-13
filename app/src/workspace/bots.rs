@@ -375,6 +375,7 @@ pub(crate) fn profile_from_blueprint(
         timezone: "UTC".into(),
         automatic: bp.automatic,
         allow_handoffs: bp.allow_handoffs,
+        allow_destructive_board_actions: false,
         auto_approve_tools: false,
         max_minutes: bp.max_minutes,
         skill_ids: Vec::new(),
@@ -536,6 +537,7 @@ pub(crate) fn synthesize_bot_from_goal(
         timezone: "UTC".into(),
         automatic,
         allow_handoffs: true,
+        allow_destructive_board_actions: false,
         auto_approve_tools: false,
         max_minutes: 30,
         skill_ids: Vec::new(),
@@ -562,7 +564,9 @@ fn supported_efforts_for(provider: Provider, catalog_efforts: Option<&[String]>)
             vec!["low", "medium", "high", "xhigh", "max"]
         }
         Provider::Hermes => {
-            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+            vec![
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ]
         }
         Provider::SubQ => vec!["low", "high", "max"],
         Provider::Bonsai => vec!["none", "low", "medium", "xhigh"],
@@ -669,6 +673,7 @@ impl Workspace {
             || draft.timezone != saved.timezone
             || draft.automatic != saved.automatic
             || draft.allow_handoffs != saved.allow_handoffs
+            || draft.allow_destructive_board_actions != saved.allow_destructive_board_actions
             || draft.auto_approve_tools != saved.auto_approve_tools
             || draft.max_minutes != saved.max_minutes
             || draft.skill_ids != saved.skill_ids
@@ -1025,6 +1030,52 @@ impl Workspace {
         .detach();
     }
 
+    fn restore_removed_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        self.bot_studio.busy = true;
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let thread_id = id.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::bots_restore(&app, &thread_id));
+        });
+        let win_handle = self.window_handle;
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.bot_studio.busy = false;
+                match res {
+                    Ok(view) => {
+                        let restored = view.profiles.iter().find(|p| p.id == id).cloned();
+                        this.bots_view = Some(view);
+                        if let Some(p) = restored {
+                            let name = p.name.clone();
+                            this.bot_studio.selected_id = Some(p.id.clone());
+                            this.bot_studio.draft = Some(p);
+                            this.bot_studio.creating = false;
+                            this.bot_studio.notice =
+                                Some((format!("Restored bot \"{name}\"."), false));
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                this.sync_bot_inputs_from_draft(window, cx);
+                            });
+                            this.load_selected_bot_memory(cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.bot_studio.notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn start_chat_with_bot(&mut self, bot_id: String, cx: &mut Context<Self>) {
         let Some(profile) = self
             .bots_view
@@ -1322,6 +1373,11 @@ impl Workspace {
             .bots_view
             .as_ref()
             .map(|v| v.warnings.clone())
+            .unwrap_or_default();
+        let removed_bots = self
+            .bots_view
+            .as_ref()
+            .map(|v| v.removed.clone())
             .unwrap_or_default();
         let query = self
             .bot_studio
@@ -1639,7 +1695,52 @@ impl Workspace {
                                         .child(Icon::new(IconName::ArrowRight).xsmall()),
                                 )
                             })
-                    })),
+                    }))
+                    .when(!removed_bots.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .pt_3()
+                                .pb_1()
+                                .text_caption()
+                                .font_semibold()
+                                .text_color(c::text_subtle())
+                                .child("REMOVED"),
+                        )
+                        .children(removed_bots.iter().enumerate().map(|(ix, bot)| {
+                            let restore_id = bot.id.clone();
+                            h_flex()
+                                .id(("bot-removed-item", ix))
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .radius_control()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child(bot.name.clone()),
+                                )
+                                .child(
+                                    Button::new(("bot-restore", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Restore")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.restore_removed_bot(
+                                                restore_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .into_any_element()
+                        }))
+                    }),
             );
 
         let right_pane: AnyElement = if self.bot_studio.creating || self.bot_studio.draft.is_none()
@@ -3397,6 +3498,25 @@ impl Workspace {
                     cx.listener(|this, _, _, cx| {
                         if let Some(d) = this.bot_studio.draft.as_mut() {
                             d.allow_handoffs = !d.allow_handoffs;
+                        }
+                        cx.notify();
+                    }),
+                ),
+            ),
+            bot_setting_row(
+                "Destructive Board Actions",
+                if draft.allow_destructive_board_actions {
+                    "May delete cards and clear Done / all cards (to Trash)."
+                } else {
+                    "Cannot delete cards or clear the board."
+                },
+                bot_toggle_pill(
+                    "bot-destructive",
+                    draft.allow_destructive_board_actions,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.bot_studio.draft.as_mut() {
+                            d.allow_destructive_board_actions =
+                                !d.allow_destructive_board_actions;
                         }
                         cx.notify();
                     }),

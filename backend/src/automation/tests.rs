@@ -1,5 +1,12 @@
 use super::*;
 #[test]
+fn concurrent_slots_respect_global_cap() {
+    assert_eq!(concurrent_slots(0), MAX_CONCURRENT_RUNS);
+    assert_eq!(concurrent_slots(MAX_CONCURRENT_RUNS - 1), 1);
+    assert_eq!(concurrent_slots(MAX_CONCURRENT_RUNS), 0);
+    assert_eq!(concurrent_slots(MAX_CONCURRENT_RUNS + 5), 0);
+}
+#[test]
 fn cron_respects_timezones_dst_and_strict_five_fields() {
     let timestamp = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() as u64;
     assert_eq!(
