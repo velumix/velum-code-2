@@ -260,6 +260,15 @@ impl Registration {
             // for this process only, so nothing is written to the user's files.
             let exe = std::env::current_exe().map_err(|_| "Cannot locate Velum's tool adapter.")?;
             command.env("MIMOCODE_CONFIG_CONTENT", mimo_mcp_overlay(&exe));
+        } else if provider == crate::providers::Provider::OpenCode {
+            // OpenCode V2 merges `OPENCODE_CONFIG_CONTENT` over its config for
+            // this process only, so nothing is written to the user's files.
+            let exe = std::env::current_exe().map_err(|_| "Cannot locate Velum's tool adapter.")?;
+            let existing = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+            command.env(
+                "OPENCODE_CONFIG_CONTENT",
+                opencode_mcp_overlay(&exe, existing.as_deref())?,
+            );
         } else {
             // These providers expose configuration files rather than a run
             // overlay. Merge just our credential-free stdio registration.
@@ -826,7 +835,7 @@ pub fn agent_tools_status(app: AppHandle) -> Value {
     let inner = &state.0;
     let providers:Vec<_>=[crate::providers::Provider::Muse,crate::providers::Provider::Codex,crate::providers::Provider::Claude,crate::providers::Provider::Antigravity,crate::providers::Provider::Bonsai,crate::providers::Provider::OpenCode,crate::providers::Provider::MiMo].into_iter().map(|provider|{
         let configured=provider_config(provider).and_then(|p|std::fs::read(p).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["mcpServers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"]) || (provider==crate::providers::Provider::Muse && v["mcp_servers"][SERVER_NAME]["args"]==json!(["--velum-tool-stdio"])));
-        json!({"provider":provider,"installed":provider.resolve().is_some(),"registration":if matches!(provider, crate::providers::Provider::Codex | crate::providers::Provider::Claude | crate::providers::Provider::Bonsai | crate::providers::Provider::MiMo) {"per_turn"} else if configured {"configured"} else {"on_next_turn"}})
+        json!({"provider":provider,"installed":provider.resolve().is_some(),"registration":if matches!(provider, crate::providers::Provider::Codex | crate::providers::Provider::Claude | crate::providers::Provider::Bonsai | crate::providers::Provider::MiMo | crate::providers::Provider::OpenCode) {"per_turn"} else if configured {"configured"} else {"on_next_turn"}})
     }).collect();
     json!({"permissions":inner.permissions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),"ready":inner.url.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some(),"browser_available":crate::tool_control::browser_available(),"native_available":cfg!(windows),"colab_available":colab_available(),"providers":providers,"connection_evidence":"Registration is not a successful connection. Each turn's diagnostics records MCP initialize and tool calls.","scope":"Selected project and current bot. Capabilities run on the Velum host with their own scoped permissions, separately from the CLI shell sandbox."})
 }

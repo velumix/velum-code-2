@@ -1,6 +1,7 @@
 use super::*;
 
-/// OpenCode-style `mcp` overlay; the adapter inherits the turn's token/URL env.
+/// MiMo's `mcp` overlay; the adapter inherits the turn's token/URL env.
+/// MiMo is an OpenCode fork but may still use the pre-V2 server shape.
 pub(super) fn mimo_mcp_overlay(exe: &Path) -> String {
     json!({
         "mcp": {
@@ -12,6 +13,43 @@ pub(super) fn mimo_mcp_overlay(exe: &Path) -> String {
         }
     })
     .to_string()
+}
+
+/// OpenCode V2 inline overlay. OpenCode merges `OPENCODE_CONFIG_CONTENT` over
+/// the user's config for this process only; the adapter inherits the turn's
+/// token/URL environment, so no credentials are written here.
+pub(super) fn opencode_mcp_overlay(exe: &Path, existing: Option<&str>) -> Result<String, String> {
+    let mut config: Value = match existing.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => serde_json::from_str(text).map_err(|_| {
+            "OPENCODE_CONFIG_CONTENT is not valid JSON; fix it before connecting Velum tools."
+        })?,
+        None => json!({}),
+    };
+    let root = config
+        .as_object_mut()
+        .ok_or("OPENCODE_CONFIG_CONTENT must contain a JSON object.")?;
+    let mcp = root.entry("mcp").or_insert_with(|| json!({}));
+    let mcp = mcp
+        .as_object_mut()
+        .ok_or("OPENCODE_CONFIG_CONTENT.mcp must be an object.")?;
+    let servers = mcp.entry("servers").or_insert_with(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or("OPENCODE_CONFIG_CONTENT.mcp.servers must be an object.")?;
+    servers.insert(
+        SERVER_NAME.into(),
+        json!({
+            "type": "local",
+            "command": [exe, "--velum-tool-stdio"],
+            "protocol": "legacy",
+            "timeout": {
+                "startup": 15000,
+                "catalog": 30000,
+                "execution": 240000,
+            },
+        }),
+    );
+    Ok(config.to_string())
 }
 
 pub(super) fn provider_config(provider: crate::providers::Provider) -> Option<PathBuf> {
@@ -173,4 +211,42 @@ pub(super) fn update_provider_config(
         );
     }
     crate::storage::write_bytes(path, &updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_overlay_uses_v2_mcp_shape() {
+        let exe = Path::new("C:/Velum/velum.exe");
+        let overlay = opencode_mcp_overlay(exe, None).unwrap();
+        let value: Value = serde_json::from_str(&overlay).unwrap();
+        let server = &value["mcp"]["servers"][SERVER_NAME];
+        assert_eq!(server["type"], json!("local"));
+        assert_eq!(server["command"], json!([exe, "--velum-tool-stdio"]));
+        assert_eq!(server["protocol"], json!("legacy"));
+        assert!(!overlay.contains(TOKEN_ENV));
+        assert!(!overlay.contains(URL_ENV));
+    }
+
+    #[test]
+    fn opencode_overlay_preserves_existing_config() {
+        let exe = Path::new("C:/Velum/velum.exe");
+        let existing = r#"{"model":"subq/subq-savant-latest","mcp":{"servers":{"other":{"type":"local","command":["other"]}}}}"#;
+        let overlay = opencode_mcp_overlay(exe, Some(existing)).unwrap();
+        let value: Value = serde_json::from_str(&overlay).unwrap();
+        assert_eq!(value["model"], json!("subq/subq-savant-latest"));
+        assert_eq!(
+            value["mcp"]["servers"]["other"]["command"],
+            json!(["other"])
+        );
+        assert_eq!(value["mcp"]["servers"][SERVER_NAME]["type"], json!("local"));
+    }
+
+    #[test]
+    fn opencode_overlay_rejects_invalid_existing_config() {
+        let exe = Path::new("C:/Velum/velum.exe");
+        assert!(opencode_mcp_overlay(exe, Some("{not json")).is_err());
+    }
 }
