@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `sweep_line` | work with no known end: a turn, a registry search, a git refresh |
 //! | `skeleton_rows` | a list whose rows are still loading |
-//! | `working_dots` | the agent is working but has nothing new to show yet |
+//! | `shimmer_label` | a label for work in progress: thinking, a running tool |
 //! | `breathe` | a border or tint that should read as "live" |
 //! | `appear` | a new row, card or toast arriving |
 //!
@@ -14,13 +14,13 @@
 use std::time::Duration;
 
 use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::{shimmer::ShimmerText, skeleton::Skeleton};
 
 use crate::palette as c;
 use crate::ui::UiStyled as _;
 
 const LOOP_FPS: f32 = 30.;
 const SWEEP: Duration = Duration::from_millis(1300);
-const PULSE: Duration = Duration::from_millis(1400);
 const APPEAR: Duration = Duration::from_millis(220);
 
 /// A thin track with a segment sliding across it: work with no known end.
@@ -52,9 +52,17 @@ pub fn sweep_line(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
         )
 }
 
-/// Placeholder rows that pulse while a list loads. Widths vary so the block
-/// reads as content rather than as a grid.
-pub fn skeleton_rows(id: &'static str, rows: usize) -> impl IntoElement {
+/// gpui-kit's `ShimmerText` in the shell's colours: the label to show while
+/// work is in progress (thinking, a running tool, a turn with nothing new
+/// to show yet). The component honours reduced-motion on its own.
+pub fn shimmer_label(text: impl Into<SharedString>, color: Hsla) -> ShimmerText {
+    ShimmerText::new(text).text_color(color)
+}
+
+/// Placeholder rows while a list loads, built from gpui-kit's `Skeleton`
+/// (which pulses itself). Widths vary so the block reads as content rather
+/// than as a grid.
+pub fn skeleton_rows(_id: &'static str, rows: usize) -> impl IntoElement {
     const WIDTHS: [f32; 5] = [0.72, 0.54, 0.86, 0.48, 0.64];
     v_stack()
         .w_full()
@@ -65,58 +73,19 @@ pub fn skeleton_rows(id: &'static str, rows: usize) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .gap_2()
+                .child(Skeleton::new().size(px(14.)).flex_none().rounded(px(4.)))
                 .child(
-                    div()
-                        .size(px(14.))
-                        .flex_none()
-                        .radius_control()
-                        .bg(c::element()),
-                )
-                .child(
-                    div()
+                    Skeleton::new()
+                        .secondary()
                         .h(px(10.))
                         .w(relative(WIDTHS[ix % WIDTHS.len()]))
-                        .rounded_full()
-                        .bg(c::element()),
+                        .rounded_full(),
                 )
         }))
-        .with_animation(
-            id,
-            Animation::new(PULSE)
-                .repeat_synced()
-                .with_easing(pulsating_between(0.45, 1.))
-                .with_max_fps(LOOP_FPS),
-            |rows, t| rows.opacity(t),
-        )
 }
 
 fn v_stack() -> Div {
     div().flex().flex_col()
-}
-
-/// Three dots rising in turn: the agent is working on something it has not
-/// shown yet.
-pub fn working_dots(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
-    let id = id.into();
-    div()
-        .flex()
-        .items_end()
-        .gap(px(3.))
-        .h(px(10.))
-        .children((0..3).map(move |ix| {
-            div().size(px(5.)).rounded_full().bg(color).with_animation(
-                ElementId::NamedInteger(format!("{id}-dot").into(), ix as u64),
-                Animation::new(Duration::from_millis(1050))
-                    .repeat_synced()
-                    .with_max_fps(LOOP_FPS),
-                move |d, t| {
-                    // Each dot peaks a third of the cycle after the last.
-                    let phase = (t - ix as f32 / 3.).rem_euclid(1.);
-                    let lift = (phase * std::f32::consts::TAU).sin().max(0.);
-                    d.mb(px(lift * 4.)).opacity(0.35 + lift * 0.65)
-                },
-            )
-        }))
 }
 
 /// Pulses `color` between faint and full, for a border or tint that marks

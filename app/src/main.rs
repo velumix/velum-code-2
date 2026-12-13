@@ -3035,14 +3035,9 @@ pub(crate) fn render_entry(
                             row.child(spinner(("thinking-row-spin", ix), c::purple()))
                         })
                         .child(if in_progress {
-                            // The label breathes while the model is still reasoning.
-                            motion::breathe(
-                                ("thinking-label", ix),
-                                div().child(label.clone()),
-                                c::purple(),
-                                |el, col| el.text_color(col),
-                            )
-                            .into_any_element()
+                            // The label shimmers while the model is still reasoning.
+                            motion::shimmer_label(label.clone(), c::purple())
+                                .into_any_element()
                         } else {
                             div()
                                 .flex_none()
@@ -3239,12 +3234,19 @@ pub(crate) fn render_entry(
                                             .flex_1()
                                             .min_w_0()
                                             .gap_1p5()
-                                            .child(
+                                            .child(if tool_running {
+                                                motion::shimmer_label(
+                                                    human_verb.clone(),
+                                                    c::accent(),
+                                                )
+                                                .into_any_element()
+                                            } else {
                                                 div()
                                                     .flex_none()
                                                     .text_color(c::text_muted())
-                                                    .child(human_verb),
-                                            )
+                                                    .child(human_verb.clone())
+                                                    .into_any_element()
+                                            })
                                             .when_some(human_target, |row, tgt| {
                                                 row.child(
                                                     div()
@@ -3434,7 +3436,11 @@ pub(crate) fn render_entry(
                                 .min_w_0()
                                 .gap_1p5()
                                 .items_center()
-                                .child(
+                                .child(if tool_running {
+                                    motion::shimmer_label(human_verb.clone(), c::accent())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .flex_none()
                                         .font_weight(FontWeight::MEDIUM)
@@ -3443,8 +3449,9 @@ pub(crate) fn render_entry(
                                         } else {
                                             c::text_muted()
                                         })
-                                        .child(human_verb),
-                                )
+                                        .child(human_verb.clone())
+                                        .into_any_element()
+                                })
                                 .when_some(human_target, |row, tgt| {
                                     row.child(
                                         div()

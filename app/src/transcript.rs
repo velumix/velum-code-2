@@ -453,9 +453,9 @@ impl Render for Transcript {
         let md_style = Rc::new(markdown_style(cx));
         let entries = self.entries.clone();
         let expanded_rows = self.expanded_rows.clone();
-        // Working dots only where nothing else shows activity: a running tool
+        // Working label only where nothing else shows activity: a running tool
         // or an unfinished thinking row already has its own spinner.
-        let show_dots = self.busy
+        let show_working = self.busy
             && !matches!(
                 self.entries.last(),
                 Some(Entry::Tool {
@@ -490,11 +490,12 @@ impl Render for Transcript {
                             &md_style,
                             entity.clone(),
                         ))
-                        .when(is_last && show_dots, |d| {
+                        .when(is_last && show_working, |d| {
                             d.child(
                                 div()
                                     .pt_3()
-                                    .child(motion::working_dots("transcript-working", c::accent())),
+                                    .text_size(px(13.))
+                                    .child(motion::shimmer_label("Working…", c::accent())),
                             )
                         });
                     div()
