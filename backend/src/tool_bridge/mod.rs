@@ -511,9 +511,11 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "gojo_create_instance"
         | "gojo_delete_instance" => scope.permissions.gojo && current.gojo,
         "forge_doctor" | "forge_list_assets" | "forge_new_asset" | "forge_generate"
-        | "forge_qa" | "forge_verify" | "forge_autofix" | "forge_bake" | "forge_inspect"
-        | "forge_review" | "forge_run_blender" | "forge_retexture" | "forge_analyze_ref"
-        | "forge_sync_skills" => scope.permissions.velum_forge && current.velum_forge,
+        | "forge_qa" | "forge_verify" | "forge_autofix" | "forge_autofit" | "forge_bake"
+        | "forge_inspect" | "forge_review" | "forge_run_blender" | "forge_retexture"
+        | "forge_analyze_ref" | "forge_sync_skills" => {
+            scope.permissions.velum_forge && current.velum_forge
+        }
         "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => crate::ui_bridge::available(),
         "team_read" | "team_post" => scope.bot.is_some(),
         _ => false,
@@ -651,6 +653,7 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("forge_qa","Run Velum Forge's 10-view visual, topology hygiene & geometric QA gate (`vforge qa`) on an asset build script.",json!({"asset_script":string,"profile":{"enum":["auto","roblox","roblox-ugc","game"]},"detail_tier":{"enum":["low","standard","high","ultra"]},"fast":{"type":"boolean"},"high_poly":{"type":"boolean"}}),vec!["asset_script"],false),
         define("forge_verify","Run Velum Forge's 5-layer software-first 3D verifier (`vforge verify`, ~85-95% fewer tokens): checks bevels, sliver tris, quad planarity, UV seams, texel density, silhouette IoU, CIELAB Delta-E & optional local ONNX DINOv2, returning a compact ~220-token JSON defect ticket with zero PNG bloat.",json!({"asset_dir":string,"mode":{"enum":["hybrid","software","full_critic"]},"autofix":{"type":"boolean"},"no_craft":{"type":"boolean"}}),vec!["asset_dir"],false),
         define("forge_autofix","Run deterministic zero-token Blender mesh & material hygiene repair (`vforge autofix`): fixes signed-volume normals, duplicate verts, degenerate faces, Z=0 grounding, WeightedNormal modifiers & Non-Color textures.",json!({"asset_dir":string}),vec!["asset_dir"],false),
+        define("forge_autofit","Run Velum Forge's zero-token derivative-free parametric proportion solver (`vforge autofit`) against reference silhouettes to snap dimensions to high IoU without spending LLM turns.",json!({"asset_dir":string,"max_evals":{"type":"integer"},"apply":{"type":"boolean"}}),vec!["asset_dir"],false),
         define("forge_bake","Run Velum Forge's hardware-safe headless 2K Cycles GPU PBR bake (`vforge bake`) with opt-in variants and LODs.",json!({"bake_script":string,"variants":{"type":"boolean"},"lods":{"type":"boolean"},"device":{"enum":["auto","gpu","optix","cuda","cpu"]}}),vec!["bake_script"],false),
         define("forge_inspect","Inspect a 3D mesh (.glb/.fbx/.obj/.blend) for watertightness, Euler number, meters/studs scale & tri cap.",json!({"mesh_path":string}),vec!["mesh_path"],true),
         define("forge_review","Run Velum Forge v2.2's Iterative 10.0/10 Visual Critic Loop (`status`,`config`,`snapshot`,`log`,`prompt`,`new-session` to unlock +10 iteration budget).",json!({"subcommand":{"enum":["status","config","snapshot","log","prompt","new-session"]},"asset_dir":string,"budget":{"type":"integer"},"reason":string,"extra_args":{"type":"array","items":string}}),vec!["asset_dir"],false),
@@ -1540,6 +1543,12 @@ fn call(
             args["no_craft"].as_bool().unwrap_or(false),
         ),
         "forge_autofix" => crate::velum_forge::autofix_asset(&scope.workspace, string("asset_dir")),
+        "forge_autofit" => crate::velum_forge::autofit_asset(
+            &scope.workspace,
+            string("asset_dir"),
+            args["max_evals"].as_u64().unwrap_or(32) as u32,
+            args["apply"].as_bool().unwrap_or(true),
+        ),
         "forge_bake" => crate::velum_forge::run_bake(
             &scope.workspace,
             string("bake_script"),

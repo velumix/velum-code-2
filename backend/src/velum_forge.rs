@@ -802,6 +802,32 @@ pub fn autofix_asset(workspace: &Path, asset_dir: &str) -> Result<Value, String>
     run_vforge_args(workspace, &["autofix".into(), asset_dir.trim().into()])
 }
 
+fn build_autofit_args(asset_dir: &str, max_evals: u32, apply: bool) -> Vec<String> {
+    let mut args = vec!["autofit".into(), asset_dir.trim().into()];
+    if max_evals > 0 {
+        args.extend(["--max-evals".into(), max_evals.to_string()]);
+    }
+    if apply {
+        args.push("--apply".into());
+    }
+    args
+}
+
+/// Runs Velum Forge's zero-token derivative-free parametric proportion solver (`vforge autofit`)
+/// against reference silhouette masks without spending LLM tokens.
+pub fn autofit_asset(
+    workspace: &Path,
+    asset_dir: &str,
+    max_evals: u32,
+    apply: bool,
+) -> Result<Value, String> {
+    if asset_dir.trim().is_empty() {
+        return Err("Provide `asset_dir` containing tunable_params and references/.".into());
+    }
+    let args = build_autofit_args(asset_dir, max_evals, apply);
+    run_vforge_args(workspace, &args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,6 +859,21 @@ mod tests {
                 "hybrid",
                 "--autofix",
                 "--compact",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_autofit_cli_args() {
+        let args = build_autofit_args("examples/cmp9_smg", 40, true);
+        assert_eq!(
+            args,
+            vec![
+                "autofit",
+                "examples/cmp9_smg",
+                "--max-evals",
+                "40",
+                "--apply",
             ]
         );
     }
