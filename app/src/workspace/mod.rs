@@ -9,6 +9,7 @@ mod chrome;
 mod colab;
 mod editor_ops;
 mod extensions;
+mod forge;
 mod github;
 mod navigation;
 mod preferences;

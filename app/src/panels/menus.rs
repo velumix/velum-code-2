@@ -835,6 +835,16 @@ impl Workspace {
                             .child("VELUM FORGE · BUILT-IN 3D ASSET STUDIO"),
                     )
                     .child(
+                        Button::new("forge-open-dashboard")
+                            .primary()
+                            .xsmall()
+                            .label("Live Dashboard")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.forge_menu_open = false;
+                                this.show_view(ViewKind::Forge, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("forge-sync-skills")
                             .ghost()
                             .xsmall()

@@ -26,6 +26,8 @@ impl Workspace {
     pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title: SharedString = if self.view == ViewKind::Colab {
             "Google Colab".into()
+        } else if self.view == ViewKind::Forge {
+            "Velum Forge".into()
         } else if self.view == ViewKind::GitHub {
             "GitHub Hub".into()
         } else if self.view == ViewKind::Automations {
@@ -176,17 +178,13 @@ impl Workspace {
                         )
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let opening = !this.forge_menu_open;
-                            this.forge_menu_open = opening;
+                            this.forge_menu_open = false;
                             this.gojo_menu_open = false;
                             this.branch_menu_open = false;
                             this.palette_open = false;
                             this.quick_open_open = false;
                             this.symbol_picker_open = false;
-                            if opening {
-                                this.refresh_forge_status(cx);
-                            }
-                            cx.notify();
+                            this.open_view(ViewKind::Forge, cx);
                         })),
                     )
                     .when_some(
@@ -548,6 +546,16 @@ impl Workspace {
                     self.colab_badge(cx),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Colab, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-forge",
+                    IconName::Inspector,
+                    "Velum Forge (Live 3D Studio)",
+                    self.view == ViewKind::Forge,
+                    self.forge_badge(cx),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Forge, cx))),
             )
             .child(
                 activity_item(

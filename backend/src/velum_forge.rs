@@ -77,16 +77,17 @@ pub fn find_forge_root(workspace: Option<&Path>) -> Option<PathBuf> {
         if ws.join("velum_forge").join("cli.py").is_file() {
             return Some(ws.to_path_buf());
         }
+        candidates.push(ws.join("velum-forge"));
         candidates.push(ws.join("VelumForge"));
     }
-    if let Some(home) = user_home() {
-        candidates.push(home.join("OneDrive").join("Desktop").join("VelumForge"));
-        candidates.push(home.join("Desktop").join("VelumForge"));
-        candidates.push(home.join("VelumForge"));
-        candidates.push(home.join(".velum-forge").join("repo"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("velum-forge"));
+        }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local_path = PathBuf::from(local);
+        candidates.push(local_path.join("Velum Code GPUI").join("velum-forge"));
         candidates.push(local_path.join("VelumForge"));
         candidates.push(
             local_path
@@ -94,6 +95,12 @@ pub fn find_forge_root(workspace: Option<&Path>) -> Option<PathBuf> {
                 .join("tools")
                 .join("VelumForge"),
         );
+    }
+    if let Some(home) = user_home() {
+        candidates.push(home.join("OneDrive").join("Desktop").join("VelumForge"));
+        candidates.push(home.join("Desktop").join("VelumForge"));
+        candidates.push(home.join("VelumForge"));
+        candidates.push(home.join(".velum-forge").join("repo"));
     }
     candidates
         .into_iter()

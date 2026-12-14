@@ -8,6 +8,7 @@ mod editor;
 mod explorer;
 mod ext_host;
 mod extensions;
+mod forge;
 mod gpu_viewport;
 mod jupyter;
 mod languages;
@@ -43,6 +44,7 @@ use backend::{
 use diff_view::{DiffPanel, DiffPanelEvent};
 use editor::{EditorEvent, EditorPane};
 use explorer::{ExplorerEvent, FileExplorer, IndexedFile};
+use forge::{ForgeEvent, ForgePane};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     h_flex,
@@ -134,6 +136,7 @@ enum ViewKind {
     Editor,
     Notebook,
     Colab,
+    Forge,
     GitHub,
     Diff,
     Chat,
@@ -325,6 +328,8 @@ struct Workspace {
     /// Antigravity-style split preview pane (images, SVG, live Markdown, WebView2).
     preview: Entity<PreviewPane>,
     preview_open: bool,
+    /// Built-in Velum Forge Studio (live AI 3D CAD / PBR Mission Control + GitHub auto-sync).
+    forge: Entity<ForgePane>,
     /// Git diff & Source Control panel.
     diff_panel: Entity<DiffPanel>,
     /// Workspace project file tree for the left dock.
@@ -1235,6 +1240,12 @@ impl Workspace {
                 this.handle_notebook_event(event, window, cx);
             },
         );
+        let forge_ws = PathBuf::from(&initial_workspace);
+        let forge = cx.new(|cx| ForgePane::new(forge_ws, cx));
+        let forge_events =
+            cx.subscribe_in(&forge, window, |this, _, event: &ForgeEvent, window, cx| {
+                this.handle_forge_event(event, window, cx);
+            });
         let (fs_tx, mut fs_rx) = futures::channel::mpsc::unbounded::<()>();
         let fs_watcher = Some(watcher::WorkspaceWatcher::start(
             PathBuf::from(&initial_workspace),
@@ -1538,6 +1549,7 @@ impl Workspace {
                         match ev {
                             CoalescedEvent::Agent(session, update) => {
                                 this.apply_agent_update(session, update, cx);
+                                this.sync_forge_agent_telemetry(false, cx);
                             }
                             CoalescedEvent::Interactions(payload) => {
                                 this.interactions_event(&payload, cx);
@@ -1624,6 +1636,7 @@ impl Workspace {
             editor_font_size: 13.,
             preview,
             preview_open: false,
+            forge,
             diff_panel,
             explorer,
             search_panel,
@@ -1899,6 +1912,7 @@ impl Workspace {
                 colab_url_events,
                 editor_split_events,
                 preview_events,
+                forge_events,
                 diff_events,
                 search_events,
                 explorer_events,
@@ -1927,6 +1941,9 @@ impl Render for Workspace {
             !self.preview_open || self.view != ViewKind::Editor || self.has_any_overlay_open();
         self.preview
             .update(cx, |p, cx| p.set_obscured(preview_obscured, cx));
+        let forge_obscured = self.view != ViewKind::Forge || self.has_any_overlay_open();
+        self.forge
+            .update(cx, |f, cx| f.set_obscured(forge_obscured, cx));
 
         let center: AnyElement = match self.view {
             ViewKind::Editor => {
@@ -1972,6 +1989,10 @@ impl Render for Workspace {
             ViewKind::Colab => v_flex()
                 .size_full()
                 .child(self.colab_panel(cx))
+                .into_any_element(),
+            ViewKind::Forge => div()
+                .size_full()
+                .child(self.forge.clone())
                 .into_any_element(),
             ViewKind::GitHub => v_flex()
                 .size_full()

@@ -439,6 +439,7 @@ impl Workspace {
             || self.problems_open
             || self.branch_menu_open
             || self.gojo_menu_open
+            || self.forge_menu_open
             || self.workspace_menu_open
             || self.notifications_open
             || self.more_menu

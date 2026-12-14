@@ -27,6 +27,7 @@ impl Workspace {
         self.panel_error = None;
         match self.view {
             ViewKind::Colab => self.refresh_colab_hub(cx),
+            ViewKind::Forge => self.open_forge_view(cx),
             ViewKind::GitHub => self.load_github_hub(cx),
             ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
             ViewKind::Kanban => self.load_board(cx),
@@ -529,6 +530,10 @@ impl Workspace {
             }
             "/colab" => {
                 self.show_view(ViewKind::Colab, cx);
+                true
+            }
+            "/forge" => {
+                self.show_view(ViewKind::Forge, cx);
                 true
             }
             "/kernel" => {

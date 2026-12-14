@@ -67,6 +67,7 @@ enum PaletteItem {
     SelectKernel,
     NewColabNotebook,
     OpenColabWeb,
+    PullForgeUpdate,
     ExtCommand(String),
 }
 
@@ -442,6 +443,16 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Colab),
         );
         push(
+            "Velum Forge: Open Live 3D AI Mission Control Studio".into(),
+            "Forge",
+            PaletteItem::Show(ViewKind::Forge),
+        );
+        push(
+            "Velum Forge: Pull Latest Update from GitHub (velumix/velum-forge)".into(),
+            "Forge",
+            PaletteItem::PullForgeUpdate,
+        );
+        push(
             "GitHub: Open GitHub Hub (PRs & Issues)".into(),
             "GitHub",
             PaletteItem::Show(ViewKind::GitHub),
@@ -594,6 +605,10 @@ impl Workspace {
             PaletteItem::SelectKernel => self.open_kernel_picker(window, cx),
             PaletteItem::NewColabNotebook => self.create_new_colab_notebook(window, cx),
             PaletteItem::OpenColabWeb => self.open_colab_in_split_preview(window, cx),
+            PaletteItem::PullForgeUpdate => {
+                self.show_view(ViewKind::Forge, cx);
+                self.forge.update(cx, |f, cx| f.pull_github_update(cx));
+            }
             PaletteItem::ExtCommand(cmd) => self.ext_host.execute_command(cmd),
         }
     }
