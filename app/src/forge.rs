@@ -158,7 +158,9 @@ impl ForgePane {
         let forge_dir = resolve_forge_root(&workspace_dir);
         let (ipc_tx, ipc_rx) = mpsc::channel::<String>();
         let ipc_pump = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(120)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
             let mut drained = Vec::new();
             while let Ok(msg) = ipc_rx.try_recv() {
                 drained.push(msg);
@@ -1330,7 +1332,10 @@ fn run_forge_installer_script(forge_dir: &Path) -> Result<(), String> {
     {
         let script = forge_dir.join("install.ps1");
         if !script.is_file() {
-            return Err(format!("Installer script not found at {}", script.display()));
+            return Err(format!(
+                "Installer script not found at {}",
+                script.display()
+            ));
         }
         let out = hidden_cmd("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
@@ -1350,14 +1355,24 @@ fn run_forge_installer_script(forge_dir: &Path) -> Result<(), String> {
             } else {
                 stdout.trim()
             };
-            Err(tail.chars().rev().take(400).collect::<String>().chars().rev().collect())
+            Err(tail
+                .chars()
+                .rev()
+                .take(400)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect())
         }
     }
     #[cfg(not(windows))]
     {
         let script = forge_dir.join("install.sh");
         if !script.is_file() {
-            return Err(format!("Installer script not found at {}", script.display()));
+            return Err(format!(
+                "Installer script not found at {}",
+                script.display()
+            ));
         }
         let out = Command::new("bash")
             .arg(&script)
@@ -1406,13 +1421,16 @@ fn fetch_remote_main_commit() -> Result<(String, String), String> {
         .send()
         .map_err(|e| format!("Network error reaching GitHub: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status().as_u16()));
+        return Err(format!(
+            "GitHub API returned HTTP {}",
+            resp.status().as_u16()
+        ));
     }
     let raw = resp
         .text()
         .map_err(|e| format!("Failed reading GitHub commit payload: {e}"))?;
-    let parsed: GitHubCommitResponse = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid GitHub commit payload: {e}"))?;
+    let parsed: GitHubCommitResponse =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid GitHub commit payload: {e}"))?;
     let subject = parsed
         .commit
         .message
@@ -1430,7 +1448,10 @@ enum RemoteCommitCheck {
 
 enum AutoSyncOutcome {
     UpToDate(ForgeGitInfo),
-    Deferred { info: ForgeGitInfo, reason: String },
+    Deferred {
+        info: ForgeGitInfo,
+        reason: String,
+    },
     Updated {
         dir: PathBuf,
         info: ForgeGitInfo,
@@ -1458,7 +1479,10 @@ fn fetch_remote_main_commit_etag(
         return Ok(RemoteCommitCheck::NotModified);
     }
     if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status().as_u16()));
+        return Err(format!(
+            "GitHub API returned HTTP {}",
+            resp.status().as_u16()
+        ));
     }
     if let Some(etag) = resp
         .headers()
@@ -1473,8 +1497,8 @@ fn fetch_remote_main_commit_etag(
     let raw = resp
         .text()
         .map_err(|e| format!("Failed reading GitHub commit payload: {e}"))?;
-    let parsed: GitHubCommitResponse = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid GitHub commit payload: {e}"))?;
+    let parsed: GitHubCommitResponse =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid GitHub commit payload: {e}"))?;
     let subject = parsed
         .commit
         .message
@@ -1561,8 +1585,7 @@ fn check_and_auto_sync(
         }
     }
 
-    let needs_sync =
-        !exists || (!info.remote_sha.is_empty() && info.local_sha != info.remote_sha);
+    let needs_sync = !exists || (!info.remote_sha.is_empty() && info.local_sha != info.remote_sha);
     info.update_available = needs_sync;
     if !needs_sync {
         return AutoSyncOutcome::UpToDate(info);
@@ -1834,8 +1857,7 @@ mod tests {
 
     #[test]
     fn parses_send_to_agent_ipc() {
-        let raw =
-            r#"{"type":"send_to_agent","title":"Build CMP9","prompt":"Build it","asset_dir":"C:/tmp"}"#;
+        let raw = r#"{"type":"send_to_agent","title":"Build CMP9","prompt":"Build it","asset_dir":"C:/tmp"}"#;
         let parsed = parse_ipc_command(raw).expect("valid ipc");
         match parsed {
             ForgeIpcCommand::SendToAgent {

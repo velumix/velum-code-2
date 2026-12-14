@@ -124,9 +124,7 @@ impl Workspace {
                 let formatted = if asset_dir.trim().is_empty() {
                     prompt.clone()
                 } else {
-                    format!(
-                        "[Velum Forge Task: {title}]\nAsset Directory: {asset_dir}\n\n{prompt}"
-                    )
+                    format!("[Velum Forge Task: {title}]\nAsset Directory: {asset_dir}\n\n{prompt}")
                 };
                 self.composer.update(cx, |s, cx| {
                     s.set_value(formatted, window, cx);
