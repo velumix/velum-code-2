@@ -953,11 +953,7 @@ pub fn beads_reopen(workspace: &str, id: &str) -> Result<Value, String> {
     headless::beads_reopen(workspace, id)
 }
 
-pub fn beads_pour_molecule(
-    workspace: &str,
-    template: &str,
-    title: &str,
-) -> Result<Value, String> {
+pub fn beads_pour_molecule(workspace: &str, template: &str, title: &str) -> Result<Value, String> {
     headless::beads_pour_molecule(workspace, template, title)
 }
 

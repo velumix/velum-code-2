@@ -423,17 +423,19 @@ impl Workspace {
                 .unwrap_or_default(),
         };
 
-        let filter_bar = h_flex().gap_1().children(BeadsFilter::ALL.into_iter().map(|f| {
-            let active = self.beads_hub.filter == f;
-            Button::new(SharedString::from(format!("beads-filter-{}", f.label())))
-                .xsmall()
-                .map(|b| if active { b.primary() } else { b.ghost() })
-                .label(f.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.beads_hub.filter = f;
-                    cx.notify();
-                }))
-        }));
+        let filter_bar = h_flex()
+            .gap_1()
+            .children(BeadsFilter::ALL.into_iter().map(|f| {
+                let active = self.beads_hub.filter == f;
+                Button::new(SharedString::from(format!("beads-filter-{}", f.label())))
+                    .xsmall()
+                    .map(|b| if active { b.primary() } else { b.ghost() })
+                    .label(f.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.beads_hub.filter = f;
+                        cx.notify();
+                    }))
+            }));
 
         let left_col = v_flex()
             .flex_1()
@@ -701,7 +703,13 @@ impl Workspace {
                             .gap_2()
                             .text_xs()
                             .child(div().font_family(MONO).text_color(c::purple()).child(cid))
-                            .child(div().flex_1().truncate().text_color(c::text()).child(ctitle))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(c::text())
+                                    .child(ctitle),
+                            )
                             .child(div().text_color(c::green()).child(format!("{done}/{tot}")))
                     })),
             )
@@ -744,10 +752,7 @@ impl Workspace {
                                     .child(div().font_semibold().text_color(c::yellow()).child(ag))
                                     .child(div().text_color(c::text_muted()).child("→"))
                                     .child(
-                                        div()
-                                            .font_family(MONO)
-                                            .text_color(c::accent())
-                                            .child(bid),
+                                        div().font_family(MONO).text_color(c::accent()).child(bid),
                                     ),
                             )
                             .when(!note.is_empty(), |d| {
@@ -762,7 +767,11 @@ impl Workspace {
                         h_flex()
                             .gap_2()
                             .text_xs()
-                            .child(div().text_color(c::text()).child(format!("{name} ({role})")))
+                            .child(
+                                div()
+                                    .text_color(c::text())
+                                    .child(format!("{name} ({role})")),
+                            )
                             .child(div().flex_1())
                             .child(
                                 div()
