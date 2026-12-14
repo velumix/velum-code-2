@@ -179,6 +179,16 @@ internal static class Program
         Report(report, "Installing Velum Forge…");
         ExtractBundledForge(dir);
 
+        using (Stream vbdStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("vbd.exe"))
+        {
+            if (vbdStream != null)
+            {
+                Report(report, "Installing Velum Beads CLI (vbd.exe)…");
+                using (var dst = new FileStream(Path.Combine(dir, "vbd.exe"), FileMode.Create, FileAccess.Write))
+                    vbdStream.CopyTo(dst);
+            }
+        }
+
         Report(report, "Adding the uninstaller…");
         string uninstaller = Path.Combine(dir, "uninstall.exe");
         using (Stream slim = Assembly.GetExecutingAssembly().GetManifestResourceStream("uninstall.exe"))

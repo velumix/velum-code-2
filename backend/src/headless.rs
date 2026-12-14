@@ -1333,3 +1333,92 @@ pub fn forge_run_bake(workspace: &str, bake_script: &str) -> Result<serde_json::
 pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<serde_json::Value, String> {
     crate::velum_forge::sync_forge_skills(app, std::path::Path::new(workspace))
 }
+
+pub fn beads_snapshot(workspace: &str) -> Result<serde_json::Value, String> {
+    let ws = std::path::Path::new(workspace);
+    let prime = crate::beads::prime(ws, None)?;
+    let beads = crate::beads::list_beads(ws, None, None, None)?;
+    let ready = crate::beads::ready_beads(ws, 50)?;
+    let hooks = crate::beads::list_hooks(ws)?;
+    let mail = crate::beads::read_mail(ws, None, false)?;
+    let agents = crate::beads::list_agents(ws)?;
+    let memories = crate::beads::recall(ws, None)?;
+    Ok(serde_json::json!({
+        "prime": prime,
+        "beads": beads,
+        "ready": ready,
+        "hooks": hooks,
+        "mail": mail,
+        "agents": agents,
+        "memories": memories,
+    }))
+}
+
+pub fn beads_init(workspace: &str, prefix: Option<&str>) -> Result<serde_json::Value, String> {
+    crate::beads::init(std::path::Path::new(workspace), prefix)
+}
+
+pub fn beads_create(
+    workspace: &str,
+    title: &str,
+    kind: &str,
+    priority: u8,
+    description: &str,
+) -> Result<serde_json::Value, String> {
+    let parsed_kind = crate::beads::BeadKind::parse(kind)?;
+    let bead = crate::beads::create_bead(
+        std::path::Path::new(workspace),
+        crate::beads::CreateBeadInput {
+            title: title.to_string(),
+            description: description.to_string(),
+            kind: parsed_kind,
+            priority,
+            parent_id: None,
+            labels: Vec::new(),
+            blocked_by: Vec::new(),
+        },
+    )?;
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub fn beads_claim(workspace: &str, id: &str, agent: &str) -> Result<serde_json::Value, String> {
+    let bead = crate::beads::claim_bead(std::path::Path::new(workspace), id, agent)?;
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub fn beads_close(
+    workspace: &str,
+    id: &str,
+    summary: Option<&str>,
+    burn: bool,
+) -> Result<serde_json::Value, String> {
+    crate::beads::close_bead(std::path::Path::new(workspace), id, summary, burn)
+}
+
+pub fn beads_reopen(workspace: &str, id: &str) -> Result<serde_json::Value, String> {
+    let bead = crate::beads::reopen_bead(std::path::Path::new(workspace), id)?;
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub fn beads_pour_molecule(
+    workspace: &str,
+    template: &str,
+    title: &str,
+) -> Result<serde_json::Value, String> {
+    let tpl = crate::beads::builtin_molecule(template)
+        .ok_or_else(|| format!("Unknown molecule template `{template}`."))?;
+    crate::beads::pour_molecule(std::path::Path::new(workspace), &tpl, title, 1)
+}
+
+pub fn beads_remember(workspace: &str, key: &str, fact: &str) -> Result<serde_json::Value, String> {
+    let entry = crate::beads::remember(std::path::Path::new(workspace), key, fact, Vec::new())?;
+    serde_json::to_value(entry).map_err(|e| e.to_string())
+}
+
+pub fn beads_sync(workspace: &str) -> Result<serde_json::Value, String> {
+    crate::beads::reconcile_jsonl(std::path::Path::new(workspace))
+}
+
+pub fn beads_compact(workspace: &str) -> Result<serde_json::Value, String> {
+    crate::beads::compact_closed(std::path::Path::new(workspace))
+}

@@ -200,12 +200,30 @@ $slim = Join-Path $obj 'uninstall.exe'
 if ($LASTEXITCODE -ne 0) { throw "csc (uninstaller) failed with exit code $LASTEXITCODE" }
 Invoke-AuthenticodeSign $slim
 
+$vbdResourceArgs = @()
+$vbdExe = Join-Path $workspaceRoot 'target\release\vbd.exe'
+if (-not (Test-Path $vbdExe)) {
+    $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($cargoCmd) {
+        try {
+            & cargo build --release -p velum-code --bin vbd --manifest-path (Join-Path $workspaceRoot 'Cargo.toml')
+        } catch {}
+    }
+}
+if (Test-Path $vbdExe) {
+    $vbdObj = Join-Path $obj 'vbd.exe'
+    Copy-Item $vbdExe $vbdObj -Force
+    Invoke-AuthenticodeSign $vbdObj
+    $vbdResourceArgs = @("/resource:$vbdObj,vbd.exe")
+}
+
 $out = Join-Path $dist 'VelumCodeGPUI-Setup.exe'
 & $csc @common `
     "/resource:$payloadObj,payload.exe" `
     "/resource:$(Join-Path $root 'assets\velum.png'),logo.png" `
     "/resource:$slim,uninstall.exe" `
     @forgeResourceArgs `
+    @vbdResourceArgs `
     "/out:$out" `
     (Join-Path $PSScriptRoot 'Setup.cs') $versionInfoCs
 if ($LASTEXITCODE -ne 0) { throw "csc (setup) failed with exit code $LASTEXITCODE" }

@@ -138,6 +138,7 @@ enum ViewKind {
     Colab,
     Forge,
     Gojo,
+    Beads,
     GitHub,
     Diff,
     Chat,
@@ -334,6 +335,8 @@ struct Workspace {
     /// Built-in Live Gojo Roblox Studio Mission Control dashboard state.
     gojo_hub: workspace::GojoHubState,
     _gojo_poll_pump: Task<()>,
+    /// Native pure-Rust Velum Beads & Gas Town Mission Control state.
+    beads_hub: workspace::BeadsHubState,
     /// Git diff & Source Control panel.
     diff_panel: Entity<DiffPanel>,
     /// Workspace project file tree for the left dock.
@@ -1251,6 +1254,7 @@ impl Workspace {
                 this.handle_forge_event(event, window, cx);
             });
         let gojo_hub = workspace::GojoHubState::new(window, cx);
+        let beads_hub = workspace::BeadsHubState::new(window, cx);
         let gojo_filter_obs =
             cx.subscribe(&gojo_hub.tree_filter_input, |_, _, _: &InputEvent, cx| {
                 cx.notify();
@@ -1693,6 +1697,7 @@ impl Workspace {
             forge,
             gojo_hub,
             _gojo_poll_pump: gojo_poll_pump,
+            beads_hub,
             diff_panel,
             explorer,
             search_panel,
@@ -2054,6 +2059,10 @@ impl Render for Workspace {
             ViewKind::Gojo => v_flex()
                 .size_full()
                 .child(self.gojo_panel(cx))
+                .into_any_element(),
+            ViewKind::Beads => v_flex()
+                .size_full()
+                .child(self.beads_panel(cx))
                 .into_any_element(),
             ViewKind::GitHub => v_flex()
                 .size_full()

@@ -918,6 +918,61 @@ pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<Value, Stri
     headless::forge_sync_skills(app, workspace)
 }
 
+pub fn beads_snapshot(workspace: &str) -> Result<Value, String> {
+    headless::beads_snapshot(workspace)
+}
+
+pub fn beads_init(workspace: &str, prefix: Option<&str>) -> Result<Value, String> {
+    headless::beads_init(workspace, prefix)
+}
+
+pub fn beads_create(
+    workspace: &str,
+    title: &str,
+    kind: &str,
+    priority: u8,
+    description: &str,
+) -> Result<Value, String> {
+    headless::beads_create(workspace, title, kind, priority, description)
+}
+
+pub fn beads_claim(workspace: &str, id: &str, agent: &str) -> Result<Value, String> {
+    headless::beads_claim(workspace, id, agent)
+}
+
+pub fn beads_close(
+    workspace: &str,
+    id: &str,
+    summary: Option<&str>,
+    burn: bool,
+) -> Result<Value, String> {
+    headless::beads_close(workspace, id, summary, burn)
+}
+
+pub fn beads_reopen(workspace: &str, id: &str) -> Result<Value, String> {
+    headless::beads_reopen(workspace, id)
+}
+
+pub fn beads_pour_molecule(
+    workspace: &str,
+    template: &str,
+    title: &str,
+) -> Result<Value, String> {
+    headless::beads_pour_molecule(workspace, template, title)
+}
+
+pub fn beads_remember(workspace: &str, key: &str, fact: &str) -> Result<Value, String> {
+    headless::beads_remember(workspace, key, fact)
+}
+
+pub fn beads_sync(workspace: &str) -> Result<Value, String> {
+    headless::beads_sync(workspace)
+}
+
+pub fn beads_compact(workspace: &str) -> Result<Value, String> {
+    headless::beads_compact(workspace)
+}
+
 /// Decodes an `agent-event` payload into its session id and update.
 /// Events the shell doesn't render yet return `None`.
 pub fn decode(payload: &str) -> Option<(String, Update)> {
