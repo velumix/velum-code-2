@@ -81,6 +81,10 @@ pub enum ForgeEvent {
     },
     OpenExternalUrl(String),
     OpenForgeFolder(PathBuf),
+    Open3dViewport {
+        path: PathBuf,
+        title: String,
+    },
     ToggleAgentDock,
     Notify {
         text: String,
@@ -111,6 +115,12 @@ enum ForgeIpcCommand {
     OpenPath {
         #[serde(default)]
         path: String,
+    },
+    Open3dViewport {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        title: String,
     },
 }
 
@@ -687,6 +697,17 @@ impl ForgePane {
                 let p = PathBuf::from(path);
                 if p.exists() {
                     cx.emit(ForgeEvent::OpenForgeFolder(p));
+                }
+            }
+            ForgeIpcCommand::Open3dViewport { path, title } => {
+                let p = PathBuf::from(path);
+                if p.is_file() {
+                    cx.emit(ForgeEvent::Open3dViewport { path: p, title });
+                } else {
+                    cx.emit(ForgeEvent::Notify {
+                        text: "Exported 3D mesh file was not found on disk.".into(),
+                        error: true,
+                    });
                 }
             }
         }

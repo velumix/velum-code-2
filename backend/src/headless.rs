@@ -1228,6 +1228,31 @@ pub fn gojo_delete_instance(app: &AppHandle, path: &str) -> Result<serde_json::V
         .delete_instance("", path)
 }
 
+pub fn gojo_execute_luau(app: &AppHandle, code: &str) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>().execute_luau(code, "")
+}
+
+pub fn gojo_restore(
+    app: &AppHandle,
+    workspace: &str,
+    snapshot_id: &str,
+) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .restore_scripts(std::path::Path::new(workspace), snapshot_id)
+}
+
+pub fn gojo_inspect_tree_opts(
+    app: &AppHandle,
+    scripts_only: bool,
+) -> Result<serde_json::Value, String> {
+    app.state::<crate::gojo::GojoState>()
+        .inspect_place_tree("", Vec::new(), 5, 450, scripts_only)
+}
+
+pub fn gojo_install_plugin() -> Result<String, String> {
+    crate::gojo::install_plugin().map(|p| p.display().to_string())
+}
+
 /// True when the Velum Gojo plugin model is present (and current) in
 /// Studio's Plugins folder. The bridge server installs it automatically.
 pub fn gojo_plugin_installed() -> bool {

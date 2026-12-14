@@ -512,7 +512,7 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "gojo_delete_instance" => scope.permissions.gojo && current.gojo,
         "forge_doctor" | "forge_list_assets" | "forge_new_asset" | "forge_generate"
         | "forge_qa" | "forge_bake" | "forge_inspect" | "forge_review" | "forge_run_blender"
-        | "forge_retexture" | "forge_sync_skills" => {
+        | "forge_retexture" | "forge_analyze_ref" | "forge_sync_skills" => {
             scope.permissions.velum_forge && current.velum_forge
         }
         "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => crate::ui_bridge::available(),
@@ -646,12 +646,13 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         // Built-in standalone Velum Forge 3D Engine tools
         define("forge_doctor","Check built-in Velum Forge 3D engine health: Blender 5.2+/5.3+, build123d CAD venv, bundled 3D skills, and discovered assets.",json!({}),vec![],true),
         define("forge_list_assets","Discover 3D assets (asset_spec.json, build/bake scripts, QA verdicts, renders, GLB/OBJ exports) in workspace and Velum Forge.",json!({}),vec![],true),
-        define("forge_new_asset","Scaffold a new Velum Forge 3D asset generator (`building`,`arch`,`ugc`,`prop`,`cad`,`vehicle`,`boat`,`organic`,`fish`) with detail tier & opt-in toggles.",json!({"kind":string,"name":string,"detail_tier":{"enum":["low","standard","high","ultra"]},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"}}),vec!["kind","name"],false),
-        define("forge_generate","Generate a 3D asset via Velum Forge (`vforge generate`) with prompt, kind, real-world length, detail tier, opt-in toggles, and optional reference images.",json!({"name":string,"kind":string,"prompt":code_string,"length":{"type":"number"},"detail_tier":{"enum":["low","standard","high","ultra"]},"high_poly":{"type":"boolean"},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"},"refs":{"type":"array","items":string}}),vec!["name"],false),
-        define("forge_qa","Run Velum Forge's 10-view visual & geometric QA gate (`vforge qa`) on an asset build script.",json!({"asset_script":string,"profile":{"enum":["auto","roblox","roblox-ugc","game"]},"detail_tier":{"enum":["low","standard","high","ultra"]},"fast":{"type":"boolean"},"high_poly":{"type":"boolean"}}),vec!["asset_script"],false),
+        define("forge_new_asset","Scaffold a new Velum Forge v2.2 3D asset generator (`weapon`,`building`,`arch`,`ugc`,`prop`,`cad`,`vehicle`,`boat`,`organic`,`fish`,`retexture`) with optional subcategory, detail tier & opt-in toggles.",json!({"kind":string,"name":string,"subcategory":string,"detail_tier":{"enum":["low","standard","high","ultra"]},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"}}),vec!["kind","name"],false),
+        define("forge_generate","Generate a 3D asset via Velum Forge v2.2 (`vforge generate`) with prompt, kind, subcategory, real-world length, detail tier, opt-in toggles, and optional reference images.",json!({"name":string,"kind":string,"subcategory":string,"prompt":code_string,"length":{"type":"number"},"detail_tier":{"enum":["low","standard","high","ultra"]},"high_poly":{"type":"boolean"},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"},"refs":{"type":"array","items":string}}),vec!["name"],false),
+        define("forge_analyze_ref","Run Velum Forge v2.2 Stage 0 Reference Analyzer (`vforge analyze-ref`): synthesizes Depth/Normal relief sheets, per-part feature cards, and cross-ref variant/rail-offset reconciliation.",json!({"asset_dir":string,"kind":string,"nanobanana":{"type":"boolean"},"turnaround":{"type":"boolean"}}),vec!["asset_dir"],false),
+        define("forge_qa","Run Velum Forge's 10-view visual, topology hygiene & geometric QA gate (`vforge qa`) on an asset build script.",json!({"asset_script":string,"profile":{"enum":["auto","roblox","roblox-ugc","game"]},"detail_tier":{"enum":["low","standard","high","ultra"]},"fast":{"type":"boolean"},"high_poly":{"type":"boolean"}}),vec!["asset_script"],false),
         define("forge_bake","Run Velum Forge's hardware-safe headless 2K Cycles GPU PBR bake (`vforge bake`) with opt-in variants and LODs.",json!({"bake_script":string,"variants":{"type":"boolean"},"lods":{"type":"boolean"},"device":{"enum":["auto","gpu","optix","cuda","cpu"]}}),vec!["bake_script"],false),
         define("forge_inspect","Inspect a 3D mesh (.glb/.fbx/.obj/.blend) for watertightness, Euler number, meters/studs scale & tri cap.",json!({"mesh_path":string}),vec!["mesh_path"],true),
-        define("forge_review","Run Velum Forge's Iterative 10.0/10 Visual Critic Loop (`status`,`config`,`snapshot`,`log`,`prompt`).",json!({"subcommand":{"enum":["status","config","snapshot","log","prompt"]},"asset_dir":string,"extra_args":{"type":"array","items":string}}),vec!["asset_dir"],false),
+        define("forge_review","Run Velum Forge v2.2's Iterative 10.0/10 Visual Critic Loop (`status`,`config`,`snapshot`,`log`,`prompt`,`new-session` to unlock +10 iteration budget).",json!({"subcommand":{"enum":["status","config","snapshot","log","prompt","new-session"]},"asset_dir":string,"budget":{"type":"integer"},"reason":string,"extra_args":{"type":"array","items":string}}),vec!["asset_dir"],false),
         define("forge_run_blender","Run any custom headless Blender script through Velum Forge's GPU-only & thermal guardrails (`vforge run`).",json!({"script_path":string}),vec!["script_path"],false),
         define("forge_retexture","Run Velum Forge v2.1 in-place .blend UV unwrapping, 1:1 ridge-snapped engraving/decal tracing & Substance-grade PBR retexturing (`vforge retexture`).",json!({"source_blend":string,"object_name":string,"subcategory":{"enum":["stone_engraving","painted_decal","sculpt_bake","pbr_resurface"]},"in_place":{"type":"boolean"}}),vec!["source_blend"],false),
         define("forge_sync_skills","Sync Velum Forge's official 3D Engineering Skills directly into VelumCode's local Skills library.",json!({}),vec![],false),
@@ -1503,10 +1504,11 @@ fn call(
             let assets = crate::velum_forge::discover_assets(&scope.workspace);
             Ok(json!({ "assets": assets, "count": assets.len() }))
         }
-        "forge_new_asset" => crate::velum_forge::new_asset(
+        "forge_new_asset" => crate::velum_forge::new_asset_with_subcategory(
             &scope.workspace,
             string("kind"),
             string("name"),
+            string("subcategory"),
             string("detail_tier"),
             args["botanics"].as_bool().unwrap_or(false),
             args["roads"].as_bool().unwrap_or(false),
@@ -1514,6 +1516,13 @@ fn call(
             args["variants"].as_bool().unwrap_or(false),
         ),
         "forge_generate" => crate::velum_forge::generate_asset(&scope.workspace, args),
+        "forge_analyze_ref" => crate::velum_forge::analyze_ref(
+            &scope.workspace,
+            string("asset_dir"),
+            string("kind"),
+            args["nanobanana"].as_bool().unwrap_or(false),
+            args["turnaround"].as_bool().unwrap_or(false),
+        ),
         "forge_qa" => crate::velum_forge::run_qa(
             &scope.workspace,
             string("asset_script"),
@@ -1531,7 +1540,7 @@ fn call(
         ),
         "forge_inspect" => crate::velum_forge::inspect_mesh(&scope.workspace, string("mesh_path")),
         "forge_review" => {
-            let extra: Vec<String> = args["extra_args"]
+            let mut extra: Vec<String> = args["extra_args"]
                 .as_array()
                 .map(|a| {
                     a.iter()
@@ -1539,6 +1548,15 @@ fn call(
                         .collect()
                 })
                 .unwrap_or_default();
+            if string("subcommand") == "new-session" {
+                if let Some(budget) = args["budget"].as_u64() {
+                    extra.extend(["--budget".into(), budget.to_string()]);
+                }
+                let reason = string("reason");
+                if !reason.trim().is_empty() {
+                    extra.extend(["--reason".into(), reason.trim().into()]);
+                }
+            }
             crate::velum_forge::run_review(
                 &scope.workspace,
                 string("subcommand"),

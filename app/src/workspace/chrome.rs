@@ -28,6 +28,8 @@ impl Workspace {
             "Google Colab".into()
         } else if self.view == ViewKind::Forge {
             "Velum Forge".into()
+        } else if self.view == ViewKind::Gojo {
+            "Gojo Studio".into()
         } else if self.view == ViewKind::GitHub {
             "GitHub Hub".into()
         } else if self.view == ViewKind::Automations {
@@ -156,13 +158,13 @@ impl Workspace {
                         )
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.gojo_menu_open = !this.gojo_menu_open;
+                            this.gojo_menu_open = false;
                             this.forge_menu_open = false;
                             this.branch_menu_open = false;
                             this.palette_open = false;
                             this.quick_open_open = false;
                             this.symbol_picker_open = false;
-                            cx.notify();
+                            this.open_view(ViewKind::Gojo, cx);
                         })),
                     )
                     .child(
@@ -556,6 +558,16 @@ impl Workspace {
                     self.forge_badge(cx),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Forge, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-gojo",
+                    IconName::Frame,
+                    "Gojo (Live Roblox Studio)",
+                    self.view == ViewKind::Gojo,
+                    self.gojo_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Gojo, cx))),
             )
             .child(
                 activity_item(

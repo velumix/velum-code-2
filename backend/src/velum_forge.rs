@@ -496,6 +496,31 @@ pub fn new_asset(
     lods: bool,
     variants: bool,
 ) -> Result<Value, String> {
+    new_asset_with_subcategory(
+        workspace,
+        kind,
+        name,
+        "",
+        detail_tier,
+        botanics,
+        roads,
+        lods,
+        variants,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn new_asset_with_subcategory(
+    workspace: &Path,
+    kind: &str,
+    name: &str,
+    subcategory: &str,
+    detail_tier: &str,
+    botanics: bool,
+    roads: bool,
+    lods: bool,
+    variants: bool,
+) -> Result<Value, String> {
     let mut args = vec![
         "new".into(),
         if kind.trim().is_empty() {
@@ -513,6 +538,9 @@ pub fn new_asset(
         }
         .into(),
     ];
+    if !subcategory.trim().is_empty() {
+        args.extend(["--subcategory".into(), subcategory.trim().into()]);
+    }
     if botanics {
         args.push("--botanics".into());
     }
@@ -537,6 +565,12 @@ pub fn generate_asset(workspace: &Path, params: &Value) -> Result<Value, String>
     let mut args = vec!["generate".into(), name.into()];
     if let Some(kind) = params["kind"].as_str().filter(|s| !s.trim().is_empty()) {
         args.extend(["--kind".into(), kind.into()]);
+    }
+    if let Some(sub) = params["subcategory"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        args.extend(["--subcategory".into(), sub.into()]);
     }
     if let Some(tier) = params["detail_tier"]
         .as_str()
@@ -683,9 +717,60 @@ pub fn retexture_blend(
     run_vforge_args(workspace, &args)
 }
 
+fn build_analyze_ref_args(
+    asset_dir: &str,
+    kind: &str,
+    nanobanana: bool,
+    turnaround: bool,
+) -> Vec<String> {
+    let mut args = vec!["analyze-ref".into(), asset_dir.trim().into()];
+    if !kind.trim().is_empty() {
+        args.extend(["--kind".into(), kind.trim().into()]);
+    }
+    if nanobanana {
+        args.push("--nanobanana".into());
+    }
+    if turnaround {
+        args.push("--turnaround".into());
+    }
+    args
+}
+
+/// Runs Velum Forge v2.2 Stage 0 Reference Analyzer (`vforge analyze-ref`):
+/// synthesizes Depth/Normal relief sheets, per-part feature cards, and
+/// cross-reference variant/rail-offset reconciliation.
+pub fn analyze_ref(
+    workspace: &Path,
+    asset_dir: &str,
+    kind: &str,
+    nanobanana: bool,
+    turnaround: bool,
+) -> Result<Value, String> {
+    if asset_dir.trim().is_empty() {
+        return Err("Provide `asset_dir` containing a `references/` folder.".into());
+    }
+    let args = build_analyze_ref_args(asset_dir, kind, nanobanana, turnaround);
+    run_vforge_args(workspace, &args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_v22_analyze_ref_cli_args() {
+        let args = build_analyze_ref_args("examples/cmp9_smg", "weapon", true, false);
+        assert_eq!(
+            args,
+            vec![
+                "analyze-ref",
+                "examples/cmp9_smg",
+                "--kind",
+                "weapon",
+                "--nanobanana",
+            ]
+        );
+    }
 
     #[test]
     fn discovers_assets_from_asset_spec_and_build_scripts() {

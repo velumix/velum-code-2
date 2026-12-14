@@ -453,6 +453,11 @@ impl Workspace {
             PaletteItem::PullForgeUpdate,
         );
         push(
+            "Gojo: Open Live Roblox Studio Dashboard".into(),
+            "Gojo",
+            PaletteItem::Show(ViewKind::Gojo),
+        );
+        push(
             "GitHub: Open GitHub Hub (PRs & Issues)".into(),
             "GitHub",
             PaletteItem::Show(ViewKind::GitHub),

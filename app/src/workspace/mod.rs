@@ -11,6 +11,7 @@ mod editor_ops;
 mod extensions;
 mod forge;
 mod github;
+mod gojo;
 mod navigation;
 mod preferences;
 mod remote;
@@ -21,6 +22,7 @@ pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
 pub(crate) use bots::BotStudioState;
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 pub(crate) use github::{GitHubHubTab, GitHubStateFilter};
+pub(crate) use gojo::GojoHubState;
 pub(crate) use team::TeamFilter;
 
 use std::collections::{HashMap, HashSet};

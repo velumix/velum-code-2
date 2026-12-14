@@ -137,6 +137,7 @@ enum ViewKind {
     Notebook,
     Colab,
     Forge,
+    Gojo,
     GitHub,
     Diff,
     Chat,
@@ -330,6 +331,9 @@ struct Workspace {
     preview_open: bool,
     /// Built-in Velum Forge Studio (live AI 3D CAD / PBR Mission Control + GitHub auto-sync).
     forge: Entity<ForgePane>,
+    /// Built-in Live Gojo Roblox Studio Mission Control dashboard state.
+    gojo_hub: workspace::GojoHubState,
+    _gojo_poll_pump: Task<()>,
     /// Git diff & Source Control panel.
     diff_panel: Entity<DiffPanel>,
     /// Workspace project file tree for the left dock.
@@ -1246,6 +1250,24 @@ impl Workspace {
             cx.subscribe_in(&forge, window, |this, _, event: &ForgeEvent, window, cx| {
                 this.handle_forge_event(event, window, cx);
             });
+        let gojo_hub = workspace::GojoHubState::new(window, cx);
+        let gojo_filter_obs =
+            cx.subscribe(&gojo_hub.tree_filter_input, |_, _, _: &InputEvent, cx| {
+                cx.notify();
+            });
+        let gojo_poll_pump = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let alive = this.update(cx, |this, cx| {
+                if this.view == ViewKind::Gojo && this.gojo_hub.live_poll {
+                    this.refresh_gojo_hub(false, cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        });
         let (fs_tx, mut fs_rx) = futures::channel::mpsc::unbounded::<()>();
         let fs_watcher = Some(watcher::WorkspaceWatcher::start(
             PathBuf::from(&initial_workspace),
@@ -1637,6 +1659,8 @@ impl Workspace {
             preview,
             preview_open: false,
             forge,
+            gojo_hub,
+            _gojo_poll_pump: gojo_poll_pump,
             diff_panel,
             explorer,
             search_panel,
@@ -1913,6 +1937,7 @@ impl Workspace {
                 editor_split_events,
                 preview_events,
                 forge_events,
+                gojo_filter_obs,
                 diff_events,
                 search_events,
                 explorer_events,
@@ -1993,6 +2018,10 @@ impl Render for Workspace {
             ViewKind::Forge => div()
                 .size_full()
                 .child(self.forge.clone())
+                .into_any_element(),
+            ViewKind::Gojo => v_flex()
+                .size_full()
+                .child(self.gojo_panel(cx))
                 .into_any_element(),
             ViewKind::GitHub => v_flex()
                 .size_full()

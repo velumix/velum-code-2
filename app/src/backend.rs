@@ -840,6 +840,22 @@ pub fn gojo_inspect_tree(app: &AppHandle) -> Result<Value, String> {
     headless::gojo_inspect_tree(app)
 }
 
+pub fn gojo_inspect_tree_opts(app: &AppHandle, scripts_only: bool) -> Result<Value, String> {
+    headless::gojo_inspect_tree_opts(app, scripts_only)
+}
+
+pub fn gojo_execute_luau(app: &AppHandle, code: &str) -> Result<Value, String> {
+    headless::gojo_execute_luau(app, code)
+}
+
+pub fn gojo_restore(app: &AppHandle, workspace: &str, snapshot_id: &str) -> Result<Value, String> {
+    headless::gojo_restore(app, workspace, snapshot_id)
+}
+
+pub fn gojo_install_plugin() -> Result<String, String> {
+    headless::gojo_install_plugin()
+}
+
 pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<Value, String> {
     headless::gojo_snapshot(app, workspace, label)
 }

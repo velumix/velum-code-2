@@ -148,6 +148,31 @@ impl Workspace {
                     let _ = backend::open_path(&app, &path_str);
                 }
             }
+            ForgeEvent::Open3dViewport { path, title } => {
+                if crate::gpu_viewport::is_model_path(path) {
+                    self.view = ViewKind::Editor;
+                    self.preview_open = true;
+                    let model_path = path.clone();
+                    self.preview.update(cx, |p, cx| {
+                        p.set_obscured(false, cx);
+                        p.open_model(model_path, cx);
+                    });
+                    self.notifications.push(Notification {
+                        tab: None,
+                        text: format!("Opened '{title}' in native wgpu 3D PBR Viewport."),
+                        error: false,
+                    });
+                } else {
+                    self.notifications.push(Notification {
+                        tab: None,
+                        text: format!(
+                            "Unsupported 3D viewport format for '{title}' (.glb/.gltf/.obj required)."
+                        ),
+                        error: true,
+                    });
+                }
+                cx.notify();
+            }
             ForgeEvent::ToggleAgentDock => {
                 self.agent_dock_open = !self.agent_dock_open;
                 self.save_shell_preferences();

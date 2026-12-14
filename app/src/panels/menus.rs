@@ -627,6 +627,16 @@ impl Workspace {
                                     .child("GOJO · ROBLOX STUDIO SYNC"),
                             )
                             .child(
+                                Button::new("gojo-open-dashboard")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Live Dashboard")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gojo_menu_open = false;
+                                        this.show_view(ViewKind::Gojo, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("gojo-menu-close")
                                     .ghost()
                                     .xsmall()
