@@ -85,6 +85,14 @@ pub enum ForgeEvent {
         path: PathBuf,
         title: String,
     },
+    SendToRoblox {
+        asset_name: String,
+        title: String,
+        model_path: PathBuf,
+        staged_dir: PathBuf,
+        textures: Vec<PathBuf>,
+        dimensions_studs: Option<[f64; 3]>,
+    },
     ToggleAgentDock,
     Notify {
         text: String,
@@ -122,6 +130,20 @@ enum ForgeIpcCommand {
         #[serde(default)]
         title: String,
     },
+    SendToRoblox {
+        #[serde(default)]
+        asset_name: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        model_path: String,
+        #[serde(default)]
+        staged_dir: String,
+        #[serde(default)]
+        textures: Vec<String>,
+        #[serde(default)]
+        dimensions_studs: Option<[f64; 3]>,
+    },
 }
 
 struct ForgeServerProcess {
@@ -151,6 +173,7 @@ pub struct ForgePane {
     git_busy: bool,
     auto_update: bool,
     setup_busy: bool,
+    auto_venv_attempted: bool,
     agent_live_label: Option<String>,
     server: Arc<Mutex<Option<ForgeServerProcess>>>,
     remote_etag: Arc<Mutex<Option<String>>>,
@@ -223,6 +246,7 @@ impl ForgePane {
             git_busy: false,
             auto_update: true,
             setup_busy: false,
+            auto_venv_attempted: false,
             agent_live_label: None,
             server: Arc::new(Mutex::new(None)),
             remote_etag: Arc::new(Mutex::new(None)),
@@ -368,11 +392,64 @@ impl ForgePane {
                         }
                     }
                     Err(LaunchError::NeedsVenv(reason)) => {
-                        this.status = ForgeStatus::SetupNeeded { reason };
-                        this.sync_webview_visibility(false);
+                        if !this.auto_venv_attempted {
+                            this.auto_venv_attempted = true;
+                            this.auto_provision_lightweight_venv(reason, cx);
+                        } else {
+                            this.status = ForgeStatus::SetupNeeded { reason };
+                            this.sync_webview_visibility(false);
+                        }
                     }
                     Err(LaunchError::Failed(message)) => {
                         this.status = ForgeStatus::Error { message };
+                        this.sync_webview_visibility(false);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn auto_provision_lightweight_venv(&mut self, fallback_reason: String, cx: &mut Context<Self>) {
+        let Some(forge_dir) = self.forge_dir.clone() else {
+            self.status = ForgeStatus::SetupNeeded {
+                reason: fallback_reason,
+            };
+            self.sync_webview_visibility(false);
+            cx.notify();
+            return;
+        };
+        self.setup_busy = true;
+        self.status = ForgeStatus::Updating {
+            message: "Auto-provisioning Velum Forge Python .venv (pillow, numpy)…".into(),
+        };
+        self.sync_webview_visibility(false);
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ensure_forge_venv_lightweight(&forge_dir));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.setup_busy = false;
+                match result {
+                    Ok(()) => {
+                        cx.emit(ForgeEvent::Notify {
+                            text: "Velum Forge Python .venv provisioned automatically.".into(),
+                            error: false,
+                        });
+                        this.start_server(cx);
+                    }
+                    Err(err) => {
+                        this.status = ForgeStatus::SetupNeeded {
+                            reason: format!("{fallback_reason}\n\nAuto-provision detail: {err}"),
+                        };
                         this.sync_webview_visibility(false);
                     }
                 }
@@ -709,6 +786,23 @@ impl ForgePane {
                         error: true,
                     });
                 }
+            }
+            ForgeIpcCommand::SendToRoblox {
+                asset_name,
+                title,
+                model_path,
+                staged_dir,
+                textures,
+                dimensions_studs,
+            } => {
+                cx.emit(ForgeEvent::SendToRoblox {
+                    asset_name,
+                    title,
+                    model_path: PathBuf::from(model_path),
+                    staged_dir: PathBuf::from(staged_dir),
+                    textures: textures.into_iter().map(PathBuf::from).collect(),
+                    dimensions_studs,
+                });
             }
         }
     }
@@ -1348,6 +1442,71 @@ fn spawn_forge_server(
     ))
 }
 
+fn ensure_forge_venv_lightweight(forge_dir: &Path) -> Result<(), String> {
+    let base_py = ["python", "python3"]
+        .into_iter()
+        .find(|cand| {
+            hidden_cmd(cand)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| "System Python 3 was not found in PATH.".to_owned())?;
+
+    let venv_dir = forge_dir.join(".venv");
+    #[cfg(windows)]
+    let venv_py = venv_dir.join("Scripts").join("python.exe");
+    #[cfg(not(windows))]
+    let venv_py = venv_dir.join("bin").join("python");
+
+    if !venv_py.is_file() {
+        let mk = hidden_cmd(base_py)
+            .args(["-m", "venv"])
+            .arg(&venv_dir)
+            .current_dir(forge_dir)
+            .output()
+            .map_err(|e| format!("Failed creating .venv: {e}"))?;
+        if !mk.status.success() {
+            return Err(String::from_utf8_lossy(&mk.stderr).trim().to_owned());
+        }
+    }
+
+    let pip = hidden_cmd(&venv_py)
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--quiet",
+            "pillow",
+            "numpy",
+        ])
+        .current_dir(forge_dir)
+        .output()
+        .map_err(|e| format!("Failed installing Forge Python deps: {e}"))?;
+    if !pip.status.success() {
+        let stderr = String::from_utf8_lossy(&pip.stderr);
+        let tail: String = stderr
+            .trim()
+            .chars()
+            .rev()
+            .take(360)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(if tail.is_empty() {
+            "pip install pillow numpy failed.".into()
+        } else {
+            tail
+        });
+    }
+    Ok(())
+}
+
 fn run_forge_installer_script(forge_dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1893,6 +2052,25 @@ mod tests {
                 assert_eq!(asset_dir, "C:/tmp");
             }
             _ => panic!("expected SendToAgent"),
+        }
+    }
+
+    #[test]
+    fn parses_send_to_roblox_ipc() {
+        let raw = r#"{"type":"send_to_roblox","asset_name":"cmp9","title":"CMP9","model_path":"C:/proj/assets/roblox/cmp9/cmp9.fbx","staged_dir":"C:/proj/assets/roblox/cmp9","textures":["C:/proj/assets/roblox/cmp9/textures/albedo.png"],"dimensions_studs":[2.5,1.2,0.4]}"#;
+        let parsed = parse_ipc_command(raw).expect("valid roblox ipc");
+        match parsed {
+            ForgeIpcCommand::SendToRoblox {
+                asset_name,
+                textures,
+                dimensions_studs,
+                ..
+            } => {
+                assert_eq!(asset_name, "cmp9");
+                assert_eq!(textures.len(), 1);
+                assert_eq!(dimensions_studs, Some([2.5, 1.2, 0.4]));
+            }
+            _ => panic!("expected SendToRoblox"),
         }
     }
 

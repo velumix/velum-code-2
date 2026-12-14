@@ -18,6 +18,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
@@ -175,6 +176,9 @@ internal static class Program
             "# WebView app instead of handing off to it. Delete this file to make\n" +
             "# the shell share the WebView app's identity and data instead.\n");
 
+        Report(report, "Installing Velum Forge…");
+        ExtractBundledForge(dir);
+
         Report(report, "Adding the uninstaller…");
         string uninstaller = Path.Combine(dir, "uninstall.exe");
         using (Stream slim = Assembly.GetExecutingAssembly().GetManifestResourceStream("uninstall.exe"))
@@ -215,6 +219,41 @@ internal static class Program
             key.SetValue("EstimatedSize", (int)Math.Min(kb, int.MaxValue), RegistryValueKind.DWord);
         }
         Report(report, "Done.");
+    }
+
+    private static void ExtractBundledForge(string installDir)
+    {
+        using (Stream zipStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("velum-forge.zip"))
+        {
+            if (zipStream == null) return;
+            string forgeDir = Path.Combine(installDir, "velum-forge");
+            Directory.CreateDirectory(forgeDir);
+            string fullRoot = Path.GetFullPath(forgeDir);
+            if (!fullRoot.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                fullRoot += Path.DirectorySeparatorChar;
+            using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    if (string.IsNullOrEmpty(entry.FullName) || entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                        continue;
+                    string rel = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                    // Preserve user projects and existing Python venv across upgrades.
+                    if (rel.StartsWith("projects" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(".venv" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string dest = Path.GetFullPath(Path.Combine(forgeDir, rel));
+                    if (!dest.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string parent = Path.GetDirectoryName(dest);
+                    if (!string.IsNullOrEmpty(parent))
+                        Directory.CreateDirectory(parent);
+                    using (Stream src = entry.Open())
+                    using (var dst = new FileStream(dest, FileMode.Create, FileAccess.Write))
+                        src.CopyTo(dst);
+                }
+            }
+        }
     }
 
     private static void StopRunningFrom(string exePath)

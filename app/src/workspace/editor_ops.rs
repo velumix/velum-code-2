@@ -133,6 +133,7 @@ impl Workspace {
                     }
                 }
                 self.refresh_outline(cx);
+                self.auto_push_saved_luau_file(path, cx);
             }
             EditorEvent::OpenPreview { path, content } => {
                 self.open_file_preview(path.clone(), content.clone(), window, cx);

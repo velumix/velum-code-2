@@ -21,8 +21,8 @@ use gpui_component::{
 use wry::{dpi, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 
 use crate::gpu_viewport::{
-    self, GpuMode, GpuStatus, GpuViewportHost, LoadedModel, ShadingMode, WgslKind,
-    COMPUTE_BUFFER_LEN, DEFAULT_COMPUTE_SHADER, DEFAULT_DEMO_SHADER,
+    self, CameraPreset, GpuMode, GpuStatus, GpuViewportHost, LightingPreset, LoadedModel,
+    ShadingMode, WgslKind, COMPUTE_BUFFER_LEN, DEFAULT_COMPUTE_SHADER, DEFAULT_DEMO_SHADER,
 };
 use crate::lsp;
 use crate::markdown_style;
@@ -137,6 +137,7 @@ pub enum PreviewContent {
         auto_orbit: bool,
         show_grid: bool,
         shading: ShadingMode,
+        lighting: LightingPreset,
         workgroups: u32,
     },
 }
@@ -147,6 +148,11 @@ pub enum PreviewEvent {
     OpenLocalFile(PathBuf),
     OpenInEditor(PathBuf),
     AttachSnapshotToAgent(PathBuf),
+    CriticSnapshotToAgent {
+        snapshot_path: PathBuf,
+        model_path: Option<PathBuf>,
+        model_stats: Option<String>,
+    },
 }
 
 impl EventEmitter<PreviewEvent> for PreviewPane {}
@@ -168,6 +174,7 @@ pub struct PreviewPane {
     gpu_error: Rc<RefCell<Option<String>>>,
     gpu_poll_task: Option<Task<()>>,
     last_snapshot_seq: u64,
+    snapshot_for_critic: bool,
     /// Set by `Workspace` whenever GPUI overlays or another view covers the preview.
     obscured: bool,
     _sub: Subscription,
@@ -204,6 +211,7 @@ impl PreviewPane {
             gpu_error: Rc::new(RefCell::new(None)),
             gpu_poll_task: None,
             last_snapshot_seq: 0,
+            snapshot_for_critic: false,
             obscured: true,
             _sub: sub,
         }
@@ -279,7 +287,22 @@ impl PreviewPane {
         if status.snapshot_seq > self.last_snapshot_seq {
             self.last_snapshot_seq = status.snapshot_seq;
             if let Some(Ok(path)) = status.last_snapshot {
-                cx.emit(PreviewEvent::AttachSnapshotToAgent(path));
+                let for_critic = self.snapshot_for_critic;
+                self.snapshot_for_critic = false;
+                if for_critic {
+                    let model_path = match &self.content {
+                        PreviewContent::Gpu { path, .. } => path.clone(),
+                        _ => None,
+                    };
+                    let model_stats = status.model_stats.as_ref().map(|s| s.summary_line());
+                    cx.emit(PreviewEvent::CriticSnapshotToAgent {
+                        snapshot_path: path,
+                        model_path,
+                        model_stats,
+                    });
+                } else {
+                    cx.emit(PreviewEvent::AttachSnapshotToAgent(path));
+                }
             }
         }
     }
@@ -382,6 +405,7 @@ impl PreviewPane {
             auto_orbit: false,
             show_grid: true,
             shading: ShadingMode::Lit,
+            lighting: LightingPreset::Studio,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
         self.sync_gpu_poll_loop(cx);
@@ -462,6 +486,7 @@ impl PreviewPane {
             auto_orbit: false,
             show_grid: true,
             shading: ShadingMode::Lit,
+            lighting: LightingPreset::Studio,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
         self.sync_gpu_poll_loop(cx);
@@ -490,6 +515,7 @@ impl PreviewPane {
             auto_orbit: false,
             show_grid: true,
             shading: ShadingMode::Lit,
+            lighting: LightingPreset::Studio,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
         self.sync_gpu_poll_loop(cx);
@@ -533,6 +559,27 @@ impl PreviewPane {
         }
     }
 
+    fn set_gpu_lighting(&mut self, next: LightingPreset, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { lighting, .. } = &mut self.content {
+            *lighting = next;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_lighting(next);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_gpu_camera_preset(&mut self, preset: CameraPreset, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { auto_orbit, .. } = &mut self.content {
+            *auto_orbit = false;
+        }
+        if let Some(host) = self.gpu.borrow().as_ref() {
+            host.set_auto_orbit(false);
+            host.set_camera_preset(preset);
+        }
+        cx.notify();
+    }
+
     fn toggle_gpu_orbit(&mut self, cx: &mut Context<Self>) {
         if let PreviewContent::Gpu { auto_orbit, .. } = &mut self.content {
             *auto_orbit = !*auto_orbit;
@@ -570,7 +617,8 @@ impl PreviewPane {
         cx.emit(PreviewEvent::OpenInEditor(path));
     }
 
-    fn request_gpu_snapshot(&mut self, cx: &mut Context<Self>) {
+    fn request_gpu_snapshot(&mut self, for_critic: bool, cx: &mut Context<Self>) {
+        self.snapshot_for_critic = for_critic;
         let dir = std::env::temp_dir().join("velum-gpu-snapshots");
         let _ = std::fs::create_dir_all(&dir);
         let ts = std::time::SystemTime::now()
@@ -1021,6 +1069,7 @@ impl PreviewPane {
                 auto_orbit,
                 show_grid,
                 shading,
+                lighting,
                 workgroups,
                 ..
             } => {
@@ -1121,9 +1170,24 @@ impl PreviewPane {
                                     .label("Snapshot")
                                     .tooltip("Capture PNG snapshot & attach to Velum Agent")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_gpu_snapshot(cx);
+                                        this.request_gpu_snapshot(false, cx);
                                     })),
                             )
+                            .when(*mode == GpuMode::Model, |row| {
+                                row.child(
+                                    Button::new("gpu-critic-review")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::Bot)
+                                        .label("Critic Review")
+                                        .tooltip(
+                                            "Capture 3D viewport PNG and open Velum Agent / Forge Visual Critic",
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_gpu_snapshot(true, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("gpu-switch-web")
                                     .ghost()
@@ -1380,6 +1444,63 @@ impl PreviewPane {
                                 )
                             }),
                     )
+                    .when(*mode == GpuMode::Model, |hdr| {
+                        let lighting_val = *lighting;
+                        hdr.child(
+                            h_flex()
+                                .row()
+                                .px_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(c::border())
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child("Cam:"),
+                                )
+                                .children(CameraPreset::ALL.into_iter().map(|preset| {
+                                    Button::new(("gpu-cam-preset", preset as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(preset.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_gpu_camera_preset(preset, cx);
+                                        }))
+                                }))
+                                .child(div().w(px(1.)).h(px(14.)).mx_1().bg(c::border()))
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child("Light:"),
+                                )
+                                .children(LightingPreset::ALL.into_iter().map(|preset| {
+                                    let active = lighting_val == preset;
+                                    h_flex()
+                                        .id(("gpu-light-preset", preset as usize))
+                                        .px_1p5()
+                                        .row_compact()
+                                        .radius_control()
+                                        .text_meta()
+                                        .cursor_pointer()
+                                        .when(active, |d| {
+                                            d.bg(c::element_selected())
+                                                .text_color(c::text())
+                                                .font_medium()
+                                        })
+                                        .when(!active, |d| {
+                                            d.text_color(c::text_muted()).hover(|s| {
+                                                s.bg(c::element_hover()).text_color(c::text())
+                                            })
+                                        })
+                                        .child(preset.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_gpu_lighting(preset, cx);
+                                        }))
+                                })),
+                        )
+                    })
                     .into_any_element()
             }
         }

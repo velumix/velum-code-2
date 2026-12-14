@@ -1378,6 +1378,38 @@ impl Workspace {
                     );
                     cx.notify();
                 }
+                PreviewEvent::CriticSnapshotToAgent {
+                    snapshot_path,
+                    model_path,
+                    model_stats,
+                } => {
+                    let snap_str = snapshot_path.display().to_string();
+                    this.attach_context_path(snap_str.clone());
+                    if this.view != ViewKind::Chat {
+                        this.agent_dock_open = true;
+                    }
+                    let model_info = model_path
+                        .as_ref()
+                        .map(|p| format!("Model: `{}`", p.display()))
+                        .unwrap_or_else(|| "Model: Active 3D Viewport".into());
+                    let stats_info = model_stats
+                        .as_ref()
+                        .map(|s| format!("\nMesh Stats: {s}"))
+                        .unwrap_or_default();
+                    let prompt = format!(
+                        "[Forge Visual Critic Review]\n{model_info}{stats_info}\nViewport Snapshot: `{snap_str}`\n\nCritique the 3D asset's silhouette, proportions, PBR materials, topology, and shading from this live viewport capture. Identify concrete visual defects and propose exact Blender/Forge script edits to improve it."
+                    );
+                    this.composer.update(cx, |s, cx| {
+                        s.set_value(prompt, window, cx);
+                        s.focus(window, cx);
+                    });
+                    this.toast(
+                        "Captured 3D snapshot & loaded Forge Visual Critic prompt into Agent Dock.",
+                        workspace::ToastKind::Success,
+                        cx,
+                    );
+                    cx.notify();
+                }
             },
         );
         let diff_events = cx.subscribe_in(

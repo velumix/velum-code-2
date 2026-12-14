@@ -1190,19 +1190,60 @@ return HttpService:JSONEncode({{
         let mut skipped_unchanged = 0usize;
 
         for item in &local_files {
-            let segs_lit = lua_string_literal(
-                &serde_json::to_string(&item.segments).unwrap_or_else(|_| "[]".into()),
-            );
-            let cls_lit = lua_string_literal(&item.class_name);
-            let chunks: Vec<&str> = split_utf8_chunks(&item.source, MAX_PUSH_CHUNK_BYTES);
-            let total_chunks = chunks.len().max(1);
+            match self.push_one_local_script(&studio.id, item, dry_run, create_missing)? {
+                PushOutcome::Updated => updated += 1,
+                PushOutcome::Created => created += 1,
+                PushOutcome::Unchanged => skipped_unchanged += 1,
+                PushOutcome::Missing => missing.push(item.segments.join("/")),
+                PushOutcome::ClassMismatch(actual) => {
+                    mismatched.push(format!(
+                        "{} (expected {}, found {actual})",
+                        item.segments.join("/"),
+                        item.class_name,
+                    ));
+                }
+            }
+        }
 
-            for (ci, chunk) in chunks.into_iter().enumerate() {
-                let chunk_lit = lua_string_literal(chunk);
-                let is_first = ci == 0;
-                let is_last = ci + 1 == total_chunks;
-                let code = format!(
-                    r#"local HttpService = game:GetService("HttpService")
+        let verb = if dry_run { "Dry-run preview" } else { "Pushed" };
+        Ok(json!({
+            "ok": true,
+            "studio": studio,
+            "dry_run": dry_run,
+            "updated": updated,
+            "created": created,
+            "unchanged": skipped_unchanged,
+            "missing": missing,
+            "mismatched": mismatched,
+            "message": format!(
+                "{verb} against '{}': {updated} updated, {created} created, {skipped_unchanged} unchanged, {} missing.",
+                studio.name,
+                missing.len()
+            ),
+        }))
+    }
+
+    fn push_one_local_script(
+        &self,
+        studio_id: &str,
+        item: &LocalScript,
+        dry_run: bool,
+        create_missing: bool,
+    ) -> Result<PushOutcome, String> {
+        let segs_lit = lua_string_literal(
+            &serde_json::to_string(&item.segments).unwrap_or_else(|_| "[]".into()),
+        );
+        let cls_lit = lua_string_literal(&item.class_name);
+        let chunks: Vec<&str> = split_utf8_chunks(&item.source, MAX_PUSH_CHUNK_BYTES);
+        let total_chunks = chunks.len().max(1);
+
+        let mut outcome = PushOutcome::Updated;
+        for (ci, chunk) in chunks.into_iter().enumerate() {
+            let chunk_lit = lua_string_literal(chunk);
+            let is_first = ci == 0;
+            let is_last = ci + 1 == total_chunks;
+            let code = format!(
+                r#"local HttpService = game:GetService("HttpService")
 local segs = HttpService:JSONDecode({segs_lit})
 local expectedClass = {cls_lit}
 local dryRun = {dry_run}
@@ -1259,48 +1300,224 @@ if isFirst and isLast and target.Source == chunk then
 end
 if isFirst then target.Source = chunk else target.Source = target.Source .. chunk end
 return HttpService:JSONEncode({{ status = if isLast then "updated" else "chunk" }})"#
-                );
-                let (_, raw) = self.run_command(&studio.id, "execute", &code)?;
-                let res: Value =
-                    serde_json::from_str(extract_json_payload(&raw)).unwrap_or(Value::Null);
-                let st = res["status"].as_str().unwrap_or("updated");
-                match st {
-                    "updated" | "would_update" => updated += 1,
-                    "created" | "would_create" => created += 1,
-                    "unchanged" => skipped_unchanged += 1,
-                    "missing" | "missing_service" => {
-                        missing.push(item.segments.join("/"));
-                        break;
-                    }
-                    "class_mismatch" => {
-                        mismatched.push(format!(
-                            "{} (expected {}, found {})",
-                            item.segments.join("/"),
-                            item.class_name,
-                            res["actual"].as_str().unwrap_or("?")
-                        ));
-                        break;
-                    }
-                    _ => {}
+            );
+            let (_, raw) = self.run_command(studio_id, "execute", &code)?;
+            let res: Value =
+                serde_json::from_str(extract_json_payload(&raw)).unwrap_or(Value::Null);
+            let st = res["status"].as_str().unwrap_or("updated");
+            match st {
+                "updated" | "would_update" => outcome = PushOutcome::Updated,
+                "created" | "would_create" => outcome = PushOutcome::Created,
+                "unchanged" => outcome = PushOutcome::Unchanged,
+                "missing" | "missing_service" => return Ok(PushOutcome::Missing),
+                "class_mismatch" => {
+                    return Ok(PushOutcome::ClassMismatch(
+                        res["actual"].as_str().unwrap_or("?").to_owned(),
+                    ));
                 }
+                _ => {}
             }
         }
+        Ok(outcome)
+    }
 
-        let verb = if dry_run { "Dry-run preview" } else { "Pushed" };
+    /// Pushes a single saved `.luau`/`.lua` file into the connected Roblox Studio
+    /// session (used by Rojo-style Auto-Push on Save).
+    pub fn push_single_file(
+        &self,
+        workspace: &Path,
+        file_path: &Path,
+        studio_id: &str,
+        create_missing: bool,
+    ) -> Result<Value, String> {
+        let target_norm = normalize_cmp_path(file_path);
+        let local_files = collect_local_scripts(workspace, &[])?;
+        let Some(item) = local_files
+            .into_iter()
+            .find(|it| normalize_cmp_path(&it.path) == target_norm)
+        else {
+            return Ok(json!({
+                "ok": true,
+                "skipped": true,
+                "message": "Saved file is outside mapped Gojo/src Roblox scripts.",
+            }));
+        };
+        let studio = self.resolve_studio(studio_id)?;
+        let script_path = item.segments.join(".");
+        let outcome = self.push_one_local_script(&studio.id, &item, false, create_missing)?;
+        let (status, message) = match outcome {
+            PushOutcome::Updated => (
+                "updated",
+                format!("Auto-pushed {script_path} ({}) to '{}'.", item.class_name, studio.name),
+            ),
+            PushOutcome::Created => (
+                "created",
+                format!("Created & pushed {script_path} ({}) in '{}'.", item.class_name, studio.name),
+            ),
+            PushOutcome::Unchanged => (
+                "unchanged",
+                format!("{script_path} already matches '{}'.", studio.name),
+            ),
+            PushOutcome::Missing => (
+                "missing",
+                format!(
+                    "{script_path} not found in '{}' (use Push + Create Missing to create it).",
+                    studio.name
+                ),
+            ),
+            PushOutcome::ClassMismatch(actual) => (
+                "class_mismatch",
+                format!(
+                    "Class mismatch at {script_path}: expected {}, found {actual}.",
+                    item.class_name
+                ),
+            ),
+        };
         Ok(json!({
             "ok": true,
+            "skipped": false,
             "studio": studio,
-            "dry_run": dry_run,
-            "updated": updated,
-            "created": created,
-            "unchanged": skipped_unchanged,
-            "missing": missing,
-            "mismatched": mismatched,
-            "message": format!(
-                "{verb} against '{}': {updated} updated, {created} created, {skipped_unchanged} unchanged, {} missing.",
-                studio.name,
-                missing.len()
-            ),
+            "status": status,
+            "script_path": script_path,
+            "message": message,
+        }))
+    }
+
+    /// Inspects live Roblox Studio instance properties, attributes, and (for scripts)
+    /// live `Source` code.
+    pub fn inspect_instance(&self, studio_id: &str, path: &str) -> Result<Value, String> {
+        let trimmed = path.trim();
+        let clean = trimmed
+            .strip_prefix("game.")
+            .or_else(|| trimmed.strip_prefix("game/"))
+            .unwrap_or(trimmed);
+        let segs: Vec<String> = clean
+            .split(['.', '/'])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if segs.is_empty() {
+            return Err("Instance path is empty.".into());
+        }
+        let segs_lit =
+            lua_string_literal(&serde_json::to_string(&segs).unwrap_or_else(|_| "[]".into()));
+        let code = format!(
+            r#"local HttpService = game:GetService("HttpService")
+local segs = HttpService:JSONDecode({segs_lit})
+local cur = game:GetService(segs[1]) or game:FindFirstChild(segs[1])
+if not cur then
+	return HttpService:JSONEncode({{ ok = false, error = "Service or root not found: " .. tostring(segs[1]) }})
+end
+for i = 2, #segs do
+	cur = cur:FindFirstChild(segs[i])
+	if not cur then
+		return HttpService:JSONEncode({{ ok = false, error = "Instance segment not found: " .. tostring(segs[i]) }})
+	end
+end
+local props = {{}}
+local propNames = {{
+	"Name", "ClassName", "Archivable", "Disabled", "Enabled", "RunContext",
+	"Position", "Size", "CFrame", "Anchored", "CanCollide", "Transparency",
+	"Material", "Color", "BrickColor", "Text", "Visible", "Value",
+	"MeshId", "TextureID", "SoundId", "Volume", "Looped"
+}}
+for _, pname in ipairs(propNames) do
+	local ok, val = pcall(function() return cur[pname] end)
+	if ok and val ~= nil then
+		table.insert(props, {{ name = pname, value = tostring(val) }})
+	end
+end
+local attrs = {{}}
+local okAttrs, attrMap = pcall(function() return cur:GetAttributes() end)
+if okAttrs and type(attrMap) == "table" then
+	for k, v in pairs(attrMap) do
+		table.insert(attrs, {{ name = tostring(k), value = tostring(v) }})
+	end
+	table.sort(attrs, function(a, b) return a.name < b.name end)
+end
+local isScript = cur:IsA("LuaSourceContainer")
+local source = nil
+local hasScriptChildren = false
+if isScript then
+	local okSrc, s = pcall(function() return cur.Source end)
+	if okSrc and type(s) == "string" then
+		source = s
+	end
+	for _, ch in ipairs(cur:GetChildren()) do
+		if ch:IsA("LuaSourceContainer") or ch:IsA("Folder") then
+			hasScriptChildren = true
+			break
+		end
+	end
+end
+return HttpService:JSONEncode({{
+	ok = true,
+	name = cur.Name,
+	className = cur.ClassName,
+	fullName = cur:GetFullName(),
+	parent = if cur.Parent then cur.Parent:GetFullName() else "",
+	childCount = #cur:GetChildren(),
+	isScript = isScript,
+	hasScriptChildren = hasScriptChildren,
+	source = source,
+	properties = props,
+	attributes = attrs,
+}})"#
+        );
+        let (studio, raw) = self.run_command(studio_id, "execute", &code)?;
+        let mut val: Value = serde_json::from_str(extract_json_payload(&raw))
+            .map_err(|e| format!("Failed to parse Studio instance inspection: {e}"))?;
+        if val["ok"].as_bool() == Some(false) {
+            return Err(val["error"]
+                .as_str()
+                .unwrap_or("Failed to inspect instance.")
+                .to_owned());
+        }
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("studio".into(), json!(studio));
+            obj.insert("segments".into(), json!(segs));
+        }
+        Ok(val)
+    }
+
+    /// Pulls a single live Studio script into its matching `src/.../*.luau` file
+    /// under `workspace` so Velum Code can open and live-edit it immediately.
+    pub fn pull_single_script_to_workspace(
+        &self,
+        workspace: &Path,
+        studio_id: &str,
+        path: &str,
+    ) -> Result<Value, String> {
+        let inspected = self.inspect_instance(studio_id, path)?;
+        if inspected["isScript"].as_bool() != Some(true) {
+            return Err(format!(
+                "'{path}' is a {} (not a Roblox script).",
+                inspected["className"].as_str().unwrap_or("Instance")
+            ));
+        }
+        let class_name = inspected["className"].as_str().unwrap_or("ModuleScript");
+        let source = inspected["source"].as_str().unwrap_or_default();
+        let has_children = inspected["hasScriptChildren"].as_bool().unwrap_or(false);
+        let segments: Vec<String> = inspected["segments"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let full = script_workspace_file_path(workspace, &segments, class_name, has_children)?;
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&full, source).map_err(|e| e.to_string())?;
+        let lines = source.lines().count();
+        Ok(json!({
+            "ok": true,
+            "file_path": full.display().to_string(),
+            "className": class_name,
+            "lines": lines,
+            "message": format!("Pulled live script to {}", full.display()),
         }))
     }
 
@@ -1534,10 +1751,57 @@ fn validate_class_name(class_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+enum PushOutcome {
+    Updated,
+    Created,
+    Unchanged,
+    Missing,
+    ClassMismatch(String),
+}
+
 struct LocalScript {
+    path: PathBuf,
     segments: Vec<String>,
     class_name: String,
     source: String,
+}
+
+fn normalize_cmp_path(p: &Path) -> String {
+    let resolved = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+pub fn script_workspace_file_path(
+    workspace: &Path,
+    segments: &[String],
+    class_name: &str,
+    has_children: bool,
+) -> Result<PathBuf, String> {
+    if segments.is_empty() {
+        return Err("Script path segments are empty.".into());
+    }
+    let ext = match class_name {
+        "Script" => ".server.luau",
+        "LocalScript" => ".client.luau",
+        _ => ".luau",
+    };
+    let mut rel = PathBuf::from("src");
+    for seg in &segments[..segments.len() - 1] {
+        rel.push(sanitize_segment(seg));
+    }
+    let leaf = sanitize_segment(segments.last().unwrap());
+    if has_children {
+        rel.push(&leaf);
+        rel.push(format!("init{ext}"));
+    } else {
+        rel.push(format!("{leaf}{ext}"));
+    }
+    Ok(workspace.join(rel))
 }
 
 fn collect_local_scripts(
@@ -1619,6 +1883,7 @@ fn walk_luau_dir(
             }
             if segments.len() >= 2 {
                 out.push(LocalScript {
+                    path,
                     segments,
                     class_name: class_name.to_string(),
                     source,
@@ -1928,5 +2193,15 @@ mod tests {
             .unwrap();
         assert_eq!(out, "tcp-ok");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn resolves_single_script_workspace_path() {
+        let ws = Path::new("C:/proj");
+        let segs = vec!["ServerScriptService".into(), "Combat".into(), "Damage".into()];
+        let p = script_workspace_file_path(ws, &segs, "Script", false).unwrap();
+        assert!(p.ends_with(Path::new("src/ServerScriptService/Combat/Damage.server.luau")));
+        let p_mod = script_workspace_file_path(ws, &segs, "ModuleScript", true).unwrap();
+        assert!(p_mod.ends_with(Path::new("src/ServerScriptService/Combat/Damage/init.luau")));
     }
 }

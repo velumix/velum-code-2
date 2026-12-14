@@ -98,6 +98,12 @@ pub(crate) struct GojoHubState {
     pub tree_loading: bool,
     pub tree_error: Option<String>,
     pub selected_node: Option<GojoTreeRow>,
+    pub inspected_props: Vec<(String, String)>,
+    pub inspected_attrs: Vec<(String, String)>,
+    pub inspect_loading: bool,
+    pub inspect_error: Option<String>,
+    pub opening_script: bool,
+    pub auto_push_on_save: bool,
     pub output_logs: Vec<GojoOutputLine>,
     pub output_filter: GojoLogFilter,
     pub output_loading: bool,
@@ -141,6 +147,12 @@ impl GojoHubState {
             tree_loading: false,
             tree_error: None,
             selected_node: None,
+            inspected_props: Vec::new(),
+            inspected_attrs: Vec::new(),
+            inspect_loading: false,
+            inspect_error: None,
+            opening_script: false,
+            auto_push_on_save: false,
             output_logs: Vec::new(),
             output_filter: GojoLogFilter::All,
             output_loading: false,
@@ -617,6 +629,189 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn inspect_selected_gojo_node(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        self.gojo_hub.inspect_loading = true;
+        self.gojo_hub.inspect_error = None;
+        self.gojo_hub.inspected_props.clear();
+        self.gojo_hub.inspected_attrs.clear();
+        cx.notify();
+        let path_req = path.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::gojo_inspect_instance(&app, &path_req));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let still_same = this
+                    .gojo_hub
+                    .selected_node
+                    .as_ref()
+                    .is_some_and(|n| n.path == path);
+                if !still_same {
+                    return;
+                }
+                this.gojo_hub.inspect_loading = false;
+                match res {
+                    Ok(val) => {
+                        this.gojo_hub.inspected_props = val["properties"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| {
+                                        let k = p["name"].as_str()?;
+                                        let v = p["value"].as_str()?;
+                                        Some((k.to_owned(), v.to_owned()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        this.gojo_hub.inspected_attrs = val["attributes"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| {
+                                        let k = p["name"].as_str()?;
+                                        let v = p["value"].as_str()?;
+                                        Some((k.to_owned(), v.to_owned()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    Err(err) => {
+                        this.gojo_hub.inspect_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_gojo_script_in_editor(
+        &mut self,
+        studio_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let ws = self.workspace_path();
+        self.gojo_hub.opening_script = true;
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::gojo_pull_single_script(&app, &ws, &studio_path));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.gojo_hub.opening_script = false;
+                match res {
+                    Ok(val) => {
+                        if let Some(fp) = val["file_path"].as_str() {
+                            let file_path = std::path::PathBuf::from(fp);
+                            this.view = ViewKind::Editor;
+                            this.explorer.update(cx, |e, cx| e.refresh(cx));
+                            this.active_editor().update(cx, |e, cx| {
+                                e.open_file(file_path, None, None, window, cx);
+                            });
+                            let msg = val["message"]
+                                .as_str()
+                                .unwrap_or("Opened live Roblox script in Editor.")
+                                .to_owned();
+                            this.gojo_hub.last_sync_output = Some((msg.clone(), false));
+                            this.notifications.push(Notification {
+                                tab: None,
+                                text: msg,
+                                error: false,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        this.gojo_hub.last_sync_output = Some((err.clone(), true));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: err,
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn auto_push_saved_luau_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.gojo_hub.auto_push_on_save {
+            return;
+        }
+        let is_luau = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext.eq_ignore_ascii_case("lua"));
+        if !is_luau {
+            return;
+        }
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let ws = self.workspace_path();
+        let file_str = path.to_string_lossy().into_owned();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::gojo_push_single_file(&app, &ws, &file_str, false));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(val) => {
+                        if val["skipped"].as_bool() == Some(true) {
+                            return;
+                        }
+                        let msg = val["message"]
+                            .as_str()
+                            .unwrap_or("Auto-pushed Luau script to Roblox Studio.")
+                            .to_owned();
+                        let status = val["status"].as_str().unwrap_or("");
+                        let is_err = matches!(status, "missing" | "class_mismatch");
+                        this.gojo_hub.last_sync_output = Some((msg.clone(), is_err));
+                        if status != "unchanged" {
+                            this.notifications.push(Notification {
+                                tab: None,
+                                text: msg,
+                                error: is_err,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        this.gojo_hub.last_sync_output = Some((err.clone(), true));
+                        this.notifications.push(Notification {
+                            tab: None,
+                            text: format!("Gojo Auto-Push failed: {err}"),
+                            error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn dispatch_gojo_prompt_to_agent(
         &mut self,
         prompt: String,
@@ -779,6 +974,24 @@ impl Workspace {
                     .tooltip("Install or update VelumGojo.rbxmx in Roblox Studio Plugins")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.install_gojo_plugin_action(cx);
+                    })),
+            )
+            .child(
+                Button::new("gojo-hub-autopush")
+                    .xsmall()
+                    .when(self.gojo_hub.auto_push_on_save, |b| b.primary())
+                    .when(!self.gojo_hub.auto_push_on_save, |b| b.ghost())
+                    .label(if self.gojo_hub.auto_push_on_save {
+                        "Auto-Push: ON"
+                    } else {
+                        "Auto-Push: OFF"
+                    })
+                    .tooltip(
+                        "Rojo-style live sync: automatically push saved .luau files to Roblox Studio",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gojo_hub.auto_push_on_save = !this.gojo_hub.auto_push_on_save;
+                        cx.notify();
                     })),
             )
             .child(
@@ -951,8 +1164,9 @@ impl Workspace {
                             .when(is_sel, |d| d.bg(c::element_selected()))
                             .when(!is_sel, |d| d.hover(|s| s.bg(c::element_hover())))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let p = row_clone.path.clone();
                                 this.gojo_hub.selected_node = Some(row_clone.clone());
-                                cx.notify();
+                                this.inspect_selected_gojo_node(p, cx);
                             }))
                             .child(
                                 Icon::new(if is_script {
@@ -986,22 +1200,46 @@ impl Workspace {
             )
             .when_some(self.gojo_hub.selected_node.clone(), |d, node| {
                 let path = node.path.clone();
+                let path_edit = path.clone();
+                let path_ref = path.clone();
                 let cls = node.class_name.clone();
                 let kids = node.child_count;
+                let is_script = is_script_class(&cls);
+                let props = self.gojo_hub.inspected_props.clone();
+                let attrs = self.gojo_hub.inspected_attrs.clone();
+                let inspect_loading = self.gojo_hub.inspect_loading;
+                let inspect_err = self.gojo_hub.inspect_error.clone();
+                let opening_script = self.gojo_hub.opening_script;
                 d.child(
                     v_flex()
                         .p_2()
-                        .gap_1()
+                        .gap_1p5()
                         .border_t_1()
                         .border_color(c::border())
                         .bg(c::bg())
                         .child(
-                            div()
-                                .text_xs()
-                                .font_family(MONO)
-                                .truncate()
-                                .text_color(c::accent())
-                                .child(path.clone()),
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_family(MONO)
+                                        .truncate()
+                                        .text_color(c::accent())
+                                        .child(path.clone()),
+                                )
+                                .child(
+                                    Button::new("gojo-inspect-refresh")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .disabled(inspect_loading)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.inspect_selected_gojo_node(path_ref.clone(), cx);
+                                        })),
+                                ),
                         )
                         .child(
                             div()
@@ -1010,17 +1248,96 @@ impl Workspace {
                                 .child(format!("{cls} · {kids} child(ren)")),
                         )
                         .child(
-                            Button::new("gojo-ask-agent-node")
-                                .primary()
-                                .xsmall()
-                                .icon(IconName::Bot)
-                                .label("Ask Agent about Instance")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let prompt = format!(
-                                        "Inspect Roblox Studio instance `{path}` ({cls}) using Gojo tools and explain or improve it."
-                                    );
-                                    this.dispatch_gojo_prompt_to_agent(prompt, window, cx);
+                            v_flex()
+                                .id("gojo-props-scroll")
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .p_1p5()
+                                .gap_0p5()
+                                .rounded_md()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::border())
+                                .text_xs()
+                                .when(inspect_loading, |b| {
+                                    b.child(
+                                        div()
+                                            .text_color(c::text_muted())
+                                            .child("Reading live Studio properties…"),
+                                    )
+                                })
+                                .when_some(inspect_err, |b, err| {
+                                    b.child(div().text_color(c::yellow()).child(err))
+                                })
+                                .children(props.into_iter().map(|(k, v)| {
+                                    h_flex()
+                                        .gap_1p5()
+                                        .font_family(MONO)
+                                        .child(div().text_color(c::text_muted()).child(k))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_color(c::text())
+                                                .child(v),
+                                        )
+                                }))
+                                .children(attrs.into_iter().map(|(k, v)| {
+                                    h_flex()
+                                        .gap_1p5()
+                                        .font_family(MONO)
+                                        .child(
+                                            div()
+                                                .text_color(c::accent())
+                                                .child(format!("@{k}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_color(c::text())
+                                                .child(v),
+                                        )
                                 })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .when(is_script, |row| {
+                                    row.child(
+                                        Button::new("gojo-open-script-editor")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::FileText)
+                                            .label(if opening_script {
+                                                "Opening…"
+                                            } else {
+                                                "Open in Editor"
+                                            })
+                                            .disabled(opening_script)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_gojo_script_in_editor(
+                                                    path_edit.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("gojo-ask-agent-node")
+                                        .xsmall()
+                                        .when(!is_script, |b| b.primary())
+                                        .when(is_script, |b| b.ghost())
+                                        .icon(IconName::Bot)
+                                        .label("Ask Agent")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let prompt = format!(
+                                                "Inspect Roblox Studio instance `{path}` ({cls}) using Gojo tools and explain or improve it."
+                                            );
+                                            this.dispatch_gojo_prompt_to_agent(prompt, window, cx);
+                                        })),
+                                ),
                         ),
                 )
             });

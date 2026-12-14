@@ -89,6 +89,84 @@ impl ShadingMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightingPreset {
+    Studio,
+    Outdoor,
+    Rim,
+    Clay,
+}
+
+impl LightingPreset {
+    pub const ALL: [Self; 4] = [Self::Studio, Self::Outdoor, Self::Rim, Self::Clay];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Studio => "Studio",
+            Self::Outdoor => "Outdoor",
+            Self::Rim => "Rim",
+            Self::Clay => "Clay",
+        }
+    }
+
+    pub fn shader_index(self) -> u32 {
+        match self {
+            Self::Studio => 0,
+            Self::Outdoor => 1,
+            Self::Rim => 2,
+            Self::Clay => 3,
+        }
+    }
+
+    pub fn clear_rgb(self) -> [f64; 3] {
+        match self {
+            Self::Studio => [0.09, 0.10, 0.13],
+            Self::Outdoor => [0.16, 0.21, 0.28],
+            Self::Rim => [0.04, 0.04, 0.06],
+            Self::Clay => [0.13, 0.13, 0.14],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraPreset {
+    ThreeQuarter,
+    Front,
+    Side,
+    Back,
+    Top,
+}
+
+impl CameraPreset {
+    pub const ALL: [Self; 5] = [
+        Self::ThreeQuarter,
+        Self::Front,
+        Self::Side,
+        Self::Back,
+        Self::Top,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreeQuarter => "3/4",
+            Self::Front => "Front",
+            Self::Side => "Side",
+            Self::Back => "Back",
+            Self::Top => "Top",
+        }
+    }
+
+    pub fn angles(self) -> (f32, f32) {
+        match self {
+            Self::ThreeQuarter => (0.65, 0.42),
+            Self::Front => (0.0, 0.12),
+            Self::Side => (std::f32::consts::FRAC_PI_2, 0.12),
+            Self::Back => (std::f32::consts::PI, 0.12),
+            Self::Top => (0.0, 1.38),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WgslKind {
     Fragment,
     Compute,
@@ -304,25 +382,58 @@ fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
     }
 
+    let light_preset = m.mode_and_pad.y;
     let tex_albedo = textureSample(base_color_tex, mat_sampler, in.uv);
-    let albedo = tex_albedo.rgb * mat.base_color.rgb * in.color.rgb;
+    var albedo = tex_albedo.rgb * mat.base_color.rgb * in.color.rgb;
     let mr = textureSample(mr_tex, mat_sampler, in.uv);
-    let metallic = clamp(mr.b * mat.pbr_params.x, 0.0, 1.0);
-    let roughness = clamp(mr.g * mat.pbr_params.y, 0.06, 1.0);
+    var metallic = clamp(mr.b * mat.pbr_params.x, 0.0, 1.0);
+    var roughness = clamp(mr.g * mat.pbr_params.y, 0.06, 1.0);
+
+    if (light_preset == 3u) {
+        // Clay inspection mode: matte neutral gray to highlight silhouette & bevels
+        albedo = vec3<f32>(0.74, 0.72, 0.70);
+        metallic = 0.0;
+        roughness = 0.78;
+    }
 
     let v = normalize(m.camera_pos.xyz - in.world_pos);
-    let key_dir = normalize(vec3<f32>(0.55, 0.80, 0.45));
-    let fill_dir = normalize(vec3<f32>(-0.65, 0.40, 0.55));
-    let rim_dir = normalize(vec3<f32>(-0.45, 0.55, -0.75));
+    var key_dir = normalize(vec3<f32>(0.55, 0.80, 0.45));
+    var fill_dir = normalize(vec3<f32>(-0.65, 0.40, 0.55));
+    var rim_dir = normalize(vec3<f32>(-0.45, 0.55, -0.75));
+    var key_rad = vec3<f32>(2.4, 2.35, 2.25);
+    var fill_rad = vec3<f32>(0.85, 0.95, 1.15);
+    var rim_rad = vec3<f32>(0.95, 0.80, 1.15);
+    var sky = vec3<f32>(0.26, 0.30, 0.38);
+    var ground = vec3<f32>(0.10, 0.11, 0.14);
+
+    if (light_preset == 1u) {
+        // Outdoor daylight rig: warm high sun + bright sky bounce
+        key_dir = normalize(vec3<f32>(0.62, 0.92, 0.35));
+        fill_dir = normalize(vec3<f32>(-0.55, 0.65, -0.40));
+        rim_dir = normalize(vec3<f32>(0.20, 0.30, -0.90));
+        key_rad = vec3<f32>(3.1, 2.95, 2.65);
+        fill_rad = vec3<f32>(0.95, 1.18, 1.55);
+        rim_rad = vec3<f32>(0.65, 0.75, 0.95);
+        sky = vec3<f32>(0.38, 0.48, 0.65);
+        ground = vec3<f32>(0.16, 0.15, 0.13);
+    } else if (light_preset == 2u) {
+        // Dramatic rim rig: low ambient, intense edge-defining rim highlights
+        key_dir = normalize(vec3<f32>(0.45, 0.60, 0.65));
+        fill_dir = normalize(vec3<f32>(-0.75, 0.25, 0.25));
+        rim_dir = normalize(vec3<f32>(-0.50, 0.65, -0.82));
+        key_rad = vec3<f32>(2.2, 2.05, 1.95);
+        fill_rad = vec3<f32>(0.32, 0.42, 0.65);
+        rim_rad = vec3<f32>(1.65, 1.95, 2.85);
+        sky = vec3<f32>(0.11, 0.13, 0.20);
+        ground = vec3<f32>(0.04, 0.04, 0.06);
+    }
 
     var color = vec3<f32>(0.0);
-    color += eval_light(n, v, key_dir, vec3<f32>(2.4, 2.35, 2.25), albedo, metallic, roughness);
-    color += eval_light(n, v, fill_dir, vec3<f32>(0.85, 0.95, 1.15), albedo, metallic, roughness);
-    color += eval_light(n, v, rim_dir, vec3<f32>(0.95, 0.80, 1.15), albedo, metallic, roughness);
+    color += eval_light(n, v, key_dir, key_rad, albedo, metallic, roughness);
+    color += eval_light(n, v, fill_dir, fill_rad, albedo, metallic, roughness);
+    color += eval_light(n, v, rim_dir, rim_rad, albedo, metallic, roughness);
 
-    // Subtle studio hemisphere IBL ambient + specular reflection tint
-    let sky = vec3<f32>(0.26, 0.30, 0.38);
-    let ground = vec3<f32>(0.10, 0.11, 0.14);
+    // Hemisphere IBL ambient + specular reflection tint
     let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
     let r_vec = reflect(-v, n);
     let env_spec = mix(ground, sky * 1.4, r_vec.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
@@ -1373,8 +1484,13 @@ impl OrbitCamera {
     }
 
     fn reset(&mut self) {
-        self.yaw = 0.65;
-        self.pitch = 0.42;
+        self.apply_preset(CameraPreset::ThreeQuarter);
+    }
+
+    fn apply_preset(&mut self, preset: CameraPreset) {
+        let (yaw, pitch) = preset.angles();
+        self.yaw = yaw;
+        self.pitch = pitch;
         self.target = self.default_target;
         self.distance = self.default_distance;
     }
@@ -1405,6 +1521,7 @@ struct SharedState {
     auto_orbit: bool,
     show_grid: bool,
     shading: ShadingMode,
+    lighting: LightingPreset,
     size: (u32, u32),
     resize_dirty: bool,
     redraw_dirty: bool,
@@ -1416,6 +1533,7 @@ struct SharedState {
     pending_snapshot: Option<PathBuf>,
     reset_time: bool,
     reset_camera: bool,
+    pending_camera_preset: Option<CameraPreset>,
     camera: OrbitCamera,
     mouse_xy: [f32; 2],
     mouse_down: bool,
@@ -1503,6 +1621,7 @@ impl GpuViewportHost {
                     auto_orbit: false,
                     show_grid: true,
                     shading: ShadingMode::Lit,
+                    lighting: LightingPreset::Studio,
                     size: (px_w as u32, px_h as u32),
                     resize_dirty: false,
                     redraw_dirty: true,
@@ -1518,6 +1637,7 @@ impl GpuViewportHost {
                     pending_snapshot: None,
                     reset_time: false,
                     reset_camera: false,
+                    pending_camera_preset: None,
                     camera,
                     mouse_xy: [0.0, 0.0],
                     mouse_down: false,
@@ -1684,6 +1804,22 @@ impl GpuViewportHost {
         self.shared.notify();
     }
 
+    pub fn set_lighting(&self, lighting: LightingPreset) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.lighting = lighting;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_camera_preset(&self, preset: CameraPreset) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pending_camera_preset = Some(preset);
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
     pub fn set_auto_orbit(&self, auto_orbit: bool) {
         if let Ok(mut st) = self.shared.state.lock() {
             st.auto_orbit = auto_orbit;
@@ -1774,6 +1910,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             auto_orbit,
             show_grid,
             shading,
+            lighting,
             size,
             resize_dirty,
             pending_shader,
@@ -1806,6 +1943,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                     || st.dispatch_requested
                     || st.reset_time
                     || st.reset_camera
+                    || st.pending_camera_preset.is_some()
                     || (st.visible && st.redraw_dirty);
 
                 if has_work || animating {
@@ -1817,7 +1955,9 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 };
             }
 
-            if st.reset_camera {
+            if let Some(preset) = st.pending_camera_preset.take() {
+                st.camera.apply_preset(preset);
+            } else if st.reset_camera {
                 st.camera.reset();
             }
             let out = (
@@ -1827,6 +1967,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 st.auto_orbit,
                 st.show_grid,
                 st.shading,
+                st.lighting,
                 st.size,
                 st.resize_dirty,
                 st.pending_shader.take(),
@@ -1900,6 +2041,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 &dest,
                 mode,
                 shading,
+                lighting,
                 show_grid,
                 elapsed_time,
                 frame_index,
@@ -1917,6 +2059,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             engine.render_frame(
                 mode,
                 shading,
+                lighting,
                 show_grid,
                 elapsed_time,
                 frame_index,
@@ -2753,6 +2896,7 @@ impl GpuEngine {
         height: u32,
         mode: GpuMode,
         shading: ShadingMode,
+        lighting: LightingPreset,
         show_grid: bool,
         elapsed: f32,
         frame: u32,
@@ -2803,10 +2947,11 @@ impl GpuEngine {
                 let uniforms = ModelUniforms {
                     mvp,
                     camera_pos: [eye[0], eye[1], eye[2], 1.0],
-                    mode_and_pad: [shading.shader_index(), 0, 0, 0],
+                    mode_and_pad: [shading.shader_index(), lighting.shader_index(), 0, 0],
                 };
                 self.queue
                     .write_buffer(&self.model_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+                let [bg_r, bg_g, bg_b] = lighting.clear_rgb();
 
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("model-pass"),
@@ -2816,9 +2961,9 @@ impl GpuEngine {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.09,
-                                g: 0.10,
-                                b: 0.13,
+                                r: bg_r,
+                                g: bg_g,
+                                b: bg_b,
                                 a: 1.0,
                             }),
                             store: wgpu::StoreOp::Store,
@@ -2911,6 +3056,7 @@ impl GpuEngine {
         &mut self,
         mode: GpuMode,
         shading: ShadingMode,
+        lighting: LightingPreset,
         show_grid: bool,
         elapsed: f32,
         frame: u32,
@@ -2946,6 +3092,7 @@ impl GpuEngine {
             self.config.height,
             mode,
             shading,
+            lighting,
             show_grid,
             elapsed,
             frame,
@@ -2963,6 +3110,7 @@ impl GpuEngine {
         dest: &Path,
         mode: GpuMode,
         shading: ShadingMode,
+        lighting: LightingPreset,
         show_grid: bool,
         elapsed: f32,
         frame: u32,
@@ -3009,6 +3157,7 @@ impl GpuEngine {
             height,
             mode,
             shading,
+            lighting,
             show_grid,
             elapsed,
             frame,
@@ -3760,5 +3909,18 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("[00] 0.0000"));
         assert!(lines[0].contains("[02] 1.0000 (0x3f800000)"));
+    }
+
+    #[test]
+    fn maps_lighting_and_camera_presets() {
+        assert_eq!(LightingPreset::Studio.shader_index(), 0);
+        assert_eq!(LightingPreset::Outdoor.shader_index(), 1);
+        assert_eq!(LightingPreset::Rim.shader_index(), 2);
+        assert_eq!(LightingPreset::Clay.shader_index(), 3);
+        let mut cam = OrbitCamera::for_bounds([0.0, 0.0, 0.0], 2.0);
+        cam.apply_preset(CameraPreset::Top);
+        assert!(cam.pitch > 1.3);
+        cam.apply_preset(CameraPreset::Back);
+        assert!((cam.yaw - std::f32::consts::PI).abs() < 1e-4);
     }
 }

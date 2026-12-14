@@ -130,8 +130,68 @@ $common = @(
     "/win32manifest:$manifestOut",
     '/reference:System.Windows.Forms.dll',
     '/reference:System.Drawing.dll',
+    '/reference:System.IO.Compression.dll',
+    '/reference:System.IO.Compression.FileSystem.dll',
     '/reference:Microsoft.CSharp.dll'
 )
+
+# Optionally bundle Velum Forge (clean source tree without .venv / projects / .git)
+# so fresh Windows installs ship with Forge ready out of the box.
+$forgeZip = Join-Path $obj 'velum-forge.zip'
+if (Test-Path $forgeZip) { Remove-Item $forgeZip -Force }
+$forgeSrc = Join-Path $workspaceRoot 'velum-forge'
+if (-not (Test-Path (Join-Path $forgeSrc 'velum_forge\studio_server.py'))) {
+    try {
+        & git -C $workspaceRoot submodule update --init --depth 1 velum-forge 2>$null
+    } catch {}
+}
+if (-not (Test-Path (Join-Path $forgeSrc 'velum_forge\studio_server.py'))) {
+    $forgeCloneTmp = Join-Path $obj 'forge-src-clone'
+    if (Test-Path $forgeCloneTmp) { Remove-Item $forgeCloneTmp -Recurse -Force }
+    try {
+        & git clone --branch main --depth 1 https://github.com/velumix/velum-forge.git $forgeCloneTmp 2>$null
+        if (Test-Path (Join-Path $forgeCloneTmp 'velum_forge\studio_server.py')) {
+            $forgeSrc = $forgeCloneTmp
+        }
+    } catch {}
+}
+$forgeResourceArgs = @()
+if (Test-Path (Join-Path $forgeSrc 'velum_forge\studio_server.py')) {
+    $forgeStage = Join-Path $obj 'forge-stage'
+    if (Test-Path $forgeStage) { Remove-Item $forgeStage -Recurse -Force }
+    New-Item -ItemType Directory -Force $forgeStage | Out-Null
+
+    $skipDirs = @('.git', '.venv', '__pycache__', '.pytest_cache', 'projects', 'dist', 'build', '.mypy_cache')
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($forgeSrc)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $rel = $cur.Substring($forgeSrc.Length).TrimStart('\', '/')
+        $dst = if ([string]::IsNullOrEmpty($rel)) { $forgeStage } else { Join-Path $forgeStage $rel }
+        New-Item -ItemType Directory -Force $dst | Out-Null
+        foreach ($d in Get-ChildItem -Path $cur -Directory -Force -ErrorAction SilentlyContinue) {
+            if ($skipDirs -contains $d.Name) { continue }
+            $stack.Push($d.FullName)
+        }
+        foreach ($f in Get-ChildItem -Path $cur -File -Force -ErrorAction SilentlyContinue) {
+            if ($f.Extension -in @('.pyc', '.pyo')) { continue }
+            if ($f.Name -eq '.git') { continue }
+            Copy-Item -Path $f.FullName -Destination (Join-Path $dst $f.Name) -Force
+        }
+    }
+
+    # Record current Velum Forge commit SHA so startup auto-update knows the bundled baseline.
+    try {
+        $forgeSha = (& git -C $forgeSrc rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($forgeSha)) {
+            [System.IO.File]::WriteAllText((Join-Path $forgeStage '.velum-forge-commit'), $forgeSha.Trim(), [System.Text.UTF8Encoding]::new($false))
+        }
+    } catch {}
+
+    Compress-Archive -Path (Join-Path $forgeStage '*') -DestinationPath $forgeZip -CompressionLevel Optimal -Force
+    $forgeResourceArgs = @("/resource:$forgeZip,velum-forge.zip")
+    Write-Host "Bundled Velum Forge payload: $([math]::Round((Get-Item $forgeZip).Length / 1KB, 1)) KB"
+}
 
 # Slim uninstaller first: the same program without embedded payload/logo,
 # so the installed uninstall.exe is kilobytes, not a second copy of the app.
@@ -145,6 +205,7 @@ $out = Join-Path $dist 'VelumCodeGPUI-Setup.exe'
     "/resource:$payloadObj,payload.exe" `
     "/resource:$(Join-Path $root 'assets\velum.png'),logo.png" `
     "/resource:$slim,uninstall.exe" `
+    @forgeResourceArgs `
     "/out:$out" `
     (Join-Path $PSScriptRoot 'Setup.cs') $versionInfoCs
 if ($LASTEXITCODE -ne 0) { throw "csc (setup) failed with exit code $LASTEXITCODE" }

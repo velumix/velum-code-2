@@ -173,6 +173,132 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            ForgeEvent::SendToRoblox {
+                asset_name,
+                title,
+                model_path,
+                staged_dir,
+                textures,
+                dimensions_studs,
+            } => {
+                self.explorer.update(cx, |e, cx| e.refresh(cx));
+                let staged_str = staged_dir.display().to_string();
+                let mesh_str = model_path.display().to_string();
+                let tex_count = textures.len();
+                let [sx, sy, sz] = dimensions_studs.unwrap_or([4.0, 4.0, 4.0]);
+                let sx = sx.clamp(0.2, 200.0);
+                let sy = sy.clamp(0.2, 200.0);
+                let sz = sz.clamp(0.2, 200.0);
+
+                let Some(app) = self.app_handle() else {
+                    self.notifications.push(Notification {
+                        tab: None,
+                        text: format!(
+                            "Staged '{title}' ({tex_count} PBR maps) in {staged_str} for Roblox Studio 3D Importer."
+                        ),
+                        error: false,
+                    });
+                    cx.notify();
+                    return;
+                };
+
+                let safe_name = serde_json::to_string(asset_name).unwrap_or_else(|_| "\"ForgeAsset\"".into());
+                let safe_title = serde_json::to_string(title).unwrap_or_else(|_| "\"Forge Asset\"".into());
+                let safe_staged = serde_json::to_string(&staged_str).unwrap_or_else(|_| "\"\"".into());
+                let safe_mesh = serde_json::to_string(&mesh_str).unwrap_or_else(|_| "\"\"".into());
+                let luau = format!(
+                    r#"local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local root = ReplicatedStorage:FindFirstChild("VelumForgeAssets")
+if not root then
+	root = Instance.new("Folder")
+	root.Name = "VelumForgeAssets"
+	root.Parent = ReplicatedStorage
+end
+local assetName = {safe_name}
+local entry = root:FindFirstChild(assetName)
+if not entry then
+	entry = Instance.new("Folder")
+	entry.Name = assetName
+	entry.Parent = root
+end
+entry:SetAttribute("Title", {safe_title})
+entry:SetAttribute("StagedDir", {safe_staged})
+entry:SetAttribute("PrimaryMesh", {safe_mesh})
+entry:SetAttribute("TextureCount", {tex_count})
+entry:SetAttribute("ExportedBy", "VelumForge")
+entry:SetAttribute("BoundsStuds", Vector3.new({sx:.2}, {sy:.2}, {sz:.2}))
+
+local previewRoot = workspace:FindFirstChild("VelumForgePreview")
+if not previewRoot then
+	previewRoot = Instance.new("Folder")
+	previewRoot.Name = "VelumForgePreview"
+	previewRoot.Parent = workspace
+end
+local proxyName = assetName .. "_BoundsProxy"
+local proxy = previewRoot:FindFirstChild(proxyName)
+if not proxy or not proxy:IsA("BasePart") then
+	if proxy then proxy:Destroy() end
+	proxy = Instance.new("Part")
+	proxy.Name = proxyName
+	proxy.Anchored = true
+	proxy.CanCollide = false
+	proxy.Material = Enum.Material.ForceField
+	proxy.Transparency = 0.65
+	proxy.Color = Color3.fromRGB(92, 164, 255)
+	proxy.Parent = previewRoot
+end
+proxy.Size = Vector3.new({sx:.2}, {sy:.2}, {sz:.2})
+proxy.CFrame = CFrame.new(0, {sy:.2} * 0.5, 0)
+proxy:SetAttribute("PrimaryMesh", {safe_mesh})
+proxy:SetAttribute("StagedDir", {safe_staged})
+return "Staged " .. assetName .. " in ReplicatedStorage.VelumForgeAssets + Workspace.VelumForgePreview (" .. string.format("%.2fx%.2fx%.2f studs", {sx:.2}, {sy:.2}, {sz:.2}) .. ")" "#
+                );
+
+                let title_owned = title.clone();
+                let staged_owned = staged_str.clone();
+                let (tx, rx) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(backend::gojo_execute_luau(&app, &luau));
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(res) = rx.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(val) => {
+                                let studio_msg = val["output"]
+                                    .as_str()
+                                    .unwrap_or("Staged in Roblox Studio.")
+                                    .to_owned();
+                                let full_msg = format!(
+                                    "Forge -> Roblox Studio: {studio_msg} (files in {staged_owned}; use Import 3D for the mesh)."
+                                );
+                                this.gojo_hub.last_sync_output = Some((full_msg.clone(), false));
+                                this.notifications.push(Notification {
+                                    tab: None,
+                                    text: full_msg,
+                                    error: false,
+                                });
+                            }
+                            Err(_) => {
+                                let msg = format!(
+                                    "Staged '{title_owned}' ({tex_count} PBR maps) in {staged_owned}. Connect Roblox Studio (Gojo) to auto-place the scale proxy."
+                                );
+                                this.gojo_hub.last_sync_output = Some((msg.clone(), false));
+                                this.notifications.push(Notification {
+                                    tab: None,
+                                    text: msg,
+                                    error: false,
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            }
             ForgeEvent::ToggleAgentDock => {
                 self.agent_dock_open = !self.agent_dock_open;
                 self.save_shell_preferences();

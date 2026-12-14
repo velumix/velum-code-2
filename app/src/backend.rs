@@ -856,6 +856,27 @@ pub fn gojo_install_plugin() -> Result<String, String> {
     headless::gojo_install_plugin()
 }
 
+pub fn gojo_inspect_instance(app: &AppHandle, path: &str) -> Result<Value, String> {
+    headless::gojo_inspect_instance(app, path)
+}
+
+pub fn gojo_pull_single_script(
+    app: &AppHandle,
+    workspace: &str,
+    path: &str,
+) -> Result<Value, String> {
+    headless::gojo_pull_single_script(app, workspace, path)
+}
+
+pub fn gojo_push_single_file(
+    app: &AppHandle,
+    workspace: &str,
+    file_path: &str,
+    create_missing: bool,
+) -> Result<Value, String> {
+    headless::gojo_push_single_file(app, workspace, file_path, create_missing)
+}
+
 pub fn gojo_snapshot(app: &AppHandle, workspace: &str, label: &str) -> Result<Value, String> {
     headless::gojo_snapshot(app, workspace, label)
 }
