@@ -74,6 +74,23 @@ pub fn glass_highlight() -> AnyElement {
         .into_any_element()
 }
 
+/// A small glass pill container (status chips in pane headers): gradient
+/// fill, softened border, top highlight. Add content as children.
+pub fn glass_pill() -> Div {
+    h_flex()
+        .relative()
+        .overflow_hidden()
+        .gap_1()
+        .items_center()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .border_1()
+        .border_color(glass_border())
+        .bg(glass_fill())
+        .child(glass_highlight())
+}
+
 /// Semantic tones shared by glass badges and panel accents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassTone {

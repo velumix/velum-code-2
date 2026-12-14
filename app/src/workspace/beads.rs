@@ -280,12 +280,7 @@ impl Workspace {
                     .child("Velum Beads · Rust Gas Town"),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c::element())
+                crate::glass::glass_pill()
                     .child(
                         div()
                             .size(px(6.))

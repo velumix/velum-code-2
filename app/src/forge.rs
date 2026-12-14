@@ -870,23 +870,13 @@ impl ForgePane {
                     .child("Velum Forge"),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c::element())
+                crate::glass::glass_pill()
                     .child(div().size(px(6.)).rounded_full().bg(status_color))
                     .child(div().text_color(status_color).child(status_label)),
             )
             .when_some(self.agent_live_label.clone(), |d, lbl| {
                 d.child(
-                    h_flex()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(c::element_selected())
+                    crate::glass::glass_pill()
                         .child(Icon::new(IconName::Bot).xsmall().text_color(c::accent()))
                         .child(
                             div()
@@ -899,12 +889,7 @@ impl ForgePane {
             })
             .child(div().flex_1())
             .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c::element())
+                crate::glass::glass_pill()
                     .child(Icon::new(IconName::Github).xsmall().text_color(git_color))
                     .child(div().text_color(git_color).child(git_label)),
             )
