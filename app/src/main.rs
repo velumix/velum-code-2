@@ -9,6 +9,7 @@ mod explorer;
 mod ext_host;
 mod extensions;
 mod forge;
+mod glass;
 mod gpu_viewport;
 mod jupyter;
 mod languages;
@@ -31,6 +32,7 @@ mod updater;
 mod watcher;
 mod workspace;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -415,6 +417,13 @@ struct Workspace {
     gojo_notice: Option<(String, bool)>,
     /// Built-in standalone Velum Forge 3D Asset Studio state.
     forge_menu_open: bool,
+    /// Experimental GlassPanel showcase visibility (title-bar `Glass` chip).
+    glass_demo_open: bool,
+    /// Native `wgpu` glass shader stage hosted by the Glass showcase.
+    glass_gpu: Rc<RefCell<Option<gpu_viewport::GpuViewportHost>>>,
+    glass_gpu_error: Rc<RefCell<Option<String>>>,
+    glass_gpu_tone: Rc<RefCell<glass::GlassTone>>,
+    glass_tone: glass::GlassTone,
     forge_busy: bool,
     forge_notice: Option<(String, bool)>,
     forge_report: Option<backend::ForgeDoctorReport>,
@@ -1758,6 +1767,11 @@ impl Workspace {
             gojo_busy: false,
             gojo_notice: None,
             forge_menu_open: false,
+            glass_demo_open: false,
+            glass_gpu: Rc::new(RefCell::new(None)),
+            glass_gpu_error: Rc::new(RefCell::new(None)),
+            glass_gpu_tone: Rc::new(RefCell::new(glass::GlassTone::Accent)),
+            glass_tone: glass::GlassTone::Accent,
             forge_busy: false,
             forge_notice: None,
             forge_report: None,
@@ -2400,6 +2414,7 @@ impl Render for Workspace {
             .child(self.branch_menu_panel(cx))
             .child(self.gojo_menu_panel(cx))
             .child(self.forge_menu_panel(cx))
+            .child(self.glass_demo_panel(cx))
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))

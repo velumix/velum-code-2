@@ -209,6 +209,14 @@ impl Workspace {
                             this.open_view(ViewKind::Beads, cx);
                         })),
                     )
+                    .child(
+                        chip("glass-chip", IconName::Eye, "Glass".into(), c::accent())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.glass_demo_open = !this.glass_demo_open;
+                                cx.notify();
+                            })),
+                    )
                     .when_some(
                         match &self.update_state {
                             updater::UpdateState::Available(info) => {
