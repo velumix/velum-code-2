@@ -353,8 +353,7 @@ fn read_memories_unlocked(workspace: &Path) -> Result<Vec<MemoryEntry>, String> 
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let raw =
-        fs::read_to_string(&path).map_err(|e| format!("Failed to read memory.jsonl: {e}"))?;
+    let raw = fs::read_to_string(&path).map_err(|e| format!("Failed to read memory.jsonl: {e}"))?;
     let mut out = Vec::new();
     for (line_no, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -1209,7 +1208,8 @@ pub fn builtin_molecule(name: &str) -> Option<MoleculeTemplate> {
                 MoleculeStepSpec {
                     key: "spec".into(),
                     title: "Define architecture & interface contract".into(),
-                    description: "Clarify data structures, edge cases, and acceptance tests.".into(),
+                    description: "Clarify data structures, edge cases, and acceptance tests."
+                        .into(),
                     kind: BeadKind::Task,
                     priority: 1,
                     after: vec![],
@@ -1272,7 +1272,8 @@ pub fn builtin_molecule(name: &str) -> Option<MoleculeTemplate> {
         }),
         "3d-asset-forge" | "forge" => Some(MoleculeTemplate {
             name: "3d-asset-forge".into(),
-            description: "Velum Forge software-first zero-token 3D asset production pipeline".into(),
+            description: "Velum Forge software-first zero-token 3D asset production pipeline"
+                .into(),
             steps: vec![
                 MoleculeStepSpec {
                     key: "refs".into(),

@@ -1046,9 +1046,7 @@ fn call(
                 "show" => crate::beads::show_bead(&scope.workspace, string("id")),
                 "list" => {
                     let st = match args["status"].as_str() {
-                        Some(raw) if !raw.is_empty() => {
-                            Some(crate::beads::BeadStatus::parse(raw)?)
-                        }
+                        Some(raw) if !raw.is_empty() => Some(crate::beads::BeadStatus::parse(raw)?),
                         _ => None,
                     };
                     let kd = match args["kind"].as_str() {
@@ -1192,12 +1190,8 @@ fn call(
                             .collect()
                     })
                     .unwrap_or_default();
-                let entry = crate::beads::remember(
-                    &scope.workspace,
-                    string("key"),
-                    string("fact"),
-                    tags,
-                )?;
+                let entry =
+                    crate::beads::remember(&scope.workspace, string("key"), string("fact"), tags)?;
                 serde_json::to_value(entry).map_err(|e| e.to_string())
             }
             "recall" => {
