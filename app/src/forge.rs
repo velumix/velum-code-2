@@ -1853,7 +1853,9 @@ fn parse_ipc_command(raw: &str) -> Result<ForgeIpcCommand, serde_json::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::Path;
+
+    use super::{is_safe_tar_rel_path, parse_ipc_command, ForgeIpcCommand};
 
     #[test]
     fn parses_send_to_agent_ipc() {
