@@ -7,7 +7,7 @@ use std::{
     process,
 };
 use velum_code_lib::beads::{
-    self, BeadKind, BeadStatus, CreateBeadInput, DepKind, MoleculeTemplate,
+    self, BeadKind, BeadStatus, CreateBeadInput, DepKind, MoleculeTemplate, UpdateBeadInput,
 };
 
 fn usage() -> &'static str {
@@ -22,20 +22,29 @@ COMMANDS:
          [--parent <ID>] [--desc <TEXT>] [--label <TAG>] [--blocked-by <ID>]
   list [--status open|in_progress|blocked|closed] [--kind <KIND>] [--query <Q>]
   ready [--limit <N>]
+  search <QUERY> [--limit <N>]
   show <ID>
-  dep add <BEAD_ID> <TARGET_ID> [--kind blocks|parent_child|related|discovered_from]
+  update <ID> [--title <T>] [--desc <D>] [--status <S>] [-p 0..4] [--parent <P>]
+  reopen <ID>
+  dep add|rm <BEAD_ID> <TARGET_ID> [--kind blocks|parent_child|related|discovered_from]
+  convoy create <TITLE> [--desc <D>] [-p 0..4] [--bead <ID>]...
   claim <ID> --agent <NAME>
   release <ID>
   note <ID> <TEXT>
   close <ID> [--summary <TEXT>] [--burn]
   hook pin <AGENT> <BEAD_ID> [--role <ROLE>] [--branch <BR>] [--note <TEXT>]
-  hook check <AGENT>
-  hook clear <AGENT>
-  hook list
+  hook check|clear|list [AGENT]
+  mail send <FROM> <TO> <SUBJECT> [--body <B>] [--bead <ID>]
+  mail read [--agent <A>] [--all]
+  mail ack <MAIL_ID>
+  agent register <NAME> [--role <ROLE>]
+  agent list
   mol pour <TEMPLATE_OR_JSON_FILE> --title <TITLE> [-p 0..4]
   remember <KEY> <FACT> [--tag <TAG>]
   recall [QUERY]
   forget <KEY>
+  sync
+  hooks-install [--agents-md]
   compact
   prime [--agent <NAME>]"
 }
@@ -155,28 +164,184 @@ fn run(workspace: &Path, cmd: &str, args: &[String]) -> Result<Value, String> {
             let list = beads::ready_beads(workspace, limit)?;
             serde_json::to_value(list).map_err(|e| e.to_string())
         }
+        "search" => {
+            let pos = positional_args(args, &["--limit", "-n"]);
+            let q = pos.join(" ");
+            let limit = flag_value(args, &["--limit", "-n"])
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            let hits = beads::search_fts(workspace, &q, limit)?;
+            serde_json::to_value(hits).map_err(|e| e.to_string())
+        }
         "show" => {
             let id = args
                 .first()
                 .ok_or_else(|| "Usage: vbd show <ID>".to_string())?;
             beads::show_bead(workspace, id)
         }
+        "update" => {
+            let pos = positional_args(
+                args,
+                &[
+                    "--title",
+                    "--desc",
+                    "-d",
+                    "--status",
+                    "-s",
+                    "-p",
+                    "--priority",
+                    "--parent",
+                    "--label",
+                    "-l",
+                ],
+            );
+            let id = pos
+                .first()
+                .ok_or_else(|| "Usage: vbd update <ID> [--title T] [--status S] [-p N]".into())?;
+            let status = match flag_value(args, &["--status", "-s"]) {
+                Some(raw) => Some(BeadStatus::parse(&raw)?),
+                None => None,
+            };
+            let labels_vec = flag_values(args, &["--label", "-l"]);
+            let labels = if labels_vec.is_empty() {
+                None
+            } else {
+                Some(labels_vec)
+            };
+            let bead = beads::update_bead(
+                workspace,
+                id,
+                UpdateBeadInput {
+                    title: flag_value(args, &["--title"]),
+                    description: flag_value(args, &["--desc", "-d"]),
+                    status,
+                    priority: flag_value(args, &["-p", "--priority"])
+                        .and_then(|s| s.parse::<u8>().ok()),
+                    labels,
+                    parent_id: flag_value(args, &["--parent"]),
+                },
+            )?;
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        "reopen" => {
+            let id = args
+                .first()
+                .ok_or_else(|| "Usage: vbd reopen <ID>".to_string())?;
+            let bead = beads::reopen_bead(workspace, id)?;
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
         "dep" => {
             let sub = args.first().map(String::as_str).unwrap_or("");
-            if sub != "add" {
-                return Err("Usage: vbd dep add <BEAD_ID> <TARGET_ID> [--kind blocks]".into());
+            if sub != "add" && sub != "rm" {
+                return Err("Usage: vbd dep add|rm <BEAD_ID> <TARGET_ID> [--kind blocks]".into());
             }
             let rest = &args[1..];
             let pos = positional_args(rest, &["--kind", "-k"]);
             if pos.len() < 2 {
-                return Err("Usage: vbd dep add <BEAD_ID> <TARGET_ID> [--kind blocks]".into());
+                return Err("Usage: vbd dep add|rm <BEAD_ID> <TARGET_ID> [--kind blocks]".into());
             }
-            let kind = match flag_value(rest, &["--kind", "-k"]) {
-                Some(raw) => DepKind::parse(&raw)?,
-                None => DepKind::Blocks,
+            let kind_opt = match flag_value(rest, &["--kind", "-k"]) {
+                Some(raw) => Some(DepKind::parse(&raw)?),
+                None => None,
             };
-            let bead = beads::add_dependency(workspace, &pos[0], &pos[1], kind)?;
+            let bead = if sub == "rm" {
+                beads::remove_dependency(workspace, &pos[0], &pos[1], kind_opt)?
+            } else {
+                beads::add_dependency(
+                    workspace,
+                    &pos[0],
+                    &pos[1],
+                    kind_opt.unwrap_or(DepKind::Blocks),
+                )?
+            };
             serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        "convoy" => {
+            let sub = args.first().map(String::as_str).unwrap_or("");
+            if sub != "create" {
+                return Err(
+                    "Usage: vbd convoy create <TITLE> [--desc D] [-p N] [--bead ID]...".into(),
+                );
+            }
+            let rest = &args[1..];
+            let pos = positional_args(rest, &["--desc", "-d", "-p", "--priority", "--bead", "-b"]);
+            let title = pos
+                .first()
+                .ok_or_else(|| "Usage: vbd convoy create <TITLE>".to_string())?;
+            let desc = flag_value(rest, &["--desc", "-d"]).unwrap_or_default();
+            let prio = flag_value(rest, &["-p", "--priority"])
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(1);
+            let ids = flag_values(rest, &["--bead", "-b"]);
+            beads::create_convoy(workspace, title, &desc, prio, &ids)
+        }
+        "mail" => {
+            let sub = args.first().map(String::as_str).unwrap_or("read");
+            let rest = if args.is_empty() { &[] } else { &args[1..] };
+            match sub {
+                "send" => {
+                    let pos = positional_args(rest, &["--body", "-b", "--bead"]);
+                    if pos.len() < 3 {
+                        return Err(
+                            "Usage: vbd mail send <FROM> <TO> <SUBJECT> [--body B] [--bead ID]"
+                                .into(),
+                        );
+                    }
+                    let msg = beads::send_mail(
+                        workspace,
+                        &pos[0],
+                        &pos[1],
+                        &pos[2],
+                        &flag_value(rest, &["--body", "-b"]).unwrap_or_default(),
+                        flag_value(rest, &["--bead"]).as_deref(),
+                    )?;
+                    serde_json::to_value(msg).map_err(|e| e.to_string())
+                }
+                "read" => {
+                    let agent = flag_value(rest, &["--agent", "-a"]);
+                    let unread_only = !has_flag(rest, &["--all"]);
+                    let msgs = beads::read_mail(workspace, agent.as_deref(), unread_only)?;
+                    serde_json::to_value(msgs).map_err(|e| e.to_string())
+                }
+                "ack" => {
+                    let id = rest
+                        .first()
+                        .ok_or_else(|| "Usage: vbd mail ack <MAIL_ID>".to_string())?;
+                    let acked = beads::ack_mail(workspace, id)?;
+                    Ok(json!({ "ok": true, "id": id, "acked": acked }))
+                }
+                other => Err(format!(
+                    "Unknown mail subcommand `{other}`. Use: send, read, ack."
+                )),
+            }
+        }
+        "agent" => {
+            let sub = args.first().map(String::as_str).unwrap_or("list");
+            let rest = if args.is_empty() { &[] } else { &args[1..] };
+            match sub {
+                "register" => {
+                    let pos = positional_args(rest, &["--role", "-r"]);
+                    let name = pos
+                        .first()
+                        .ok_or_else(|| "Usage: vbd agent register <NAME> [--role R]".to_string())?;
+                    let role = flag_value(rest, &["--role", "-r"])
+                        .unwrap_or_else(|| "polecat".to_string());
+                    let ag = beads::register_agent(workspace, name, &role)?;
+                    serde_json::to_value(ag).map_err(|e| e.to_string())
+                }
+                "list" => {
+                    let list = beads::list_agents(workspace)?;
+                    serde_json::to_value(list).map_err(|e| e.to_string())
+                }
+                other => Err(format!(
+                    "Unknown agent subcommand `{other}`. Use: register, list."
+                )),
+            }
+        }
+        "sync" => beads::reconcile_jsonl(workspace),
+        "hooks-install" => {
+            let agents_md = has_flag(args, &["--agents-md"]);
+            beads::install_git_hooks(workspace, agents_md)
         }
         "claim" => {
             let pos = positional_args(args, &["--agent", "-a"]);

@@ -29,7 +29,9 @@ use std::{
 const BEADS_DIR: &str = ".beads";
 const BEADS_JSONL: &str = "beads.jsonl";
 const MEMORY_JSONL: &str = "memory.jsonl";
+const MAIL_JSONL: &str = "mail.jsonl";
 const HOOKS_JSON: &str = "hooks.json";
+const AGENTS_JSON: &str = "agents.json";
 const CONFIG_JSON: &str = "config.json";
 const CACHE_DB: &str = "cache.db";
 
@@ -204,6 +206,48 @@ pub struct AgentHook {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MailMessage {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default)]
+    pub bead_id: Option<String>,
+    #[serde(default)]
+    pub acked: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentIdentity {
+    pub name: String,
+    pub role: String,
+    pub status: String,
+    #[serde(default)]
+    pub active_bead: Option<String>,
+    #[serde(default)]
+    pub completed_count: u64,
+    pub last_seen_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateBeadInput {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub status: Option<BeadStatus>,
+    #[serde(default)]
+    pub priority: Option<u8>,
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BeadsConfig {
     pub prefix: String,
     pub version: u32,
@@ -287,6 +331,14 @@ fn memory_jsonl_path(workspace: &Path) -> PathBuf {
 
 fn hooks_json_path(workspace: &Path) -> PathBuf {
     beads_dir(workspace).join(HOOKS_JSON)
+}
+
+fn mail_jsonl_path(workspace: &Path) -> PathBuf {
+    beads_dir(workspace).join(MAIL_JSONL)
+}
+
+fn agents_json_path(workspace: &Path) -> PathBuf {
+    beads_dir(workspace).join(AGENTS_JSON)
 }
 
 fn cache_db_path(workspace: &Path) -> PathBuf {
@@ -396,6 +448,93 @@ fn write_hooks_unlocked(
     crate::storage::write_bytes(&hooks_json_path(workspace), raw.as_bytes())
 }
 
+fn read_mail_unlocked(workspace: &Path) -> Result<Vec<MailMessage>, String> {
+    let path = mail_jsonl_path(workspace);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| format!("Failed to read mail.jsonl: {e}"))?;
+    let mut out = Vec::new();
+    for (line_no, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: MailMessage = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON in mail.jsonl line {}: {e}", line_no + 1))?;
+        out.push(msg);
+    }
+    Ok(out)
+}
+
+fn write_mail_unlocked(workspace: &Path, msgs: &mut [MailMessage]) -> Result<(), String> {
+    msgs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    let mut buf = String::new();
+    for m in msgs.iter() {
+        let line = serde_json::to_string(m).map_err(|e| e.to_string())?;
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    crate::storage::write_bytes(&mail_jsonl_path(workspace), buf.as_bytes())
+}
+
+fn read_agents_unlocked(workspace: &Path) -> Result<BTreeMap<String, AgentIdentity>, String> {
+    let path = agents_json_path(workspace);
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| format!("Failed to read agents.json: {e}"))?;
+    serde_json::from_str::<BTreeMap<String, AgentIdentity>>(&raw)
+        .map_err(|e| format!("Invalid agents.json: {e}"))
+}
+
+fn write_agents_unlocked(
+    workspace: &Path,
+    agents: &BTreeMap<String, AgentIdentity>,
+) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(agents).map_err(|e| e.to_string())?;
+    crate::storage::write_bytes(&agents_json_path(workspace), raw.as_bytes())
+}
+
+fn touch_agent_unlocked(
+    workspace: &Path,
+    name: &str,
+    role: Option<&str>,
+    status: &str,
+    active_bead: Option<Option<String>>,
+    inc_completed: bool,
+) {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let Ok(mut agents) = read_agents_unlocked(workspace) else {
+        return;
+    };
+    let entry = agents
+        .entry(clean.to_string())
+        .or_insert_with(|| AgentIdentity {
+            name: clean.to_string(),
+            role: role.unwrap_or("polecat").trim().to_string(),
+            status: status.to_string(),
+            active_bead: None,
+            completed_count: 0,
+            last_seen_at: now_iso(),
+        });
+    if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.role = r.to_string();
+    }
+    entry.status = status.to_string();
+    if let Some(ab) = active_bead {
+        entry.active_bead = ab;
+    }
+    if inc_completed {
+        entry.completed_count += 1;
+    }
+    entry.last_seen_at = now_iso();
+    let _ = write_agents_unlocked(workspace, &agents);
+}
+
 fn jsonl_digest(workspace: &Path) -> String {
     let bytes = fs::read(beads_jsonl_path(workspace)).unwrap_or_default();
     let hash = Sha256::digest(&bytes);
@@ -431,6 +570,12 @@ fn open_cache_db(workspace: &Path) -> Result<Connection, String> {
              kind TEXT NOT NULL,
              PRIMARY KEY (src_id, target_id, kind)
          );
+         CREATE VIRTUAL TABLE IF NOT EXISTS beads_fts USING fts5(
+             id UNINDEXED,
+             title,
+             description,
+             labels
+         );
          CREATE INDEX IF NOT EXISTS idx_beads_status_prio ON beads (status, priority, created_at);
          CREATE INDEX IF NOT EXISTS idx_deps_target ON deps (target_id, kind);",
     )
@@ -446,8 +591,11 @@ fn rebuild_sqlite_cache(workspace: &Path, beads: &[Bead]) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM beads", [])
         .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM beads_fts", [])
+        .map_err(|e| e.to_string())?;
     for b in beads {
         let labels_json = serde_json::to_string(&b.labels).unwrap_or_else(|_| "[]".into());
+        let labels_text = b.labels.join(" ");
         tx.execute(
             "INSERT INTO beads (
                 id, title, description, kind, status, priority,
@@ -466,6 +614,11 @@ fn rebuild_sqlite_cache(workspace: &Path, beads: &[Bead]) -> Result<(), String> 
                 b.created_at,
                 b.updated_at
             ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO beads_fts (id, title, description, labels) VALUES (?1, ?2, ?3, ?4)",
+            params![b.id, b.title, b.description, labels_text],
         )
         .map_err(|e| e.to_string())?;
         for dep in &b.deps {
@@ -570,6 +723,12 @@ fn ensure_initialized_unlocked(
     }
     if !hooks_json_path(workspace).is_file() {
         crate::storage::write_bytes(&hooks_json_path(workspace), b"{}\n")?;
+    }
+    if !mail_jsonl_path(workspace).is_file() {
+        crate::storage::write_bytes(&mail_jsonl_path(workspace), b"")?;
+    }
+    if !agents_json_path(workspace).is_file() {
+        crate::storage::write_bytes(&agents_json_path(workspace), b"{}\n")?;
     }
     Ok(cfg)
 }
@@ -812,6 +971,14 @@ pub fn claim_bead(workspace: &Path, bead_id: &str, agent: &str) -> Result<Bead, 
         bead.clone()
     };
     write_beads_unlocked(workspace, &mut beads)?;
+    touch_agent_unlocked(
+        workspace,
+        agent,
+        None,
+        "working",
+        Some(Some(bead_id.to_string())),
+        false,
+    );
     Ok(claimed)
 }
 
@@ -880,6 +1047,7 @@ pub fn close_bead(
         .position(|b| b.id == bead_id)
         .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
 
+    let prev_assignee = beads[idx].assignee.clone();
     let is_wisp = beads[idx].kind == BeadKind::Wisp;
     let should_burn = burn && is_wisp;
     let result = if should_burn {
@@ -914,6 +1082,9 @@ pub fn close_bead(
     hooks.retain(|_, h| h.bead_id != bead_id);
     if hooks.len() != before {
         let _ = write_hooks_unlocked(workspace, &hooks);
+    }
+    if let Some(agent_name) = prev_assignee {
+        touch_agent_unlocked(workspace, &agent_name, None, "idle", Some(None), true);
     }
 
     Ok(result)
@@ -1551,6 +1722,458 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
     }))
 }
 
+/// Update editable fields on an existing bead.
+pub fn update_bead(
+    workspace: &Path,
+    bead_id: &str,
+    input: UpdateBeadInput,
+) -> Result<Bead, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut beads = read_beads_unlocked(workspace)?;
+    if let Some(ref pid) = input.parent_id {
+        if !pid.is_empty() && !beads.iter().any(|b| b.id == *pid) {
+            return Err(format!("Parent bead `{pid}` not found."));
+        }
+        if !pid.is_empty() && creates_cycle(&beads, bead_id, pid) {
+            return Err(format!("Parent link `{bead_id}` -> `{pid}` creates a cycle."));
+        }
+    }
+    let now = now_iso();
+    let updated = {
+        let bead = beads
+            .iter_mut()
+            .find(|b| b.id == bead_id)
+            .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+        if let Some(title) = input.title {
+            let trimmed = title.trim().to_string();
+            if trimmed.is_empty() || trimmed.chars().count() > 200 {
+                return Err("Bead title must be 1..=200 characters.".into());
+            }
+            bead.title = trimmed;
+        }
+        if let Some(desc) = input.description {
+            bead.description = desc.trim().to_string();
+        }
+        if let Some(status) = input.status {
+            bead.status = status;
+        }
+        if let Some(prio) = input.priority {
+            bead.priority = prio.min(4);
+        }
+        if let Some(labels) = input.labels {
+            let mut norm: Vec<String> = labels
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            norm.sort();
+            norm.dedup();
+            bead.labels = norm;
+        }
+        if let Some(pid) = input.parent_id {
+            if pid.trim().is_empty() {
+                bead.parent_id = None;
+            } else {
+                bead.parent_id = Some(pid.trim().to_string());
+            }
+        }
+        bead.updated_at = now;
+        bead.clone()
+    };
+    write_beads_unlocked(workspace, &mut beads)?;
+    Ok(updated)
+}
+
+/// Reopen a closed bead back into `open`.
+pub fn reopen_bead(workspace: &Path, bead_id: &str) -> Result<Bead, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut beads = read_beads_unlocked(workspace)?;
+    let now = now_iso();
+    let updated = {
+        let bead = beads
+            .iter_mut()
+            .find(|b| b.id == bead_id)
+            .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+        bead.status = BeadStatus::Open;
+        bead.closed_at = None;
+        bead.assignee = None;
+        bead.updated_at = now;
+        bead.clone()
+    };
+    write_beads_unlocked(workspace, &mut beads)?;
+    Ok(updated)
+}
+
+/// Remove a typed dependency edge `bead_id -> target_id`.
+pub fn remove_dependency(
+    workspace: &Path,
+    bead_id: &str,
+    target_id: &str,
+    kind: Option<DepKind>,
+) -> Result<Bead, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut beads = read_beads_unlocked(workspace)?;
+    let now = now_iso();
+    let updated = {
+        let bead = beads
+            .iter_mut()
+            .find(|b| b.id == bead_id)
+            .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+        bead.deps.retain(|d| {
+            !(d.target_id == target_id && kind.as_ref().is_none_or(|k| &d.kind == k))
+        });
+        bead.updated_at = now;
+        bead.clone()
+    };
+    write_beads_unlocked(workspace, &mut beads)?;
+    Ok(updated)
+}
+
+/// Full-text SQLite FTS5 BM25 search across bead titles, descriptions, and labels.
+pub fn search_fts(workspace: &Path, query: &str, limit: usize) -> Result<Vec<Bead>, String> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return list_beads(workspace, None, None, None);
+    }
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let beads = read_beads_unlocked(workspace)?;
+    ensure_cache_hydrated(workspace, &beads);
+
+    let fts_terms: Vec<String> = clean
+        .split_whitespace()
+        .map(|w| {
+            let safe: String = w
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            safe
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{s}\"*"))
+        .collect();
+    if fts_terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let match_expr = fts_terms.join(" AND ");
+    let cap = if limit == 0 { 25 } else { limit.min(100) } as i64;
+
+    let conn = open_cache_db(workspace)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM beads_fts WHERE beads_fts MATCH ?1 ORDER BY bm25(beads_fts) LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let ids: Vec<String> = stmt
+        .query_map(params![match_expr, cap], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let by_id: HashMap<&str, &Bead> = beads.iter().map(|b| (b.id.as_str(), b)).collect();
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(b) = by_id.get(id.as_str()) {
+            out.push((*b).clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Create a Gas Town Convoy batching existing bead IDs under one macro tracking bead.
+pub fn create_convoy(
+    workspace: &Path,
+    title: &str,
+    description: &str,
+    priority: u8,
+    bead_ids: &[String],
+) -> Result<Value, String> {
+    let convoy = create_bead(
+        workspace,
+        CreateBeadInput {
+            title: title.to_string(),
+            description: description.to_string(),
+            kind: BeadKind::Convoy,
+            priority: priority.min(4),
+            parent_id: None,
+            labels: vec!["convoy".into()],
+            blocked_by: vec![],
+        },
+    )?;
+    let mut attached = Vec::new();
+    for bid in bead_ids {
+        let trimmed = bid.trim();
+        if trimmed.is_empty() || trimmed == convoy.id {
+            continue;
+        }
+        let _ = add_dependency(workspace, trimmed, &convoy.id, DepKind::ParentChild)?;
+        attached.push(trimmed.to_string());
+    }
+    Ok(json!({
+        "ok": true,
+        "convoy": convoy,
+        "attached_beads": attached,
+    }))
+}
+
+/// Send a persistent Gas Town agent-to-agent mail message (`.beads/mail.jsonl`).
+pub fn send_mail(
+    workspace: &Path,
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+    bead_id: Option<&str>,
+) -> Result<MailMessage, String> {
+    let from = from.trim();
+    let to = to.trim();
+    let subject = subject.trim();
+    if from.is_empty() || to.is_empty() || subject.is_empty() {
+        return Err("Mail requires `from`, `to`, and `subject`.".into());
+    }
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_initialized_unlocked(workspace, None)?;
+    let mut msgs = read_mail_unlocked(workspace)?;
+    let id_hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let msg = MailMessage {
+        id: format!("mail-{id_hex}"),
+        from: from.to_string(),
+        to: to.to_string(),
+        subject: subject.to_string(),
+        body: body.trim().to_string(),
+        bead_id: bead_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        acked: false,
+        created_at: now_iso(),
+    };
+    msgs.push(msg.clone());
+    write_mail_unlocked(workspace, &mut msgs)?;
+    Ok(msg)
+}
+
+/// Read Gas Town mail inbox (optionally filtered by recipient agent and unread status).
+pub fn read_mail(
+    workspace: &Path,
+    agent: Option<&str>,
+    unread_only: bool,
+) -> Result<Vec<MailMessage>, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let msgs = read_mail_unlocked(workspace)?;
+    let target = agent.map(str::trim).filter(|s| !s.is_empty());
+    Ok(msgs
+        .into_iter()
+        .filter(|m| !unread_only || !m.acked)
+        .filter(|m| {
+            target.is_none_or(|t| {
+                m.to.eq_ignore_ascii_case(t) || m.to.eq_ignore_ascii_case("all")
+            })
+        })
+        .collect())
+}
+
+/// Acknowledge (mark read) a Gas Town mail message by ID.
+pub fn ack_mail(workspace: &Path, mail_id: &str) -> Result<bool, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut msgs = read_mail_unlocked(workspace)?;
+    let mut found = false;
+    for m in &mut msgs {
+        if m.id == mail_id.trim() {
+            m.acked = true;
+            found = true;
+        }
+    }
+    if found {
+        write_mail_unlocked(workspace, &mut msgs)?;
+    }
+    Ok(found)
+}
+
+/// Register or update a persistent Gas Town agent identity (mayor, polecat, refinery, witness).
+pub fn register_agent(
+    workspace: &Path,
+    name: &str,
+    role: &str,
+) -> Result<AgentIdentity, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("Agent name is required.".into());
+    }
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_initialized_unlocked(workspace, None)?;
+    touch_agent_unlocked(workspace, clean, Some(role), "idle", None, false);
+    let agents = read_agents_unlocked(workspace)?;
+    agents
+        .get(clean)
+        .cloned()
+        .ok_or_else(|| format!("Failed to register agent `{clean}`."))
+}
+
+/// List all registered Gas Town agent identities in the workspace.
+pub fn list_agents(workspace: &Path) -> Result<Vec<AgentIdentity>, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let agents = read_agents_unlocked(workspace)?;
+    Ok(agents.into_values().collect())
+}
+
+/// Reconcile & deduplicate `.beads/beads.jsonl` after Git branch merges (keeping newest
+/// `updated_at` per bead ID while preserving union of deps/labels/notes) and rebuild SQLite FTS5.
+pub fn reconcile_jsonl(workspace: &Path) -> Result<Value, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_initialized_unlocked(workspace, None)?;
+    let raw_beads = read_beads_unlocked(workspace)?;
+    let before = raw_beads.len();
+    let mut merged: BTreeMap<String, Bead> = BTreeMap::new();
+    for b in raw_beads {
+        match merged.get_mut(&b.id) {
+            None => {
+                merged.insert(b.id.clone(), b);
+            }
+            Some(existing) => {
+                let (mut winner, loser) = if b.updated_at >= existing.updated_at {
+                    (b, existing.clone())
+                } else {
+                    (existing.clone(), b)
+                };
+                for lbl in loser.labels {
+                    if !winner.labels.contains(&lbl) {
+                        winner.labels.push(lbl);
+                    }
+                }
+                winner.labels.sort();
+                for dep in loser.deps {
+                    if !winner.deps.contains(&dep) {
+                        winner.deps.push(dep);
+                    }
+                }
+                for note in loser.notes {
+                    if !winner.notes.contains(&note) {
+                        winner.notes.push(note);
+                    }
+                }
+                *existing = winner;
+            }
+        }
+    }
+    let mut final_list: Vec<Bead> = merged.into_values().collect();
+    let deduped = before.saturating_sub(final_list.len());
+    write_beads_unlocked(workspace, &mut final_list)?;
+    Ok(json!({
+        "ok": true,
+        "total_beads": final_list.len(),
+        "duplicates_merged": deduped,
+        "cache_rebuilt": true,
+    }))
+}
+
+/// Install a lightweight Git `post-merge` hook to auto-reconcile `.beads/` and optionally
+/// append the Velum Beads protocol to `AGENTS.md`.
+pub fn install_git_hooks(workspace: &Path, update_agents_md: bool) -> Result<Value, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_initialized_unlocked(workspace, None)?;
+
+    let mut installed_hook = false;
+    let git_hooks_dir = workspace.join(".git").join("hooks");
+    if git_hooks_dir.is_dir() {
+        let hook_path = git_hooks_dir.join("post-merge");
+        let snippet = "\n# Velum Beads auto-reconcile\nif command -v vbd >/dev/null 2>&1; then vbd sync --json >/dev/null 2>&1 || true; fi\n";
+        let existing = fs::read_to_string(&hook_path).unwrap_or_else(|_| "#!/bin/sh\n".into());
+        if !existing.contains("Velum Beads auto-reconcile") {
+            let next = format!("{existing}{snippet}");
+            fs::write(&hook_path, next).map_err(|e| e.to_string())?;
+        }
+        installed_hook = true;
+    }
+
+    let mut updated_agents_md = false;
+    if update_agents_md {
+        let agents_md = workspace.join("AGENTS.md");
+        let existing = fs::read_to_string(&agents_md).unwrap_or_default();
+        if !existing.contains("## Velum Beads") {
+            let block = "\n## Velum Beads (Git-Backed Work Graph & Memory)\n\
+- Run `beads_prime` (or `vbd prime --json`) at session start; follow any pinned GUPP hook first.\n\
+- Claim tasks atomically via `beads_manage(action=\"claim\")` before editing; close with a summary when done.\n\
+- Record durable architecture constraints via `beads_memory(action=\"remember\")`.\n";
+            let next = if existing.is_empty() {
+                block.trim_start().to_string()
+            } else {
+                format!("{existing}\n{block}")
+            };
+            fs::write(&agents_md, next).map_err(|e| e.to_string())?;
+            updated_agents_md = true;
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "git_post_merge_installed": installed_hook,
+        "agents_md_updated": updated_agents_md,
+    }))
+}
+
+/// Render a compact `<velum-beads>` auto-injection prompt block for Velum Code 2 agent turns.
+/// Returns an empty string when `<workspace>/.beads/` has not been initialized.
+pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
+    if !beads_dir(workspace).is_dir() {
+        return String::new();
+    }
+    let Ok(summary) = prime(workspace, agent) else {
+        return String::new();
+    };
+    let unread = read_mail(workspace, agent, true).unwrap_or_default();
+    let total = summary["counts"]["total"].as_u64().unwrap_or(0);
+    let memories = summary["counts"]["memories"].as_u64().unwrap_or(0);
+    let hooks = summary["counts"]["hooks"].as_u64().unwrap_or(0);
+    if total == 0 && memories == 0 && hooks == 0 && unread.is_empty() {
+        return String::new();
+    }
+    let mut payload = summary;
+    if !unread.is_empty() {
+        let compact_mail: Vec<Value> = unread
+            .iter()
+            .take(5)
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "from": m.from,
+                    "subject": m.subject,
+                    "bead_id": m.bead_id,
+                })
+            })
+            .collect();
+        payload["unread_mail"] = Value::Array(compact_mail);
+    }
+    let raw = serde_json::to_string(&payload).unwrap_or_default();
+    if raw.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Velum Beads workspace graph & Gas Town hooks (use beads_* MCP tools to claim/close/remember):\n<velum-beads>\n{raw}\n</velum-beads>\n\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1692,6 +2315,121 @@ mod tests {
         // Compaction shrinks closed beads
         let cmp = compact_closed(&ws).expect("compact");
         assert_eq!(cmp["compacted_beads"], 1);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn v2_fts_mail_roster_convoy_reconcile_and_prompt_block() {
+        let ws = temp_workspace("v2_full");
+        init(&ws, Some("vb")).expect("init");
+
+        let a = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Implement SQLite FTS5 indexing".into(),
+                description: "Add BM25 ranking over beads titles and descriptions".into(),
+                kind: BeadKind::Feature,
+                priority: 1,
+                parent_id: None,
+                labels: vec!["sqlite".into(), "search".into()],
+                blocked_by: vec![],
+            },
+        )
+        .expect("create a");
+        let b = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Wire Gas Town agent mail".into(),
+                description: "Persist asynchronous mayor to polecat messages".into(),
+                kind: BeadKind::Task,
+                priority: 2,
+                parent_id: None,
+                labels: vec!["gastown".into()],
+                blocked_by: vec![a.id.clone()],
+            },
+        )
+        .expect("create b");
+
+        // FTS5 search matches title/description terms cleanly
+        let hits = search_fts(&ws, "SQLite BM25", 5).expect("fts search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, a.id);
+
+        // Update + remove dependency + reopen lifecycle
+        let upd = update_bead(
+            &ws,
+            &b.id,
+            UpdateBeadInput {
+                priority: Some(0),
+                ..Default::default()
+            },
+        )
+        .expect("update b");
+        assert_eq!(upd.priority, 0);
+        remove_dependency(&ws, &b.id, &a.id, Some(DepKind::Blocks)).expect("rm dep");
+        assert!(ready_beads(&ws, 10)
+            .expect("ready")
+            .iter()
+            .any(|x| x.id == b.id));
+
+        // Convoy batching
+        let cv = create_convoy(&ws, "Wave 1 Ship", "Batch core tasks", 1, &[a.id.clone()])
+            .expect("convoy");
+        assert_eq!(cv["attached_beads"].as_array().map(Vec::len), Some(1));
+
+        // Persistent Agent Roster + Claim/Close tracking + Gas Town Mail
+        register_agent(&ws, "mayor", "mayor").expect("reg mayor");
+        claim_bead(&ws, &a.id, "polecat-1").expect("claim a");
+        close_bead(&ws, &a.id, Some("FTS5 live"), false).expect("close a");
+        reopen_bead(&ws, &a.id).expect("reopen a");
+        let roster = list_agents(&ws).expect("roster");
+        let p1 = roster
+            .iter()
+            .find(|ag| ag.name == "polecat-1")
+            .expect("polecat-1 tracked");
+        assert_eq!(p1.completed_count, 1);
+
+        let mail = send_mail(
+            &ws,
+            "mayor",
+            "polecat-1",
+            "Verify FTS5 ranking",
+            "Check BM25 edge cases",
+            Some(&a.id),
+        )
+        .expect("send mail");
+        assert_eq!(
+            read_mail(&ws, Some("polecat-1"), true)
+                .expect("unread")
+                .len(),
+            1
+        );
+
+        // Auto-injected prompt_block surfaces unread mail and ready queue
+        let block = prompt_block(&ws, Some("polecat-1"));
+        assert!(block.contains("<velum-beads>"));
+        assert!(block.contains("Verify FTS5 ranking"));
+
+        assert!(ack_mail(&ws, &mail.id).expect("ack"));
+        assert!(read_mail(&ws, Some("polecat-1"), true)
+            .expect("after ack")
+            .is_empty());
+
+        // Git merge JSONL deduplication reconciler
+        let raw = fs::read_to_string(ws.join(".beads/beads.jsonl")).expect("read jsonl");
+        let first_line = raw.lines().next().expect("line").to_string();
+        fs::write(ws.join(".beads/beads.jsonl"), format!("{raw}{first_line}\n"))
+            .expect("append dup");
+        let rec = reconcile_jsonl(&ws).expect("reconcile");
+        assert_eq!(rec["duplicates_merged"], 1);
+
+        // AGENTS.md hook installer
+        let hk = install_git_hooks(&ws, true).expect("install hooks");
+        assert_eq!(hk["agents_md_updated"], true);
+        assert!(fs::read_to_string(ws.join("AGENTS.md"))
+            .expect("read agents")
+            .contains("## Velum Beads"));
 
         let _ = fs::remove_dir_all(&ws);
     }

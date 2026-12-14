@@ -24,6 +24,8 @@ pub(super) struct PromptReuse {
     skills_index_sent_turn: u64,
     learning_loop_hash: String,
     learning_loop_sent_turn: u64,
+    beads_prime_hash: String,
+    beads_prime_sent_turn: u64,
     bot_identity_hash: String,
     bot_identity_sent_turn: u64,
     kanban_bot_id: String,
@@ -88,6 +90,22 @@ impl PromptReuse {
         }
         self.profile_memory_hash = hash;
         self.profile_memory_sent_turn = self.turn;
+        full_block.to_string()
+    }
+
+    pub(super) fn prepare_beads_prime(&mut self, full_block: &str, can_reuse: bool) -> String {
+        if full_block.is_empty() {
+            return String::new();
+        }
+        let hash = crate::memory::hash(full_block)[..16].to_string();
+        if can_reuse
+            && self.beads_prime_hash == hash
+            && self.within_window(self.beads_prime_sent_turn)
+        {
+            return String::new();
+        }
+        self.beads_prime_hash = hash;
+        self.beads_prime_sent_turn = self.turn;
         full_block.to_string()
     }
 
@@ -414,8 +432,14 @@ pub(super) fn prepare_turn_prompt(
             })
             .unwrap_or_default()
     };
+    let beads_prime_block = if check_access {
+        String::new()
+    } else {
+        let block = crate::beads::prompt_block(workspace, Some(id));
+        next_reuse.prepare_beads_prime(&block, can_reuse)
+    };
     prepared = format!(
-        "{host_tools_block}{profile_mem_block}{skills_idx_block}{learning_loop_block}{learning_nudge_block}{prepared}"
+        "{host_tools_block}{profile_mem_block}{beads_prime_block}{skills_idx_block}{learning_loop_block}{learning_nudge_block}{prepared}"
     );
 
     // Diagnostic probe turns skip bot/kanban/pack blocks; never retain partial
