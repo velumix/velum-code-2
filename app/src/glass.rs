@@ -3,7 +3,7 @@
 //! Two layers:
 //! - [`GlassPanel`] / [`GlassBadge`]: GPUI-native frosted cards (translucent
 //!   elevated fill, softened border, large shadow) in the active Velum theme.
-//! - [`glass_shader_source`]: a *proper* WGSL frosted-glass shader (fbm frost
+//! - [`glass_shader_source`]: a *proper* WGSL frosted-glass shader (multi-tap frost
 //!   refraction over an animated backdrop, SDF rounded-rect mask, fresnel
 //!   edge, specular sweep) rendered by the native `wgpu` child surface
 //!   (`crate::gpu_viewport`) — real per-pixel glass, no alpha-fill shortcut.
@@ -48,46 +48,63 @@ pub fn hsla_to_rgb(color: Hsla) -> [f32; 3] {
 
 /// WGSL frosted-glass fragment shader for the `wgpu` playground pipeline
 /// (uniforms: `u.resolution`, `u.time`, `u.frame`, `u.mouse`). Renders an
-/// animated aurora backdrop, refracts it through fbm frost inside an SDF
+/// animated aurora backdrop, refracts it through multi-tap frost inside an SDF
 /// rounded rect, and adds a fresnel rim + moving specular sweep tinted by
 /// `tone`. This is the shader the Glass showcase embeds live.
 pub fn glass_shader_source(tone: GlassTone) -> String {
     let [r, g, b] = hsla_to_rgb(tone.color());
     format!(
-        r#"// Velum Glass — WGSL frosted glass (experimental)
-@fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
-    let res = max(u.resolution, vec2<f32>(1.0, 1.0));
-    let uv = pos.xy / res;
-    let t = u.time;
-    let tone = vec3<f32>({r:.4}, {g:.4}, {b:.4});
-
-    // Animated aurora backdrop (what the glass refracts).
-    var backdrop = vec3<f32>(0.055, 0.065, 0.09);
+        r#"// Velum Glass — WGSL frosted glass (experimental, refined)
+fn backdrop_at(p: vec2<f32>, res: vec2<f32>, t: f32) -> vec3<f32> {{
+    let uv = p / res;
+    var col = vec3<f32>(0.045, 0.055, 0.08);
     let a1 = sin(uv.x * 5.0 + t * 0.45) * cos(uv.y * 4.0 - t * 0.32);
     let a2 = sin((uv.x + uv.y) * 7.0 - t * 0.55);
     let a3 = sin(length(uv - vec2<f32>(0.72, 0.28)) * 11.0 - t * 0.8);
-    backdrop += vec3<f32>(0.00, 0.55, 0.75) * smoothstep(0.15, 0.95, a1 * 0.5 + 0.5) * 0.34;
-    backdrop += vec3<f32>(0.42, 0.30, 0.85) * smoothstep(0.25, 1.0, a2 * 0.5 + 0.5) * 0.30;
-    backdrop += vec3<f32>(0.95, 0.45, 0.25) * smoothstep(0.45, 1.0, a3 * 0.5 + 0.5) * 0.20;
-    let dots = smoothstep(0.46, 0.5, fract(uv.x * 36.0) * fract(uv.y * 36.0));
-    backdrop += vec3<f32>(0.5) * dots * 0.05;
+    col += vec3<f32>(0.00, 0.55, 0.75) * smoothstep(0.15, 0.95, a1 * 0.5 + 0.5) * 0.36;
+    col += vec3<f32>(0.42, 0.30, 0.85) * smoothstep(0.25, 1.0, a2 * 0.5 + 0.5) * 0.32;
+    col += vec3<f32>(0.95, 0.45, 0.25) * smoothstep(0.45, 1.0, a3 * 0.5 + 0.5) * 0.20;
+    // Crisp diagonal light bars so the frost blur stays readable.
+    let bar = smoothstep(0.035, 0.0, abs(fract((uv.x + uv.y * 0.6) * 3.0) - 0.5) - 0.42);
+    col += vec3<f32>(0.65, 0.75, 0.9) * bar * 0.16;
+    return col;
+}}
 
-    // Frost: fbm value noise bends the backdrop lookup (refraction).
-    let n1 = fract(sin(dot(floor(pos.xy / 4.0), vec2<f32>(12.9898, 78.233))) * 43758.5453);
-    let n2 = fract(sin(dot(floor(pos.xy / 9.0) + 19.19, vec2<f32>(26.651, 41.317))) * 24634.6345);
-    let n3 = fract(sin(dot(floor(pos.xy / 21.0) + 7.77, vec2<f32>(53.731, 17.419))) * 12451.2077);
-    let drift = vec2<f32>(sin(t * 0.21), cos(t * 0.17)) * 2.5;
-    let frost = (vec2<f32>(n1, n2) - 0.5) * 11.0 + (vec2<f32>(n2, n3) - 0.5) * 6.0 + drift;
-    let refr = (pos.xy + frost) / res;
-    var glass_col = vec3<f32>(0.055, 0.065, 0.09);
-    let b1 = sin(refr.x * 5.0 + t * 0.45) * cos(refr.y * 4.0 - t * 0.32);
-    let b2 = sin((refr.x + refr.y) * 7.0 - t * 0.55);
-    glass_col += vec3<f32>(0.00, 0.55, 0.75) * smoothstep(0.15, 0.95, b1 * 0.5 + 0.5) * 0.34;
-    glass_col += vec3<f32>(0.42, 0.30, 0.85) * smoothstep(0.25, 1.0, b2 * 0.5 + 0.5) * 0.30;
-    glass_col = mix(glass_col, tone, 0.26) * 0.88;
+fn hash2(cell: vec2<f32>) -> vec2<f32> {{
+    return fract(sin(vec2<f32>(
+        dot(cell, vec2<f32>(12.9898, 78.233)),
+        dot(cell, vec2<f32>(26.651, 41.317)),
+    )) * vec2<f32>(43758.5453, 24634.6345));
+}}
 
-    // Rounded-rect SDF panel, fresnel rim, specular sweep.
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
+    let res = max(u.resolution, vec2<f32>(1.0, 1.0));
+    let t = u.time;
+    let tone = vec3<f32>({r:.4}, {g:.4}, {b:.4});
+
+    // Frost normal from two noise octaves (smooth cells, not blocky pixels).
+    let cell_a = floor(pos.xy / 5.0);
+    let cell_b = floor(pos.xy / 11.0);
+    let na = hash2(cell_a) - 0.5;
+    let nb = hash2(cell_b + 19.19) - 0.5;
+    let drift = vec2<f32>(sin(t * 0.21), cos(t * 0.17)) * 2.0;
+    let frost_offset = na * 9.0 + nb * 5.0 + drift;
+
+    // Frosted blur: 5 jittered taps of the backdrop, averaged.
+    var frosted = vec3<f32>(0.0);
+    frosted += backdrop_at(pos.xy + frost_offset, res, t);
+    frosted += backdrop_at(pos.xy + frost_offset + vec2<f32>(6.0, 2.0), res, t);
+    frosted += backdrop_at(pos.xy + frost_offset + vec2<f32>(-5.0, 4.0), res, t);
+    frosted += backdrop_at(pos.xy + frost_offset + vec2<f32>(2.0, -6.0), res, t);
+    frosted += backdrop_at(pos.xy + frost_offset + vec2<f32>(-4.0, -3.0), res, t);
+    frosted /= 5.0;
+    // Deepen + saturate so the glass reads rich, not milky.
+    let luma = dot(frosted, vec3<f32>(0.299, 0.587, 0.114));
+    frosted = mix(vec3<f32>(luma), frosted, 1.25) * 0.82;
+    let glass_col = mix(frosted, tone, 0.22);
+
+    // Rounded-rect SDF panel: thin top-weighted edge light + inner shadow.
     let inset = vec2<f32>(14.0, 14.0);
     let half_size = res * 0.5 - inset;
     let centered = pos.xy - res * 0.5;
@@ -95,15 +112,20 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
     let q = abs(centered) - half_size + radius;
     let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
     let inside = smoothstep(1.2, -1.2, sdf);
-    let rim = smoothstep(-26.0, 0.0, sdf) * (1.0 - smoothstep(-2.0, 1.5, sdf));
-    let sweep_x = fract(t * 0.07) * (res.x + 260.0) - 130.0;
-    let sweep = exp(-abs(pos.x - sweep_x) * 0.012) * inside * 0.14;
-    let mouse_glow = exp(-length(pos.xy - u.mouse.xy) * 0.006) * inside * 0.16;
-    var col = mix(backdrop * 0.7, glass_col, inside);
-    col += tone * rim * 0.4;
-    col += vec3<f32>(1.0) * sweep;
-    col += tone * mouse_glow;
-    col += tone * 0.05 * inside;
+    let edge = 1.0 - smoothstep(0.0, 2.2, abs(sdf));
+    let top_weight = clamp(0.55 - centered.y / max(res.y, 1.0), 0.15, 1.0);
+    let inner_shadow = smoothstep(-34.0, 0.0, sdf) * (1.0 - inside * 0.35);
+    let sweep_x = fract(t * 0.06) * (res.x + 260.0) - 130.0;
+    let sweep = exp(-abs(pos.x - sweep_x) * 0.014) * inside * 0.10;
+    let mouse_glow = exp(-length(pos.xy - u.mouse.xy) * 0.005) * inside * 0.13;
+    // Fine grain breaks up banding without visible noise blocks.
+    let grain = (hash2(floor(pos.xy)).x - 0.5) * 0.035;
+
+    let sharp = backdrop_at(pos.xy, res, t);
+    var col = mix(sharp * 0.62, glass_col, inside);
+    col *= 1.0 - inner_shadow * 0.38 * inside;
+    col += mix(vec3<f32>(1.0), tone, 0.45) * edge * top_weight * 0.5;
+    col += vec3<f32>(1.0) * sweep + tone * mouse_glow + grain * inside;
     return vec4<f32>(col, 1.0);
 }}
 "#
@@ -432,7 +454,7 @@ impl Workspace {
                 row
             })
             .child(div().text_meta().text_color(c::text_subtle()).child(
-                "Live WGSL shader on a native wgpu child surface: fbm frost refraction, \
+                "Live WGSL shader on a native wgpu child surface: multi-tap frost blur, \
                  SDF rounded rect, fresnel rim, specular sweep. Move the mouse over the \
                  stage — the light follows.",
             ))
