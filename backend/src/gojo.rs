@@ -1348,11 +1348,17 @@ return HttpService:JSONEncode({{ status = if isLast then "updated" else "chunk" 
         let (status, message) = match outcome {
             PushOutcome::Updated => (
                 "updated",
-                format!("Auto-pushed {script_path} ({}) to '{}'.", item.class_name, studio.name),
+                format!(
+                    "Auto-pushed {script_path} ({}) to '{}'.",
+                    item.class_name, studio.name
+                ),
             ),
             PushOutcome::Created => (
                 "created",
-                format!("Created & pushed {script_path} ({}) in '{}'.", item.class_name, studio.name),
+                format!(
+                    "Created & pushed {script_path} ({}) in '{}'.",
+                    item.class_name, studio.name
+                ),
             ),
             PushOutcome::Unchanged => (
                 "unchanged",
@@ -2198,9 +2204,15 @@ mod tests {
     #[test]
     fn resolves_single_script_workspace_path() {
         let ws = Path::new("C:/proj");
-        let segs = vec!["ServerScriptService".into(), "Combat".into(), "Damage".into()];
+        let segs = vec![
+            "ServerScriptService".into(),
+            "Combat".into(),
+            "Damage".into(),
+        ];
         let p = script_workspace_file_path(ws, &segs, "Script", false).unwrap();
-        assert!(p.ends_with(Path::new("src/ServerScriptService/Combat/Damage.server.luau")));
+        assert!(p.ends_with(Path::new(
+            "src/ServerScriptService/Combat/Damage.server.luau"
+        )));
         let p_mod = script_workspace_file_path(ws, &segs, "ModuleScript", true).unwrap();
         assert!(p_mod.ends_with(Path::new("src/ServerScriptService/Combat/Damage/init.luau")));
     }

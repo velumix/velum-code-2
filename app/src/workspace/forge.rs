@@ -202,9 +202,12 @@ impl Workspace {
                     return;
                 };
 
-                let safe_name = serde_json::to_string(asset_name).unwrap_or_else(|_| "\"ForgeAsset\"".into());
-                let safe_title = serde_json::to_string(title).unwrap_or_else(|_| "\"Forge Asset\"".into());
-                let safe_staged = serde_json::to_string(&staged_str).unwrap_or_else(|_| "\"\"".into());
+                let safe_name =
+                    serde_json::to_string(asset_name).unwrap_or_else(|_| "\"ForgeAsset\"".into());
+                let safe_title =
+                    serde_json::to_string(title).unwrap_or_else(|_| "\"Forge Asset\"".into());
+                let safe_staged =
+                    serde_json::to_string(&staged_str).unwrap_or_else(|_| "\"\"".into());
                 let safe_mesh = serde_json::to_string(&mesh_str).unwrap_or_else(|_| "\"\"".into());
                 let luau = format!(
                     r#"local ReplicatedStorage = game:GetService("ReplicatedStorage")
