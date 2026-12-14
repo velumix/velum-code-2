@@ -1298,8 +1298,11 @@ fn call(
                 }
                 "read" => {
                     let unread_only = args["unread_only"].as_bool().unwrap_or(true);
-                    let msgs =
-                        crate::beads::read_mail(&scope.workspace, Some(default_agent), unread_only)?;
+                    let msgs = crate::beads::read_mail(
+                        &scope.workspace,
+                        Some(default_agent),
+                        unread_only,
+                    )?;
                     serde_json::to_value(msgs).map_err(|e| e.to_string())
                 }
                 "ack" => {

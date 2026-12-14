@@ -468,7 +468,11 @@ fn read_mail_unlocked(workspace: &Path) -> Result<Vec<MailMessage>, String> {
 }
 
 fn write_mail_unlocked(workspace: &Path, msgs: &mut [MailMessage]) -> Result<(), String> {
-    msgs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    msgs.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let mut buf = String::new();
     for m in msgs.iter() {
         let line = serde_json::to_string(m).map_err(|e| e.to_string())?;
@@ -1737,7 +1741,9 @@ pub fn update_bead(
             return Err(format!("Parent bead `{pid}` not found."));
         }
         if !pid.is_empty() && creates_cycle(&beads, bead_id, pid) {
-            return Err(format!("Parent link `{bead_id}` -> `{pid}` creates a cycle."));
+            return Err(format!(
+                "Parent link `{bead_id}` -> `{pid}` creates a cycle."
+            ));
         }
     }
     let now = now_iso();
@@ -1825,9 +1831,8 @@ pub fn remove_dependency(
             .iter_mut()
             .find(|b| b.id == bead_id)
             .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
-        bead.deps.retain(|d| {
-            !(d.target_id == target_id && kind.as_ref().is_none_or(|k| &d.kind == k))
-        });
+        bead.deps
+            .retain(|d| !(d.target_id == target_id && kind.as_ref().is_none_or(|k| &d.kind == k)));
         bead.updated_at = now;
         bead.clone()
     };
@@ -1977,9 +1982,7 @@ pub fn read_mail(
         .into_iter()
         .filter(|m| !unread_only || !m.acked)
         .filter(|m| {
-            target.is_none_or(|t| {
-                m.to.eq_ignore_ascii_case(t) || m.to.eq_ignore_ascii_case("all")
-            })
+            target.is_none_or(|t| m.to.eq_ignore_ascii_case(t) || m.to.eq_ignore_ascii_case("all"))
         })
         .collect())
 }
@@ -2004,11 +2007,7 @@ pub fn ack_mail(workspace: &Path, mail_id: &str) -> Result<bool, String> {
 }
 
 /// Register or update a persistent Gas Town agent identity (mayor, polecat, refinery, witness).
-pub fn register_agent(
-    workspace: &Path,
-    name: &str,
-    role: &str,
-) -> Result<AgentIdentity, String> {
+pub fn register_agent(workspace: &Path, name: &str, role: &str) -> Result<AgentIdentity, String> {
     let clean = name.trim();
     if clean.is_empty() {
         return Err("Agent name is required.".into());
@@ -2419,8 +2418,11 @@ mod tests {
         // Git merge JSONL deduplication reconciler
         let raw = fs::read_to_string(ws.join(".beads/beads.jsonl")).expect("read jsonl");
         let first_line = raw.lines().next().expect("line").to_string();
-        fs::write(ws.join(".beads/beads.jsonl"), format!("{raw}{first_line}\n"))
-            .expect("append dup");
+        fs::write(
+            ws.join(".beads/beads.jsonl"),
+            format!("{raw}{first_line}\n"),
+        )
+        .expect("append dup");
         let rec = reconcile_jsonl(&ws).expect("reconcile");
         assert_eq!(rec["duplicates_merged"], 1);
 
