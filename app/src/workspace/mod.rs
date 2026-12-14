@@ -395,8 +395,8 @@ impl Workspace {
                         .py_2()
                         .radius_surface()
                         .border_1()
-                        .border_color(c::border_strong())
-                        .bg(c::elevated())
+                        .border_color(crate::glass::glass_border())
+                        .bg(crate::glass::glass_fill())
                         .shadow_lg()
                         .text_label()
                         .text_color(c::text())
@@ -405,6 +405,7 @@ impl Workspace {
                             this.toasts.retain(|t| t.id != id);
                             cx.notify();
                         }))
+                        .child(crate::glass::glass_highlight())
                         // A stripe in the kind's color down the left edge.
                         .child(
                             div()
