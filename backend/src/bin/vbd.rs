@@ -195,9 +195,9 @@ fn run(workspace: &Path, cmd: &str, args: &[String]) -> Result<Value, String> {
                     "-l",
                 ],
             );
-            let id = pos
-                .first()
-                .ok_or_else(|| "Usage: vbd update <ID> [--title T] [--status S] [-p N]".into())?;
+            let id = pos.first().ok_or_else(|| {
+                "Usage: vbd update <ID> [--title T] [--status S] [-p N]".to_string()
+            })?;
             let status = match flag_value(args, &["--status", "-s"]) {
                 Some(raw) => Some(BeadStatus::parse(&raw)?),
                 None => None,

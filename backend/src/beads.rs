@@ -2373,8 +2373,14 @@ mod tests {
             .any(|x| x.id == b.id));
 
         // Convoy batching
-        let cv = create_convoy(&ws, "Wave 1 Ship", "Batch core tasks", 1, &[a.id.clone()])
-            .expect("convoy");
+        let cv = create_convoy(
+            &ws,
+            "Wave 1 Ship",
+            "Batch core tasks",
+            1,
+            std::slice::from_ref(&a.id),
+        )
+        .expect("convoy");
         assert_eq!(cv["attached_beads"].as_array().map(Vec::len), Some(1));
 
         // Persistent Agent Roster + Claim/Close tracking + Gas Town Mail
