@@ -203,10 +203,7 @@ fn parse_output_payload(val: &Value) -> Vec<GojoOutputLine> {
         .map(|arr| {
             arr.iter()
                 .map(|entry| GojoOutputLine {
-                    kind: entry["type"]
-                        .as_str()
-                        .unwrap_or("MessageOutput")
-                        .to_owned(),
+                    kind: entry["type"].as_str().unwrap_or("MessageOutput").to_owned(),
                     message: entry["message"].as_str().unwrap_or_default().to_owned(),
                 })
                 .collect()
@@ -420,12 +417,13 @@ impl Workspace {
                 this.gojo_hub.repl_busy = false;
                 match res {
                     Ok(val) => {
-                        let pretty = val["output"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                serde_json::to_string_pretty(&val).unwrap_or_default()
-                            });
+                        let pretty =
+                            val["output"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    serde_json::to_string_pretty(&val).unwrap_or_default()
+                                });
                         this.gojo_hub.repl_output = Some((pretty, false));
                         this.refresh_gojo_output(cx);
                     }
@@ -688,7 +686,12 @@ impl Workspace {
             .border_color(c::border())
             .text_xs()
             .child(Icon::new(IconName::Frame).xsmall().text_color(c::accent()))
-            .child(div().font_semibold().text_color(c::text()).child("Gojo Studio"))
+            .child(
+                div()
+                    .font_semibold()
+                    .text_color(c::text())
+                    .child("Gojo Studio"),
+            )
             .child(
                 h_flex()
                     .gap_1()
