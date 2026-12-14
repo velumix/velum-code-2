@@ -330,6 +330,8 @@ struct Workspace {
     /// Antigravity-style split preview pane (images, SVG, live Markdown, WebView2).
     preview: Entity<PreviewPane>,
     preview_open: bool,
+    /// Active extension webview panel hosted in the preview pane, if any.
+    ext_webview_panel: Option<String>,
     /// Built-in Velum Forge Studio (live AI 3D CAD / PBR Mission Control + GitHub auto-sync).
     forge: Entity<ForgePane>,
     /// Built-in Live Gojo Roblox Studio Mission Control dashboard state.
@@ -1694,6 +1696,7 @@ impl Workspace {
             editor_font_size: 13.,
             preview,
             preview_open: false,
+            ext_webview_panel: None,
             forge,
             gojo_hub,
             _gojo_poll_pump: gojo_poll_pump,

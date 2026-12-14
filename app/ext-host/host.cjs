@@ -499,6 +499,8 @@ const authProviders = new Map();
 const authSessionsEmitter = new EventEmitter();
 const configChangeEmitter = new EventEmitter();
 const uriHandlers = new Set();
+const webviewPanels = new Map();
+let webviewPanelSeq = 0;
 const fsProviders = new Map();
 const configDefaults = new Map();
 const userConfigStore = new PersistentStore(path.join(STATE_DIR, 'settings.json'));
@@ -1145,6 +1147,74 @@ const vscodeApi = {
         sendText() {},
         dispose() {},
       };
+    },
+    // VelumCode hosts webview panels in its native WebView2 preview pane.
+    // `webview.html` is rendered (small documents / redirect pages); a local
+    // http(s) URL in the HTML via location.replace is the recommended way to
+    // show a full app served by the extension. postMessage dispatches a
+    // `message` event into the page; page->extension messages are not wired.
+    createWebviewPanel(viewType, title, showOptions, options) {
+      const panelId = `wv-${++webviewPanelSeq}`;
+      const disposeEmitter = new EventEmitter();
+      const messageEmitter = new EventEmitter();
+      let disposed = false;
+      let currentTitle = String(title || viewType || 'Extension');
+      const panel = {
+        viewType: String(viewType || 'velum.webview'),
+        get title() { return currentTitle; },
+        set title(v) {
+          currentTitle = String(v || '');
+          sendNotify('ui/webviewPanelTitle', { panelId, title: currentTitle });
+        },
+        iconPath: undefined,
+        options: options || {},
+        viewColumn: typeof showOptions === 'number' ? showOptions : undefined,
+        active: true,
+        visible: true,
+        webview: {
+          options: options || {},
+          cspSource: "'self' http://127.0.0.1:* http://localhost:* data:",
+          _html: '',
+          get html() { return this._html; },
+          set html(v) {
+            this._html = String(v || '');
+            sendNotify('ui/webviewPanelContent', { panelId, html: this._html });
+          },
+          asWebviewUri(uri) { return uri; },
+          postMessage(message) {
+            sendNotify('ui/webviewPanelPostMessage', { panelId, message });
+            return Promise.resolve(true);
+          },
+          onDidReceiveMessage: messageEmitter.event,
+        },
+        onDidDispose: disposeEmitter.event,
+        reveal() {
+          sendNotify('ui/webviewPanelReveal', { panelId });
+        },
+        dispose() {
+          if (disposed) return;
+          disposed = true;
+          webviewPanels.delete(panelId);
+          sendNotify('ui/webviewPanelDispose', { panelId });
+          disposeEmitter.fire();
+          disposeEmitter.dispose();
+          messageEmitter.dispose();
+        },
+        _messageEmitter: messageEmitter,
+        _isDisposed: () => disposed,
+      };
+      webviewPanels.set(panelId, panel);
+      // Ask the GPUI host to create the native panel, then push any HTML
+      // that was assigned synchronously during creation.
+      callHost('ui/createWebviewPanel', {
+        panelId,
+        viewType: panel.viewType,
+        title: currentTitle,
+      }).catch((err) => logHost('error', 'webview', `createWebviewPanel failed: ${err.message}`));
+      return panel;
+    },
+    registerWebviewPanelSerializer() {
+      return new Disposable(() => {});
     },
     showSaveDialog: async () => undefined,
     showOpenDialog: async () => undefined,

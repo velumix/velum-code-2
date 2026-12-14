@@ -676,6 +676,67 @@ impl PreviewPane {
         cx.notify();
     }
 
+    /// Shows extension-provided HTML (e.g. a `createWebviewPanel` redirect
+    /// page) in the native WebView2 preview via a `data:` URL.
+    pub fn open_web_html(&mut self, html: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Prefer loading a local http(s) target directly (redirect pages)
+        // instead of navigating the WebView2 to a `data:` document.
+        for scheme in ["http://", "https://"] {
+            if let Some(start) = html.find(scheme) {
+                let rest = &html[start..];
+                let end = rest
+                    .find(|c: char| c == '"' || c == '\'' || c == ')' || c.is_whitespace())
+                    .unwrap_or(rest.len());
+                let target = rest[..end].to_string();
+                if target.len() > scheme.len() {
+                    self.open_web(target, window, cx);
+                    return;
+                }
+            }
+        }
+        self.sync_gpu_visibility(false);
+        self.gpu_poll_task = None;
+        let mut encoded = String::with_capacity(html.len() * 2);
+        for byte in html.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(byte as char);
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        let url = format!("data:text/html;charset=utf-8,{encoded}");
+        let viewport = match &self.content {
+            PreviewContent::Web { viewport, .. } => *viewport,
+            _ => ViewportPreset::Full,
+        };
+        self.content = PreviewContent::Web {
+            url: url.clone(),
+            viewport,
+        };
+        self.url_input
+            .update(cx, |s, cx| s.set_value("Extension Webview", window, cx));
+        if let Some(host) = self.webview.borrow_mut().as_mut() {
+            let _ = host.webview.load_url(&url);
+            if !self.obscured && !host.visible {
+                let _ = host.webview.set_visible(true);
+                host.visible = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Delivers an extension `webview.postMessage` payload into the page as
+    /// a DOM `message` event (best-effort; page->extension is not wired).
+    pub fn post_webview_message(&self, message: &serde_json::Value) {
+        if let Some(host) = self.webview.borrow().as_ref() {
+            let script = format!(
+                "window.dispatchEvent(new MessageEvent('message', {{ data: {} }}));",
+                message
+            );
+            let _ = host.webview.evaluate_script(&script);
+        }
+    }
+
     pub fn open_html_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let uri = lsp::path_to_uri_string(path);
         self.open_web(uri, window, cx);
@@ -1741,10 +1802,11 @@ impl Render for PreviewPane {
             }
         };
 
+        let header = self.render_header(cx);
         v_flex()
             .size_full()
             .bg(c::editor_dark())
-            .child(self.render_header(cx))
+            .child(header)
             .child(body)
     }
 }
