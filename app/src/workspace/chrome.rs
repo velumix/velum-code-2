@@ -194,7 +194,7 @@ impl Workspace {
                     .child(
                         chip(
                             "beads-chip",
-                            IconName::GitBranch,
+                            IconName::CircleCheck,
                             "Beads".into(),
                             c::green(),
                         )
@@ -592,7 +592,7 @@ impl Workspace {
             .child(
                 activity_item(
                     "activity-beads",
-                    IconName::GitBranch,
+                    IconName::CircleCheck,
                     "Velum Beads (Rust Gas Town)",
                     self.view == ViewKind::Beads,
                     self.beads_badge(),

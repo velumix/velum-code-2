@@ -269,7 +269,7 @@ impl Workspace {
             .border_color(c::border())
             .text_xs()
             .child(
-                Icon::new(IconName::GitBranch)
+                Icon::new(IconName::CircleCheck)
                     .xsmall()
                     .text_color(c::green()),
             )
