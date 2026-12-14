@@ -753,6 +753,55 @@ pub fn analyze_ref(
     run_vforge_args(workspace, &args)
 }
 
+fn build_verify_args(
+    asset_dir: &str,
+    mode: &str,
+    autofix: bool,
+    no_craft: bool,
+    compact: bool,
+) -> Vec<String> {
+    let mut args = vec!["verify".into(), asset_dir.trim().into()];
+    let m = mode.trim();
+    if !m.is_empty() && m != "auto" {
+        args.extend(["--mode".into(), m.into()]);
+    }
+    if autofix {
+        args.push("--autofix".into());
+    }
+    if no_craft {
+        args.push("--no-craft".into());
+    }
+    if compact {
+        args.push("--compact".into());
+    }
+    args
+}
+
+/// Runs Velum Forge's 5-layer software-first 3D verification (`vforge verify`):
+/// returns a compact ~220-token JSON defect ticket (0 vision tokens while
+/// software gates fail) instead of multi-sheet PNGs.
+pub fn verify_asset(
+    workspace: &Path,
+    asset_dir: &str,
+    mode: &str,
+    autofix: bool,
+    no_craft: bool,
+) -> Result<Value, String> {
+    if asset_dir.trim().is_empty() {
+        return Err("Provide `asset_dir` to run software-first 3D verification.".into());
+    }
+    let args = build_verify_args(asset_dir, mode, autofix, no_craft, true);
+    run_vforge_args(workspace, &args)
+}
+
+/// Runs deterministic zero-token Blender mesh & material hygiene repair (`vforge autofix`).
+pub fn autofix_asset(workspace: &Path, asset_dir: &str) -> Result<Value, String> {
+    if asset_dir.trim().is_empty() {
+        return Err("Provide `asset_dir` to auto-repair mesh and material hygiene.".into());
+    }
+    run_vforge_args(workspace, &["autofix".into(), asset_dir.trim().into()])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +817,22 @@ mod tests {
                 "--kind",
                 "weapon",
                 "--nanobanana",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_software_verify_cli_args() {
+        let args = build_verify_args("examples/cmp9_smg", "hybrid", true, false, true);
+        assert_eq!(
+            args,
+            vec![
+                "verify",
+                "examples/cmp9_smg",
+                "--mode",
+                "hybrid",
+                "--autofix",
+                "--compact",
             ]
         );
     }
