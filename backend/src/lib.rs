@@ -2,6 +2,7 @@ mod app_context;
 mod app_handle;
 pub mod async_runtime;
 mod automation;
+pub mod beads;
 mod bot_actions;
 mod bots;
 mod child_process;

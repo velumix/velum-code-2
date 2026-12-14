@@ -12,6 +12,10 @@ edition = "2021"
 name = "velum_code_lib"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "vbd"
+path = "src/bin/vbd.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 url = "2"

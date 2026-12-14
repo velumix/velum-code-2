@@ -496,7 +496,12 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "market_browse"
         | "market_install"
         | "self_improve_status"
-        | "self_improve_reflect" => true,
+        | "self_improve_reflect"
+        | "beads_prime"
+        | "beads_ready"
+        | "beads_manage"
+        | "beads_hook"
+        | "beads_memory" => true,
         "gojo_doctor"
         | "gojo_list_studios"
         | "gojo_execute_luau"
@@ -630,6 +635,12 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("market_install","1-click install a Velum Market item (Skill, Routine Blueprint, Bot Pack, or MCP Preset) by `item_id`.",json!({"item_id":string}),vec!["item_id"],false),
         define("self_improve_status","Inspect VelumCode's closed-loop self-improvement config, evolved skill/memory stats, and recent learning ledger.",json!({}),vec![],true),
         define("self_improve_reflect","Trigger an isolated background Self-Improvement Curator pass over an excerpt to distill reusable skills and durable profile memory.",json!({"excerpt":code_string}),vec!["excerpt"],false),
+        // Velum Beads (native Rust Gas Town + Beads git-backed work graph, GUPP hooks & durable memory)
+        define("beads_prime","Get a compact session-start briefing from Velum Beads (.beads/beads.jsonl): active Gas Town GUPP hook (if any), top ready dependency-free tasks, active convoys/molecules, and durable project memories.",json!({"agent":string}),vec![],true),
+        define("beads_ready","Query the Velum Beads dependency graph: `ready` (open tasks with zero unresolved blockers), `list` (filtered by status/kind/query), or `show` (full detail + blockers + child rollup for one `id`).",json!({"action":{"enum":["ready","list","show"]},"id":string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"query":string,"limit":{"type":"integer","minimum":1,"maximum":100}}),vec![],true),
+        define("beads_manage","Mutate the Git-backed Velum Beads work graph: `init`, `create` (collision-resistant hash ID or hierarchical child), `dep_add` (blocks/parent_child/related/discovered_from with cycle rejection), `claim` (atomic lock for an agent), `release`, `note`, `close` (or `burn: true` for ephemeral wisps), `pour_molecule` (`feature-delivery` | `bugfix-triage` | `3d-asset-forge`), or `compact`.",json!({"action":{"enum":["init","create","dep_add","claim","release","note","close","pour_molecule","compact"]},"id":string,"target_id":string,"title":string,"description":code_string,"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"dep_kind":{"enum":["blocks","parent_child","related","discovered_from"]},"priority":{"type":"integer","minimum":0,"maximum":4},"parent_id":string,"labels":{"type":"array","items":string},"blocked_by":{"type":"array","items":string},"agent":string,"note":code_string,"summary":code_string,"burn":boolean,"template":string,"prefix":string}),vec!["action"],false),
+        define("beads_hook","Manage Gas Town GUPP agent hooks (`pin`, `check`, `clear`, `list`): pin an active bead + branch/worktree/handoff note to an agent identity so restarted or compacted agents resume seamlessly.",json!({"action":{"enum":["pin","check","clear","list"]},"agent":string,"bead_id":string,"role":string,"branch":string,"worktree":string,"handoff_note":code_string}),vec!["action"],false),
+        define("beads_memory","Store, recall, or forget durable Git-tracked project architecture facts in `.beads/memory.jsonl` (`remember`, `recall`, `forget`).",json!({"action":{"enum":["remember","recall","forget"]},"key":string,"fact":code_string,"tags":{"type":"array","items":string},"query":string}),vec!["action"],false),
         // Velum-native Gojo Roblox Studio bridge tools (pure Rust, no external processes)
         define("gojo_doctor","Check Velum Gojo Roblox Studio health: RobloxStudioBeta.exe, the auto-installed VelumGojo plugin, the native Rust bridge port, connected Studios, and local place.json.",json!({}),vec![],true),
         define("gojo_list_studios","List all Roblox Studio sessions connected to the Velum Gojo native bridge plugin.",json!({}),vec![],true),
@@ -1022,6 +1033,183 @@ fn call(
         "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" => {
             call_bonsai_swarm(scope, name, &scope.workspace, args)
         }
+        "beads_prime" => {
+            let agent = args["agent"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or(Some(scope.session.as_str()));
+            crate::beads::prime(&scope.workspace, agent)
+        }
+        "beads_ready" => {
+            let action = args["action"].as_str().unwrap_or("ready");
+            match action {
+                "show" => crate::beads::show_bead(&scope.workspace, string("id")),
+                "list" => {
+                    let st = match args["status"].as_str() {
+                        Some(raw) if !raw.is_empty() => {
+                            Some(crate::beads::BeadStatus::parse(raw)?)
+                        }
+                        _ => None,
+                    };
+                    let kd = match args["kind"].as_str() {
+                        Some(raw) if !raw.is_empty() => Some(crate::beads::BeadKind::parse(raw)?),
+                        _ => None,
+                    };
+                    let list =
+                        crate::beads::list_beads(&scope.workspace, st, kd, args["query"].as_str())?;
+                    serde_json::to_value(list).map_err(|e| e.to_string())
+                }
+                _ => {
+                    let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+                    let list = crate::beads::ready_beads(&scope.workspace, limit)?;
+                    serde_json::to_value(list).map_err(|e| e.to_string())
+                }
+            }
+        }
+        "beads_manage" => match string("action") {
+            "init" => crate::beads::init(&scope.workspace, args["prefix"].as_str()),
+            "create" => {
+                let kind = match args["kind"].as_str() {
+                    Some(raw) if !raw.is_empty() => crate::beads::BeadKind::parse(raw)?,
+                    _ => crate::beads::BeadKind::Task,
+                };
+                let labels = args["labels"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let blocked_by = args["blocked_by"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let bead = crate::beads::create_bead(
+                    &scope.workspace,
+                    crate::beads::CreateBeadInput {
+                        title: string("title").to_string(),
+                        description: string("description").to_string(),
+                        kind,
+                        priority: args["priority"].as_u64().unwrap_or(2) as u8,
+                        parent_id: args["parent_id"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string),
+                        labels,
+                        blocked_by,
+                    },
+                )?;
+                serde_json::to_value(bead).map_err(|e| e.to_string())
+            }
+            "dep_add" => {
+                let dk = crate::beads::DepKind::parse(string("dep_kind"))?;
+                let bead = crate::beads::add_dependency(
+                    &scope.workspace,
+                    string("id"),
+                    string("target_id"),
+                    dk,
+                )?;
+                serde_json::to_value(bead).map_err(|e| e.to_string())
+            }
+            "claim" => {
+                let agent = args["agent"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(scope.session.as_str());
+                let bead = crate::beads::claim_bead(&scope.workspace, string("id"), agent)?;
+                serde_json::to_value(bead).map_err(|e| e.to_string())
+            }
+            "release" => {
+                let bead = crate::beads::release_bead(&scope.workspace, string("id"))?;
+                serde_json::to_value(bead).map_err(|e| e.to_string())
+            }
+            "note" => {
+                let bead = crate::beads::add_note(&scope.workspace, string("id"), string("note"))?;
+                serde_json::to_value(bead).map_err(|e| e.to_string())
+            }
+            "close" => crate::beads::close_bead(
+                &scope.workspace,
+                string("id"),
+                args["summary"].as_str(),
+                args["burn"].as_bool().unwrap_or(false),
+            ),
+            "pour_molecule" => {
+                let tpl_name = string("template");
+                let tpl = crate::beads::builtin_molecule(tpl_name).ok_or_else(|| {
+                    format!(
+                        "Unknown built-in molecule `{tpl_name}`. Use: feature-delivery, bugfix-triage, 3d-asset-forge."
+                    )
+                })?;
+                let title = args["title"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(tpl.name.as_str());
+                let prio = args["priority"].as_u64().unwrap_or(2) as u8;
+                crate::beads::pour_molecule(&scope.workspace, &tpl, title, prio)
+            }
+            "compact" => crate::beads::compact_closed(&scope.workspace),
+            other => Err(format!("Unknown beads_manage action `{other}`.")),
+        },
+        "beads_hook" => {
+            let agent = args["agent"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(scope.session.as_str());
+            match string("action") {
+                "pin" => {
+                    let hook = crate::beads::pin_hook(
+                        &scope.workspace,
+                        agent,
+                        string("bead_id"),
+                        args["role"].as_str(),
+                        args["branch"].as_str(),
+                        args["worktree"].as_str(),
+                        args["handoff_note"].as_str(),
+                    )?;
+                    serde_json::to_value(hook).map_err(|e| e.to_string())
+                }
+                "check" => crate::beads::check_hook(&scope.workspace, agent),
+                "clear" => crate::beads::clear_hook(&scope.workspace, agent),
+                "list" => {
+                    let list = crate::beads::list_hooks(&scope.workspace)?;
+                    serde_json::to_value(list).map_err(|e| e.to_string())
+                }
+                other => Err(format!("Unknown beads_hook action `{other}`.")),
+            }
+        }
+        "beads_memory" => match string("action") {
+            "remember" => {
+                let tags = args["tags"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let entry = crate::beads::remember(
+                    &scope.workspace,
+                    string("key"),
+                    string("fact"),
+                    tags,
+                )?;
+                serde_json::to_value(entry).map_err(|e| e.to_string())
+            }
+            "recall" => {
+                let items = crate::beads::recall(&scope.workspace, args["query"].as_str())?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            "forget" => {
+                let removed = crate::beads::forget_memory(&scope.workspace, string("key"))?;
+                Ok(json!({ "ok": true, "key": string("key"), "removed": removed }))
+            }
+            other => Err(format!("Unknown beads_memory action `{other}`.")),
+        },
         "memory_manage" => {
             let target = crate::profile_memory::Target::parse(string("target"))?;
             let ops: Vec<crate::profile_memory::Operation> =
@@ -1652,7 +1840,14 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
             tools.push("vault_search");
         }
         if !profile_root {
-            tools.push("context_pack");
+            tools.extend([
+                "context_pack",
+                "beads_prime",
+                "beads_ready",
+                "beads_manage",
+                "beads_hook",
+                "beads_memory",
+            ]);
         }
         if current.colab && colab_available() {
             if !profile_root {
