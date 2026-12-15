@@ -82,6 +82,11 @@ pub(crate) struct BeadsHubState {
     pub chat_quick_input: Entity<TextareaState>,
     pub chat_mem_key_input: Entity<TextareaState>,
     pub chat_mem_fact_input: Entity<TextareaState>,
+    pub convoy_run: Option<backend::ConvoyRunView>,
+    pub dag_waves: Vec<backend::DagWaveView>,
+    pub convoy_provider: &'static str,
+    pub convoy_parallel: usize,
+    pub convoy_isolate_worktrees: bool,
 }
 
 impl BeadsHubState {
@@ -129,6 +134,11 @@ impl BeadsHubState {
             chat_quick_input,
             chat_mem_key_input,
             chat_mem_fact_input,
+            convoy_run: None,
+            dag_waves: Vec::new(),
+            convoy_provider: "claude",
+            convoy_parallel: 2,
+            convoy_isolate_worktrees: true,
         }
     }
 }
@@ -159,6 +169,51 @@ impl Workspace {
             Err(err) => {
                 self.beads_hub.last_error = Some(err);
             }
+        }
+        self.beads_hub.dag_waves = backend::beads_dag_waves(&ws, None).unwrap_or_default();
+        if let Some(app) = self.app_handle() {
+            self.beads_hub.convoy_run = backend::beads_convoy_status(&app, &ws);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_autonomous_convoy(
+        &mut self,
+        convoy_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let ws = self.workspace_path();
+        let req = backend::ConvoyStartRequest {
+            workspace: ws,
+            convoy_id,
+            provider: self.beads_hub.convoy_provider.to_owned(),
+            max_parallel: self.beads_hub.convoy_parallel,
+            isolate_worktrees: self.beads_hub.convoy_isolate_worktrees,
+            auto_close: true,
+        };
+        match backend::beads_convoy_start(&app, req) {
+            Ok(view) => {
+                self.beads_hub.dag_waves = view.waves.clone();
+                self.beads_hub.convoy_run = Some(view);
+                self.beads_notify(
+                    format!(
+                        "Autonomous Convoy Runner started ({} × {}, worktrees: {}).",
+                        self.beads_hub.convoy_provider,
+                        self.beads_hub.convoy_parallel,
+                        if self.beads_hub.convoy_isolate_worktrees {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => self.beads_notify(err, true, cx),
         }
         cx.notify();
     }
@@ -2116,6 +2171,287 @@ impl Workspace {
             .cloned()
             .unwrap_or_default();
 
+        let convoy_run = self.beads_hub.convoy_run.clone();
+        let dag_waves = convoy_run
+            .as_ref()
+            .filter(|r| !r.waves.is_empty())
+            .map(|r| r.waves.clone())
+            .unwrap_or_else(|| self.beads_hub.dag_waves.clone());
+        let convoy_active = convoy_run
+            .as_ref()
+            .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused" | "stopping"));
+        let convoy_paused = convoy_run.as_ref().is_some_and(|r| r.status == "paused");
+        let sel_prov = self.beads_hub.convoy_provider;
+        let sel_par = self.beads_hub.convoy_parallel;
+        let sel_wt = self.beads_hub.convoy_isolate_worktrees;
+
+        let convoy_runner_card = v_flex()
+            .p_2p5()
+            .gap_2()
+            .rounded_md()
+            .bg(c::surface())
+            .border_1()
+            .border_color(if convoy_active {
+                c::accent()
+            } else {
+                c::border()
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child("Autonomous Convoy Runner"),
+                    )
+                    .child(hud_badge(
+                        "convoy-run-status",
+                        convoy_run
+                            .as_ref()
+                            .map(|r| {
+                                format!(
+                                    "{} · {} active · {} done",
+                                    r.status.to_uppercase(),
+                                    r.active_count,
+                                    r.completed_count
+                                )
+                            })
+                            .unwrap_or_else(|| "IDLE".into()),
+                        if convoy_active {
+                            c::green()
+                        } else {
+                            c::text_muted()
+                        },
+                        convoy_active,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(
+                        ["claude", "codex", "antigravity", "bonsai"]
+                            .into_iter()
+                            .map(|prov| {
+                                Button::new(SharedString::from(format!("convoy-prov-{prov}")))
+                                    .xsmall()
+                                    .map(|b| {
+                                        if sel_prov == prov {
+                                            b.primary()
+                                        } else {
+                                            b.ghost()
+                                        }
+                                    })
+                                    .label(prov)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.beads_hub.convoy_provider = prov;
+                                        cx.notify();
+                                    }))
+                            }),
+                    )
+                    .child(
+                        Button::new("convoy-par-cycle")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("{sel_par}× Parallel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.beads_hub.convoy_parallel =
+                                    (this.beads_hub.convoy_parallel % 4) + 1;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("convoy-wt-toggle")
+                            .xsmall()
+                            .map(|b| if sel_wt { b.primary() } else { b.ghost() })
+                            .label(if sel_wt {
+                                "Worktrees: ON"
+                            } else {
+                                "Worktrees: OFF"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.beads_hub.convoy_isolate_worktrees =
+                                    !this.beads_hub.convoy_isolate_worktrees;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .when(!convoy_active, |r| {
+                        r.child(
+                            Button::new("convoy-start-btn")
+                                .primary()
+                                .xsmall()
+                                .label("Run Ready Queue")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_autonomous_convoy(None, cx);
+                                })),
+                        )
+                    })
+                    .when(convoy_active && !convoy_paused, |r| {
+                        r.child(
+                            Button::new("convoy-pause-btn")
+                                .ghost()
+                                .xsmall()
+                                .label("Pause")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        let ws = this.workspace_path();
+                                        if let Ok(v) = backend::beads_convoy_pause(&app, &ws) {
+                                            this.beads_hub.convoy_run = Some(v);
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        )
+                    })
+                    .when(convoy_paused, |r| {
+                        r.child(
+                            Button::new("convoy-resume-btn")
+                                .primary()
+                                .xsmall()
+                                .label("Resume")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        let ws = this.workspace_path();
+                                        if let Ok(v) = backend::beads_convoy_resume(&app, &ws) {
+                                            this.beads_hub.convoy_run = Some(v);
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        )
+                    })
+                    .when(convoy_active, |r| {
+                        r.child(
+                            Button::new("convoy-stop-btn")
+                                .ghost()
+                                .xsmall()
+                                .label("Stop")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(app) = this.app_handle() {
+                                        let ws = this.workspace_path();
+                                        if let Ok(v) = backend::beads_convoy_stop(&app, &ws) {
+                                            this.beads_hub.convoy_run = Some(v);
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .when_some(convoy_run.clone(), |card, run| {
+                card.when(!run.workers.is_empty(), |c2| {
+                    c2.children(run.workers.into_iter().rev().take(6).enumerate().map(
+                        |(wix, w)| {
+                            let wt_open = w.worktree_path.clone();
+                            let w_color = match w.status.as_str() {
+                                "running" => c::accent(),
+                                "done" => c::green(),
+                                _ => c::red(),
+                            };
+                            v_flex()
+                                .id(("convoy-worker", wix))
+                                .p_1p5()
+                                .gap_0p5()
+                                .rounded_sm()
+                                .bg(c::bg())
+                                .border_1()
+                                .border_color(c::border())
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_meta()
+                                                .text_color(w_color)
+                                                .child(format!("{} · {}", w.bead_id, w.agent_id)),
+                                        )
+                                        .child(div().flex_1())
+                                        .when_some(wt_open, |row, wt| {
+                                            row.child(
+                                                Button::new(("convoy-wt-open", wix))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Open Worktree")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.switch_workspace_to(
+                                                                wt.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .text_color(c::text_muted())
+                                        .truncate()
+                                        .child(w.last_line),
+                                )
+                        },
+                    ))
+                })
+            })
+            .when(!dag_waves.is_empty(), |card| {
+                card.child(
+                    v_flex()
+                        .gap_1()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(c::border())
+                        .child(
+                            div()
+                                .text_meta()
+                                .font_semibold()
+                                .text_color(c::text_muted())
+                                .child(format!("Live DAG Waves ({})", dag_waves.len())),
+                        )
+                        .children(dag_waves.into_iter().take(5).map(|wave| {
+                            h_flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child(format!("W{}:", wave.wave)),
+                                )
+                                .children(wave.nodes.into_iter().take(6).map(|n| {
+                                    let nc = match n.status.as_str() {
+                                        "closed" => c::green(),
+                                        "in_progress" => c::accent(),
+                                        _ => c::text_muted(),
+                                    };
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(c::bg())
+                                        .border_1()
+                                        .border_color(nc.opacity(0.45))
+                                        .font_family(MONO)
+                                        .text_label()
+                                        .text_color(nc)
+                                        .child(n.id)
+                                }))
+                        })),
+                )
+            });
+
         let right_col = v_flex()
             .id("beads-right-scroll")
             .w(px(380.))
@@ -2124,6 +2460,7 @@ impl Workspace {
             .overflow_y_scroll()
             .p_3()
             .gap_3()
+            .child(convoy_runner_card)
             .child(
                 v_flex()
                     .p_2p5()

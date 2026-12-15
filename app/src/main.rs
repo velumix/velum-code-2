@@ -89,7 +89,10 @@ actions!(
         FormatDocument,
         RenameSymbol,
         QuickFix,
+        GoToDefinitionKey,
         FindReferences,
+        NextProblem,
+        PrevProblem,
         TriggerSignatureHelp,
         OpenProblems,
         ToggleLineComment,
@@ -128,6 +131,21 @@ fn title_from(prompt: &str) -> String {
 fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BottomDrawerTab {
+    Terminal,
+    Problems,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InlineEditReview {
+    pub(crate) path: PathBuf,
+    pub(crate) display_ref: String,
+    pub(crate) before_text: String,
+    pub(crate) hunks: Vec<diff_view::GitHunk>,
+    pub(crate) selected_hunk: usize,
 }
 
 /// What the center column shows: the code editor, full-width agent chat, or
@@ -442,7 +460,11 @@ struct Workspace {
     inline_edit_input: Entity<TextareaState>,
     inline_edit_target: Option<editor::InlineEditTarget>,
     inline_edit_pending_ref: Option<String>,
+    inline_edit_pending_before: Option<(PathBuf, String)>,
     inline_edit_diff_ready: Option<String>,
+    inline_edit_review: Option<InlineEditReview>,
+    bottom_drawer_tab: BottomDrawerTab,
+    problem_jump_index: usize,
     /// Floating `Ctrl+G` Go-to-Line modal state.
     goto_line_open: bool,
     goto_line_query: Entity<TextareaState>,
@@ -480,6 +502,11 @@ struct Workspace {
     github_repo_input: Entity<TextareaState>,
     github_issue_title: Entity<TextareaState>,
     github_issue_body: Entity<TextareaState>,
+    github_pr_diff_open: Option<u64>,
+    github_pr_diff_text: Option<String>,
+    github_pr_diff_loading: bool,
+    github_pr_review_input: Entity<TextareaState>,
+    github_pr_review_busy: bool,
     /// Remote & Mobile Companion Access state (LAN, Tailscale, Tunnel, USB).
     remote_status: Option<backend::RemoteStatus>,
     remote_usb_devices: Vec<backend::UsbDevice>,
@@ -975,6 +1002,12 @@ impl Workspace {
         );
         let github_issue_title = input("Issue title…", 1, window, cx);
         let github_issue_body = input("Describe the issue (Markdown supported)…", 6, window, cx);
+        let github_pr_review_input = input(
+            "Write a GitHub PR review comment (Markdown)…",
+            3,
+            window,
+            cx,
+        );
         let team_input = input(
             "Message the team… @mention a bot for a live reply (Enter sends)",
             3,
@@ -1452,6 +1485,10 @@ impl Workspace {
                         .update(cx, |s, cx| s.set_value(prompt.clone(), window, cx));
                     this.send(window, cx);
                 }
+                DiffPanelEvent::SwitchWorkspace(path) => {
+                    let dir = path.to_string_lossy().into_owned();
+                    this.switch_workspace_to(dir, cx);
+                }
             },
         );
 
@@ -1634,6 +1671,9 @@ impl Workspace {
                             CoalescedEvent::TeamChanged => {
                                 this.load_team(cx);
                             }
+                            CoalescedEvent::BeadsConvoyChanged => {
+                                this.refresh_beads_hub(cx);
+                            }
                             CoalescedEvent::BotsChanged => {
                                 this.load_bots(cx);
                             }
@@ -1783,7 +1823,11 @@ impl Workspace {
             inline_edit_input,
             inline_edit_target: None,
             inline_edit_pending_ref: None,
+            inline_edit_pending_before: None,
             inline_edit_diff_ready: None,
+            inline_edit_review: None,
+            bottom_drawer_tab: BottomDrawerTab::Terminal,
+            problem_jump_index: 0,
             goto_line_open: false,
             goto_line_query,
             modal_selected_index: 0,
@@ -1813,6 +1857,11 @@ impl Workspace {
             github_repo_input,
             github_issue_title,
             github_issue_body,
+            github_pr_diff_open: None,
+            github_pr_diff_text: None,
+            github_pr_diff_loading: false,
+            github_pr_review_input,
+            github_pr_review_busy: false,
             remote_status: None,
             remote_usb_devices: Vec::new(),
             remote_invite: None,
@@ -2129,10 +2178,12 @@ impl Render for Workspace {
         };
         let show_sidebar = self.sidebar_open && !self.view.is_studio_panel();
         let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;
-        let terminal_visible = self.terminal_open && self.terminal.is_some();
-        let terminal_el: AnyElement = match &self.terminal {
-            Some(dock) => dock.clone().into_any_element(),
-            None => div().into_any_element(),
+        let bottom_visible = self.terminal_open
+            && (self.bottom_drawer_tab == BottomDrawerTab::Problems || self.terminal.is_some());
+        let bottom_drawer_el: AnyElement = if bottom_visible {
+            self.render_bottom_drawer(cx)
+        } else {
+            div().into_any_element()
         };
 
         let main_row = h_resizable("workspace-h-split")
@@ -2174,8 +2225,8 @@ impl Render for Workspace {
                     .size(px(effective_term_height))
                     .size_range(px(140.)..px(760.))
                     .fixed()
-                    .visible(terminal_visible)
-                    .child(terminal_el),
+                    .visible(bottom_visible)
+                    .child(bottom_drawer_el),
             )
             .into_any_element();
 
@@ -2294,6 +2345,17 @@ impl Render for Workspace {
                 if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
                     this.open_quick_fix(window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &GoToDefinitionKey, window, cx| {
+                if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
+                    this.go_to_definition_key(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextProblem, window, cx| {
+                this.jump_workspace_problem(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevProblem, window, cx| {
+                this.jump_workspace_problem(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FindReferences, window, cx| {
                 if !this.is_terminal_focused(window, cx) && this.view == ViewKind::Editor {
@@ -3976,7 +4038,10 @@ fn main() {
             KeyBinding::new("shift-alt-f", FormatDocument, None),
             KeyBinding::new("f2", RenameSymbol, None),
             KeyBinding::new("ctrl-.", QuickFix, None),
+            KeyBinding::new("f12", GoToDefinitionKey, None),
             KeyBinding::new("shift-f12", FindReferences, None),
+            KeyBinding::new("f8", NextProblem, None),
+            KeyBinding::new("shift-f8", PrevProblem, None),
             KeyBinding::new("ctrl-shift-space", TriggerSignatureHelp, None),
             KeyBinding::new("ctrl-shift-m", OpenProblems, None),
             KeyBinding::new("ctrl-/", ToggleLineComment, None),
@@ -4070,6 +4135,7 @@ enum CoalescedEvent {
     RemoteChanged,
     AutomationChanged,
     TeamChanged,
+    BeadsConvoyChanged,
     BotsChanged,
 }
 
@@ -4205,6 +4271,10 @@ fn coalesce_event(
         BackendEvent::TeamChanged => {
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::TeamChanged);
+        }
+        BackendEvent::BeadsConvoyChanged => {
+            flush_pending_deltas(pending_deltas, immediate);
+            immediate.push(CoalescedEvent::BeadsConvoyChanged);
         }
         BackendEvent::BotsChanged => {
             flush_pending_deltas(pending_deltas, immediate);

@@ -824,12 +824,37 @@ impl Workspace {
                         })
                         .when(!self.quick_fix_loading && rows.is_empty(), |d| {
                             d.child(
-                                div()
+                                h_flex()
                                     .px_2()
                                     .py_2()
-                                    .text_meta()
-                                    .text_color(c::text_muted())
-                                    .child("No quick fixes or refactorings available at cursor."),
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_meta()
+                                            .text_color(c::text_muted())
+                                            .child("No LSP quick fixes at cursor."),
+                                    )
+                                    .child(
+                                        Button::new("quick-fix-ask-agent")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::Bot)
+                                            .label("Fix with Agent")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.quick_fix_open = false;
+                                                if let Some(prob) = this
+                                                    .all_workspace_problems(cx)
+                                                    .into_iter()
+                                                    .next()
+                                                {
+                                                    this.fix_problem_with_agent(prob, window, cx);
+                                                } else {
+                                                    this.open_inline_edit(window, cx);
+                                                }
+                                            })),
+                                    ),
                             )
                         })
                         .child(

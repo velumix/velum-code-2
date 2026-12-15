@@ -22,7 +22,8 @@ use wry::{dpi, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 
 use crate::gpu_viewport::{
     self, CameraPreset, GpuMode, GpuStatus, GpuViewportHost, LightingPreset, LoadedModel,
-    ShadingMode, WgslKind, COMPUTE_BUFFER_LEN, DEFAULT_COMPUTE_SHADER, DEFAULT_DEMO_SHADER,
+    LoadedTexture, RefOverlayConfig, ShadingMode, WgslKind, COMPUTE_BUFFER_LEN,
+    DEFAULT_COMPUTE_SHADER, DEFAULT_DEMO_SHADER,
 };
 use crate::lsp;
 use crate::markdown_style;
@@ -137,7 +138,12 @@ pub enum PreviewContent {
         auto_orbit: bool,
         show_grid: bool,
         shading: ShadingMode,
+        wireframe_overlay: bool,
         lighting: LightingPreset,
+        lens_mm: f32,
+        ref_overlay: RefOverlayConfig,
+        ref_image_path: Option<PathBuf>,
+        ref_image: Option<LoadedTexture>,
         workgroups: u32,
     },
 }
@@ -405,7 +411,12 @@ impl PreviewPane {
             auto_orbit: false,
             show_grid: true,
             shading: ShadingMode::Lit,
+            wireframe_overlay: false,
             lighting: LightingPreset::Studio,
+            lens_mm: 50.0,
+            ref_overlay: RefOverlayConfig::default(),
+            ref_image_path: None,
+            ref_image: None,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
         self.sync_gpu_poll_loop(cx);
@@ -465,8 +476,18 @@ impl PreviewPane {
             Ok(model) => (Some(Box::new(model)), None),
             Err(err) => (None, Some(err)),
         };
+        let ref_image_path = gpu_viewport::discover_sibling_reference(&path);
+        let ref_image = ref_image_path
+            .as_deref()
+            .and_then(gpu_viewport::load_reference_image);
+        let ref_overlay = RefOverlayConfig::default();
         if let Some(host) = self.gpu.borrow_mut().as_mut() {
             host.set_mode(GpuMode::Model);
+            host.set_shading(ShadingMode::Lit);
+            host.set_wireframe_overlay(false);
+            host.set_lens_mm(50.0);
+            host.set_ref_overlay(ref_overlay);
+            host.set_ref_image(ref_image.clone());
             if let Some(model) = loaded_model.as_deref().cloned() {
                 host.set_model(model);
             }
@@ -486,7 +507,12 @@ impl PreviewPane {
             auto_orbit: false,
             show_grid: true,
             shading: ShadingMode::Lit,
+            wireframe_overlay: false,
             lighting: LightingPreset::Studio,
+            lens_mm: 50.0,
+            ref_overlay,
+            ref_image_path,
+            ref_image,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
         self.sync_gpu_poll_loop(cx);
@@ -515,7 +541,12 @@ impl PreviewPane {
             auto_orbit: false,
             show_grid: true,
             shading: ShadingMode::Lit,
+            wireframe_overlay: false,
             lighting: LightingPreset::Studio,
+            lens_mm: 50.0,
+            ref_overlay: RefOverlayConfig::default(),
+            ref_image_path: None,
+            ref_image: None,
             workgroups: (COMPUTE_BUFFER_LEN as u32).div_ceil(64),
         };
         self.sync_gpu_poll_loop(cx);
@@ -598,6 +629,111 @@ impl PreviewPane {
             }
             cx.notify();
         }
+    }
+
+    fn toggle_gpu_wireframe_overlay(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu {
+            wireframe_overlay, ..
+        } = &mut self.content
+        {
+            *wireframe_overlay = !*wireframe_overlay;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_wireframe_overlay(*wireframe_overlay);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_gpu_lens_mm(&mut self, next_mm: f32, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { lens_mm, .. } = &mut self.content {
+            *lens_mm = next_mm;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_lens_mm(next_mm);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_gpu_ref_overlay(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { ref_overlay, .. } = &mut self.content {
+            ref_overlay.enabled = !ref_overlay.enabled;
+            let cfg = *ref_overlay;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_ref_overlay(cfg);
+            }
+            cx.notify();
+        }
+    }
+
+    fn cycle_gpu_ref_blend(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { ref_overlay, .. } = &mut self.content {
+            ref_overlay.blend_mode = ref_overlay.blend_mode.next();
+            ref_overlay.enabled = true;
+            let cfg = *ref_overlay;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_ref_overlay(cfg);
+            }
+            cx.notify();
+        }
+    }
+
+    fn cycle_gpu_ref_opacity(&mut self, cx: &mut Context<Self>) {
+        if let PreviewContent::Gpu { ref_overlay, .. } = &mut self.content {
+            ref_overlay.opacity = if ref_overlay.opacity < 0.35 {
+                0.45
+            } else if ref_overlay.opacity < 0.60 {
+                0.70
+            } else {
+                0.25
+            };
+            ref_overlay.enabled = true;
+            let cfg = *ref_overlay;
+            if let Some(host) = self.gpu.borrow().as_ref() {
+                host.set_ref_overlay(cfg);
+            }
+            cx.notify();
+        }
+    }
+
+    fn pick_gpu_ref_image(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select reference image (PNG / JPG / WebP)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut chosen))) = paths.await else {
+                return;
+            };
+            let Some(chosen_path) = chosen.pop() else {
+                return;
+            };
+            let loaded = gpu_viewport::load_reference_image(&chosen_path);
+            let _ = this.update(cx, |this, cx| {
+                if let (
+                    Some(tex),
+                    PreviewContent::Gpu {
+                        ref_overlay,
+                        ref_image_path,
+                        ref_image,
+                        ..
+                    },
+                ) = (loaded, &mut this.content)
+                {
+                    *ref_image_path = Some(chosen_path);
+                    *ref_image = Some(tex.clone());
+                    ref_overlay.enabled = true;
+                    let cfg = *ref_overlay;
+                    if let Some(host) = this.gpu.borrow().as_ref() {
+                        host.set_ref_image(Some(tex));
+                        host.set_ref_overlay(cfg);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_wgsl_scratchpad(&mut self, compute: bool, cx: &mut Context<Self>) {
@@ -1130,7 +1266,11 @@ impl PreviewPane {
                 auto_orbit,
                 show_grid,
                 shading,
+                wireframe_overlay,
                 lighting,
+                lens_mm,
+                ref_overlay,
+                ref_image_path,
                 workgroups,
                 ..
             } => {
@@ -1369,41 +1509,36 @@ impl PreviewPane {
                                     .unwrap_or_else(|| {
                                         "Drag orbit · Right-drag pan · Wheel zoom".into()
                                     });
-                                row.child(
+                                let shading_val = *shading;
+                                let wire_on = *wireframe_overlay;
+                                row.children(ShadingMode::ALL.into_iter().map(|target| {
                                     shade_pill(
-                                        "gpu-shade-lit",
-                                        ShadingMode::Lit,
-                                        *shading == ShadingMode::Lit,
+                                        match target {
+                                            ShadingMode::Lit => "gpu-shade-lit",
+                                            ShadingMode::Clay => "gpu-shade-clay",
+                                            ShadingMode::Wireframe => "gpu-shade-wire",
+                                            ShadingMode::UvChecker => "gpu-shade-uv",
+                                            ShadingMode::Normals => "gpu-shade-norm",
+                                            ShadingMode::CameraNormals => "gpu-shade-cam-norm",
+                                        },
+                                        target,
+                                        shading_val == target,
                                     )
                                     .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.set_gpu_shading(ShadingMode::Lit, cx);
+                                        move |this, _, _, cx| {
+                                            this.set_gpu_shading(target, cx);
                                         },
-                                    )),
-                                )
+                                    ))
+                                }))
                                 .child(
-                                    shade_pill(
-                                        "gpu-shade-wire",
-                                        ShadingMode::Wireframe,
-                                        *shading == ShadingMode::Wireframe,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.set_gpu_shading(ShadingMode::Wireframe, cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    shade_pill(
-                                        "gpu-shade-norm",
-                                        ShadingMode::Normals,
-                                        *shading == ShadingMode::Normals,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.set_gpu_shading(ShadingMode::Normals, cx);
-                                        },
-                                    )),
+                                    Button::new("gpu-wire-overlay-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if wire_on { "+Wire: On" } else { "+Wire" })
+                                        .tooltip("Overlay topology wireframe on top of shaded mesh")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_gpu_wireframe_overlay(cx);
+                                        })),
                                 )
                                 .child(
                                     Button::new("gpu-grid-toggle")
@@ -1507,6 +1642,15 @@ impl PreviewPane {
                     )
                     .when(*mode == GpuMode::Model, |hdr| {
                         let lighting_val = *lighting;
+                        let lens_val = *lens_mm;
+                        let ref_cfg = *ref_overlay;
+                        let has_ref = ref_image_path.is_some();
+                        let ref_name = ref_image_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Reference")
+                            .to_owned();
                         hdr.child(
                             h_flex()
                                 .row()
@@ -1527,6 +1671,37 @@ impl PreviewPane {
                                         .label(preset.label())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_gpu_camera_preset(preset, cx);
+                                        }))
+                                }))
+                                .child(div().w(px(1.)).h(px(14.)).mx_1().bg(c::border()))
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child("Lens:"),
+                                )
+                                .children([35.0f32, 50.0, 85.0].into_iter().map(|mm| {
+                                    let active = (lens_val - mm).abs() < 1.0;
+                                    h_flex()
+                                        .id(("gpu-lens-mm", mm as usize))
+                                        .px_1p5()
+                                        .row_compact()
+                                        .radius_control()
+                                        .text_meta()
+                                        .cursor_pointer()
+                                        .when(active, |d| {
+                                            d.bg(c::element_selected())
+                                                .text_color(c::text())
+                                                .font_medium()
+                                        })
+                                        .when(!active, |d| {
+                                            d.text_color(c::text_muted()).hover(|s| {
+                                                s.bg(c::element_hover()).text_color(c::text())
+                                            })
+                                        })
+                                        .child(format!("{:.0}mm", mm))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_gpu_lens_mm(mm, cx);
                                         }))
                                 }))
                                 .child(div().w(px(1.)).h(px(14.)).mx_1().bg(c::border()))
@@ -1559,7 +1734,71 @@ impl PreviewPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_gpu_lighting(preset, cx);
                                         }))
-                                })),
+                                }))
+                                .child(div().w(px(1.)).h(px(14.)).mx_1().bg(c::border()))
+                                .when(has_ref, |row| {
+                                    let pct = (ref_cfg.opacity * 100.0).round() as u32;
+                                    row.child(
+                                        Button::new("gpu-ref-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if ref_cfg.enabled {
+                                                "Ref: On"
+                                            } else {
+                                                "Ref: Off"
+                                            })
+                                            .tooltip(format!(
+                                                "Toggle reference overlay ({ref_name})"
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_gpu_ref_overlay(cx);
+                                            })),
+                                    )
+                                    .when(ref_cfg.enabled, |r| {
+                                        r.child(
+                                            Button::new("gpu-ref-blend")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(ref_cfg.blend_mode.label())
+                                                .tooltip("Cycle Ghost / Split / Diff reference blend")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_gpu_ref_blend(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("gpu-ref-opacity")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(format!("{pct}%"))
+                                                .tooltip("Cycle reference opacity (25% / 45% / 70%)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_gpu_ref_opacity(cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("gpu-ref-change")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip("Choose a different reference image")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_gpu_ref_image(cx);
+                                            })),
+                                    )
+                                })
+                                .when(!has_ref, |row| {
+                                    row.child(
+                                        Button::new("gpu-ref-load")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Ref Overlay…")
+                                            .tooltip("Load a reference photo for Ghost / Split / Diff verification")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_gpu_ref_image(cx);
+                                            })),
+                                    )
+                                }),
                         )
                     })
                     .into_any_element()
@@ -1676,6 +1915,13 @@ impl Render for PreviewPane {
                 compute_source,
                 loaded_model,
                 model_error,
+                shading,
+                wireframe_overlay,
+                lighting,
+                lens_mm,
+                show_grid,
+                ref_overlay,
+                ref_image,
                 ..
             } => {
                 let gpu_slot = self.gpu.clone();
@@ -1684,6 +1930,13 @@ impl Render for PreviewPane {
                 let init_shader = shader_source.clone();
                 let init_compute = compute_source.clone();
                 let init_model = loaded_model.as_deref().cloned();
+                let init_shading = *shading;
+                let init_wire_overlay = *wireframe_overlay;
+                let init_lighting = *lighting;
+                let init_lens_mm = *lens_mm;
+                let init_show_grid = *show_grid;
+                let init_ref_overlay = *ref_overlay;
+                let init_ref_image = ref_image.clone();
                 let obscured = self.obscured;
 
                 let status = self.gpu_status();
@@ -1760,6 +2013,13 @@ impl Render for PreviewPane {
                                             &init_shader,
                                             &init_compute,
                                             &init_model,
+                                            init_shading,
+                                            init_wire_overlay,
+                                            init_lighting,
+                                            init_lens_mm,
+                                            init_show_grid,
+                                            init_ref_overlay,
+                                            &init_ref_image,
                                             bounds,
                                             obscured,
                                             window,
@@ -1897,6 +2157,13 @@ fn sync_child_gpu_viewport(
     shader_source: &str,
     compute_source: &str,
     model: &Option<LoadedModel>,
+    shading: ShadingMode,
+    wireframe_overlay: bool,
+    lighting: LightingPreset,
+    lens_mm: f32,
+    show_grid: bool,
+    ref_overlay: RefOverlayConfig,
+    ref_image: &Option<LoadedTexture>,
     bounds: Bounds<Pixels>,
     obscured: bool,
     window: &Window,
@@ -1919,6 +2186,15 @@ fn sync_child_gpu_viewport(
             model.clone(),
         ) {
             Ok(host) => {
+                host.set_shading(shading);
+                host.set_wireframe_overlay(wireframe_overlay);
+                host.set_lighting(lighting);
+                host.set_lens_mm(lens_mm);
+                host.set_show_grid(show_grid);
+                host.set_ref_overlay(ref_overlay);
+                if let Some(tex) = ref_image.clone() {
+                    host.set_ref_image(Some(tex));
+                }
                 *guard = Some(host);
             }
             Err(err) => {

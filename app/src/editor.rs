@@ -114,6 +114,118 @@ pub fn build_inline_edit_prompt(target: &InlineEditTarget, instruction: &str) ->
     out
 }
 
+/// Computes exact zero-context `GitHunk`s between `before` and `after` in pure Rust
+/// (works even outside Git repositories for `Ctrl+K` inline hunk Accept/Reject).
+pub fn compute_inline_hunks(before: &str, after: &str) -> Vec<GitHunk> {
+    let a: Vec<&str> = if before.is_empty() {
+        Vec::new()
+    } else {
+        before.lines().collect()
+    };
+    let b: Vec<&str> = if after.is_empty() {
+        Vec::new()
+    } else {
+        after.lines().collect()
+    };
+    if a == b {
+        return Vec::new();
+    }
+    // Trim common prefix and suffix to keep DP compact on large files.
+    let mut prefix = 0usize;
+    let min_len = a.len().min(b.len());
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix) && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+    let n = a_mid.len();
+    let m = b_mid.len();
+
+    // Fall back to a single changed hunk for very large middle regions to stay fast.
+    if n.saturating_mul(m) > 250_000 {
+        let kind = match (n, m) {
+            (0, x) if x > 0 => HunkKind::Added,
+            (x, 0) if x > 0 => HunkKind::Deleted,
+            _ => HunkKind::Modified,
+        };
+        return vec![GitHunk {
+            old_start: if n == 0 { prefix } else { prefix + 1 },
+            old_count: n,
+            new_start: if m == 0 { prefix } else { prefix + 1 },
+            new_count: m,
+            kind,
+            removed_lines: a_mid.iter().map(|s| (*s).to_owned()).collect(),
+            added_lines: b_mid.iter().map(|s| (*s).to_owned()).collect(),
+        }];
+    }
+
+    // Standard LCS table on the trimmed middle slice.
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a_mid[i] == b_mid[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut hunks = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n || j < m {
+        if i < n && j < m && a_mid[i] == b_mid[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let start_i = i;
+        let start_j = j;
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        while (i < n || j < m) && !(i < n && j < m && a_mid[i] == b_mid[j]) {
+            if i < n && (j == m || dp[i + 1][j] >= dp[i][j + 1]) {
+                removed.push(a_mid[i].to_owned());
+                i += 1;
+            } else if j < m {
+                added.push(b_mid[j].to_owned());
+                j += 1;
+            }
+        }
+        let old_count = removed.len();
+        let new_count = added.len();
+        let old_start = if old_count == 0 {
+            prefix + start_i
+        } else {
+            prefix + start_i + 1
+        };
+        let new_start = if new_count == 0 {
+            prefix + start_j
+        } else {
+            prefix + start_j + 1
+        };
+        let kind = match (old_count, new_count) {
+            (0, x) if x > 0 => HunkKind::Added,
+            (x, 0) if x > 0 => HunkKind::Deleted,
+            _ => HunkKind::Modified,
+        };
+        hunks.push(GitHunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            kind,
+            removed_lines: removed,
+            added_lines: added,
+        });
+    }
+    hunks
+}
+
 /// Parses a Go-to-Line input (`"42"`, `":42"`, `"42:15"`, `"42,15"`) into
 /// 1-based `(line, Option<column>)`.
 pub fn parse_goto_line(raw: &str) -> Option<(u32, Option<u32>)> {
@@ -949,6 +1061,43 @@ impl EditorPane {
         ))
     }
 
+    /// Replaces the text of an open tab matching `path` (preserving cursor position)
+    /// and writes the updated content to disk if `save_to_disk` is true.
+    pub fn replace_file_text(
+        &mut self,
+        path: &Path,
+        new_text: String,
+        save_to_disk: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let norm = normalize_path(path);
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| normalize_path(&t.path) == norm)
+        else {
+            if save_to_disk {
+                return std::fs::write(path, &new_text).is_ok();
+            }
+            return false;
+        };
+        let pos = tab.state.read(cx).cursor_position();
+        let disk_text = tab.line_ending.apply(&new_text);
+        tab.state.update(cx, |s, cx| {
+            s.set_value(new_text.clone(), window, cx);
+            s.set_cursor_position(pos, window, cx);
+        });
+        if save_to_disk && std::fs::write(&tab.path, disk_text).is_ok() {
+            tab.saved_text = new_text.clone();
+            tab.dirty = false;
+            self.lsp
+                .did_save(tab.path.clone(), tab.language.id.to_owned(), new_text);
+        }
+        cx.notify();
+        true
+    }
+
     /// Applies LSP `WorkspaceEdit` file edits to open tabs and disk files.
     pub fn apply_workspace_edits(
         &mut self,
@@ -1415,7 +1564,28 @@ impl EditorPane {
         }
         push_closed_tab(&mut self.closed_tabs, removed.path.clone());
         self.lsp
-            .did_close(removed.path, removed.language.id.to_owned());
+            .did_close(removed.path.clone(), removed.language.id.to_owned());
+        let removed_norm = normalize_path(&removed.path);
+        if !self
+            .tabs
+            .iter()
+            .any(|t| normalize_path(&t.path) == removed_norm)
+        {
+            self.diagnostics
+                .retain(|p, _| normalize_path(p) != removed_norm);
+            let mut errors = 0usize;
+            let mut warnings = 0usize;
+            for list in self.diagnostics.values() {
+                for d in list {
+                    match d.severity {
+                        DiagnosticSeverity::Error => errors += 1,
+                        DiagnosticSeverity::Warning => warnings += 1,
+                        _ => {}
+                    }
+                }
+            }
+            cx.emit(EditorEvent::DiagnosticsChanged { errors, warnings });
+        }
         self.language_picker_open = false;
         if self.tabs.is_empty() {
             self.active = None;
@@ -3391,5 +3561,18 @@ mod tests {
         assert_eq!(LineEnding::detect("a\r\nb\r\n"), LineEnding::Crlf);
         assert_eq!(LineEnding::Crlf.apply("a\nb\n"), "a\r\nb\r\n");
         assert_eq!(LineEnding::Lf.apply("a\nb\n"), "a\nb\n");
+    }
+
+    #[test]
+    fn computes_inline_hunks_and_reverts_cleanly() {
+        let before = "line1\nline2\nline3\nline4\n";
+        let after = "line1\nline2_mod\nline3\nline4\nline5\n";
+        let hunks = super::compute_inline_hunks(before, after);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].removed_lines, vec!["line2"]);
+        assert_eq!(hunks[0].added_lines, vec!["line2_mod"]);
+        assert_eq!(hunks[1].added_lines, vec!["line5"]);
+        let reverted_second = crate::diff_view::revert_hunk_in_text(after, &hunks[1]);
+        assert_eq!(reverted_second, "line1\nline2_mod\nline3\nline4\n");
     }
 }

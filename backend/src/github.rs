@@ -767,3 +767,84 @@ pub fn create_issue_sync(
         updated_at: item["updated_at"].as_str().unwrap_or("").to_string(),
     })
 }
+
+/// Fetches the unified diff for a GitHub pull request (`Accept: application/vnd.github.v3.diff`).
+pub fn fetch_pr_diff_sync(
+    state: &GitHubState,
+    workspace: &str,
+    repo: Option<&str>,
+    number: u64,
+) -> Result<String, String> {
+    if number == 0 {
+        return Err("Invalid pull request number.".into());
+    }
+    let repo_name = resolve_repo_name(workspace, repo)?;
+    let creds = state.load_credentials();
+    let (token, _) = resolve_token(&creds);
+    let client = build_client(token.as_deref())?;
+    let url = format!("https://api.github.com/repos/{repo_name}/pulls/{number}");
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github.v3.diff")
+        .send()
+        .map_err(|e| format!("Failed fetching PR #{number} diff: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub API returned HTTP {} for PR #{number} diff",
+            resp.status()
+        ));
+    }
+    resp.text()
+        .map_err(|e| format!("Failed reading PR #{number} diff body: {e}"))
+}
+
+/// Posts a GitHub Pull Request review (`COMMENT`, `APPROVE`, or `REQUEST_CHANGES`).
+pub fn post_pr_review_sync(
+    state: &GitHubState,
+    workspace: &str,
+    repo: Option<&str>,
+    number: u64,
+    event: &str,
+    body: &str,
+) -> Result<String, String> {
+    if number == 0 {
+        return Err("Invalid pull request number.".into());
+    }
+    let body = body.trim();
+    let event_upper = match event.trim().to_ascii_uppercase().as_str() {
+        "APPROVE" => "APPROVE",
+        "REQUEST_CHANGES" => "REQUEST_CHANGES",
+        _ => "COMMENT",
+    };
+    if body.is_empty() && event_upper != "APPROVE" {
+        return Err("Review comment body cannot be empty.".into());
+    }
+    let repo_name = resolve_repo_name(workspace, repo)?;
+    let creds = state.load_credentials();
+    let (token, _) = resolve_token(&creds);
+    if token.is_none() {
+        return Err("Authentication required to post a GitHub PR review.".into());
+    }
+    let client = build_client(token.as_deref())?;
+    let url = format!("https://api.github.com/repos/{repo_name}/pulls/{number}/reviews");
+    let payload = json!({
+        "event": event_upper,
+        "body": body,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(bytes)
+        .send()
+        .map_err(|e| format!("Failed posting PR #{number} review: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub API returned HTTP {} posting review on PR #{number}",
+            resp.status()
+        ));
+    }
+    Ok(format!(
+        "Posted {event_upper} review on {repo_name}#{number}."
+    ))
+}

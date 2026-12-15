@@ -838,7 +838,11 @@ impl Workspace {
     /// Shows or hides the docked terminal (status-bar button, Ctrl+`). The
     /// shell starts in the active workspace and keeps running while hidden.
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_terminal_open(!self.terminal_open, window, cx);
+        if self.terminal_open && self.bottom_drawer_tab != crate::BottomDrawerTab::Terminal {
+            self.set_terminal_open(true, window, cx);
+        } else {
+            self.set_terminal_open(!self.terminal_open, window, cx);
+        }
     }
 
     /// Shows (and focuses) the docked terminal.
@@ -865,6 +869,7 @@ impl Workspace {
     ) {
         self.terminal_open = open;
         if open {
+            self.bottom_drawer_tab = crate::BottomDrawerTab::Terminal;
             let dock = match &self.terminal {
                 Some(dock) => dock.clone(),
                 None => {
@@ -1420,7 +1425,22 @@ impl Workspace {
                 self.sync_disk_changes(None, cx);
                 self.refresh_beads_hub(cx);
                 if let Some(target_ref) = self.inline_edit_pending_ref.take() {
-                    self.inline_edit_diff_ready = Some(target_ref);
+                    self.inline_edit_diff_ready = Some(target_ref.clone());
+                    if let Some((path, before_text)) = self.inline_edit_pending_before.take() {
+                        let after_text = std::fs::read_to_string(&path)
+                            .map(|s| s.replace("\r\n", "\n"))
+                            .unwrap_or_else(|_| before_text.clone());
+                        let hunks = crate::editor::compute_inline_hunks(&before_text, &after_text);
+                        if !hunks.is_empty() {
+                            self.inline_edit_review = Some(crate::InlineEditReview {
+                                path,
+                                display_ref: target_ref,
+                                before_text,
+                                hunks,
+                                selected_hunk: 0,
+                            });
+                        }
+                    }
                 }
                 if let Some(cp_snapshot) = self.checkpoints.latest().cloned() {
                     let cp_id = cp_snapshot.id;

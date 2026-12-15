@@ -5,3 +5,5 @@ target/
 .env
 .env.*
 .attachments/
+.beads/cache.db*
+.beads/worktrees/

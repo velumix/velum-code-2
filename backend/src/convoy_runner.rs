@@ -1,0 +1,1003 @@
+//! Autonomous Velum Beads Convoy Runner — multi-agent DAG execution over
+//! isolated git worktrees.
+//!
+//! Schedules ready dependency-free Beads tasks across up to 4 concurrent
+//! provider workers, optionally provisioning an isolated git worktree per bead
+//! (`.beads/worktrees/<bead_id>` on `velum/bead-<bead_id>`), pinning Gas Town
+//! hooks with real branch/worktree paths, streaming live telemetry over
+//! `beads-convoy-changed`, and unlocking downstream waves as predecessors close.
+
+use crate::app_handle::AppHandle;
+use crate::beads::{self, Bead, BeadKind, BeadStatus, DepKind};
+use crate::events::AgentEvent;
+use crate::provider_events::Stream;
+use crate::provider_models::RunOptions;
+use crate::providers::Provider;
+use crate::worktrees;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_PARALLEL_WORKERS: usize = 4;
+const WORKER_TIMEOUT_SECS: u64 = 600;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvoyStartRequest {
+    pub workspace: String,
+    #[serde(default)]
+    pub convoy_id: Option<String>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub max_parallel: usize,
+    #[serde(default)]
+    pub isolate_worktrees: bool,
+    #[serde(default)]
+    pub auto_close: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagNodeView {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub kind: String,
+    pub priority: u8,
+    pub assignee: Option<String>,
+    pub blockers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagWaveView {
+    pub wave: usize,
+    pub nodes: Vec<DagNodeView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvoyWorkerView {
+    pub bead_id: String,
+    pub title: String,
+    pub agent_id: String,
+    pub provider: String,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub last_line: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvoyRunView {
+    pub run_id: String,
+    pub workspace: String,
+    pub convoy_id: Option<String>,
+    pub provider: String,
+    pub max_parallel: usize,
+    pub isolate_worktrees: bool,
+    pub auto_close: bool,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub completed_count: usize,
+    pub failed_count: usize,
+    pub active_count: usize,
+    pub workers: Vec<ConvoyWorkerView>,
+    pub waves: Vec<DagWaveView>,
+}
+
+struct RunRuntime {
+    view: ConvoyRunView,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    worker_cancels: HashMap<String, Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
+pub struct ConvoyRunnerState {
+    runs: Arc<Mutex<HashMap<String, RunRuntime>>>,
+}
+
+pub fn setup(app: &AppHandle) {
+    app.manage(ConvoyRunnerState::default());
+}
+
+pub fn shutdown(app: &AppHandle) {
+    let state = app.state::<ConvoyRunnerState>();
+    let Ok(mut map) = state.runs.lock() else {
+        return;
+    };
+    for rt in map.values_mut() {
+        rt.stop.store(true, Ordering::Relaxed);
+        for cancel in rt.worker_cancels.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn is_container_kind(kind: &BeadKind) -> bool {
+    matches!(kind, BeadKind::Convoy | BeadKind::Epic | BeadKind::Molecule)
+}
+
+fn collect_convoy_scope(beads: &[Bead], convoy_id: Option<&str>) -> Option<HashSet<String>> {
+    let cid = convoy_id?.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    let mut allowed = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in beads {
+            if allowed.contains(&b.id) {
+                continue;
+            }
+            let direct_child = b.parent_id.as_deref() == Some(cid)
+                || b.deps
+                    .iter()
+                    .any(|d| d.kind == DepKind::ParentChild && d.target_id == cid);
+            let nested_child = b.parent_id.as_deref().is_some_and(|p| allowed.contains(p))
+                || b.deps
+                    .iter()
+                    .any(|d| d.kind == DepKind::ParentChild && allowed.contains(&d.target_id));
+            if direct_child || nested_child {
+                allowed.insert(b.id.clone());
+                changed = true;
+            }
+        }
+    }
+    Some(allowed)
+}
+
+/// Computes topological execution waves over Beads `Blocks` dependencies so
+/// Wave 1 holds immediately runnable roots, Wave 2 holds tasks blocked only by Wave 1, etc.
+pub fn compute_dag_waves(beads: &[Bead], convoy_id: Option<&str>) -> Vec<DagWaveView> {
+    let scope = collect_convoy_scope(beads, convoy_id);
+    let nodes: Vec<&Bead> = beads
+        .iter()
+        .filter(|b| !is_container_kind(&b.kind))
+        .filter(|b| scope.as_ref().is_none_or(|s| s.contains(&b.id)))
+        .collect();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let id_set: HashSet<&str> = nodes.iter().map(|b| b.id.as_str()).collect();
+    let mut depth: HashMap<&str, usize> = HashMap::new();
+    for b in &nodes {
+        depth.insert(b.id.as_str(), 0);
+    }
+    // Relax longest dependency path up to `nodes.len()` times (safe even if external cycle exists).
+    for _ in 0..nodes.len() {
+        let mut updated = false;
+        for b in &nodes {
+            let mut max_dep = 0usize;
+            for dep in &b.deps {
+                if dep.kind == DepKind::Blocks && id_set.contains(dep.target_id.as_str()) {
+                    let d = depth.get(dep.target_id.as_str()).copied().unwrap_or(0) + 1;
+                    if d > max_dep {
+                        max_dep = d;
+                    }
+                }
+            }
+            let entry = depth.entry(b.id.as_str()).or_insert(0);
+            if max_dep > *entry {
+                *entry = max_dep;
+                updated = true;
+            }
+        }
+        if !updated {
+            break;
+        }
+    }
+
+    let max_wave = depth.values().copied().max().unwrap_or(0);
+    let mut waves = Vec::with_capacity(max_wave + 1);
+    for w in 0..=max_wave {
+        let mut wave_nodes: Vec<DagNodeView> = nodes
+            .iter()
+            .filter(|b| depth.get(b.id.as_str()).copied().unwrap_or(0) == w)
+            .map(|b| {
+                let blockers = b
+                    .deps
+                    .iter()
+                    .filter(|d| d.kind == DepKind::Blocks)
+                    .map(|d| d.target_id.clone())
+                    .collect();
+                DagNodeView {
+                    id: b.id.clone(),
+                    title: b.title.clone(),
+                    status: b.status.as_str().to_owned(),
+                    kind: b.kind.as_str().to_owned(),
+                    priority: b.priority,
+                    assignee: b.assignee.clone(),
+                    blockers,
+                }
+            })
+            .collect();
+        wave_nodes.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        if !wave_nodes.is_empty() {
+            waves.push(DagWaveView {
+                wave: w + 1,
+                nodes: wave_nodes,
+            });
+        }
+    }
+    waves
+}
+
+pub fn dag_waves_for_workspace(
+    workspace: &Path,
+    convoy_id: Option<&str>,
+) -> Result<Vec<DagWaveView>, String> {
+    let all = beads::list_beads(workspace, None, None, None)?;
+    Ok(compute_dag_waves(&all, convoy_id))
+}
+
+fn ws_key(workspace: &str) -> String {
+    workspace
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn emit_convoy_update(app: &AppHandle, view: &ConvoyRunView) {
+    let _ = app.emit("beads-convoy-changed", view);
+}
+
+pub fn status(app: &AppHandle, workspace: &str) -> Option<ConvoyRunView> {
+    let state = app.state::<ConvoyRunnerState>();
+    let key = ws_key(workspace);
+    let mut view = state
+        .runs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).map(|r| r.view.clone()))?;
+    if let Ok(waves) = dag_waves_for_workspace(Path::new(workspace), view.convoy_id.as_deref()) {
+        view.waves = waves;
+    }
+    Some(view)
+}
+
+pub fn pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    let state = app.state::<ConvoyRunnerState>();
+    let key = ws_key(workspace);
+    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+    let rt = map
+        .get_mut(&key)
+        .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
+    rt.paused.store(true, Ordering::Relaxed);
+    if rt.view.status == "running" {
+        rt.view.status = "paused".into();
+    }
+    let view = rt.view.clone();
+    emit_convoy_update(app, &view);
+    Ok(view)
+}
+
+pub fn resume(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    let state = app.state::<ConvoyRunnerState>();
+    let key = ws_key(workspace);
+    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+    let rt = map
+        .get_mut(&key)
+        .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
+    rt.paused.store(false, Ordering::Relaxed);
+    if rt.view.status == "paused" {
+        rt.view.status = "running".into();
+    }
+    let view = rt.view.clone();
+    emit_convoy_update(app, &view);
+    Ok(view)
+}
+
+pub fn stop(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    let state = app.state::<ConvoyRunnerState>();
+    let key = ws_key(workspace);
+    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+    let rt = map
+        .get_mut(&key)
+        .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
+    rt.stop.store(true, Ordering::Relaxed);
+    for cancel in rt.worker_cancels.values() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    if matches!(rt.view.status.as_str(), "running" | "paused") {
+        rt.view.status = "stopping".into();
+    }
+    let view = rt.view.clone();
+    emit_convoy_update(app, &view);
+    Ok(view)
+}
+
+fn parse_provider(id: &str) -> Result<Provider, String> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "muse" => Ok(Provider::Muse),
+        "codex" => Ok(Provider::Codex),
+        "claude" => Ok(Provider::Claude),
+        "hermes" => Ok(Provider::Hermes),
+        "antigravity" | "agy" => Ok(Provider::Antigravity),
+        "bonsai" => Ok(Provider::Bonsai),
+        "opencode" => Ok(Provider::OpenCode),
+        "subq" => Ok(Provider::SubQ),
+        "mimo" => Ok(Provider::MiMo),
+        "sillytavern" => Ok(Provider::SillyTavern),
+        other => Err(format!("Unsupported convoy provider: {other}")),
+    }
+}
+
+pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, String> {
+    let ws = PathBuf::from(req.workspace.trim());
+    if !ws.is_dir() {
+        return Err("Workspace folder does not exist.".into());
+    }
+    let provider_id = if req.provider.trim().is_empty() {
+        "claude".to_owned()
+    } else {
+        req.provider.trim().to_ascii_lowercase()
+    };
+    let provider = parse_provider(&provider_id)?;
+    if provider.resolve().is_none() {
+        return Err(provider.missing());
+    }
+    let max_parallel = req.max_parallel.clamp(1, MAX_PARALLEL_WORKERS);
+    let key = ws_key(&req.workspace);
+    let state = app.state::<ConvoyRunnerState>();
+
+    {
+        let map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        if let Some(existing) = map.get(&key) {
+            if matches!(
+                existing.view.status.as_str(),
+                "running" | "paused" | "stopping"
+            ) {
+                return Err("A convoy run is already active for this workspace.".into());
+            }
+        }
+    }
+
+    let waves = dag_waves_for_workspace(&ws, req.convoy_id.as_deref()).unwrap_or_default();
+    let run_id = format!("convoy-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let view = ConvoyRunView {
+        run_id: run_id.clone(),
+        workspace: req.workspace.clone(),
+        convoy_id: req.convoy_id.clone().filter(|s| !s.trim().is_empty()),
+        provider: provider_id.clone(),
+        max_parallel,
+        isolate_worktrees: req.isolate_worktrees,
+        auto_close: req.auto_close,
+        status: "running".into(),
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: None,
+        completed_count: 0,
+        failed_count: 0,
+        active_count: 0,
+        waves,
+        workers: Vec::new(),
+    };
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        map.insert(
+            key.clone(),
+            RunRuntime {
+                view: view.clone(),
+                paused: Arc::clone(&paused),
+                stop: Arc::clone(&stop),
+                worker_cancels: HashMap::new(),
+            },
+        );
+    }
+    emit_convoy_update(app, &view);
+
+    let runs = Arc::clone(&state.runs);
+    let app_bg = app.clone();
+    let convoy_id = view.convoy_id.clone();
+    let isolate_worktrees = req.isolate_worktrees;
+    let auto_close = req.auto_close;
+    let initial_view = view.clone();
+
+    std::thread::spawn(move || {
+        run_scheduler_loop(
+            app_bg,
+            runs,
+            key,
+            ws,
+            convoy_id,
+            provider,
+            provider_id,
+            max_parallel,
+            isolate_worktrees,
+            auto_close,
+            paused,
+            stop,
+        );
+    });
+
+    Ok(initial_view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scheduler_loop(
+    app: AppHandle,
+    runs: Arc<Mutex<HashMap<String, RunRuntime>>>,
+    key: String,
+    root_ws: PathBuf,
+    convoy_id: Option<String>,
+    provider: Provider,
+    provider_id: String,
+    max_parallel: usize,
+    isolate_worktrees: bool,
+    auto_close: bool,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut active_beads: HashSet<String> = HashSet::new();
+    let mut attempted_failed: HashSet<String> = HashSet::new();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(String, bool, Option<String>)>();
+    let mut slot_seq = 0usize;
+
+    loop {
+        // Drain completed worker notifications first.
+        while let Ok((bead_id, ok, _summary)) = done_rx.try_recv() {
+            active_beads.remove(&bead_id);
+            if !ok {
+                attempted_failed.insert(bead_id.clone());
+            }
+            if let Ok(mut map) = runs.lock() {
+                if let Some(rt) = map.get_mut(&key) {
+                    rt.worker_cancels.remove(&bead_id);
+                    rt.view.active_count = active_beads.len();
+                    if let Ok(waves) = dag_waves_for_workspace(&root_ws, convoy_id.as_deref()) {
+                        rt.view.waves = waves;
+                    }
+                    emit_convoy_update(&app, &rt.view);
+                }
+            }
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            if active_beads.is_empty() {
+                finish_run(&app, &runs, &key, &root_ws, convoy_id.as_deref(), "stopped");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+
+        if !paused.load(Ordering::Relaxed) && active_beads.len() < max_parallel {
+            let all_beads = beads::list_beads(&root_ws, None, None, None).unwrap_or_default();
+            let scope = collect_convoy_scope(&all_beads, convoy_id.as_deref());
+            let ready = beads::ready_beads(&root_ws, 64).unwrap_or_default();
+            let candidates: Vec<Bead> = ready
+                .into_iter()
+                .filter(|b| !is_container_kind(&b.kind))
+                .filter(|b| scope.as_ref().is_none_or(|s| s.contains(&b.id)))
+                .filter(|b| !active_beads.contains(&b.id) && !attempted_failed.contains(&b.id))
+                .collect();
+
+            if candidates.is_empty() && active_beads.is_empty() {
+                // Auto-close parent convoy if every scoped child is closed.
+                if let Some(cid) = convoy_id.as_deref() {
+                    if let Some(scoped) = scope {
+                        let all_closed = !scoped.is_empty()
+                            && all_beads
+                                .iter()
+                                .filter(|b| scoped.contains(&b.id))
+                                .all(|b| b.status == BeadStatus::Closed);
+                        if all_closed {
+                            let _ = beads::close_bead(
+                                &root_ws,
+                                cid,
+                                Some("All convoy child beads completed."),
+                                false,
+                            );
+                        }
+                    }
+                }
+                let final_status = if attempted_failed.is_empty() {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                finish_run(
+                    &app,
+                    &runs,
+                    &key,
+                    &root_ws,
+                    convoy_id.as_deref(),
+                    final_status,
+                );
+                return;
+            }
+
+            for bead in candidates {
+                if active_beads.len() >= max_parallel || stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                slot_seq += 1;
+                let agent_id = format!("polecat-{slot_seq}");
+                if beads::claim_bead(&root_ws, &bead.id, &agent_id).is_err() {
+                    continue;
+                }
+
+                let (exec_ws, branch_opt, wt_opt) = if isolate_worktrees {
+                    let branch = format!("velum/bead-{}", bead.id);
+                    let wt_path = worktrees::suggest_worktree_path(&root_ws, &bead.id);
+                    let res = if wt_path.exists() {
+                        Ok(wt_path.clone())
+                    } else {
+                        worktrees::add_worktree(&root_ws, &wt_path, &branch, None, true)
+                            .map(|_| wt_path.clone())
+                    };
+                    match res {
+                        Ok(p) => (
+                            p.clone(),
+                            Some(branch),
+                            Some(p.to_string_lossy().into_owned()),
+                        ),
+                        Err(_) => (root_ws.clone(), None, None),
+                    }
+                } else {
+                    (root_ws.clone(), None, None)
+                };
+
+                let _ = beads::pin_hook(
+                    &root_ws,
+                    &agent_id,
+                    &bead.id,
+                    Some("polecat"),
+                    branch_opt.as_deref(),
+                    wt_opt.as_deref(),
+                    Some("Dispatched by Autonomous Beads Convoy Runner"),
+                );
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                active_beads.insert(bead.id.clone());
+
+                let worker_view = ConvoyWorkerView {
+                    bead_id: bead.id.clone(),
+                    title: bead.title.clone(),
+                    agent_id: agent_id.clone(),
+                    provider: provider_id.clone(),
+                    branch: branch_opt.clone(),
+                    worktree_path: wt_opt.clone(),
+                    status: "running".into(),
+                    started_at: Utc::now().to_rfc3339(),
+                    finished_at: None,
+                    last_line: format!("Starting {} worker…", provider.label()),
+                    summary: None,
+                    error: None,
+                };
+                if let Ok(mut map) = runs.lock() {
+                    if let Some(rt) = map.get_mut(&key) {
+                        rt.worker_cancels
+                            .insert(bead.id.clone(), Arc::clone(&cancel));
+                        rt.view.workers.push(worker_view);
+                        rt.view.active_count = active_beads.len();
+                        if let Ok(waves) = dag_waves_for_workspace(&root_ws, convoy_id.as_deref()) {
+                            rt.view.waves = waves;
+                        }
+                        emit_convoy_update(&app, &rt.view);
+                    }
+                }
+
+                let app_w = app.clone();
+                let runs_w = Arc::clone(&runs);
+                let key_w = key.clone();
+                let root_w = root_ws.clone();
+                let done_tx_w = done_tx.clone();
+                std::thread::spawn(move || {
+                    run_convoy_worker(
+                        app_w, runs_w, key_w, root_w, exec_ws, bead, agent_id, provider,
+                        auto_close, cancel, done_tx_w,
+                    );
+                });
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(160));
+    }
+}
+
+fn finish_run(
+    app: &AppHandle,
+    runs: &Arc<Mutex<HashMap<String, RunRuntime>>>,
+    key: &str,
+    root_ws: &Path,
+    convoy_id: Option<&str>,
+    status: &str,
+) {
+    if let Ok(mut map) = runs.lock() {
+        if let Some(rt) = map.get_mut(key) {
+            rt.view.status = status.to_owned();
+            rt.view.active_count = 0;
+            rt.view.finished_at = Some(Utc::now().to_rfc3339());
+            if let Ok(waves) = dag_waves_for_workspace(root_ws, convoy_id) {
+                rt.view.waves = waves;
+            }
+            emit_convoy_update(app, &rt.view);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_convoy_worker(
+    app: AppHandle,
+    runs: Arc<Mutex<HashMap<String, RunRuntime>>>,
+    key: String,
+    root_ws: PathBuf,
+    exec_ws: PathBuf,
+    bead: Bead,
+    agent_id: String,
+    provider: Provider,
+    auto_close: bool,
+    cancel: Arc<AtomicBool>,
+    done_tx: std::sync::mpsc::Sender<(String, bool, Option<String>)>,
+) {
+    let prompt_text = format!(
+        "You are autonomous worker `{agent_id}` executing Velum Bead `{}`: {}\n\n\
+Description:\n{}\n\n\
+Working directory: {}\n\
+Complete this task cleanly, verify with tests/checks where appropriate, and provide a concise 2-sentence completion summary.",
+        bead.id,
+        bead.title,
+        if bead.description.trim().is_empty() {
+            "(no additional description)"
+        } else {
+            bead.description.trim()
+        },
+        exec_ws.display()
+    );
+
+    let Some(exe) = provider.resolve() else {
+        let err = provider.missing();
+        complete_worker(
+            &app,
+            &runs,
+            &key,
+            &root_ws,
+            &bead.id,
+            false,
+            None,
+            Some(err),
+            false,
+        );
+        let _ = done_tx.send((bead.id, false, None));
+        return;
+    };
+
+    let prompt_file = std::env::temp_dir().join(format!(
+        "velum-convoy-{}-{}.txt",
+        bead.id,
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = std::fs::write(&prompt_file, provider.input(&prompt_text)) {
+        complete_worker(
+            &app,
+            &runs,
+            &key,
+            &root_ws,
+            &bead.id,
+            false,
+            None,
+            Some(format!("Failed writing worker prompt: {e}")),
+            false,
+        );
+        let _ = done_tx.send((bead.id, false, None));
+        return;
+    }
+
+    let mut cmd = match crate::providers::exec_command(
+        provider,
+        &exe,
+        "",
+        &exec_ws,
+        &prompt_file,
+        true,
+        &RunOptions::default(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&prompt_file);
+            complete_worker(
+                &app,
+                &runs,
+                &key,
+                &root_ws,
+                &bead.id,
+                false,
+                None,
+                Some(e),
+                false,
+            );
+            let _ = done_tx.send((bead.id, false, None));
+            return;
+        }
+    };
+    cmd.env("VELUM_SWARM_DEPTH", "1");
+    cmd.env("VELUM_BEADS_ROOT", &root_ws);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&prompt_file);
+            complete_worker(
+                &app,
+                &runs,
+                &key,
+                &root_ws,
+                &bead.id,
+                false,
+                None,
+                Some(format!("Failed spawning worker: {e}")),
+                false,
+            );
+            let _ = done_tx.send((bead.id, false, None));
+            return;
+        }
+    };
+
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut stream = Stream::new(provider);
+    let mut accumulated = String::new();
+    let mut final_text: Option<String> = None;
+    let mut err_msg: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(WORKER_TIMEOUT_SECS);
+    let mut last_emit = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            err_msg = Some("Stopped by user.".into());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            err_msg = Some("Worker timed out.".into());
+            break;
+        }
+        match line_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                for ev in stream.fold_line(&line) {
+                    match ev {
+                        AgentEvent::AssistantDelta { text } => {
+                            if accumulated.len() < 4096 {
+                                accumulated.push_str(&text);
+                            }
+                            if let Some(snippet) =
+                                text.lines().last().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                update_worker_line(
+                                    &app,
+                                    &runs,
+                                    &key,
+                                    &bead.id,
+                                    snippet,
+                                    &mut last_emit,
+                                );
+                            }
+                        }
+                        AgentEvent::TurnEnd {
+                            status,
+                            text,
+                            reason,
+                        } => {
+                            if let Some(t) = text {
+                                final_text = Some(t);
+                            }
+                            if status != "completed" {
+                                err_msg = reason.or_else(|| Some(format!("Turn ended: {status}")));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let exit_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(&prompt_file);
+
+    let ok = exit_ok && err_msg.is_none();
+    let summary_text = final_text
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!accumulated.trim().is_empty()).then_some(accumulated))
+        .map(|s| s.chars().take(360).collect::<String>());
+
+    complete_worker(
+        &app,
+        &runs,
+        &key,
+        &root_ws,
+        &bead.id,
+        ok,
+        summary_text.clone(),
+        err_msg,
+        auto_close,
+    );
+    let _ = done_tx.send((bead.id, ok, summary_text));
+}
+
+fn update_worker_line(
+    app: &AppHandle,
+    runs: &Arc<Mutex<HashMap<String, RunRuntime>>>,
+    key: &str,
+    bead_id: &str,
+    snippet: &str,
+    last_emit: &mut Instant,
+) {
+    if last_emit.elapsed() < Duration::from_millis(250) {
+        return;
+    }
+    *last_emit = Instant::now();
+    if let Ok(mut map) = runs.lock() {
+        if let Some(rt) = map.get_mut(key) {
+            if let Some(w) = rt
+                .view
+                .workers
+                .iter_mut()
+                .rev()
+                .find(|w| w.bead_id == bead_id)
+            {
+                w.last_line = snippet.chars().take(120).collect();
+            }
+            emit_convoy_update(app, &rt.view);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_worker(
+    app: &AppHandle,
+    runs: &Arc<Mutex<HashMap<String, RunRuntime>>>,
+    key: &str,
+    root_ws: &Path,
+    bead_id: &str,
+    ok: bool,
+    summary: Option<String>,
+    error: Option<String>,
+    auto_close: bool,
+) {
+    if ok {
+        if let Some(s) = summary.as_deref() {
+            let _ = beads::add_note(root_ws, bead_id, s);
+        }
+        if auto_close {
+            let _ = beads::close_bead(
+                root_ws,
+                bead_id,
+                summary
+                    .as_deref()
+                    .or(Some("Completed by Autonomous Convoy Runner.")),
+                false,
+            );
+        }
+    } else {
+        if let Some(e) = error.as_deref() {
+            let _ = beads::add_note(root_ws, bead_id, &format!("Convoy worker error: {e}"));
+        }
+        let _ = beads::release_bead(root_ws, bead_id);
+    }
+
+    if let Ok(mut map) = runs.lock() {
+        if let Some(rt) = map.get_mut(key) {
+            if ok {
+                rt.view.completed_count += 1;
+            } else {
+                rt.view.failed_count += 1;
+            }
+            if let Some(w) = rt
+                .view
+                .workers
+                .iter_mut()
+                .rev()
+                .find(|w| w.bead_id == bead_id)
+            {
+                w.status = if ok { "done".into() } else { "failed".into() };
+                w.finished_at = Some(Utc::now().to_rfc3339());
+                w.summary = summary;
+                w.error = error.clone();
+                w.last_line = if ok {
+                    "Completed cleanly.".into()
+                } else {
+                    error.unwrap_or_else(|| "Failed.".into())
+                };
+            }
+            emit_convoy_update(app, &rt.view);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beads::Dependency;
+
+    fn sample_bead(id: &str, kind: BeadKind, parent: Option<&str>, blocks: &[&str]) -> Bead {
+        Bead {
+            id: id.into(),
+            title: format!("Task {id}"),
+            description: String::new(),
+            kind,
+            status: BeadStatus::Open,
+            priority: 2,
+            parent_id: parent.map(str::to_owned),
+            assignee: None,
+            labels: Vec::new(),
+            deps: blocks
+                .iter()
+                .map(|t| Dependency {
+                    target_id: (*t).into(),
+                    kind: DepKind::Blocks,
+                })
+                .collect(),
+            notes: Vec::new(),
+            close_summary: None,
+            compacted: false,
+            created_at: "2026-12-15T00:00:00Z".into(),
+            updated_at: "2026-12-15T00:00:00Z".into(),
+            closed_at: None,
+        }
+    }
+
+    #[test]
+    fn computes_topological_dag_waves_and_scopes_to_convoy() {
+        let beads = vec![
+            sample_bead("vb-epic", BeadKind::Convoy, None, &[]),
+            sample_bead("vb-1", BeadKind::Task, Some("vb-epic"), &[]),
+            sample_bead("vb-2", BeadKind::Task, Some("vb-epic"), &["vb-1"]),
+            sample_bead("vb-3", BeadKind::Task, Some("vb-epic"), &["vb-1"]),
+            sample_bead("vb-4", BeadKind::Task, Some("vb-epic"), &["vb-2", "vb-3"]),
+            sample_bead("vb-other", BeadKind::Task, None, &[]),
+        ];
+
+        let scoped = compute_dag_waves(&beads, Some("vb-epic"));
+        assert_eq!(scoped.len(), 3);
+        assert_eq!(scoped[0].wave, 1);
+        assert_eq!(scoped[0].nodes.len(), 1);
+        assert_eq!(scoped[0].nodes[0].id, "vb-1");
+
+        assert_eq!(scoped[1].wave, 2);
+        assert_eq!(scoped[1].nodes.len(), 2);
+
+        assert_eq!(scoped[2].wave, 3);
+        assert_eq!(scoped[2].nodes.len(), 1);
+        assert_eq!(scoped[2].nodes[0].id, "vb-4");
+
+        // Unscoped includes vb-other in wave 1.
+        let all = compute_dag_waves(&beads, None);
+        assert_eq!(all[0].nodes.len(), 2);
+    }
+}

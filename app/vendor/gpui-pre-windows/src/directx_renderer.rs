@@ -28,6 +28,7 @@ use crate::DirectXDevices;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
 
+#[allow(dead_code)]
 pub(crate) struct FontInfo {
     pub gamma_ratios: [f32; 4],
     pub grayscale_enhanced_contrast: f32,
@@ -148,6 +149,7 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn render_to_image(
         &mut self,
         _scene: &Scene,

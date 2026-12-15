@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
