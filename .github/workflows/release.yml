@@ -52,6 +52,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
+          ref: ${{ github.event_name == 'push' && 'main' || github.ref }}
           fetch-depth: 0
 
       - name: Exclude workspace & Cargo home from Windows Defender
@@ -79,8 +80,13 @@ jobs:
       - name: Compute next semver version
         id: version
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $checkoutSha = (git rev-parse HEAD).Trim()
+          "checkout_sha=$checkoutSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
           $cargoPath = "app/Cargo.toml"
           $cargoRaw = Get-Content $cargoPath -Raw
           $m = [regex]::Match($cargoRaw, '(?m)^\s*version\s*=\s*"(\d+)\.(\d+)\.(\d+)"')
@@ -91,7 +97,7 @@ jobs:
           $pat = [int]$m.Groups[3].Value
           $current = "$maj.$min.$pat"
 
-          $lastTag = (git tag --list "v*" --sort=-v:refname | Select-Object -First 1)
+          $lastTag = (git tag --list "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname | Select-Object -First 1)
           $requestedBump = "${{ inputs.bump }}"
           if ([string]::IsNullOrWhiteSpace($requestedBump)) { $requestedBump = "auto" }
 
@@ -103,6 +109,15 @@ jobs:
             $commitBodies = @(git log -n 15 --no-merges --pretty=format:"%B")
           }
 
+          $substantiveSubjects = @($commitSubjects | Where-Object { $_ -and -not ($_ -like "chore(release):*") })
+          if ($env:EVENT_NAME -eq 'push' -and $lastTag -and $substantiveSubjects.Count -eq 0) {
+            Write-Host "No unreleased non-release commits since $lastTag at $checkoutSha; skipping duplicate queued release."
+            "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "bumped=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
           $bump = $requestedBump
           if ($bump -eq "auto") {
             if (-not $lastTag) {
@@ -111,7 +126,7 @@ jobs:
             } else {
               $hasBreaking = $false
               $hasFeat = $false
-              foreach ($line in $commitSubjects) {
+              foreach ($line in $substantiveSubjects) {
                 if ($line -match '^[a-z]+(\([^)]+\))?!:') {
                   $hasBreaking = $true
                 } elseif ($line -match '^feat(\([^)]+\))?:') {
@@ -126,6 +141,23 @@ jobs:
               if ($hasBreaking) { $bump = "major" }
               elseif ($hasFeat) { $bump = "minor" }
               else { $bump = "patch" }
+            }
+          }
+
+          # Monotonic floor: never bump below the highest existing semver release tag.
+          if ($bump -ne "none" -and $lastTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
+            $tMaj = [int]$Matches[1]
+            $tMin = [int]$Matches[2]
+            $tPat = [int]$Matches[3]
+            if (
+              $tMaj -gt $maj -or
+              ($tMaj -eq $maj -and $tMin -gt $min) -or
+              ($tMaj -eq $maj -and $tMin -eq $min -and $tPat -gt $pat)
+            ) {
+              Write-Warning "Latest tag $lastTag is ahead of app/Cargo.toml ($current); basing next bump on $lastTag."
+              $maj = $tMaj
+              $min = $tMin
+              $pat = $tPat
             }
           }
 
@@ -162,10 +194,8 @@ jobs:
 
           # Build concise release notes from commits since the last tag.
           $notesLines = @()
-          foreach ($line in $commitSubjects) {
-            if ($line -and -not ($line -like "chore(release):*")) {
-              $notesLines += "- $line"
-            }
+          foreach ($line in $substantiveSubjects) {
+            $notesLines += "- $line"
           }
           if ($notesLines.Count -eq 0) {
             $notesLines += "- Automated release build of VelumCode 2.0 (GPUI) $tag."
@@ -177,15 +207,16 @@ jobs:
           "version=$next" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "bumped=$($bumped.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release target: $tag (current=$current, lastTag=$lastTag, bump=$bump, bumped=$bumped)"
+          Write-Host "Release target: $tag (current=$current, lastTag=$lastTag, bump=$bump, bumped=$bumped, checkout=$checkoutSha)"
 
       - name: Sync Cargo.lock version if bumped
-        if: steps.version.outputs.bumped == 'true'
+        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.bumped == 'true'
         shell: pwsh
         run: cargo update -p velum-code-2 --offline; if ($LASTEXITCODE -ne 0) { cargo metadata --format-version 1 | Out-Null }
 
       - name: Prepare release signing (Authenticode & Ed25519)
         id: signing
+        if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
@@ -253,10 +284,12 @@ jobs:
       # dependency artifacts as `cargo build --release` instead of compiling a
       # separate debug build of GPUI + 36 Tree-sitter grammars + SQLite.
       - name: Run workspace release tests
+        if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         run: cargo test --workspace --release
 
       - name: Build release binary & Windows installer
+        if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
@@ -281,6 +314,7 @@ jobs:
           }
 
       - name: Generate latest.json auto-updater manifest & Ed25519 signature
+        if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         env:
           REL_VERSION: ${{ steps.version.outputs.version }}
@@ -327,28 +361,44 @@ jobs:
           Get-Content "app/dist/latest.json"
 
       - name: Commit bumped version back to main
-        if: steps.version.outputs.bumped == 'true'
+        id: commit_bump
+        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.bumped == 'true'
         shell: pwsh
         env:
           REL_TAG: ${{ steps.version.outputs.tag }}
+          CHECKOUT_SHA: ${{ steps.version.outputs.checkout_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add app/Cargo.toml Cargo.lock app/installer/setup.manifest
           $staged = git diff --cached --name-only
+          $releaseTarget = $env:CHECKOUT_SHA
           if ($staged) {
             git commit -m "chore(release): bump version to $env:REL_TAG [skip ci]"
-            git pull --rebase origin main
+            git fetch origin main
+            $remoteMain = (git rev-parse origin/main).Trim()
+            $rebased = ($remoteMain -ne $env:CHECKOUT_SHA)
+            if ($rebased) {
+              git pull --rebase origin main
+            }
             git push origin HEAD:main
+            if (-not $rebased) {
+              $releaseTarget = (git rev-parse HEAD).Trim()
+            } else {
+              Write-Host "origin/main advanced during build ($env:CHECKOUT_SHA -> $remoteMain); tagging built commit $env:CHECKOUT_SHA so newer commits remain queued for the next release."
+            }
           }
+          "release_target=$releaseTarget" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Publish GitHub Release
+        if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REL_TAG: ${{ steps.version.outputs.tag }}
           REL_VERSION: ${{ steps.version.outputs.version }}
+          REL_TARGET: ${{ steps.commit_bump.outputs.release_target || steps.version.outputs.checkout_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           $assets = @(
@@ -369,6 +419,7 @@ jobs:
             gh release edit $env:REL_TAG --notes-file "app/dist/release-notes.md" --latest
           } else {
             gh release create $env:REL_TAG @assets `
+              --target $env:REL_TARGET `
               --title "VelumCode $env:REL_TAG (GPUI)" `
               --notes-file "app/dist/release-notes.md" `
               --latest
