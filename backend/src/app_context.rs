@@ -135,8 +135,12 @@ pub fn turn_context(
     access: Option<Value>,
 ) -> String {
     let access = access_payload(workspace, provider, yolo, access, false);
+    let app_version = std::env::var("VELUM_APP_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let mut context = json!({
-        "app": "Velum Code", "version": env!("CARGO_PKG_VERSION"),
+        "app": "Velum Code", "version": app_version,
         "host_os": std::env::consts::OS, "request_source": source,
         "screen": if source == "scheduler" { "background task" } else { "chat" },
         "workspace": workspace.display().to_string(),

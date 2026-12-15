@@ -1422,3 +1422,26 @@ pub fn beads_sync(workspace: &str) -> Result<serde_json::Value, String> {
 pub fn beads_compact(workspace: &str) -> Result<serde_json::Value, String> {
     crate::beads::compact_closed(std::path::Path::new(workspace))
 }
+
+pub fn beads_pin_hook(
+    workspace: &str,
+    agent: &str,
+    bead_id: &str,
+    role: Option<&str>,
+    handoff_note: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let hook = crate::beads::pin_hook(
+        std::path::Path::new(workspace),
+        agent,
+        bead_id,
+        role,
+        None,
+        None,
+        handoff_note,
+    )?;
+    serde_json::to_value(hook).map_err(|e| e.to_string())
+}
+
+pub fn beads_clear_hook(workspace: &str, agent: &str) -> Result<serde_json::Value, String> {
+    crate::beads::clear_hook(std::path::Path::new(workspace), agent)
+}

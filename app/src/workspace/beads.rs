@@ -154,12 +154,68 @@ impl Workspace {
             Ok(snap) => {
                 self.beads_hub.snapshot = Some(snap);
                 self.beads_hub.last_error = None;
+                self.sync_active_bead_with_snapshot();
             }
             Err(err) => {
                 self.beads_hub.last_error = Some(err);
             }
         }
         cx.notify();
+    }
+
+    /// Canonical Gas Town / Beads agent identity for the active conversation
+    /// (matches `backend::beads::canonical_agent_id` used by runner & MCP).
+    pub(crate) fn active_beads_agent(&self) -> String {
+        if let Some(t) = self.threads.get(self.active) {
+            let bot_name = t.bot_id.as_ref().map(|_| t.bot.as_ref());
+            backend::beads_canonical_agent_id(t.provider, bot_name)
+        } else {
+            backend::beads_canonical_agent_id(self.provider, None)
+        }
+    }
+
+    /// Keep the active thread's pinned Chat bead in two-way sync with `.beads/`:
+    /// - Clears `active_bead_id` if the agent closed or burned the bead mid-turn.
+    /// - Hydrates `active_bead_id` from a live GUPP hook for this agent after restart
+    ///   or when the agent pins a hook via MCP `beads_hook(action="pin")`.
+    fn sync_active_bead_with_snapshot(&mut self) {
+        let Some(snap) = self.beads_hub.snapshot.as_ref() else {
+            return;
+        };
+        let agent = self.active_beads_agent();
+        let Some(thread) = self.threads.get_mut(self.active) else {
+            return;
+        };
+        let beads = snap["beads"].as_array();
+        if let Some(current_id) = thread.active_bead_id.as_deref() {
+            let still_active = beads
+                .and_then(|arr| arr.iter().find(|b| b["id"].as_str() == Some(current_id)))
+                .is_some_and(|b| b["status"].as_str() != Some("closed"));
+            if !still_active {
+                thread.active_bead_id = None;
+            }
+        }
+        if thread.active_bead_id.is_none() {
+            let hooked_id = snap["hooks"]
+                .as_array()
+                .and_then(|hooks| {
+                    hooks.iter().find(|h| {
+                        h["agent"]
+                            .as_str()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&agent))
+                    })
+                })
+                .and_then(|h| h["bead_id"].as_str())
+                .filter(|bid| {
+                    beads
+                        .and_then(|arr| arr.iter().find(|b| b["id"].as_str() == Some(*bid)))
+                        .is_some_and(|b| b["status"].as_str() != Some("closed"))
+                })
+                .map(str::to_string);
+            if hooked_id.is_some() {
+                thread.active_bead_id = hooked_id;
+            }
+        }
     }
 
     fn beads_notify(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -398,16 +454,18 @@ impl Workspace {
     }
 
     pub(crate) fn beads_pin_to_chat(&mut self, id: String, claim: bool, cx: &mut Context<Self>) {
+        let ws = self.workspace_path();
+        let agent = self.active_beads_agent();
         if claim {
-            let ws = self.workspace_path();
-            let _ = backend::beads_claim(&ws, &id, "velum-agent");
-            self.refresh_beads_hub(cx);
+            let _ = backend::beads_claim(&ws, &id, &agent);
         }
+        let _ = backend::beads_pin_hook(&ws, &agent, &id, Some("polecat"), None);
         if let Some(t) = self.threads.get_mut(self.active) {
             t.active_bead_id = Some(id.clone());
         }
+        self.refresh_beads_hub(cx);
         self.toast(
-            format!("Pinned bead `{id}` to this conversation."),
+            format!("Pinned bead `{id}` to `{agent}`."),
             super::ToastKind::Info,
             cx,
         );
@@ -415,9 +473,13 @@ impl Workspace {
     }
 
     pub(crate) fn beads_unpin_from_chat(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace_path();
+        let agent = self.active_beads_agent();
+        let _ = backend::beads_clear_hook(&ws, &agent);
         if let Some(t) = self.threads.get_mut(self.active) {
             t.active_bead_id = None;
         }
+        self.refresh_beads_hub(cx);
         cx.notify();
     }
 
@@ -429,11 +491,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let ws = self.workspace_path();
-        let _ = backend::beads_claim(&ws, &id, "velum-agent");
-        self.refresh_beads_hub(cx);
+        let agent = self.active_beads_agent();
+        let _ = backend::beads_claim(&ws, &id, &agent);
+        let _ = backend::beads_pin_hook(&ws, &agent, &id, Some("polecat"), None);
         if let Some(t) = self.threads.get_mut(self.active) {
             t.active_bead_id = Some(id.clone());
         }
+        self.refresh_beads_hub(cx);
         self.beads_hub.chat_drawer_open = false;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
@@ -448,7 +512,7 @@ impl Workspace {
             s.focus(window, cx);
         });
         self.toast(
-            format!("Claimed & pinned `{id}` into Chat."),
+            format!("Claimed & pinned `{id}` into Chat (`{agent}`)."),
             super::ToastKind::Success,
             cx,
         );
@@ -518,7 +582,9 @@ impl Workspace {
             Ok(created) => {
                 let id = created["id"].as_str().unwrap_or("bead").to_string();
                 if pin {
-                    let _ = backend::beads_claim(&ws, &id, "velum-agent");
+                    let agent = self.active_beads_agent();
+                    let _ = backend::beads_claim(&ws, &id, &agent);
+                    let _ = backend::beads_pin_hook(&ws, &agent, &id, Some("polecat"), None);
                     if let Some(t) = self.threads.get_mut(self.active) {
                         t.active_bead_id = Some(id.clone());
                     }

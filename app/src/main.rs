@@ -2506,6 +2506,8 @@ impl Workspace {
                         self.preview_open = true;
                     }
                     "dashboard" => self.show_view(ViewKind::Dashboard, cx),
+                    "beads" => self.show_view(ViewKind::Beads, cx),
+                    "forge" => self.show_view(ViewKind::Forge, cx),
                     "kanban" => self.show_view(ViewKind::Kanban, cx),
                     "bots" => self.show_view(ViewKind::Bots, cx),
                     "team" => self.show_view(ViewKind::Team, cx),

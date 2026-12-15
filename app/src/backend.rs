@@ -969,6 +969,24 @@ pub fn beads_compact(workspace: &str) -> Result<Value, String> {
     headless::beads_compact(workspace)
 }
 
+pub fn beads_pin_hook(
+    workspace: &str,
+    agent: &str,
+    bead_id: &str,
+    role: Option<&str>,
+    handoff_note: Option<&str>,
+) -> Result<Value, String> {
+    headless::beads_pin_hook(workspace, agent, bead_id, role, handoff_note)
+}
+
+pub fn beads_clear_hook(workspace: &str, agent: &str) -> Result<Value, String> {
+    headless::beads_clear_hook(workspace, agent)
+}
+
+pub fn beads_canonical_agent_id(provider: Provider, bot_name: Option<&str>) -> String {
+    velum_code_lib::beads::canonical_agent_id(provider, bot_name)
+}
+
 /// Decodes an `agent-event` payload into its session id and update.
 /// Events the shell doesn't render yet return `None`.
 pub fn decode(payload: &str) -> Option<(String, Update)> {
