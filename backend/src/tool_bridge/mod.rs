@@ -645,11 +645,11 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("self_improve_status","Inspect VelumCode's closed-loop self-improvement config, evolved skill/memory stats, and recent learning ledger.",json!({}),vec![],true),
         define("self_improve_reflect","Trigger an isolated background Self-Improvement Curator pass over an excerpt to distill reusable skills and durable profile memory.",json!({"excerpt":code_string}),vec!["excerpt"],false),
         // Velum Beads (native Rust Gas Town + Beads git-backed work graph, GUPP hooks & durable memory)
-        define("beads_prime","Get a compact session-start briefing from Velum Beads (.beads/beads.jsonl): active Gas Town GUPP hook (if any), top ready dependency-free tasks, active convoys/molecules, and durable project memories.",json!({"agent":string}),vec![],true),
+        define("beads_prime","Get a compact session-start briefing from Velum Beads (.beads/beads.jsonl): active Gas Town GUPP hook (if any), unread agent mail, top ready dependency-free tasks, active convoys/molecules, and durable project memories.",json!({"agent":string}),vec![],true),
         define("beads_ready","Query the Velum Beads dependency graph: `ready` (open tasks with zero unresolved blockers), `list` (filtered by status/kind/query), `search` (SQLite FTS5 BM25 search), or `show` (full detail + blockers + child rollup for one `id`).",json!({"action":{"enum":["ready","list","search","show"]},"id":string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"query":string,"limit":{"type":"integer","minimum":1,"maximum":100}}),vec![],true),
         define("beads_manage","Mutate the pure-Rust Git-backed Velum Beads work graph: `init`, `create`, `update`, `reopen`, `dep_add`, `dep_rm`, `claim`, `release`, `note`, `close` (or `burn: true` for ephemeral wisps), `convoy_create`, `pour_molecule` (`feature-delivery` | `bugfix-triage` | `3d-asset-forge`), `sync` (reconcile JSONL merge duplicates + rebuild SQLite FTS5), `install_git_hooks`, or `compact`.",json!({"action":{"enum":["init","create","update","reopen","dep_add","dep_rm","claim","release","note","close","convoy_create","pour_molecule","sync","install_git_hooks","compact"]},"id":string,"target_id":string,"title":string,"description":code_string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"dep_kind":{"enum":["blocks","parent_child","related","discovered_from"]},"priority":{"type":"integer","minimum":0,"maximum":4},"parent_id":string,"labels":{"type":"array","items":string},"blocked_by":{"type":"array","items":string},"bead_ids":{"type":"array","items":string},"agent":string,"note":code_string,"summary":code_string,"burn":boolean,"template":string,"prefix":string,"update_agents_md":boolean}),vec!["action"],false),
         define("beads_hook","Manage Gas Town GUPP agent hooks (`pin`, `check`, `clear`, `list`): pin an active bead + branch/worktree/handoff note to an agent identity so restarted or compacted agents resume seamlessly.",json!({"action":{"enum":["pin","check","clear","list"]},"agent":string,"bead_id":string,"role":string,"branch":string,"worktree":string,"handoff_note":code_string}),vec!["action"],false),
-        define("beads_memory","Store, recall, or forget durable Git-tracked project architecture facts in `.beads/memory.jsonl` (`remember`, `recall`, `forget`).",json!({"action":{"enum":["remember","recall","forget"]},"key":string,"fact":code_string,"tags":{"type":"array","items":string},"query":string}),vec!["action"],false),
+        define("beads_memory","Store, recall, or forget durable Git-tracked project architecture facts in `.beads/memory.jsonl` (`remember`, `recall` by exact `key` and/or `query`, `forget`).",json!({"action":{"enum":["remember","recall","forget"]},"key":string,"fact":code_string,"tags":{"type":"array","items":string},"query":string}),vec!["action"],false),
         define("beads_mail","Gas Town asynchronous agent-to-agent mail & persistent agent roster (`send`, `read`, `ack`, `register_agent`, `list_agents`).",json!({"action":{"enum":["send","read","ack","register_agent","list_agents"]},"from":string,"to":string,"subject":string,"body":code_string,"bead_id":string,"mail_id":string,"agent":string,"role":string,"unread_only":boolean}),vec!["action"],false),
         // Velum-native Gojo Roblox Studio bridge tools (pure Rust, no external processes)
         define("gojo_doctor","Check Velum Gojo Roblox Studio health: RobloxStudioBeta.exe, the auto-installed VelumGojo plugin, the native Rust bridge port, connected Studios, and local place.json.",json!({}),vec![],true),
@@ -1274,7 +1274,11 @@ fn call(
                 serde_json::to_value(entry).map_err(|e| e.to_string())
             }
             "recall" => {
-                let items = crate::beads::recall(&scope.workspace, args["query"].as_str())?;
+                let items = crate::beads::recall_filtered(
+                    &scope.workspace,
+                    args["key"].as_str(),
+                    args["query"].as_str(),
+                )?;
                 serde_json::to_value(items).map_err(|e| e.to_string())
             }
             "forget" => {

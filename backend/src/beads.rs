@@ -578,6 +578,69 @@ fn touch_agent_unlocked(
     let _ = write_agents_unlocked(workspace, &agents);
 }
 
+fn clear_agents_for_bead_unlocked(
+    workspace: &Path,
+    bead_id: &str,
+    completed_assignee: Option<&str>,
+    extra_agents: &[String],
+) {
+    let Ok(mut agents) = read_agents_unlocked(workspace) else {
+        return;
+    };
+    let now = now_iso();
+    let mut changed = false;
+
+    let completed_clean = completed_assignee.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(assignee) = completed_clean {
+        let entry = agents
+            .entry(assignee.to_string())
+            .or_insert_with(|| AgentIdentity {
+                name: assignee.to_string(),
+                role: "polecat".to_string(),
+                status: "idle".to_string(),
+                active_bead: None,
+                completed_count: 0,
+                last_seen_at: now.clone(),
+            });
+        entry.status = "idle".to_string();
+        entry.active_bead = None;
+        entry.completed_count += 1;
+        entry.last_seen_at = now.clone();
+        changed = true;
+    }
+
+    for name in extra_agents {
+        let clean = name.trim();
+        if clean.is_empty() || completed_clean == Some(clean) {
+            continue;
+        }
+        if let Some(entry) = agents.get_mut(clean) {
+            entry.status = "idle".to_string();
+            if entry.active_bead.as_deref() == Some(bead_id) {
+                entry.active_bead = None;
+            }
+            entry.last_seen_at = now.clone();
+            changed = true;
+        }
+    }
+
+    for (name, entry) in &mut agents {
+        if completed_clean == Some(name.as_str()) {
+            continue;
+        }
+        if entry.active_bead.as_deref() == Some(bead_id) {
+            entry.status = "idle".to_string();
+            entry.active_bead = None;
+            entry.last_seen_at = now.clone();
+            changed = true;
+        }
+    }
+
+    if changed {
+        let _ = write_agents_unlocked(workspace, &agents);
+    }
+}
+
 fn jsonl_digest(workspace: &Path) -> String {
     let bytes = fs::read(beads_jsonl_path(workspace)).unwrap_or_default();
     let hash = Sha256::digest(&bytes);
@@ -1048,14 +1111,19 @@ pub fn release_bead(workspace: &Path, bead_id: &str) -> Result<Bead, String> {
     };
     write_beads_unlocked(workspace, &mut beads)?;
     let mut hooks = read_hooks_unlocked(workspace)?;
-    let before = hooks.len();
-    hooks.retain(|_, h| h.bead_id != bead_id);
-    if hooks.len() != before {
+    let mut removed_hook_agents: Vec<String> = hooks
+        .iter()
+        .filter(|(_, h)| h.bead_id == bead_id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !removed_hook_agents.is_empty() {
+        hooks.retain(|_, h| h.bead_id != bead_id);
         let _ = write_hooks_unlocked(workspace, &hooks);
     }
     if let Some(agent_name) = prev_assignee {
-        touch_agent_unlocked(workspace, &agent_name, None, "idle", Some(None), false);
+        removed_hook_agents.push(agent_name);
     }
+    clear_agents_for_bead_unlocked(workspace, bead_id, None, &removed_hook_agents);
     Ok(updated)
 }
 
@@ -1129,16 +1197,23 @@ pub fn close_bead(
     };
     write_beads_unlocked(workspace, &mut beads)?;
 
-    // Clear any hooks pinned to the closed/burned bead
+    // Clear any hooks pinned to the closed/burned bead and sync roster entries
     let mut hooks = read_hooks_unlocked(workspace)?;
-    let before = hooks.len();
-    hooks.retain(|_, h| h.bead_id != bead_id);
-    if hooks.len() != before {
+    let removed_hook_agents: Vec<String> = hooks
+        .iter()
+        .filter(|(_, h)| h.bead_id == bead_id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !removed_hook_agents.is_empty() {
+        hooks.retain(|_, h| h.bead_id != bead_id);
         let _ = write_hooks_unlocked(workspace, &hooks);
     }
-    if let Some(agent_name) = prev_assignee {
-        touch_agent_unlocked(workspace, &agent_name, None, "idle", Some(None), true);
-    }
+    clear_agents_for_bead_unlocked(
+        workspace,
+        bead_id,
+        prev_assignee.as_deref(),
+        &removed_hook_agents,
+    );
 
     Ok(result)
 }
@@ -1397,22 +1472,44 @@ pub fn remember(
     Ok(entry)
 }
 
-/// Query durable memories (`bd recall`).
+/// Query durable memories (`bd recall`), matching all whitespace-separated terms across key, fact, and tags.
 pub fn recall(workspace: &Path, query: Option<&str>) -> Result<Vec<MemoryEntry>, String> {
+    recall_filtered(workspace, None, query)
+}
+
+/// Query durable memories filtered by optional exact `key` and/or multi-term `query`.
+pub fn recall_filtered(
+    workspace: &Path,
+    key: Option<&str>,
+    query: Option<&str>,
+) -> Result<Vec<MemoryEntry>, String> {
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let items = read_memories_unlocked(workspace)?;
-    let q = query
+    let key_filter = key
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let terms: Vec<String> = query
+        .map(|s| {
+            s.split_whitespace()
+                .map(|w| w.trim().to_ascii_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(items
         .into_iter()
+        .filter(|m| key_filter.as_ref().is_none_or(|k| &m.key == k))
         .filter(|m| {
-            q.as_ref().is_none_or(|needle| {
-                m.key.contains(needle)
-                    || m.fact.to_ascii_lowercase().contains(needle)
-                    || m.tags.iter().any(|t| t.contains(needle))
+            if terms.is_empty() {
+                return true;
+            }
+            let fact_lc = m.fact.to_ascii_lowercase();
+            terms.iter().all(|term| {
+                m.key.contains(term)
+                    || fact_lc.contains(term)
+                    || m.tags.iter().any(|t| t.contains(term))
             })
         })
         .collect())
@@ -1670,6 +1767,7 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
     ensure_cache_hydrated(workspace, &beads);
     let hooks = read_hooks_unlocked(workspace)?;
     let memories = read_memories_unlocked(workspace)?;
+    let mail = read_mail_unlocked(workspace)?;
 
     let by_id: HashMap<&str, &Bead> = beads.iter().map(|b| (b.id.as_str(), b)).collect();
     let mut open_count = 0usize;
@@ -1767,6 +1865,28 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
     }
 
     let agent_clean = agent.map(str::trim).filter(|a| !a.is_empty());
+    let unread_for_agent: Vec<&MailMessage> = mail
+        .iter()
+        .filter(|m| !m.acked)
+        .filter(|m| {
+            agent_clean
+                .is_none_or(|t| m.to.eq_ignore_ascii_case(t) || m.to.eq_ignore_ascii_case("all"))
+        })
+        .collect();
+    let unread_mail_count = unread_for_agent.len();
+    let compact_unread_mail: Vec<Value> = unread_for_agent
+        .into_iter()
+        .take(5)
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "from": m.from,
+                "subject": m.subject,
+                "bead_id": m.bead_id,
+            })
+        })
+        .collect();
+
     Ok(json!({
         "ok": true,
         "initialized": beads_dir(workspace).is_dir(),
@@ -1779,9 +1899,11 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
             "ready": top_ready.len(),
             "hooks": all_hooks.len(),
             "memories": memories.len(),
+            "unread_mail": unread_mail_count,
         },
         "active_hook": active_hook,
         "hooks": all_hooks,
+        "unread_mail": compact_unread_mail,
         "ready": top_ready,
         "convoys": convoys,
         "memories": mem_compact,
@@ -2204,30 +2326,14 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
     let Ok(summary) = prime(workspace, agent) else {
         return String::new();
     };
-    let unread = read_mail(workspace, agent, true).unwrap_or_default();
     let total = summary["counts"]["total"].as_u64().unwrap_or(0);
     let memories = summary["counts"]["memories"].as_u64().unwrap_or(0);
     let hooks = summary["counts"]["hooks"].as_u64().unwrap_or(0);
-    if total == 0 && memories == 0 && hooks == 0 && unread.is_empty() {
+    let unread_mail = summary["counts"]["unread_mail"].as_u64().unwrap_or(0);
+    if total == 0 && memories == 0 && hooks == 0 && unread_mail == 0 {
         return String::new();
     }
-    let mut payload = summary;
-    if !unread.is_empty() {
-        let compact_mail: Vec<Value> = unread
-            .iter()
-            .take(5)
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "from": m.from,
-                    "subject": m.subject,
-                    "bead_id": m.bead_id,
-                })
-            })
-            .collect();
-        payload["unread_mail"] = Value::Array(compact_mail);
-    }
-    let raw = serde_json::to_string(&payload).unwrap_or_default();
+    let raw = serde_json::to_string(&summary).unwrap_or_default();
     if raw.is_empty() {
         return String::new();
     }
@@ -2606,6 +2712,128 @@ mod tests {
             .expect("agent after clear");
         assert_eq!(ag_cleared.status, "idle");
         assert!(ag_cleared.active_bead.is_none());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn pinned_unclaimed_close_burn_recall_key_and_prime_unread_mail() {
+        let ws = temp_workspace("edge_cases");
+        init(&ws, Some("vb")).expect("init");
+
+        // 1. Pinned-without-claiming wisp: burn/close must reset roster status & active_bead
+        let wisp = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Pinned unclaimed wisp".into(),
+                description: String::new(),
+                kind: BeadKind::Wisp,
+                priority: 2,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .expect("create wisp");
+        pin_hook(&ws, "antigravity", &wisp.id, None, None, None, None).expect("pin");
+        let working = list_agents(&ws)
+            .expect("roster")
+            .into_iter()
+            .find(|a| a.name == "antigravity")
+            .expect("antigravity");
+        assert_eq!(working.status, "working");
+        assert_eq!(working.active_bead.as_deref(), Some(wisp.id.as_str()));
+
+        close_bead(&ws, &wisp.id, Some("burned"), true).expect("burn");
+        assert!(list_hooks(&ws).expect("hooks empty").is_empty());
+        let after_burn = list_agents(&ws)
+            .expect("roster after burn")
+            .into_iter()
+            .find(|a| a.name == "antigravity")
+            .expect("antigravity");
+        assert_eq!(after_burn.status, "idle");
+        assert!(after_burn.active_bead.is_none());
+        assert_eq!(after_burn.completed_count, 0);
+
+        // Same for release_bead on a pinned-unclaimed task
+        let task = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Pinned unclaimed task".into(),
+                description: String::new(),
+                kind: BeadKind::Task,
+                priority: 2,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .expect("create task");
+        pin_hook(&ws, "antigravity", &task.id, None, None, None, None).expect("pin task");
+        release_bead(&ws, &task.id).expect("release task");
+        let after_rel = list_agents(&ws)
+            .expect("roster after release")
+            .into_iter()
+            .find(|a| a.name == "antigravity")
+            .expect("antigravity");
+        assert_eq!(after_rel.status, "idle");
+        assert!(after_rel.active_bead.is_none());
+
+        // 2. recall_filtered supports exact key lookup AND multi-word queries
+        remember(
+            &ws,
+            "alpha-key",
+            "DirectX 12 shader pipeline uses gaussian blur",
+            vec!["dx12".into(), "shaders".into()],
+        )
+        .expect("remember alpha");
+        remember(
+            &ws,
+            "beta-key",
+            "SQLite FTS5 cache indexes beads titles",
+            vec!["sqlite".into()],
+        )
+        .expect("remember beta");
+        let by_key = recall_filtered(&ws, Some("ALPHA-KEY"), None).expect("by key");
+        assert_eq!(by_key.len(), 1);
+        assert_eq!(by_key[0].key, "alpha-key");
+        let multi_word = recall_filtered(&ws, None, Some("dx12 gaussian")).expect("multi word");
+        assert_eq!(multi_word.len(), 1);
+        assert_eq!(multi_word[0].key, "alpha-key");
+
+        // 3. prime surfaces unread_mail for the target agent (and broadcast "all")
+        let m1 = send_mail(
+            &ws,
+            "mayor",
+            "antigravity",
+            "Check roster sync",
+            "Verify unclaimed pin cleanup",
+            Some(&task.id),
+        )
+        .expect("send m1");
+        send_mail(
+            &ws,
+            "mayor",
+            "muse",
+            "Other agent mail",
+            "Should not appear for antigravity",
+            None,
+        )
+        .expect("send m2");
+        let p = prime(&ws, Some("antigravity")).expect("prime");
+        assert_eq!(p["counts"]["unread_mail"], 1);
+        let unread = p["unread_mail"].as_array().expect("unread_mail array");
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0]["id"], m1.id);
+        assert_eq!(unread[0]["subject"], "Check roster sync");
+
+        ack_mail(&ws, &m1.id).expect("ack");
+        let p_after = prime(&ws, Some("antigravity")).expect("prime after ack");
+        assert_eq!(p_after["counts"]["unread_mail"], 0);
+        assert!(p_after["unread_mail"]
+            .as_array()
+            .expect("empty array")
+            .is_empty());
 
         let _ = fs::remove_dir_all(&ws);
     }
