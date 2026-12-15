@@ -64,6 +64,30 @@ pub(super) fn parse_rpc_models(provider: Provider, value: &Value) -> Vec<Model> 
             {
                 default_effort = "high".into();
             }
+            let input_modalities: Vec<String> = entry["inputModalities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let service_tiers: Vec<ServiceTier> = entry["serviceTiers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tier| {
+                    let id = field(tier, "id");
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = field(tier, "name");
+                    Some(ServiceTier {
+                        label: if label.is_empty() { id.clone() } else { label },
+                        id,
+                        description: field(tier, "description"),
+                    })
+                })
+                .collect();
             Some(Model {
                 label: if label.is_empty() { id.clone() } else { label },
                 id,
@@ -71,6 +95,10 @@ pub(super) fn parse_rpc_models(provider: Provider, value: &Value) -> Vec<Model> 
                 efforts,
                 default_effort,
                 is_default: entry["isDefault"] == true,
+                input_modalities,
+                service_tiers,
+                default_service_tier: field(entry, "defaultServiceTier"),
+                specialty: field(entry, "modelSpecialty"),
             })
         })
         .collect()
@@ -130,6 +158,7 @@ pub(super) fn parse_agy_models(output: &str) -> Vec<Model> {
             efforts: effort.map(|e| vec![e.into()]).unwrap_or_default(),
             default_effort: effort.unwrap_or_default().into(),
             is_default: false,
+            ..Default::default()
         });
     }
     for model in &mut result {
@@ -146,7 +175,14 @@ pub(super) fn effort_label(value: &str) -> String {
         .unwrap_or_default()
 }
 pub(super) fn resolve_defaults(models: &[Model], configured: RunOptions) -> RunOptions {
-    let model_id = if configured.model.is_empty() {
+    // A configured model the catalog no longer returns (renamed or removed
+    // upstream, e.g. a stale `model =` in `~/.codex/config.toml`) must not
+    // become the picker default: fall back to the catalog's own default.
+    // With an empty catalog the configured ID is kept for manual entry.
+    let configured_missing = !configured.model.is_empty()
+        && !models.is_empty()
+        && !models.iter().any(|m| m.id == configured.model);
+    let model_id = if configured.model.is_empty() || configured_missing {
         models
             .iter()
             .find(|m| m.is_default)
@@ -210,6 +246,7 @@ pub(super) fn parse_claude_models(value: &Value) -> Vec<Model> {
                 description: field(entry, "description"),
                 efforts,
                 default_effort,
+                ..Default::default()
             })
         })
         .collect()
@@ -331,6 +368,7 @@ pub(super) fn parse_bonsai_models(value: &Value) -> Vec<Model> {
                 description: field(entry, "description"),
                 efforts,
                 default_effort,
+                ..Default::default()
             })
         })
         .collect()
@@ -418,6 +456,7 @@ pub(super) fn parse_opencode_models(provider: Provider, output: &str) -> Vec<Mod
             efforts: vec![],
             default_effort: String::new(),
             is_default: false,
+            ..Default::default()
         });
     }
     result
@@ -507,6 +546,7 @@ pub(super) fn discover_subq() -> Result<Catalog, String> {
             efforts: efforts(),
             default_effort: "high".into(),
             is_default: true,
+            ..Default::default()
         },
         Model {
             id: "subq-savant-latest".into(),
@@ -515,6 +555,7 @@ pub(super) fn discover_subq() -> Result<Catalog, String> {
             efforts: efforts(),
             default_effort: "high".into(),
             is_default: false,
+            ..Default::default()
         },
     ];
     Ok(Catalog {
@@ -574,6 +615,7 @@ pub(super) fn discover_sillytavern() -> Result<Catalog, String> {
             efforts: vec![],
             default_effort: String::new(),
             is_default: true,
+            ..Default::default()
         });
     }
     for model in &mut models {
@@ -635,6 +677,7 @@ fn discover_hermes() -> Result<Catalog, String> {
             efforts: efforts.clone(),
             default_effort: String::new(),
             is_default: true,
+            ..Default::default()
         });
     } else {
         models.push(Model {
@@ -644,6 +687,7 @@ fn discover_hermes() -> Result<Catalog, String> {
             efforts: efforts.clone(),
             default_effort: String::new(),
             is_default: true,
+            ..Default::default()
         });
     }
     Ok(Catalog {
@@ -762,4 +806,139 @@ pub(super) fn discover(provider: Provider) -> Result<Catalog, String> {
             .then(|| "The CLI returned no model catalog. Refresh or enter a model ID.".into()),
         models,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str, efforts: &[&str], default_effort: &str, is_default: bool) -> Model {
+        Model {
+            id: id.into(),
+            label: id.into(),
+            description: String::new(),
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: default_effort.into(),
+            is_default,
+            input_modalities: vec![],
+            service_tiers: vec![],
+            default_service_tier: String::new(),
+            specialty: String::new(),
+        }
+    }
+
+    fn codex_catalog() -> Vec<Model> {
+        vec![
+            model(
+                "gpt-6-astra",
+                &["low", "medium", "high", "xhigh", "max", "ultra"],
+                "low",
+                true,
+            ),
+            model(
+                "gpt-6-sol",
+                &["low", "medium", "high", "xhigh", "max", "ultra"],
+                "medium",
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn stale_configured_model_falls_back_to_catalog_default() {
+        // `~/.codex/config.toml` can name a model the account catalog no
+        // longer returns (renamed/removed upstream). The picker default must
+        // be a model that actually exists, with a supported effort.
+        let defaults = resolve_defaults(
+            &codex_catalog(),
+            RunOptions {
+                model: "gpt-6.3-astra".into(),
+                reasoning: "high".into(),
+            },
+        );
+        assert_eq!(defaults.model, "gpt-6-astra");
+        assert!(["low", "medium", "high", "xhigh", "max", "ultra"]
+            .contains(&defaults.reasoning.as_str()));
+    }
+
+    #[test]
+    fn valid_configured_model_is_kept() {
+        let defaults = resolve_defaults(
+            &codex_catalog(),
+            RunOptions {
+                model: "gpt-6-sol".into(),
+                reasoning: "xhigh".into(),
+            },
+        );
+        assert_eq!(defaults.model, "gpt-6-sol");
+        assert_eq!(defaults.reasoning, "xhigh");
+    }
+
+    #[test]
+    fn parses_current_codex_model_list_fields() {
+        // Shape returned by Codex CLI 0.157 `model/list` (app-server v2):
+        // hidden entries are dropped, `ultra` is a supported effort, and the
+        // service-tier / modality / specialty metadata is retained.
+        let page = json!({"data": [
+            {
+                "id": "gpt-6-astra",
+                "model": "gpt-6-astra",
+                "displayName": "GPT-6-Astra",
+                "description": "Previous generation model for complex coding and professional work.",
+                "hidden": false,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"},
+                    {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}
+                ],
+                "defaultReasoningEffort": "low",
+                "inputModalities": ["text", "image"],
+                "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                "defaultServiceTier": null,
+                "modelSpecialty": null,
+                "isDefault": true
+            },
+            {
+                "id": "codex-auto-review",
+                "model": "codex-auto-review",
+                "displayName": "Codex Auto Review",
+                "description": "Internal review model.",
+                "hidden": true,
+                "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": ""}],
+                "defaultReasoningEffort": "medium",
+                "inputModalities": ["text"],
+                "serviceTiers": [],
+                "isDefault": false
+            }
+        ], "nextCursor": null});
+        let models = parse_rpc_models(Provider::Codex, &page);
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.id, "gpt-6-astra");
+        assert_eq!(model.label, "GPT-6-Astra");
+        assert!(model.is_default);
+        assert_eq!(model.efforts, vec!["low".to_string(), "ultra".to_string()]);
+        assert_eq!(model.default_effort, "low");
+        assert_eq!(
+            model.input_modalities,
+            vec!["text".to_string(), "image".to_string()]
+        );
+        assert_eq!(model.service_tiers.len(), 1);
+        assert_eq!(model.service_tiers[0].id, "priority");
+        assert_eq!(model.service_tiers[0].label, "Fast");
+        assert_eq!(model.default_service_tier, "");
+        assert_eq!(model.specialty, "");
+    }
+
+    #[test]
+    fn configured_model_kept_when_catalog_empty() {
+        let defaults = resolve_defaults(
+            &[],
+            RunOptions {
+                model: "manual-model".into(),
+                reasoning: "high".into(),
+            },
+        );
+        assert_eq!(defaults.model, "manual-model");
+        assert_eq!(defaults.reasoning, "high");
+    }
 }

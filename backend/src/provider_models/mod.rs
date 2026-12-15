@@ -91,7 +91,13 @@ impl RunOptions {
         args
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ServiceTier {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub label: String,
@@ -99,6 +105,17 @@ pub struct Model {
     pub efforts: Vec<String>,
     pub default_effort: String,
     pub is_default: bool,
+    /// Input modalities the model accepts (`text`, `image`, `audio`).
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    /// Priority/service tiers the model offers (Codex `Fast`, …).
+    #[serde(default)]
+    pub service_tiers: Vec<ServiceTier>,
+    #[serde(default)]
+    pub default_service_tier: String,
+    /// Provider-declared specialty tag (`modelSpecialty`), when any.
+    #[serde(default)]
+    pub specialty: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Catalog {
