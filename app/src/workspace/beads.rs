@@ -15,6 +15,7 @@ use gpui_component::{
 use serde_json::Value;
 
 use crate::backend;
+use crate::hud::{hud_badge, hud_gauge_bar, HudMaterial};
 use crate::{palette as c, Notification, ViewKind, Workspace, MONO};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,15 +260,22 @@ impl Workspace {
             .and_then(|s| s["prime"]["counts"]["closed"].as_u64())
             .unwrap_or(0);
 
+        let ratio = if total > 0 {
+            closed_count as f32 / total as f32
+        } else {
+            0.0
+        };
         let header = h_flex()
-            .h(px(40.))
+            .h(px(42.))
             .flex_none()
             .px_3()
             .gap_2()
-            .bg(c::surface())
+            .items_center()
+            .bg(HudMaterial::chrome_bar(c::surface(), c::purple(), false, 0.18))
             .border_b_1()
             .border_color(c::border())
             .text_xs()
+            .child(div().w(px(3.)).h(px(14.)).flex_none().bg(c::purple()))
             .child(
                 Icon::new(IconName::CircleCheck)
                     .xsmall()
@@ -279,39 +287,26 @@ impl Workspace {
                     .text_color(c::text())
                     .child("Velum Beads · Rust Gas Town"),
             )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c::element())
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if initialized {
-                                c::green()
-                            } else {
-                                c::yellow()
-                            }),
+            .child(hud_badge(
+                "beads-hdr-status",
+                if initialized {
+                    format!(
+                        "{ready_count} READY · {in_prog} ACTIVE · {closed_count}/{total} DONE"
                     )
-                    .child(
-                        div()
-                            .text_color(if initialized {
-                                c::green()
-                            } else {
-                                c::yellow()
-                            })
-                            .child(if initialized {
-                                format!(
-                                    "{ready_count} ready · {in_prog} active · {closed_count}/{total} done"
-                                )
-                            } else {
-                                "Not initialized".to_string()
-                            }),
-                    ),
-            )
+                } else {
+                    "NOT INITIALIZED".to_string()
+                },
+                if initialized { c::green() } else { c::yellow() },
+                in_prog > 0,
+            ))
+            .when(initialized && total > 0, |row| {
+                row.child(div().w(px(72.)).child(hud_gauge_bar(
+                    ratio,
+                    8,
+                    c::purple(),
+                    px(7.),
+                )))
+            })
             .child(div().flex_1())
             .when(!initialized, |d| {
                 d.child(

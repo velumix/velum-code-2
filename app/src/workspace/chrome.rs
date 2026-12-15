@@ -8,6 +8,7 @@ use gpui_component::{
     v_flex, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
+use crate::hud::HudMaterial;
 use crate::palette as c;
 use crate::panels::bot_color;
 use crate::sample::Entry;
@@ -446,7 +447,12 @@ impl Workspace {
             .w_full()
             .flex_none()
             .items_center()
-            .bg(c::title_bar())
+            .bg(HudMaterial::chrome_bar(
+                c::title_bar(),
+                c::accent(),
+                false,
+                0.24,
+            ))
             .text_color(c::title_bar_fg())
             .border_b_1()
             .border_color(c::border())
@@ -1619,7 +1625,12 @@ impl Workspace {
             .flex_none()
             .px_2()
             .gap_3()
-            .bg(c::status_bar())
+            .bg(HudMaterial::chrome_bar(
+                c::status_bar(),
+                c::accent(),
+                true,
+                0.16,
+            ))
             .border_t_1()
             .border_color(c::border())
             .text_meta()

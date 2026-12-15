@@ -11,6 +11,7 @@ use gpui_kit_assets::IconName as KitIcon;
 
 use crate::backend::{QueueRequest, Request};
 use crate::explorer;
+use crate::hud::{HudChamfer as _, HudMaterial};
 use crate::motion;
 use crate::palette as c;
 use crate::panels::bot_color;
@@ -164,30 +165,31 @@ impl Workspace {
 
         let toolbar_frame_btn =
             |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
+                let accent = c::accent();
                 div()
                     .id(id)
                     .w(px(28.))
                     .h(px(26.))
-                    .rounded(px(6.))
+                    .chamfer_badge()
                     .border_1()
                     .border_color(if active {
-                        c::accent().opacity(0.55)
+                        accent.opacity(0.65)
                     } else {
-                        c::border()
+                        c::border_strong()
                     })
                     .bg(if active {
-                        c::element_selected()
+                        HudMaterial::badge(c::element_selected(), accent, 0.65)
                     } else {
-                        c::surface()
+                        HudMaterial::badge(c::surface(), accent, 0.12)
                     })
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_color(if active { c::accent() } else { c::text_muted() })
-                    .hover(|s| {
-                        s.bg(c::element_hover())
-                            .border_color(c::border_strong())
+                    .text_color(if active { accent } else { c::text_muted() })
+                    .hover(move |s| {
+                        s.bg(HudMaterial::badge(c::element_hover(), accent, 0.50))
+                            .border_color(accent)
                             .text_color(c::text())
                     })
                     .tooltip(move |window, cx| {
@@ -202,7 +204,12 @@ impl Workspace {
             .gap_2()
             .items_center()
             .flex_none()
-            .bg(c::bg())
+            .bg(HudMaterial::chrome_bar(
+                c::surface(),
+                c::accent(),
+                false,
+                0.22,
+            ))
             .border_b_1()
             .border_color(c::border())
             // Left: Hermes-style framed active chat title pill (click switches chats, right-click or menu renames)
@@ -2408,17 +2415,30 @@ impl Workspace {
                     .filter(|e| !e.is_empty())
                     .map(|e| reasoning_label(&e));
 
+                let focus_accent = live_color.unwrap_or_else(c::accent);
+                let focus_energy = if live_color.is_some() {
+                    0.95
+                } else if composer_focused {
+                    0.82
+                } else {
+                    0.22
+                };
                 let card = v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded(px(14.))
+                    .chamfer_modal()
                     .border_1()
-                    .border_color(if composer_focused {
-                        c::accent().opacity(0.75)
+                    .border_color(if composer_focused || live_color.is_some() {
+                        focus_accent.opacity(0.85)
                     } else {
                         c::border_strong()
                     })
-                    .bg(c::elevated())
+                    .bg(HudMaterial::modal(
+                        c::elevated(),
+                        focus_accent,
+                        focus_energy,
+                        0.72,
+                    ))
                     .shadow_md()
                     .child(
                         div()
@@ -2903,18 +2923,25 @@ impl Workspace {
             &'static str,
             IconName,
         )| {
+            let card_accent = c::accent();
+            let surf = c::surface();
             v_flex()
                 .id(("welcome-starter", ix))
                 .flex_1()
                 .min_w_0()
-                .p_3()
-                .gap_1()
-                .radius_surface()
+                .h(px(74.))
+                .px_3()
+                .py_2p5()
+                .justify_between()
+                .chamfer_tile()
                 .border_1()
-                .border_color(c::border())
-                .bg(c::surface())
+                .border_color(c::border().opacity(0.60))
+                .bg(HudMaterial::tile(surf, card_accent, 0.0, 0.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
+                .hover(move |s| {
+                    s.bg(HudMaterial::tile(surf, card_accent, 0.85, 0.0))
+                        .border_color(card_accent.opacity(0.75))
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.composer.update(cx, |s, cx| {
                         s.set_value(prompt, window, cx);
@@ -2931,7 +2958,7 @@ impl Workspace {
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(Icon::new(icon).xsmall().text_color(c::accent()))
+                                .child(Icon::new(icon).xsmall().text_color(card_accent))
                                 .child(
                                     div()
                                         .text_label()
@@ -2943,28 +2970,18 @@ impl Workspace {
                         .child(
                             Icon::new(IconName::ArrowRight)
                                 .xsmall()
-                                .text_color(c::text_subtle()),
+                                .text_color(card_accent.opacity(0.8)),
                         ),
                 )
                 .child(div().text_caption().text_color(c::text_subtle()).child(sub))
         };
 
-        let quick_pill = |id: &'static str, label: &'static str, view: ViewKind| {
-            div()
-                .id(id)
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .border_1()
-                .border_color(c::border())
-                .bg(c::surface())
-                .cursor_pointer()
-                .hover(|s| s.bg(c::element_hover()).border_color(c::accent()))
-                .text_caption()
-                .font_medium()
-                .text_color(c::text_muted())
+        let quick_pill = |id: &'static str, label: &'static str, accent: Hsla, view: ViewKind| {
+            crate::hud::HudButton::new(id, label)
+                .accent(accent)
+                .compact()
                 .on_click(cx.listener(move |this, _, _, cx| this.open_view(view, cx)))
-                .child(label)
+                .build()
         };
 
         v_flex()
@@ -2973,7 +2990,7 @@ impl Workspace {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .bg(c::bg())
+            .bg(HudMaterial::stage(c::bg(), c::accent(), 0.58, 0.25))
             .items_center()
             .justify_center()
             .px_4()
@@ -2990,41 +3007,23 @@ impl Workspace {
                                     .flex_wrap()
                                     .gap_2()
                                     .items_center()
-                                    .child(
-                                        h_flex()
-                                            .px_2p5()
-                                            .py_0p5()
-                                            .gap_1p5()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(c::border())
-                                            .bg(c::surface())
-                                            .items_center()
-                                            .child(dot(c::accent()))
-                                            .child(
-                                                div()
-                                                    .text_caption()
-                                                    .font_medium()
-                                                    .text_color(c::text_muted())
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        self.active_provider().label(),
-                                                        self.model_label()
-                                                    )),
-                                            ),
-                                    )
+                                    .child(crate::hud::hud_badge(
+                                        "welcome-provider-badge",
+                                        format!(
+                                            "{} · {}",
+                                            self.active_provider().label(),
+                                            self.model_label()
+                                        ),
+                                        c::accent(),
+                                        false,
+                                    ))
                                     .when(!folder.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(c::element())
-                                                .font_family(MONO)
-                                                .text_caption()
-                                                .text_color(c::text_subtle())
-                                                .child(folder.clone()),
-                                        )
+                                        row.child(crate::hud::hud_badge(
+                                            "welcome-folder-badge",
+                                            folder.clone(),
+                                            c::purple(),
+                                            false,
+                                        ))
                                     }),
                             )
                             .child(
@@ -3043,16 +3042,26 @@ impl Workspace {
                     )
                     .child(
                         v_flex()
-                            .gap_2()
+                            .gap_2p5()
+                            .child(crate::hud::hud_section_header(
+                                "01",
+                                "Suggested",
+                                None,
+                                c::accent(),
+                            ))
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .w_full()
+                                    .items_stretch()
+                                    .gap_2p5()
                                     .child(starter_card(0, STARTERS[0].clone()))
                                     .child(starter_card(1, STARTERS[1].clone())),
                             )
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .w_full()
+                                    .items_stretch()
+                                    .gap_2p5()
                                     .child(starter_card(2, STARTERS[2].clone()))
                                     .child(starter_card(3, STARTERS[3].clone())),
                             ),
@@ -3060,18 +3069,38 @@ impl Workspace {
                     .child(
                         h_flex()
                             .flex_wrap()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(
                                 div()
                                     .text_caption()
                                     .text_color(c::text_subtle())
-                                    .child("Quick open:"),
+                                    .child("Open"),
                             )
-                            .child(quick_pill("welcome-market", "Velum Market", ViewKind::Extensions))
-                            .child(quick_pill("welcome-routines", "Routines", ViewKind::Automations))
-                            .child(quick_pill("welcome-bots", "Bots Studio", ViewKind::Bots))
-                            .child(quick_pill("welcome-team", "Team Room", ViewKind::Team)),
+                            .child(quick_pill(
+                                "welcome-market",
+                                "Velum Market",
+                                c::accent(),
+                                ViewKind::Extensions,
+                            ))
+                            .child(quick_pill(
+                                "welcome-routines",
+                                "Routines",
+                                c::accent(),
+                                ViewKind::Automations,
+                            ))
+                            .child(quick_pill(
+                                "welcome-bots",
+                                "Bots Studio",
+                                c::accent(),
+                                ViewKind::Bots,
+                            ))
+                            .child(quick_pill(
+                                "welcome-team",
+                                "Team Room",
+                                c::accent(),
+                                ViewKind::Team,
+                            )),
                     )
                     .children(notices.into_iter().map(|(text, error)| {
                         h_flex()

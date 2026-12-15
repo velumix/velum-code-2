@@ -10,6 +10,7 @@ mod ext_host;
 mod extensions;
 mod forge;
 mod gpu_viewport;
+mod hud;
 mod jupyter;
 mod languages;
 mod lsp;

@@ -10,3 +10,4 @@ debug = false
 # grep "VELUM PATCH"). Idle windows no longer wake at the display refresh rate.
 [patch.crates-io]
 gpui-pre-windows = { path = "app/vendor/gpui-pre-windows" }
+gpui-pre-wgpu = { path = "app/vendor/gpui-pre-wgpu" }

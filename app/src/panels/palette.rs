@@ -3,6 +3,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{h_flex, input::Textarea, v_flex};
 
 use crate::backend::Provider;
+use crate::hud::{HudChamfer as _, HudMaterial};
 use crate::ui::UiStyled as _;
 use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
@@ -642,9 +643,11 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .py_1p5()
-                    .radius_control()
+                    .chamfer_badge()
                     .cursor_pointer()
-                    .when(ix == selected, |d| d.bg(c::element_selected()))
+                    .when(ix == selected, |d| {
+                        d.bg(HudMaterial::badge(c::element_selected(), c::accent(), 0.55))
+                    })
                     .when(ix != selected, |d| d.hover(|s| s.bg(c::element_hover())))
                     .child(div().flex_1().truncate().text_label().child(title))
                     .when_some(shortcut, |d, keys| {
@@ -684,10 +687,10 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .radius_surface()
+                    .chamfer_modal()
                     .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
+                    .border_color(c::accent().opacity(0.75))
+                    .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.88, 0.85))
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
