@@ -66,16 +66,31 @@ impl GpuMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadingMode {
     Lit,
+    Clay,
     Wireframe,
+    UvChecker,
     Normals,
+    CameraNormals,
 }
 
 impl ShadingMode {
+    pub const ALL: [Self; 6] = [
+        Self::Lit,
+        Self::Clay,
+        Self::Wireframe,
+        Self::UvChecker,
+        Self::Normals,
+        Self::CameraNormals,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Lit => "Lit PBR",
-            Self::Wireframe => "Wireframe",
-            Self::Normals => "Normals",
+            Self::Clay => "Clay",
+            Self::Wireframe => "Wire",
+            Self::UvChecker => "UV",
+            Self::Normals => "World N",
+            Self::CameraNormals => "Cam N",
         }
     }
 
@@ -84,6 +99,61 @@ impl ShadingMode {
             Self::Lit => 0,
             Self::Normals => 1,
             Self::Wireframe => 2,
+            Self::Clay => 3,
+            Self::UvChecker => 4,
+            Self::CameraNormals => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefBlendMode {
+    Ghost,
+    Split,
+    Diff,
+}
+
+impl RefBlendMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ghost => "Ghost",
+            Self::Split => "Split",
+            Self::Diff => "Diff",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ghost => Self::Split,
+            Self::Split => Self::Diff,
+            Self::Diff => Self::Ghost,
+        }
+    }
+
+    pub fn shader_index(self) -> u32 {
+        match self {
+            Self::Ghost => 0,
+            Self::Split => 1,
+            Self::Diff => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RefOverlayConfig {
+    pub enabled: bool,
+    pub opacity: f32,
+    pub blend_mode: RefBlendMode,
+    pub split_x: f32,
+}
+
+impl Default for RefOverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opacity: 0.45,
+            blend_mode: RefBlendMode::Ghost,
+            split_x: 0.5,
         }
     }
 }
@@ -275,13 +345,15 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 const MODEL_SHADER: &str = r#"struct ModelUniforms {
     mvp: mat4x4<f32>,
+    view_mat: mat4x4<f32>,
     camera_pos: vec4<f32>,
     mode_and_pad: vec4<u32>,
 };
 
 struct MaterialUniforms {
     base_color: vec4<f32>,
-    pbr_params: vec4<f32>, // x = metallic, y = roughness, z = has_normal_map (0/1), w = unused
+    pbr_params: vec4<f32>,         // x = metallic, y = roughness, z = normal_scale (0=off), w = ao_strength
+    emissive_and_alpha: vec4<f32>, // xyz = emissive_factor, w = alpha_cutoff (<0 disables mask discard)
 };
 
 @group(0) @binding(0) var<uniform> m: ModelUniforms;
@@ -291,6 +363,8 @@ struct MaterialUniforms {
 @group(1) @binding(2) var mr_tex: texture_2d<f32>;
 @group(1) @binding(3) var normal_tex: texture_2d<f32>;
 @group(1) @binding(4) var mat_sampler: sampler;
+@group(1) @binding(5) var ao_tex: texture_2d<f32>;
+@group(1) @binding(6) var emissive_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -366,31 +440,76 @@ fn eval_light(
 @fragment
 fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
     let mode = m.mode_and_pad.x;
+    let is_wire_overlay = m.mode_and_pad.z;
+    if (is_wire_overlay == 1u) {
+        return vec4<f32>(0.18, 0.82, 0.98, 0.52);
+    }
     if (mode == 2u) {
         return vec4<f32>(0.45, 0.72, 0.96, 1.0);
     }
 
     var n = normalize(in.world_normal);
-    if (mat.pbr_params.z > 0.5) {
-        let map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
-        let t = normalize(in.world_tangent.xyz - n * dot(in.world_tangent.xyz, n));
-        let b = cross(n, t) * in.world_tangent.w;
-        n = normalize(t * map_n.x + b * map_n.y + n * map_n.z);
+    let normal_scale = mat.pbr_params.z;
+    if (normal_scale > 0.001) {
+        var map_n = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+        map_n = normalize(vec3<f32>(map_n.xy * normal_scale, map_n.z));
+        let t_raw = in.world_tangent.xyz - n * dot(in.world_tangent.xyz, n);
+        let t_len = length(t_raw);
+        if (t_len > 0.0001) {
+            let t = t_raw / t_len;
+            let b = cross(n, t) * in.world_tangent.w;
+            n = normalize(t * map_n.x + b * map_n.y + n * map_n.z);
+        }
     }
 
     if (mode == 1u) {
+        // World-space normal inspection
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+
+    if (mode == 5u) {
+        // OpenGL camera/view-space normal map (1:1 comparable with Forge NB3 normals)
+        let vn = normalize((m.view_mat * vec4<f32>(n, 0.0)).xyz);
+        return vec4<f32>(vn * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+
+    if (mode == 4u) {
+        // High-contrast UV checker with U/V gradient and out-of-[0,1] warning tint
+        let uv_f = fract(in.uv);
+        let tile = floor(in.uv * 16.0);
+        let chk = (i32(tile.x) + i32(tile.y)) & 1;
+        let sub = floor(in.uv * 4.0);
+        let major = (i32(sub.x) + i32(sub.y)) & 1;
+        let tint = vec3<f32>(uv_f.x * 0.65 + 0.25, uv_f.y * 0.65 + 0.25, 0.55);
+        var col = select(tint * 0.42, tint * 0.95, chk == 0);
+        if (major == 0) {
+            col = mix(col, vec3<f32>(0.92, 0.94, 0.98), 0.14);
+        }
+        let oob = in.uv.x < -0.001 || in.uv.x > 1.001 || in.uv.y < -0.001 || in.uv.y > 1.001;
+        if (oob) {
+            col = mix(col, vec3<f32>(1.0, 0.22, 0.35), 0.35);
+        }
+        return vec4<f32>(col, 1.0);
     }
 
     let light_preset = m.mode_and_pad.y;
     let tex_albedo = textureSample(base_color_tex, mat_sampler, in.uv);
+    let alpha = clamp(tex_albedo.a * mat.base_color.a * in.color.a, 0.0, 1.0);
+    let cutoff = mat.emissive_and_alpha.w;
+    if (cutoff >= 0.0 && alpha < cutoff) {
+        discard;
+    }
+
     var albedo = tex_albedo.rgb * mat.base_color.rgb * in.color.rgb;
     let mr = textureSample(mr_tex, mat_sampler, in.uv);
     var metallic = clamp(mr.b * mat.pbr_params.x, 0.0, 1.0);
     var roughness = clamp(mr.g * mat.pbr_params.y, 0.06, 1.0);
+    let ao_raw = textureSample(ao_tex, mat_sampler, in.uv).r;
+    let ao = mix(1.0, ao_raw, clamp(mat.pbr_params.w, 0.0, 1.0));
+    let emissive = textureSample(emissive_tex, mat_sampler, in.uv).rgb * mat.emissive_and_alpha.xyz;
 
-    if (light_preset == 3u) {
-        // Clay inspection mode: matte neutral gray to highlight silhouette & bevels
+    if (mode == 3u || light_preset == 3u) {
+        // Clay inspection mode: matte neutral gray to highlight silhouette, bevels & seams
         albedo = vec3<f32>(0.74, 0.72, 0.70);
         metallic = 0.0;
         roughness = 0.78;
@@ -407,7 +526,6 @@ fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
     var ground = vec3<f32>(0.10, 0.11, 0.14);
 
     if (light_preset == 1u) {
-        // Outdoor daylight rig: warm high sun + bright sky bounce
         key_dir = normalize(vec3<f32>(0.62, 0.92, 0.35));
         fill_dir = normalize(vec3<f32>(-0.55, 0.65, -0.40));
         rim_dir = normalize(vec3<f32>(0.20, 0.30, -0.90));
@@ -417,7 +535,6 @@ fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
         sky = vec3<f32>(0.38, 0.48, 0.65);
         ground = vec3<f32>(0.16, 0.15, 0.13);
     } else if (light_preset == 2u) {
-        // Dramatic rim rig: low ambient, intense edge-defining rim highlights
         key_dir = normalize(vec3<f32>(0.45, 0.60, 0.65));
         fill_dir = normalize(vec3<f32>(-0.75, 0.25, 0.25));
         rim_dir = normalize(vec3<f32>(-0.50, 0.65, -0.82));
@@ -433,21 +550,91 @@ fn fs_model(in: VertexOut) -> @location(0) vec4<f32> {
     color += eval_light(n, v, fill_dir, fill_rad, albedo, metallic, roughness);
     color += eval_light(n, v, rim_dir, rim_rad, albedo, metallic, roughness);
 
-    // Hemisphere IBL ambient + specular reflection tint
+    // Hemisphere IBL ambient (AO-modulated) + specular reflection tint
     let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
     let r_vec = reflect(-v, n);
     let env_spec = mix(ground, sky * 1.4, r_vec.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    color += albedo * (1.0 - metallic) * hemi + f0 * env_spec * 0.65;
+    color += (albedo * (1.0 - metallic) * hemi + f0 * env_spec * 0.65) * ao;
+    if (mode != 3u && light_preset != 3u) {
+        color += emissive;
+    }
 
     // ACES-inspired filmic curve
     let mapped = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
-    return vec4<f32>(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let out_alpha = select(alpha, 1.0, mode == 3u || light_preset == 3u);
+    return vec4<f32>(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), out_alpha);
+}
+"#;
+
+const REF_OVERLAY_SHADER: &str = r#"struct RefOverlayUniforms {
+    params: vec4<f32>,       // x = opacity, y = split_x, z = viewport_aspect, w = image_aspect
+    mode_and_pad: vec4<u32>, // x = 0 Ghost, 1 Split, 2 Diff
+};
+
+@group(0) @binding(0) var<uniform> u: RefOverlayUniforms;
+@group(0) @binding(1) var ref_tex: texture_2d<f32>;
+@group(0) @binding(2) var ref_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_ref(@builtin(vertex_index) vi: u32) -> VsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>( 3.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let p = pts[vi];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_ref(in: VsOut) -> @location(0) vec4<f32> {
+    let vp_aspect = max(u.params.z, 0.05);
+    let img_aspect = max(u.params.w, 0.05);
+    var suv = in.uv - vec2<f32>(0.5, 0.5);
+    if (vp_aspect > img_aspect) {
+        suv.x *= vp_aspect / img_aspect;
+    } else {
+        suv.y *= img_aspect / vp_aspect;
+    }
+    suv += vec2<f32>(0.5, 0.5);
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+
+    let sample = textureSample(ref_tex, ref_sampler, suv);
+    let opacity = clamp(u.params.x, 0.0, 1.0);
+    let mode = u.mode_and_pad.x;
+    if (mode == 1u) {
+        let split_x = clamp(u.params.y, 0.05, 0.95);
+        if (abs(in.uv.x - split_x) < 0.0025) {
+            return vec4<f32>(0.25, 0.85, 1.0, 0.95);
+        }
+        if (in.uv.x < split_x) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        return vec4<f32>(sample.rgb, sample.a);
+    }
+    if (mode == 2u) {
+        let luma = dot(sample.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let tinted = vec3<f32>(min(1.0, luma * 1.25), luma * 0.25, luma * 0.35);
+        return vec4<f32>(tinted, sample.a * opacity);
+    }
+    return vec4<f32>(sample.rgb, sample.a * opacity);
 }
 "#;
 
 const GRID_SHADER: &str = r#"struct ModelUniforms {
     mvp: mat4x4<f32>,
+    view_mat: mat4x4<f32>,
     camera_pos: vec4<f32>,
     mode_and_pad: vec4<u32>,
 };
@@ -618,6 +805,7 @@ struct VisUniforms {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ModelUniforms {
     mvp: [[f32; 4]; 4],
+    view_mat: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     mode_and_pad: [u32; 4],
 }
@@ -627,6 +815,14 @@ struct ModelUniforms {
 struct MaterialUniforms {
     base_color: [f32; 4],
     pbr_params: [f32; 4],
+    emissive_and_alpha: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RefOverlayUniforms {
+    params: [f32; 4],
+    mode_and_pad: [u32; 4],
 }
 
 #[repr(C)]
@@ -658,9 +854,16 @@ pub struct LoadedMaterial {
     pub base_color_factor: [f32; 4],
     pub metallic_factor: f32,
     pub roughness_factor: f32,
+    pub normal_scale: f32,
+    pub ao_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub alpha_cutoff: f32,
+    pub alpha_blend: bool,
     pub base_color_tex: Option<LoadedTexture>,
     pub mr_tex: Option<LoadedTexture>,
     pub normal_tex: Option<LoadedTexture>,
+    pub ao_tex: Option<LoadedTexture>,
+    pub emissive_tex: Option<LoadedTexture>,
 }
 
 impl Default for LoadedMaterial {
@@ -669,9 +872,16 @@ impl Default for LoadedMaterial {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             metallic_factor: 0.0,
             roughness_factor: 0.55,
+            normal_scale: 1.0,
+            ao_strength: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_cutoff: -1.0,
+            alpha_blend: false,
             base_color_tex: None,
             mr_tex: None,
             normal_tex: None,
+            ao_tex: None,
+            emissive_tex: None,
         }
     }
 }
@@ -812,6 +1022,8 @@ pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
             usize::from(m.base_color_tex.is_some())
                 + usize::from(m.mr_tex.is_some())
                 + usize::from(m.normal_tex.is_some())
+                + usize::from(m.ao_tex.is_some())
+                + usize::from(m.emissive_tex.is_some())
         })
         .sum();
     let stats = ModelStats {
@@ -936,16 +1148,37 @@ fn load_gltf_mesh(path: &Path) -> Result<MeshLoadTuple, String> {
             let mr_tex = pbr
                 .metallic_roughness_texture()
                 .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
-            let normal_tex = mat
-                .normal_texture()
+            let normal_info = mat.normal_texture();
+            let normal_scale = normal_info.as_ref().map(|i| i.scale()).unwrap_or(1.0);
+            let normal_tex = normal_info
                 .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
+            let ao_info = mat.occlusion_texture();
+            let ao_strength = ao_info.as_ref().map(|i| i.strength()).unwrap_or(1.0);
+            let ao_tex = ao_info
+                .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
+            let emissive_tex = mat
+                .emissive_texture()
+                .and_then(|info| decoded_images.get(info.texture().source().index()).cloned());
+            let emissive_factor = mat.emissive_factor();
+            let (alpha_cutoff, alpha_blend) = match mat.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => (-1.0, false),
+                gltf::material::AlphaMode::Mask => (mat.alpha_cutoff().unwrap_or(0.5), false),
+                gltf::material::AlphaMode::Blend => (-1.0, true),
+            };
             LoadedMaterial {
                 base_color_factor: pbr.base_color_factor(),
                 metallic_factor: pbr.metallic_factor(),
                 roughness_factor: pbr.roughness_factor(),
+                normal_scale,
+                ao_strength,
+                emissive_factor,
+                alpha_cutoff,
+                alpha_blend,
                 base_color_tex,
                 mr_tex,
                 normal_tex,
+                ao_tex,
+                emissive_tex,
             }
         })
         .collect();
@@ -1064,7 +1297,7 @@ fn collect_gltf_mesh(
                     [wt[0], wt[1], wt[2], t[3]]
                 })
                 .collect(),
-            None => normals.iter().map(|&n| fallback_tangent(n)).collect(),
+            None => compute_tangents(&positions, &normals, &uvs, &prim_indices),
         };
         let vert_colors: Option<Vec<[f32; 4]>> =
             reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
@@ -1107,6 +1340,52 @@ fn collect_gltf_mesh(
     }
 }
 
+/// Loads a reference image file from disk for the native `wgpu` Ghost/Split/Diff overlay.
+pub fn load_reference_image(path: &Path) -> Option<LoadedTexture> {
+    load_image_file_rgba(path)
+}
+
+/// Auto-discovers a sibling Forge reference image (`references/*.png|jpg|webp`) for a model file.
+pub fn discover_sibling_reference(model_path: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(p) = model_path.parent() {
+        dirs.push(p.join("references"));
+        if let Some(gp) = p.parent() {
+            dirs.push(gp.join("references"));
+        }
+    }
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut cands: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "webp"
+                        )
+                    })
+                    && p.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+                        !stem.starts_with("grid_")
+                            && !stem.starts_with("annotated_")
+                            && !stem.starts_with("crop_")
+                            && !stem.ends_with("_normal_nb")
+                            && !stem.ends_with("_depth")
+                    })
+            })
+            .collect();
+        cands.sort();
+        if let Some(first) = cands.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn load_image_file_rgba(path: &Path) -> Option<LoadedTexture> {
     let img = image::open(path).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
@@ -1140,8 +1419,7 @@ fn load_obj_mesh(path: &Path) -> Result<MeshLoadTuple, String> {
                 metallic_factor: 0.05,
                 roughness_factor: 0.55,
                 base_color_tex,
-                mr_tex: None,
-                normal_tex: None,
+                ..Default::default()
             }
         })
         .collect();
@@ -1182,6 +1460,7 @@ fn load_obj_mesh(path: &Path) -> Result<MeshLoadTuple, String> {
             vec![[0.0, 0.0]; positions.len()]
         };
 
+        let tangents = compute_tangents(&positions, &normals, &uvs, &mesh.indices);
         let material_index = mesh
             .material_id
             .filter(|&id| id < materials.len())
@@ -1194,7 +1473,10 @@ fn load_obj_mesh(path: &Path) -> Result<MeshLoadTuple, String> {
                 normal,
                 color: [1.0, 1.0, 1.0, 1.0],
                 uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
-                tangent: fallback_tangent(normal),
+                tangent: tangents
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| fallback_tangent(normal)),
             });
         }
         let index_start = indices.len() as u32;
@@ -1246,6 +1528,90 @@ fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 
         }
     }
     accum.into_iter().map(normalize3).collect()
+}
+
+/// Computes per-vertex UV-space tangents + bitangent handedness (Lengyel's method)
+/// so GLB/OBJ meshes without explicit `TANGENT` attributes render normal maps accurately.
+pub fn compute_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let n = positions.len();
+    let mut tan1 = vec![[0.0f32; 3]; n];
+    let mut tan2 = vec![[0.0f32; 3]; n];
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n || i1 >= n || i2 >= n {
+            continue;
+        }
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        let uv0 = uvs.get(i0).copied().unwrap_or([0.0, 0.0]);
+        let uv1 = uvs.get(i1).copied().unwrap_or([0.0, 0.0]);
+        let uv2 = uvs.get(i2).copied().unwrap_or([0.0, 0.0]);
+
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let du1 = uv1[0] - uv0[0];
+        let dv1 = uv1[1] - uv0[1];
+        let du2 = uv2[0] - uv0[0];
+        let dv2 = uv2[1] - uv0[1];
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() < 1e-8 {
+            continue;
+        }
+        let r = 1.0 / det;
+        let sdir = [
+            (dv2 * e1[0] - dv1 * e2[0]) * r,
+            (dv2 * e1[1] - dv1 * e2[1]) * r,
+            (dv2 * e1[2] - dv1 * e2[2]) * r,
+        ];
+        let tdir = [
+            (du1 * e2[0] - du2 * e1[0]) * r,
+            (du1 * e2[1] - du2 * e1[1]) * r,
+            (du1 * e2[2] - du2 * e1[2]) * r,
+        ];
+        for &idx in &[i0, i1, i2] {
+            tan1[idx][0] += sdir[0];
+            tan1[idx][1] += sdir[1];
+            tan1[idx][2] += sdir[2];
+            tan2[idx][0] += tdir[0];
+            tan2[idx][1] += tdir[1];
+            tan2[idx][2] += tdir[2];
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let norm = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+        let t = tan1[i];
+        let ndt = norm[0] * t[0] + norm[1] * t[1] + norm[2] * t[2];
+        let ortho = [
+            t[0] - norm[0] * ndt,
+            t[1] - norm[1] * ndt,
+            t[2] - norm[2] * ndt,
+        ];
+        let len2 = ortho[0] * ortho[0] + ortho[1] * ortho[1] + ortho[2] * ortho[2];
+        if len2 < 1e-8 {
+            out.push(fallback_tangent(norm));
+        } else {
+            let inv = len2.sqrt().recip();
+            let tn = [ortho[0] * inv, ortho[1] * inv, ortho[2] * inv];
+            let c = cross3(norm, tn);
+            let b = tan2[i];
+            let w = if c[0] * b[0] + c[1] * b[1] + c[2] * b[2] < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            out.push([tn[0], tn[1], tn[2], w]);
+        }
+    }
+    out
 }
 
 /// Builds a reference ground grid positioned cleanly at `y = bbox_min.y`.
@@ -1392,9 +1758,7 @@ pub fn demo_cube_model() -> LoadedModel {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             metallic_factor: 0.15,
             roughness_factor: 0.35,
-            base_color_tex: None,
-            mr_tex: None,
-            normal_tex: None,
+            ..Default::default()
         }],
         stats: ModelStats {
             name: "Velum Demo Cube".into(),
@@ -1465,6 +1829,7 @@ struct OrbitCamera {
     yaw: f32,
     pitch: f32,
     distance: f32,
+    fov_deg: f32,
     target: [f32; 3],
     default_target: [f32; 3],
     default_distance: f32,
@@ -1477,10 +1842,17 @@ impl OrbitCamera {
             yaw: 0.65,
             pitch: 0.42,
             distance,
+            fov_deg: 45.0,
             target: center,
             default_target: center,
             default_distance: distance,
         }
+    }
+
+    fn set_lens_mm(&mut self, lens_mm: f32) {
+        let mm = lens_mm.clamp(16.0, 200.0);
+        // 35mm full-frame sensor height (24mm) vertical FOV — matches Blender camera lens mm.
+        self.fov_deg = (2.0 * (12.0 / mm).atan()).to_degrees().clamp(12.0, 95.0);
     }
 
     fn reset(&mut self) {
@@ -1504,13 +1876,13 @@ impl OrbitCamera {
         ]
     }
 
-    fn mvp(&self, aspect: f32) -> ([[f32; 4]; 4], [f32; 3]) {
+    fn mvp_and_view(&self, aspect: f32) -> ([[f32; 4]; 4], [[f32; 4]; 4], [f32; 3]) {
         let eye = self.eye();
         let view = mat4_look_at(eye, self.target, [0.0, 1.0, 0.0]);
         let near = (self.distance * 0.01).max(0.01);
         let far = (self.distance * 50.0).max(100.0);
-        let proj = mat4_perspective(45.0_f32.to_radians(), aspect.max(0.1), near, far);
-        (mat4_mul(&proj, &view), eye)
+        let proj = mat4_perspective(self.fov_deg.to_radians(), aspect.max(0.1), near, far);
+        (mat4_mul(&proj, &view), view, eye)
     }
 }
 
@@ -1521,7 +1893,10 @@ struct SharedState {
     auto_orbit: bool,
     show_grid: bool,
     shading: ShadingMode,
+    wireframe_overlay: bool,
     lighting: LightingPreset,
+    ref_overlay: RefOverlayConfig,
+    pending_ref_image: Option<Option<LoadedTexture>>,
     size: (u32, u32),
     resize_dirty: bool,
     redraw_dirty: bool,
@@ -1621,7 +1996,10 @@ impl GpuViewportHost {
                     auto_orbit: false,
                     show_grid: true,
                     shading: ShadingMode::Lit,
+                    wireframe_overlay: false,
                     lighting: LightingPreset::Studio,
+                    ref_overlay: RefOverlayConfig::default(),
+                    pending_ref_image: None,
                     size: (px_w as u32, px_h as u32),
                     resize_dirty: false,
                     redraw_dirty: true,
@@ -1804,6 +2182,38 @@ impl GpuViewportHost {
         self.shared.notify();
     }
 
+    pub fn set_wireframe_overlay(&self, enabled: bool) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.wireframe_overlay = enabled;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_lens_mm(&self, lens_mm: f32) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.camera.set_lens_mm(lens_mm);
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_ref_overlay(&self, cfg: RefOverlayConfig) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.ref_overlay = cfg;
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
+    pub fn set_ref_image(&self, tex: Option<LoadedTexture>) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pending_ref_image = Some(tex);
+            st.redraw_dirty = true;
+        }
+        self.shared.notify();
+    }
+
     pub fn set_lighting(&self, lighting: LightingPreset) {
         if let Ok(mut st) = self.shared.state.lock() {
             st.lighting = lighting;
@@ -1910,7 +2320,10 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             auto_orbit,
             show_grid,
             shading,
+            wireframe_overlay,
             lighting,
+            ref_overlay,
+            pending_ref_image,
             size,
             resize_dirty,
             pending_shader,
@@ -1939,6 +2352,7 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                     || st.pending_shader.is_some()
                     || st.pending_compute.is_some()
                     || st.pending_model.is_some()
+                    || st.pending_ref_image.is_some()
                     || st.pending_snapshot.is_some()
                     || st.dispatch_requested
                     || st.reset_time
@@ -1967,7 +2381,10 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 st.auto_orbit,
                 st.show_grid,
                 st.shading,
+                st.wireframe_overlay,
                 st.lighting,
+                st.ref_overlay,
+                st.pending_ref_image.take(),
                 st.size,
                 st.resize_dirty,
                 st.pending_shader.take(),
@@ -2012,6 +2429,9 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
         if let Some(model) = pending_model {
             engine.upload_model(model, &shared);
         }
+        if let Some(ref_img_opt) = pending_ref_image {
+            engine.upload_reference_image(ref_img_opt);
+        }
         if dispatch_requested {
             engine.run_compute_dispatch(elapsed_time, workgroups, &shared);
         }
@@ -2041,8 +2461,10 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
                 &dest,
                 mode,
                 shading,
+                wireframe_overlay,
                 lighting,
                 show_grid,
+                ref_overlay,
                 elapsed_time,
                 frame_index,
                 mouse,
@@ -2059,8 +2481,10 @@ fn run_gpu_thread(hwnd_raw: isize, shared: Arc<GpuShared>) {
             engine.render_frame(
                 mode,
                 shading,
+                wireframe_overlay,
                 lighting,
                 show_grid,
+                ref_overlay,
                 elapsed_time,
                 frame_index,
                 mouse,
@@ -2102,6 +2526,7 @@ struct GpuMaterial {
     _uniform_buf: wgpu::Buffer,
     _textures: Vec<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
+    alpha_blend: bool,
 }
 
 #[cfg(windows)]
@@ -2118,7 +2543,7 @@ struct GpuEngine {
     shader_bg: wgpu::BindGroup,
     shader_pipeline: Option<wgpu::RenderPipeline>,
 
-    // 3D PBR model viewer + reference ground grid
+    // 3D PBR model viewer + reference ground grid + native reference ghost overlay
     model_uniform_buf: wgpu::Buffer,
     model_bg: wgpu::BindGroup,
     material_bgl: wgpu::BindGroupLayout,
@@ -2126,8 +2551,17 @@ struct GpuEngine {
     fallback_white_view: wgpu::TextureView,
     fallback_mr_view: wgpu::TextureView,
     fallback_normal_view: wgpu::TextureView,
+    fallback_black_view: wgpu::TextureView,
     model_lit_pipeline: wgpu::RenderPipeline,
+    model_blend_pipeline: wgpu::RenderPipeline,
     model_wire_pipeline: wgpu::RenderPipeline,
+    model_wire_overlay_pipeline: wgpu::RenderPipeline,
+    ref_overlay_uniform_buf: wgpu::Buffer,
+    ref_overlay_bgl: wgpu::BindGroupLayout,
+    ref_overlay_pipeline: wgpu::RenderPipeline,
+    ref_overlay_tex: Option<wgpu::Texture>,
+    ref_overlay_bg: Option<wgpu::BindGroup>,
+    ref_overlay_aspect: f32,
     grid_pipeline: wgpu::RenderPipeline,
     model_vbuf: wgpu::Buffer,
     model_ibuf: wgpu::Buffer,
@@ -2327,6 +2761,26 @@ impl GpuEngine {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
             ],
         });
         let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2365,6 +2819,15 @@ impl GpuEngine {
             1,
             &[128, 128, 255, 255],
             wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_, fallback_black_view) = create_rgba_texture(
+            &device,
+            &queue,
+            "fallback-black",
+            1,
+            1,
+            &[0, 0, 0, 255],
+            wgpu::TextureFormat::Rgba8UnormSrgb,
         );
 
         let model_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2414,6 +2877,20 @@ impl GpuEngine {
             &vertex_layout,
             format,
             wgpu::PrimitiveTopology::TriangleList,
+            wgpu::BlendState::REPLACE,
+            true,
+            wgpu::CompareFunction::Less,
+        );
+        let model_blend_pipeline = create_model_pipeline(
+            &device,
+            &model_layout,
+            &model_module,
+            &vertex_layout,
+            format,
+            wgpu::PrimitiveTopology::TriangleList,
+            wgpu::BlendState::ALPHA_BLENDING,
+            false,
+            wgpu::CompareFunction::Less,
         );
         let model_wire_pipeline = create_model_pipeline(
             &device,
@@ -2422,7 +2899,94 @@ impl GpuEngine {
             &vertex_layout,
             format,
             wgpu::PrimitiveTopology::LineList,
+            wgpu::BlendState::REPLACE,
+            true,
+            wgpu::CompareFunction::Less,
         );
+        let model_wire_overlay_pipeline = create_model_pipeline(
+            &device,
+            &model_layout,
+            &model_module,
+            &vertex_layout,
+            format,
+            wgpu::PrimitiveTopology::LineList,
+            wgpu::BlendState::ALPHA_BLENDING,
+            false,
+            wgpu::CompareFunction::LessEqual,
+        );
+
+        // Fullscreen native reference ghost/split/diff overlay pipeline
+        let ref_overlay_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ref-overlay-uniforms"),
+            size: std::mem::size_of::<RefOverlayUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ref_overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ref-overlay-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ref_overlay_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("velum-ref-overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(REF_OVERLAY_SHADER.into()),
+        });
+        let ref_overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ref-overlay-layout"),
+            bind_group_layouts: &[Some(&ref_overlay_bgl)],
+            immediate_size: 0,
+        });
+        let ref_overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("velum-ref-overlay-pipeline"),
+            layout: Some(&ref_overlay_layout),
+            vertex: wgpu::VertexState {
+                module: &ref_overlay_module,
+                entry_point: Some("vs_ref"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ref_overlay_module,
+                entry_point: Some("fs_ref"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let grid_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("velum-grid-shader"),
@@ -2495,6 +3059,7 @@ impl GpuEngine {
             &fallback_white_view,
             &fallback_mr_view,
             &fallback_normal_view,
+            &fallback_black_view,
             &fallback_model.materials,
         );
         let model_batches = fallback_model.batches.clone();
@@ -2661,8 +3226,17 @@ impl GpuEngine {
             fallback_white_view,
             fallback_mr_view,
             fallback_normal_view,
+            fallback_black_view,
             model_lit_pipeline,
+            model_blend_pipeline,
             model_wire_pipeline,
+            model_wire_overlay_pipeline,
+            ref_overlay_uniform_buf,
+            ref_overlay_bgl,
+            ref_overlay_pipeline,
+            ref_overlay_tex: None,
+            ref_overlay_bg: None,
+            ref_overlay_aspect: 1.0,
             grid_pipeline,
             model_vbuf,
             model_ibuf,
@@ -2870,6 +3444,7 @@ impl GpuEngine {
             &self.fallback_white_view,
             &self.fallback_mr_view,
             &self.fallback_normal_view,
+            &self.fallback_black_view,
             &model.materials,
         );
         self.model_vbuf = vbuf;
@@ -2886,6 +3461,45 @@ impl GpuEngine {
         }
     }
 
+    fn upload_reference_image(&mut self, img: Option<LoadedTexture>) {
+        let Some(tex_data) = img else {
+            self.ref_overlay_tex = None;
+            self.ref_overlay_bg = None;
+            self.ref_overlay_aspect = 1.0;
+            return;
+        };
+        let (tex, view) = create_rgba_texture(
+            &self.device,
+            &self.queue,
+            "ref-overlay-tex",
+            tex_data.width,
+            tex_data.height,
+            &tex_data.rgba,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ref-overlay-bg"),
+            layout: &self.ref_overlay_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.ref_overlay_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.material_sampler),
+                },
+            ],
+        });
+        self.ref_overlay_aspect = tex_data.width as f32 / tex_data.height.max(1) as f32;
+        self.ref_overlay_tex = Some(tex);
+        self.ref_overlay_bg = Some(bg);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_scene_pass(
         &self,
@@ -2896,8 +3510,10 @@ impl GpuEngine {
         height: u32,
         mode: GpuMode,
         shading: ShadingMode,
+        wireframe_overlay: bool,
         lighting: LightingPreset,
         show_grid: bool,
+        ref_overlay: RefOverlayConfig,
         elapsed: f32,
         frame: u32,
         mouse: [f32; 4],
@@ -2943,9 +3559,10 @@ impl GpuEngine {
             }
             GpuMode::Model => {
                 let aspect = width as f32 / height.max(1) as f32;
-                let (mvp, eye) = camera.mvp(aspect);
+                let (mvp, view_mat, eye) = camera.mvp_and_view(aspect);
                 let uniforms = ModelUniforms {
                     mvp,
+                    view_mat,
                     camera_pos: [eye[0], eye[1], eye[2], 1.0],
                     mode_and_pad: [shading.shader_index(), lighting.shader_index(), 0, 0],
                 };
@@ -2953,64 +3570,171 @@ impl GpuEngine {
                     .write_buffer(&self.model_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
                 let [bg_r, bg_g, bg_b] = lighting.clear_rgb();
 
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("model-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: bg_r,
-                                g: bg_g,
-                                b: bg_b,
-                                a: 1.0,
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("model-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: bg_r,
+                                    g: bg_g,
+                                    b: bg_b,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
                             }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
+                            stencil_ops: None,
                         }),
-                        stencil_ops: None,
-                    }),
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                });
-                pass.set_bind_group(0, &self.model_bg, &[]);
-                if show_grid && self.grid_vert_count >= 2 {
-                    pass.set_pipeline(&self.grid_pipeline);
-                    pass.set_vertex_buffer(0, self.grid_vbuf.slice(..));
-                    pass.draw(0..self.grid_vert_count, 0..1);
-                }
-                pass.set_vertex_buffer(0, self.model_vbuf.slice(..));
-                if shading == ShadingMode::Wireframe {
-                    pass.set_pipeline(&self.model_wire_pipeline);
-                    if let Some(mat) = self.model_materials.first() {
-                        pass.set_bind_group(1, &mat.bind_group, &[]);
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_bind_group(0, &self.model_bg, &[]);
+                    if show_grid && self.grid_vert_count >= 2 {
+                        pass.set_pipeline(&self.grid_pipeline);
+                        pass.set_vertex_buffer(0, self.grid_vbuf.slice(..));
+                        pass.draw(0..self.grid_vert_count, 0..1);
                     }
-                    pass.set_index_buffer(self.model_wbuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..self.model_wire_count, 0, 0..1);
-                } else {
-                    pass.set_pipeline(&self.model_lit_pipeline);
-                    pass.set_index_buffer(self.model_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    for batch in &self.model_batches {
-                        let mat = self
-                            .model_materials
-                            .get(batch.material_index)
-                            .or_else(|| self.model_materials.first());
-                        if let Some(mat) = mat {
+                    pass.set_vertex_buffer(0, self.model_vbuf.slice(..));
+                    if shading == ShadingMode::Wireframe {
+                        pass.set_pipeline(&self.model_wire_pipeline);
+                        if let Some(mat) = self.model_materials.first() {
                             pass.set_bind_group(1, &mat.bind_group, &[]);
-                            pass.draw_indexed(
-                                batch.index_start..(batch.index_start + batch.index_count),
-                                0,
-                                0..1,
-                            );
                         }
+                        pass.set_index_buffer(self.model_wbuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..self.model_wire_count, 0, 0..1);
+                    } else {
+                        // Pass 1: Opaque & alpha-masked meshes
+                        pass.set_pipeline(&self.model_lit_pipeline);
+                        pass.set_index_buffer(self.model_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        for batch in &self.model_batches {
+                            let mat = self
+                                .model_materials
+                                .get(batch.material_index)
+                                .or_else(|| self.model_materials.first());
+                            if let Some(mat) = mat.filter(|m| !m.alpha_blend) {
+                                pass.set_bind_group(1, &mat.bind_group, &[]);
+                                pass.draw_indexed(
+                                    batch.index_start..(batch.index_start + batch.index_count),
+                                    0,
+                                    0..1,
+                                );
+                            }
+                        }
+                        // Pass 2: Alpha-blended glass / translucent meshes (e.g., *_Glass)
+                        pass.set_pipeline(&self.model_blend_pipeline);
+                        for batch in &self.model_batches {
+                            let mat = self
+                                .model_materials
+                                .get(batch.material_index)
+                                .or_else(|| self.model_materials.first());
+                            if let Some(mat) = mat.filter(|m| m.alpha_blend) {
+                                pass.set_bind_group(1, &mat.bind_group, &[]);
+                                pass.draw_indexed(
+                                    batch.index_start..(batch.index_start + batch.index_count),
+                                    0,
+                                    0..1,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Optional wire-on-shaded overlay pass
+                if wireframe_overlay
+                    && shading != ShadingMode::Wireframe
+                    && self.model_wire_count > 0
+                {
+                    let wire_uniforms = ModelUniforms {
+                        mvp,
+                        view_mat,
+                        camera_pos: [eye[0], eye[1], eye[2], 1.0],
+                        mode_and_pad: [shading.shader_index(), lighting.shader_index(), 1, 0],
+                    };
+                    self.queue.write_buffer(
+                        &self.model_uniform_buf,
+                        0,
+                        bytemuck::bytes_of(&wire_uniforms),
+                    );
+                    let mut wpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("model-wire-overlay-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                        multiview_mask: None,
+                    });
+                    wpass.set_bind_group(0, &self.model_bg, &[]);
+                    wpass.set_pipeline(&self.model_wire_overlay_pipeline);
+                    if let Some(mat) = self.model_materials.first() {
+                        wpass.set_bind_group(1, &mat.bind_group, &[]);
+                    }
+                    wpass.set_vertex_buffer(0, self.model_vbuf.slice(..));
+                    wpass.set_index_buffer(self.model_wbuf.slice(..), wgpu::IndexFormat::Uint32);
+                    wpass.draw_indexed(0..self.model_wire_count, 0, 0..1);
+                }
+
+                // Optional native wgpu Reference Ghost / Split / Diff overlay pass
+                if ref_overlay.enabled {
+                    if let Some(ref_bg) = &self.ref_overlay_bg {
+                        let ref_u = RefOverlayUniforms {
+                            params: [
+                                ref_overlay.opacity,
+                                ref_overlay.split_x,
+                                aspect,
+                                self.ref_overlay_aspect,
+                            ],
+                            mode_and_pad: [ref_overlay.blend_mode.shader_index(), 0, 0, 0],
+                        };
+                        self.queue.write_buffer(
+                            &self.ref_overlay_uniform_buf,
+                            0,
+                            bytemuck::bytes_of(&ref_u),
+                        );
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ref-overlay-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: color_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        });
+                        rpass.set_pipeline(&self.ref_overlay_pipeline);
+                        rpass.set_bind_group(0, ref_bg, &[]);
+                        rpass.draw(0..3, 0..1);
                     }
                 }
             }
@@ -3056,8 +3780,10 @@ impl GpuEngine {
         &mut self,
         mode: GpuMode,
         shading: ShadingMode,
+        wireframe_overlay: bool,
         lighting: LightingPreset,
         show_grid: bool,
+        ref_overlay: RefOverlayConfig,
         elapsed: f32,
         frame: u32,
         mouse: [f32; 4],
@@ -3092,8 +3818,10 @@ impl GpuEngine {
             self.config.height,
             mode,
             shading,
+            wireframe_overlay,
             lighting,
             show_grid,
+            ref_overlay,
             elapsed,
             frame,
             mouse,
@@ -3110,8 +3838,10 @@ impl GpuEngine {
         dest: &Path,
         mode: GpuMode,
         shading: ShadingMode,
+        wireframe_overlay: bool,
         lighting: LightingPreset,
         show_grid: bool,
+        ref_overlay: RefOverlayConfig,
         elapsed: f32,
         frame: u32,
         mouse: [f32; 4],
@@ -3157,8 +3887,10 @@ impl GpuEngine {
             height,
             mode,
             shading,
+            wireframe_overlay,
             lighting,
             show_grid,
+            ref_overlay,
             elapsed,
             frame,
             mouse,
@@ -3270,6 +4002,7 @@ fn build_gpu_materials(
     fallback_white: &wgpu::TextureView,
     fallback_mr: &wgpu::TextureView,
     fallback_normal: &wgpu::TextureView,
+    fallback_black: &wgpu::TextureView,
     materials: &[LoadedMaterial],
 ) -> Vec<GpuMaterial> {
     let source_mats: &[LoadedMaterial] = if materials.is_empty() { &[] } else { materials };
@@ -3321,18 +4054,55 @@ fn build_gpu_materials(
             owned_textures.push(tex);
             view
         });
+        let ao_view_owned = mat.ao_tex.as_ref().map(|t| {
+            let (tex, view) = create_rgba_texture(
+                device,
+                queue,
+                "pbr-ao",
+                t.width,
+                t.height,
+                &t.rgba,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            owned_textures.push(tex);
+            view
+        });
+        let emissive_view_owned = mat.emissive_tex.as_ref().map(|t| {
+            let (tex, view) = create_rgba_texture(
+                device,
+                queue,
+                "pbr-emissive",
+                t.width,
+                t.height,
+                &t.rgba,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            );
+            owned_textures.push(tex);
+            view
+        });
 
+        let has_emissive_factor = mat.emissive_factor.iter().any(|&v| v > 0.001);
         let uniforms = MaterialUniforms {
             base_color: mat.base_color_factor,
             pbr_params: [
                 mat.metallic_factor,
                 mat.roughness_factor,
                 if normal_view_owned.is_some() {
-                    1.0
+                    mat.normal_scale.max(0.01)
                 } else {
                     0.0
                 },
-                0.0,
+                if ao_view_owned.is_some() {
+                    mat.ao_strength
+                } else {
+                    0.0
+                },
+            ],
+            emissive_and_alpha: [
+                mat.emissive_factor[0],
+                mat.emissive_factor[1],
+                mat.emissive_factor[2],
+                mat.alpha_cutoff,
             ],
         };
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3342,6 +4112,12 @@ fn build_gpu_materials(
             mapped_at_creation: false,
         });
         queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let emissive_fallback = if has_emissive_factor {
+            fallback_white
+        } else {
+            fallback_black
+        };
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material-bg"),
@@ -3373,6 +4149,18 @@ fn build_gpu_materials(
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(
+                        ao_view_owned.as_ref().unwrap_or(fallback_mr),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(
+                        emissive_view_owned.as_ref().unwrap_or(emissive_fallback),
+                    ),
+                },
             ],
         });
 
@@ -3380,6 +4168,7 @@ fn build_gpu_materials(
             _uniform_buf: uniform_buf,
             _textures: owned_textures,
             bind_group,
+            alpha_blend: mat.alpha_blend,
         });
     }
     out
@@ -3405,6 +4194,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn create_model_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -3412,6 +4202,9 @@ fn create_model_pipeline(
     vertex_layout: &wgpu::VertexBufferLayout<'_>,
     format: wgpu::TextureFormat,
     topology: wgpu::PrimitiveTopology,
+    blend: wgpu::BlendState,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("velum-model-pipeline"),
@@ -3427,7 +4220,7 @@ fn create_model_pipeline(
             entry_point: Some("fs_model"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -3440,8 +4233,8 @@ fn create_model_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -3922,5 +4715,49 @@ mod tests {
         assert!(cam.pitch > 1.3);
         cam.apply_preset(CameraPreset::Back);
         assert!((cam.yaw - std::f32::consts::PI).abs() < 1e-4);
+    }
+
+    #[test]
+    fn computes_orthogonal_uv_tangents_and_forge_viewport_modes() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 4];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let tangents = compute_tangents(&positions, &normals, &uvs, &indices);
+        assert_eq!(tangents.len(), 4);
+        for t in tangents {
+            assert!((t[0] - 1.0).abs() < 1e-4, "expected +X tangent, got {t:?}");
+            assert!(t[1].abs() < 1e-4 && t[2].abs() < 1e-4);
+            assert!(t[3].abs() > 0.99);
+        }
+
+        // Verify all 6 Forge shading modes have distinct contiguous indices
+        let mut seen = Vec::new();
+        for mode in ShadingMode::ALL {
+            seen.push(mode.shader_index());
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+
+        // Verify reference overlay modes & lens focal length conversion
+        assert_eq!(RefBlendMode::Ghost.next(), RefBlendMode::Split);
+        assert_eq!(RefBlendMode::Split.next(), RefBlendMode::Diff);
+        assert_eq!(RefBlendMode::Diff.next(), RefBlendMode::Ghost);
+        assert_eq!(RefBlendMode::Ghost.shader_index(), 0);
+        assert_eq!(RefBlendMode::Split.shader_index(), 1);
+        assert_eq!(RefBlendMode::Diff.shader_index(), 2);
+
+        let mut cam = OrbitCamera::for_bounds([0.0, 0.0, 0.0], 2.0);
+        cam.set_lens_mm(50.0);
+        assert!((cam.fov_deg - 27.0).abs() < 1.0);
+        cam.set_lens_mm(35.0);
+        assert!(cam.fov_deg > 35.0);
+        cam.set_lens_mm(85.0);
+        assert!(cam.fov_deg < 20.0);
     }
 }

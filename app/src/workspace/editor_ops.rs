@@ -2,7 +2,7 @@
 //! inline AI edits, pre-turn checkpoints, and LSP quick fixes.
 use std::path::PathBuf;
 
-use gpui::*;
+use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex, Icon, IconName, Sizable as _,
@@ -692,6 +692,15 @@ impl Workspace {
         }
         // Save the active buffer first so the agent edits the latest text on disk.
         self.save_active_file(window, cx);
+        let before_snapshot = self
+            .active_editor()
+            .read(cx)
+            .active_file_snapshot(cx)
+            .or_else(|| {
+                std::fs::read_to_string(&target.path)
+                    .ok()
+                    .map(|s| (target.path.clone(), s.replace("\r\n", "\n")))
+            });
         self.close_inline_edit(window, cx);
 
         if self.threads.is_empty() {
@@ -729,7 +738,9 @@ impl Workspace {
         self.ensure_status_timer(cx);
         self.checkpoint_banner_dismissed = true;
         self.inline_edit_pending_ref = Some(target.display_ref.clone());
+        self.inline_edit_pending_before = before_snapshot;
         self.inline_edit_diff_ready = None;
+        self.inline_edit_review = None;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
         }
@@ -1058,10 +1069,16 @@ impl Workspace {
         self.modal_selected_index = 0;
         let title = item.title.clone();
         let edits = item.edits;
-        let touched = self
-            .active_editor()
-            .update(cx, |e, cx| e.apply_workspace_edits(edits, window, cx));
-        if touched > 0 {
+        let touched_primary = self.editor.update(cx, |e, cx| {
+            e.apply_workspace_edits(edits.clone(), window, cx)
+        });
+        let touched_split = if self.editor_split_open {
+            self.editor_split
+                .update(cx, |e, cx| e.apply_workspace_edits(edits, window, cx))
+        } else {
+            0
+        };
+        if touched_primary + touched_split > 0 {
             self.notifications.push(Notification {
                 tab: None,
                 text: format!("Applied quick fix: {title}"),
@@ -1069,6 +1086,59 @@ impl Workspace {
             });
         }
         cx.notify();
+    }
+
+    /// Jumps to symbol definition via LSP `textDocument/definition` (`F12`).
+    pub(crate) fn go_to_definition_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, lang_id, start, _)) =
+            self.active_editor().read(cx).active_cursor_lsp_context(cx)
+        else {
+            return;
+        };
+        let Some(rx) = self.lsp.request_definition_target(&path, &lang_id, start) else {
+            return;
+        };
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some((target_path, line, col)))) = rx.await else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_in_editor(target_path, Some(line), Some(col), window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Cycles across workspace diagnostics (`F8` / `Shift+F8`).
+    pub(crate) fn jump_workspace_problem(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.all_workspace_problems(cx);
+        if items.is_empty() {
+            self.notifications.push(Notification {
+                tab: None,
+                text: "No workspace diagnostics to jump to.".into(),
+                error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let len = items.len();
+        self.problem_jump_index = if forward {
+            (self.problem_jump_index + 1) % len
+        } else if self.problem_jump_index == 0 {
+            len - 1
+        } else {
+            self.problem_jump_index - 1
+        };
+        let prob = items[self.problem_jump_index.min(len - 1)].clone();
+        self.open_in_editor(prob.path, Some(prob.line), Some(prob.column), window, cx);
     }
 
     /// Queries LSP `textDocument/references` at the active cursor (`Shift+F12`).
@@ -1120,20 +1190,21 @@ impl Workspace {
         self.open_in_editor(item.path, Some(item.line), Some(item.column), window, cx);
     }
 
-    /// Toggles the floating Workspace Problems Panel (`Ctrl+Shift+M`).
+    /// Toggles the persistent docked bottom Problems Drawer (`Ctrl+Shift+M`).
     pub(crate) fn toggle_problems_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let opening = !self.problems_open;
-        self.close_all_overlays(window, cx);
-        if opening {
-            self.problems_open = true;
-            self.modal_selected_index = 0;
-            self.modal_scroll.scroll_to_item(0);
-            self.problems_query.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            });
+        if self.terminal_open && self.bottom_drawer_tab == crate::BottomDrawerTab::Problems {
+            self.terminal_open = false;
+            self.problems_open = false;
+            self.save_shell_preferences();
+            self.restore_primary_focus(window, cx);
             cx.notify();
+            return;
         }
+        self.close_all_overlays(window, cx);
+        self.bottom_drawer_tab = crate::BottomDrawerTab::Problems;
+        self.terminal_open = true;
+        self.save_shell_preferences();
+        cx.notify();
     }
 
     /// Collects deduplicated diagnostics across the primary and split editor panes.
@@ -1193,7 +1264,8 @@ impl Workspace {
         self.open_in_editor(prob.path, Some(prob.line), Some(prob.column), window, cx);
     }
 
-    /// Sends a targeted diagnostic-fix request to the Velum Agent in one click.
+    /// Sends a targeted diagnostic-fix request to the Velum Agent in one click
+    /// without overwriting any unsent draft currently typed in the chat composer.
     pub(crate) fn fix_problem_with_agent(
         &mut self,
         prob: editor::ProblemItem,
@@ -1213,9 +1285,390 @@ impl Workspace {
             "@{}:L{}\n\nFix this {sev} at `{}:{}:{}`:\n> {}\n\nInspect surrounding code and apply a minimal, clean fix.",
             prob.rel, prob.line, prob.rel, prob.line, prob.column, prob.message
         );
+        let saved_draft = self.composer.read(cx).value().to_string();
         self.composer
             .update(cx, |s, cx| s.set_value(prompt, window, cx));
         self.send(window, cx);
+        if !saved_draft.trim().is_empty() {
+            self.composer
+                .update(cx, |s, cx| s.set_value(saved_draft, window, cx));
+        }
+    }
+
+    /// Sends all current workspace LSP errors to the Velum Agent in one batch
+    /// without overwriting any unsent composer draft.
+    pub(crate) fn fix_all_errors_with_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let errors: Vec<editor::ProblemItem> = self
+            .all_workspace_problems(cx)
+            .into_iter()
+            .filter(|p| p.severity == gpui_component::highlighter::DiagnosticSeverity::Error)
+            .take(20)
+            .collect();
+        if errors.is_empty() {
+            return;
+        }
+        if self.view != ViewKind::Chat {
+            self.agent_dock_open = true;
+        }
+        let mut prompt = format!(
+            "Fix these {} workspace compiler/LSP error(s) cleanly:\n",
+            errors.len()
+        );
+        for err in &errors {
+            prompt.push_str(&format!(
+                "- `{}:{}:{}`: {}\n",
+                err.rel, err.line, err.column, err.message
+            ));
+        }
+        prompt.push_str("\nVerify each fix compiles cleanly.");
+        let saved_draft = self.composer.read(cx).value().to_string();
+        self.composer
+            .update(cx, |s, cx| s.set_value(prompt, window, cx));
+        self.send(window, cx);
+        if !saved_draft.trim().is_empty() {
+            self.composer
+                .update(cx, |s, cx| s.set_value(saved_draft, window, cx));
+        }
+    }
+
+    /// Renders the persistent docked bottom drawer (`Terminal | Problems (E / W)`).
+    pub(crate) fn render_bottom_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_tab = self.bottom_drawer_tab;
+        let all_problems = self.all_workspace_problems(cx);
+        let err_count = all_problems
+            .iter()
+            .filter(|p| p.severity == gpui_component::highlighter::DiagnosticSeverity::Error)
+            .count();
+        let warn_count = all_problems
+            .iter()
+            .filter(|p| p.severity == gpui_component::highlighter::DiagnosticSeverity::Warning)
+            .count();
+        let filtered = self.collect_problems(cx);
+
+        let header = h_flex()
+            .h(px(28.))
+            .flex_none()
+            .px_2()
+            .gap_1p5()
+            .bg(c::surface())
+            .border_t_1()
+            .border_b_1()
+            .border_color(c::border())
+            .items_center()
+            .child(
+                Button::new("bottom-tab-terminal")
+                    .xsmall()
+                    .when(active_tab == crate::BottomDrawerTab::Terminal, |b| {
+                        b.primary()
+                    })
+                    .when(active_tab != crate::BottomDrawerTab::Terminal, |b| {
+                        b.ghost()
+                    })
+                    .icon(IconName::SquareTerminal)
+                    .label("Terminal")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_terminal_open(true, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("bottom-tab-problems")
+                    .xsmall()
+                    .when(active_tab == crate::BottomDrawerTab::Problems, |b| {
+                        b.primary()
+                    })
+                    .when(active_tab != crate::BottomDrawerTab::Problems, |b| {
+                        b.ghost()
+                    })
+                    .icon(IconName::TriangleAlert)
+                    .label(format!("Problems ({err_count}E · {warn_count}W)"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bottom_drawer_tab = crate::BottomDrawerTab::Problems;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .when(active_tab == crate::BottomDrawerTab::Problems, |bar| {
+                bar.child(
+                    Button::new("prob-dock-all")
+                        .xsmall()
+                        .when(self.problems_filter == crate::ProblemsFilter::All, |b| {
+                            b.primary()
+                        })
+                        .when(self.problems_filter != crate::ProblemsFilter::All, |b| {
+                            b.ghost()
+                        })
+                        .label("All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.problems_filter = crate::ProblemsFilter::All;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("prob-dock-err")
+                        .xsmall()
+                        .when(self.problems_filter == crate::ProblemsFilter::Errors, |b| {
+                            b.primary()
+                        })
+                        .when(self.problems_filter != crate::ProblemsFilter::Errors, |b| {
+                            b.ghost()
+                        })
+                        .label(format!("Errors ({err_count})"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.problems_filter = crate::ProblemsFilter::Errors;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("prob-dock-warn")
+                        .xsmall()
+                        .when(
+                            self.problems_filter == crate::ProblemsFilter::Warnings,
+                            |b| b.primary(),
+                        )
+                        .when(
+                            self.problems_filter != crate::ProblemsFilter::Warnings,
+                            |b| b.ghost(),
+                        )
+                        .label(format!("Warnings ({warn_count})"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.problems_filter = crate::ProblemsFilter::Warnings;
+                            cx.notify();
+                        })),
+                )
+                .when(err_count > 0, |b| {
+                    b.child(
+                        Button::new("prob-dock-fix-all")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Bot)
+                            .label("Fix All Errors")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fix_all_errors_with_agent(window, cx);
+                            })),
+                    )
+                })
+            })
+            .child(
+                Button::new("bottom-drawer-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIcon::X)
+                    .tooltip("Close bottom drawer (Ctrl+`)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.terminal_open = false;
+                        this.save_shell_preferences();
+                        this.restore_primary_focus(window, cx);
+                        cx.notify();
+                    })),
+            );
+
+        let body: AnyElement = match active_tab {
+            crate::BottomDrawerTab::Terminal => match &self.terminal {
+                Some(dock) => dock.clone().into_any_element(),
+                None => div().flex_1().bg(c::bg()).into_any_element(),
+            },
+            crate::BottomDrawerTab::Problems => v_flex()
+                .id("bottom-problems-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .bg(c::bg())
+                .p_2()
+                .gap_1()
+                .when(filtered.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .py_3()
+                            .text_meta()
+                            .text_color(c::text_muted())
+                            .child("No workspace diagnostics — clean build!"),
+                    )
+                })
+                .children(
+                    filtered
+                        .into_iter()
+                        .take(120)
+                        .enumerate()
+                        .map(|(ix, prob)| {
+                            let is_err = prob.severity
+                                == gpui_component::highlighter::DiagnosticSeverity::Error;
+                            let badge_color = if is_err { c::red() } else { c::yellow() };
+                            let jump_path = prob.path.clone();
+                            let jump_line = prob.line;
+                            let jump_col = prob.column;
+                            let prob_for_fix = prob.clone();
+                            h_flex()
+                                .id(("dock-prob-row", ix))
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .radius_control()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::element_hover()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_in_editor(
+                                        jump_path.clone(),
+                                        Some(jump_line),
+                                        Some(jump_col),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(badge_color)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::MONO)
+                                        .text_meta()
+                                        .text_color(c::accent())
+                                        .flex_none()
+                                        .child(format!(
+                                            "{}:{}:{}",
+                                            prob.rel, prob.line, prob.column
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_label()
+                                        .text_color(c::text())
+                                        .child(prob.message),
+                                )
+                                .child(
+                                    Button::new(("dock-prob-fix", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Bot)
+                                        .label("Fix")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.fix_problem_with_agent(
+                                                prob_for_fix.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }),
+                )
+                .into_any_element(),
+        };
+
+        v_flex()
+            .size_full()
+            .bg(c::bg())
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Re-computes inline edit hunks after accepting/rejecting one hunk.
+    fn refresh_inline_edit_hunks(&mut self) {
+        let Some(rev) = self.inline_edit_review.as_mut() else {
+            return;
+        };
+        let after = std::fs::read_to_string(&rev.path)
+            .map(|s| s.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        rev.hunks = editor::compute_inline_hunks(&rev.before_text, &after);
+        if rev.hunks.is_empty() {
+            self.inline_edit_review = None;
+            self.inline_edit_diff_ready = None;
+        } else if rev.selected_hunk >= rev.hunks.len() {
+            rev.selected_hunk = rev.hunks.len() - 1;
+        }
+    }
+
+    pub(crate) fn inline_edit_reject_selected_hunk(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rev) = self.inline_edit_review.clone() else {
+            return;
+        };
+        let Some(hunk) = rev.hunks.get(rev.selected_hunk).cloned() else {
+            return;
+        };
+        let current = std::fs::read_to_string(&rev.path)
+            .map(|s| s.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        let reverted = crate::diff_view::revert_hunk_in_text(&current, &hunk);
+        self.editor.update(cx, |e, cx| {
+            e.replace_file_text(&rev.path, reverted.clone(), true, window, cx);
+        });
+        if self.editor_split_open {
+            self.editor_split.update(cx, |e, cx| {
+                e.replace_file_text(&rev.path, reverted, false, window, cx);
+            });
+        }
+        self.refresh_inline_edit_hunks();
+        cx.notify();
+    }
+
+    pub(crate) fn inline_edit_accept_selected_hunk(&mut self, cx: &mut Context<Self>) {
+        let Some(rev) = self.inline_edit_review.as_mut() else {
+            return;
+        };
+        if let Some(hunk) = rev.hunks.get(rev.selected_hunk).cloned() {
+            // Splice accepted hunk forward into `before_text` so it leaves the pending hunk set.
+            let trailing = rev.before_text.ends_with('\n');
+            let mut lines: Vec<String> = if rev.before_text.is_empty() {
+                Vec::new()
+            } else {
+                rev.before_text.lines().map(str::to_owned).collect()
+            };
+            if hunk.old_count == 0 {
+                let at = hunk.old_start.min(lines.len());
+                lines.splice(at..at, hunk.added_lines.iter().cloned());
+            } else {
+                let start = hunk.old_start.saturating_sub(1).min(lines.len());
+                let end = (start + hunk.old_count).min(lines.len());
+                lines.splice(start..end, hunk.added_lines.iter().cloned());
+            }
+            let mut updated_before = lines.join("\n");
+            if trailing && !updated_before.is_empty() {
+                updated_before.push('\n');
+            }
+            rev.before_text = updated_before;
+        }
+        self.refresh_inline_edit_hunks();
+        cx.notify();
+    }
+
+    pub(crate) fn inline_edit_reject_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rev) = self.inline_edit_review.take() else {
+            self.inline_edit_diff_ready = None;
+            cx.notify();
+            return;
+        };
+        self.editor.update(cx, |e, cx| {
+            e.replace_file_text(&rev.path, rev.before_text.clone(), true, window, cx);
+        });
+        if self.editor_split_open {
+            self.editor_split.update(cx, |e, cx| {
+                e.replace_file_text(&rev.path, rev.before_text, false, window, cx);
+            });
+        }
+        self.inline_edit_diff_ready = None;
+        self.notifications.push(Notification {
+            tab: None,
+            text: format!("Reverted inline AI edit in {}.", rev.display_ref),
+            error: false,
+        });
+        cx.notify();
     }
 
     /// Reopens the most recently closed editor tab (`Ctrl+Shift+T`), checking
@@ -1237,6 +1690,133 @@ impl Workspace {
     }
 
     pub(crate) fn inline_edit_diff_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(rev) = self.inline_edit_review.clone() {
+            let total = rev.hunks.len();
+            let idx = rev.selected_hunk.min(total.saturating_sub(1));
+            let focus_line = rev
+                .hunks
+                .get(idx)
+                .map(|h| h.focus_line_1based())
+                .unwrap_or(1);
+            let added: usize = rev.hunks.iter().map(|h| h.added_lines.len()).sum();
+            let removed: usize = rev.hunks.iter().map(|h| h.removed_lines.len()).sum();
+            let path = rev.path.clone();
+            return Some(
+                h_flex()
+                    .row_tall()
+                    .flex_none()
+                    .px_3()
+                    .gap_1p5()
+                    .bg(c::surface())
+                    .border_b_1()
+                    .border_color(c::green())
+                    .text_meta()
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .xsmall()
+                            .text_color(c::green()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(c::text())
+                            .child(format!(
+                                "Ctrl+K Review: {} (+{added}/-{removed} · Hunk {}/{total} @ L{focus_line})",
+                                rev.display_ref,
+                                idx + 1
+                            )),
+                    )
+                    .when(total > 1, |bar| {
+                        let p_prev = path.clone();
+                        let p_next = path.clone();
+                        bar.child(
+                            Button::new("inline-hunk-prev")
+                                .ghost()
+                                .xsmall()
+                                .label("Prev")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let line = if let Some(r) = this.inline_edit_review.as_mut() {
+                                        let len = r.hunks.len();
+                                        r.selected_hunk = if r.selected_hunk == 0 {
+                                            len.saturating_sub(1)
+                                        } else {
+                                            r.selected_hunk - 1
+                                        };
+                                        r.hunks.get(r.selected_hunk).map(|h| h.focus_line_1based())
+                                    } else {
+                                        None
+                                    };
+                                    this.open_in_editor(p_prev.clone(), line, Some(1), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("inline-hunk-next")
+                                .ghost()
+                                .xsmall()
+                                .label("Next")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let line = if let Some(r) = this.inline_edit_review.as_mut() {
+                                        let len = r.hunks.len().max(1);
+                                        r.selected_hunk = (r.selected_hunk + 1) % len;
+                                        r.hunks.get(r.selected_hunk).map(|h| h.focus_line_1based())
+                                    } else {
+                                        None
+                                    };
+                                    this.open_in_editor(p_next.clone(), line, Some(1), window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("inline-hunk-accept")
+                            .primary()
+                            .xsmall()
+                            .label("Accept Hunk")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inline_edit_accept_selected_hunk(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-hunk-reject")
+                            .ghost()
+                            .xsmall()
+                            .label("Reject Hunk")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.inline_edit_reject_selected_hunk(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-accept-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Accept All")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inline_edit_review = None;
+                                this.inline_edit_diff_ready = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-reject-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Reject All")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.inline_edit_reject_all(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-edit-view-diff")
+                            .ghost()
+                            .xsmall()
+                            .label("Diff")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_view(ViewKind::Diff, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
         let target = self.inline_edit_diff_ready.clone()?;
         Some(
             h_flex()

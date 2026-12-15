@@ -9,6 +9,7 @@ mod child_process;
 mod claude_control;
 mod codex_control;
 mod context_pack;
+pub mod convoy_runner;
 mod desktop;
 mod events;
 mod gateways;
@@ -66,6 +67,7 @@ mod usb;
 mod velum_forge;
 mod workspace_access;
 mod workspace_tools;
+pub mod worktrees;
 
 pub use app_handle::{AppHandle, State};
 use pty::PtyState;
@@ -145,6 +147,7 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
     history::setup(&app);
     team::setup(&app);
     subagents::setup(&app);
+    convoy_runner::setup(&app);
     automation::setup(&app);
     desktop::setup(&app)?;
     preferences::setup(&app)?;
@@ -164,6 +167,7 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
 fn shutdown(app: &AppHandle) {
     gojo::shutdown(app);
     routines::shutdown(app);
+    convoy_runner::shutdown(app);
     gateways::shutdown(app);
     automation::shutdown(app);
     remote::shutdown(app);

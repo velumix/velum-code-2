@@ -45,6 +45,8 @@ pub enum Event {
     AutomationChanged,
     /// A Team Room message was posted or the room was cleared.
     TeamChanged,
+    /// An Autonomous Beads Convoy run or worker changed state.
+    BeadsConvoyChanged,
     /// Bot profiles were saved or deleted.
     BotsChanged,
 }
@@ -107,6 +109,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 let team_events = event_tx.clone();
                 headless::on_team_changed(&app, move || {
                     let _ = team_events.unbounded_send(Event::TeamChanged);
+                });
+                let convoy_events = event_tx.clone();
+                headless::on_beads_convoy_changed(&app, move || {
+                    let _ = convoy_events.unbounded_send(Event::BeadsConvoyChanged);
                 });
                 let bots_events = event_tx.clone();
                 headless::on_bots_changed(&app, move || {
@@ -636,6 +642,54 @@ pub fn github_create_issue(
     headless::github_create_issue(app, workspace, repo, title, body)
 }
 
+pub fn github_pr_diff(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    number: u64,
+) -> Result<String, String> {
+    headless::github_pr_diff(app, workspace, repo, number)
+}
+
+pub fn github_post_pr_review(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    number: u64,
+    event: &str,
+    body: &str,
+) -> Result<String, String> {
+    headless::github_post_pr_review(app, workspace, repo, number, event, body)
+}
+
+pub use headless::GitWorktree;
+
+pub fn git_list_worktrees(workspace: &str) -> Result<Vec<GitWorktree>, String> {
+    headless::git_list_worktrees(workspace)
+}
+
+pub fn git_add_worktree(
+    workspace: &str,
+    target_path: &str,
+    branch: &str,
+    base_ref: Option<&str>,
+    create_branch: bool,
+) -> Result<GitWorktree, String> {
+    headless::git_add_worktree(workspace, target_path, branch, base_ref, create_branch)
+}
+
+pub fn git_remove_worktree(workspace: &str, target_path: &str, force: bool) -> Result<(), String> {
+    headless::git_remove_worktree(workspace, target_path, force)
+}
+
+pub fn git_prune_worktrees(workspace: &str) -> Result<String, String> {
+    headless::git_prune_worktrees(workspace)
+}
+
+pub fn git_suggest_worktree_path(workspace: &str, branch: &str) -> String {
+    headless::git_suggest_worktree_path(workspace, branch)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TodoItem {
     pub text: String,
@@ -985,6 +1039,38 @@ pub fn beads_clear_hook(workspace: &str, agent: &str) -> Result<Value, String> {
 
 pub fn beads_canonical_agent_id(provider: Provider, bot_name: Option<&str>) -> String {
     velum_code_lib::beads::canonical_agent_id(provider, bot_name)
+}
+
+pub use headless::{ConvoyRunView, ConvoyStartRequest, DagWaveView};
+
+pub fn beads_convoy_start(
+    app: &AppHandle,
+    req: ConvoyStartRequest,
+) -> Result<ConvoyRunView, String> {
+    headless::beads_convoy_start(app, req)
+}
+
+pub fn beads_convoy_pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    headless::beads_convoy_pause(app, workspace)
+}
+
+pub fn beads_convoy_resume(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    headless::beads_convoy_resume(app, workspace)
+}
+
+pub fn beads_convoy_stop(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    headless::beads_convoy_stop(app, workspace)
+}
+
+pub fn beads_convoy_status(app: &AppHandle, workspace: &str) -> Option<ConvoyRunView> {
+    headless::beads_convoy_status(app, workspace)
+}
+
+pub fn beads_dag_waves(
+    workspace: &str,
+    convoy_id: Option<&str>,
+) -> Result<Vec<DagWaveView>, String> {
+    headless::beads_dag_waves(workspace, convoy_id)
 }
 
 /// Decodes an `agent-event` payload into its session id and update.

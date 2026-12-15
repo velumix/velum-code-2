@@ -99,6 +99,11 @@ pub fn on_team_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     app.listen_any("team-changed", move |_| f());
 }
 
+/// Calls `f` whenever an Autonomous Beads Convoy run or worker updates (`beads-convoy-changed`).
+pub fn on_beads_convoy_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    app.listen_any("beads-convoy-changed", move |_| f());
+}
+
 /// Calls `f` whenever bot profiles are saved or deleted (`bots-changed` event).
 pub fn on_bots_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     app.listen_any("bots-changed", move |_| f());
@@ -764,6 +769,78 @@ pub fn github_create_issue(
         title,
         body,
     )
+}
+
+pub fn github_pr_diff(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    number: u64,
+) -> Result<String, String> {
+    crate::github::fetch_pr_diff_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        number,
+    )
+}
+
+pub fn github_post_pr_review(
+    app: &AppHandle,
+    workspace: &str,
+    repo: Option<&str>,
+    number: u64,
+    event: &str,
+    body: &str,
+) -> Result<String, String> {
+    crate::github::post_pr_review_sync(
+        &app.state::<crate::github::GitHubState>(),
+        workspace,
+        repo,
+        number,
+        event,
+        body,
+    )
+}
+
+pub use crate::worktrees::GitWorktree;
+
+pub fn git_list_worktrees(workspace: &str) -> Result<Vec<GitWorktree>, String> {
+    crate::worktrees::list_worktrees(std::path::Path::new(workspace))
+}
+
+pub fn git_add_worktree(
+    workspace: &str,
+    target_path: &str,
+    branch: &str,
+    base_ref: Option<&str>,
+    create_branch: bool,
+) -> Result<GitWorktree, String> {
+    crate::worktrees::add_worktree(
+        std::path::Path::new(workspace),
+        std::path::Path::new(target_path),
+        branch,
+        base_ref,
+        create_branch,
+    )
+}
+
+pub fn git_remove_worktree(workspace: &str, target_path: &str, force: bool) -> Result<(), String> {
+    crate::worktrees::remove_worktree(
+        std::path::Path::new(workspace),
+        std::path::Path::new(target_path),
+        force,
+    )
+}
+
+pub fn git_prune_worktrees(workspace: &str) -> Result<String, String> {
+    crate::worktrees::prune_worktrees(std::path::Path::new(workspace))
+}
+
+pub fn git_suggest_worktree_path(workspace: &str, branch: &str) -> String {
+    crate::worktrees::suggest_worktree_path(std::path::Path::new(workspace), branch)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Uninstalls a Velum plugin by id.
@@ -1444,4 +1521,38 @@ pub fn beads_pin_hook(
 
 pub fn beads_clear_hook(workspace: &str, agent: &str) -> Result<serde_json::Value, String> {
     crate::beads::clear_hook(std::path::Path::new(workspace), agent)
+}
+
+pub use crate::convoy_runner::{
+    ConvoyRunView, ConvoyStartRequest, ConvoyWorkerView, DagNodeView, DagWaveView,
+};
+
+pub fn beads_convoy_start(
+    app: &AppHandle,
+    req: ConvoyStartRequest,
+) -> Result<ConvoyRunView, String> {
+    crate::convoy_runner::start(app, req)
+}
+
+pub fn beads_convoy_pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    crate::convoy_runner::pause(app, workspace)
+}
+
+pub fn beads_convoy_resume(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    crate::convoy_runner::resume(app, workspace)
+}
+
+pub fn beads_convoy_stop(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
+    crate::convoy_runner::stop(app, workspace)
+}
+
+pub fn beads_convoy_status(app: &AppHandle, workspace: &str) -> Option<ConvoyRunView> {
+    crate::convoy_runner::status(app, workspace)
+}
+
+pub fn beads_dag_waves(
+    workspace: &str,
+    convoy_id: Option<&str>,
+) -> Result<Vec<DagWaveView>, String> {
+    crate::convoy_runner::dag_waves_for_workspace(std::path::Path::new(workspace), convoy_id)
 }

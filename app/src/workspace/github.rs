@@ -182,6 +182,193 @@ impl Workspace {
         self.prefill_agent_composer(prompt, window, cx);
     }
 
+    /// Fetches the real GitHub PR unified diff off-thread and immediately dispatches a
+    /// structured code review to the active AI Agent without overwriting unsent drafts.
+    pub(crate) fn review_pr_with_agent(
+        &mut self,
+        pr: &GitHubPullRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let workspace = self.workspace_path();
+        let raw_repo = self.github_repo_input.read(cx).value().trim().to_owned();
+        let repo_override = (!raw_repo.is_empty()).then_some(raw_repo);
+        let pr_owned = pr.clone();
+        let pr_num = pr.number;
+
+        self.github_notice = Some((
+            format!("Fetching unified diff for PR #{pr_num} for AI Review…"),
+            false,
+        ));
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::github_pr_diff(
+                &app,
+                &workspace,
+                repo_override.as_deref(),
+                pr_num,
+            ));
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(diff) => {
+                        let prompt = format_pr_ai_review_prompt(&pr_owned, &diff);
+                        let saved_draft = this.composer.read(cx).value().to_string();
+                        if this.view != ViewKind::Chat {
+                            this.agent_dock_open = true;
+                        }
+                        this.composer
+                            .update(cx, |s, cx| s.set_value(prompt, window, cx));
+                        this.send(window, cx);
+                        if !saved_draft.trim().is_empty() {
+                            this.composer
+                                .update(cx, |s, cx| s.set_value(saved_draft, window, cx));
+                        }
+                        this.github_notice = Some((
+                            format!("Dispatched AI code review for PR #{pr_num}."),
+                            false,
+                        ));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.github_notice = Some((err, true));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_pr_diff(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.github_pr_diff_open == Some(number) {
+            self.github_pr_diff_open = None;
+            self.github_pr_diff_text = None;
+            self.github_pr_diff_loading = false;
+            cx.notify();
+            return;
+        }
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let workspace = self.workspace_path();
+        let raw_repo = self.github_repo_input.read(cx).value().trim().to_owned();
+        let repo_override = (!raw_repo.is_empty()).then_some(raw_repo);
+        self.github_pr_diff_open = Some(number);
+        self.github_pr_diff_text = None;
+        self.github_pr_diff_loading = true;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::github_pr_diff(
+                &app,
+                &workspace,
+                repo_override.as_deref(),
+                number,
+            ));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.github_pr_diff_open != Some(number) {
+                    return;
+                }
+                this.github_pr_diff_loading = false;
+                match res {
+                    Ok(diff) => {
+                        this.github_pr_diff_text = Some(diff);
+                    }
+                    Err(err) => {
+                        this.github_notice = Some((err, true));
+                        this.github_pr_diff_open = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn post_pr_review_now(
+        &mut self,
+        number: u64,
+        event: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.github_pr_review_busy {
+            return;
+        }
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let body = self
+            .github_pr_review_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if body.is_empty() && event != "APPROVE" {
+            self.github_notice = Some(("Write a review comment first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let workspace = self.workspace_path();
+        let raw_repo = self.github_repo_input.read(cx).value().trim().to_owned();
+        let repo_override = (!raw_repo.is_empty()).then_some(raw_repo);
+        self.github_pr_review_busy = true;
+        self.github_notice = Some((format!("Posting {event} review on PR #{number}…"), false));
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::github_post_pr_review(
+                &app,
+                &workspace,
+                repo_override.as_deref(),
+                number,
+                event,
+                &body,
+            ));
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.github_pr_review_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            this.github_pr_review_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.github_notice = Some((msg, false));
+                        }
+                        Err(err) => {
+                            this.github_notice = Some((err, true));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn send_issue_to_agent(
         &mut self,
         issue: &GitHubIssue,
@@ -527,6 +714,17 @@ impl Workspace {
                 } else {
                     body = body.children(self.github_pulls.iter().enumerate().map(|(ix, pr)| {
                         let pr_for_agent = pr.clone();
+                        let pr_for_review = pr.clone();
+                        let pr_num = pr.number;
+                        let diff_open = self.github_pr_diff_open == Some(pr_num);
+                        let diff_loading = diff_open && self.github_pr_diff_loading;
+                        let diff_preview = if diff_open {
+                            self.github_pr_diff_text
+                                .as_deref()
+                                .map(|d| truncate_multiline(d, 4500))
+                        } else {
+                            None
+                        };
                         let url = pr.html_url.clone();
                         let (state_text, state_color) = if pr.draft {
                             ("Draft", c::text_muted())
@@ -583,10 +781,36 @@ impl Workspace {
                                             .child(pr.title.clone()),
                                     )
                                     .child(
-                                        Button::new(("gh-pr-agent", ix))
+                                        Button::new(("gh-pr-ai-review", ix))
                                             .primary()
                                             .xsmall()
                                             .icon(IconName::Bot)
+                                            .label("AI Review")
+                                            .tooltip(
+                                                "Fetch full PR unified diff and run an AI code review",
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.review_pr_with_agent(
+                                                    &pr_for_review,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("gh-pr-diff", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FileText)
+                                            .label(if diff_open { "Hide Diff" } else { "Diff" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_pr_diff(pr_num, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("gh-pr-agent", ix))
+                                            .ghost()
+                                            .xsmall()
                                             .label("Send to Agent")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.send_pr_to_agent(&pr_for_agent, window, cx);
@@ -627,6 +851,126 @@ impl Workspace {
                             )
                             .when_some(excerpt, |d, text| {
                                 d.child(div().text_meta().text_color(c::text_muted()).child(text))
+                            })
+                            .when(diff_open, |d| {
+                                let review_busy = self.github_pr_review_busy;
+                                d.child(
+                                    v_flex()
+                                        .mt_1()
+                                        .p_2()
+                                        .gap_2()
+                                        .radius_control()
+                                        .bg(c::editor_dark())
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .when(diff_loading, |b| {
+                                            b.child(
+                                                div()
+                                                    .text_meta()
+                                                    .text_color(c::text_muted())
+                                                    .child("Loading PR unified diff…"),
+                                            )
+                                        })
+                                        .when_some(diff_preview, |b, diff_text| {
+                                            b.child(
+                                                div()
+                                                    .id(("gh-pr-diff-body", ix))
+                                                    .max_h(px(260.))
+                                                    .overflow_y_scroll()
+                                                    .font_family(MONO)
+                                                    .text_label()
+                                                    .text_color(c::text_muted())
+                                                    .child(diff_text),
+                                            )
+                                        })
+                                        .child(
+                                            v_flex()
+                                                .gap_1p5()
+                                                .pt_1()
+                                                .border_t_1()
+                                                .border_color(c::border())
+                                                .child(
+                                                    div()
+                                                        .radius_control()
+                                                        .border_1()
+                                                        .border_color(c::border_strong())
+                                                        .bg(c::bg())
+                                                        .px_2()
+                                                        .py_1()
+                                                        .child(
+                                                            Textarea::new(
+                                                                &self.github_pr_review_input,
+                                                            )
+                                                            .appearance(false)
+                                                            .bordered(false),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            Button::new((
+                                                                "gh-pr-review-comment",
+                                                                ix,
+                                                            ))
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Comment")
+                                                            .disabled(review_busy)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.post_pr_review_now(
+                                                                        pr_num,
+                                                                        "COMMENT",
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new((
+                                                                "gh-pr-review-approve",
+                                                                ix,
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Approve")
+                                                            .disabled(review_busy)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.post_pr_review_now(
+                                                                        pr_num,
+                                                                        "APPROVE",
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new((
+                                                                "gh-pr-review-changes",
+                                                                ix,
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Request Changes")
+                                                            .disabled(review_busy)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.post_pr_review_now(
+                                                                        pr_num,
+                                                                        "REQUEST_CHANGES",
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
+                                )
                             })
                     }));
                 }
@@ -864,6 +1208,27 @@ fn parse_label_hex(hex: &str) -> Hsla {
     u32::from_str_radix(trimmed, 16)
         .map(|val| rgb(val).into())
         .unwrap_or_else(|_| c::accent())
+}
+
+fn truncate_multiline(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}\n… (truncated)", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+fn format_pr_ai_review_prompt(pr: &GitHubPullRequest, diff: &str) -> String {
+    let diff_snippet = truncate_multiline(diff, 14_000);
+    format!(
+        "Perform a thorough, concrete code review of GitHub Pull Request #{}: {}\n\
+Branch: {} -> {}\nAuthor: @{}\nURL: {}\n\n\
+Please organize your review into:\n\
+1. **Summary & Verdict** (Approve / Request Changes / Comment)\n\
+2. **Bugs, Regressions & Security Risks** (cite exact file paths & line numbers)\n\
+3. **Edge Cases & Suggested Fixes** (concrete snippets where helpful)\n\n\
+```diff\n{diff_snippet}\n```",
+        pr.number, pr.title, pr.head_ref, pr.base_ref, pr.user_login, pr.html_url
+    )
 }
 
 fn format_pr_agent_prompt(pr: &GitHubPullRequest) -> String {

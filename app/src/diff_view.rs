@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    diff::{Diff, DiffFile, DiffMode, DiffParseOptions, DiffState},
+    diff::{Diff, DiffFile, DiffLinePosition, DiffMode, DiffParseOptions, DiffSide, DiffState},
     h_flex,
     input::{Textarea, TextareaState},
     v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -75,6 +75,7 @@ pub enum DiffPanelEvent {
     Committed,
     WorkingTreeChanged,
     DraftCommitWithAgent(String),
+    SwitchWorkspace(PathBuf),
 }
 
 impl EventEmitter<DiffPanelEvent> for DiffPanel {}
@@ -83,6 +84,7 @@ impl EventEmitter<DiffPanelEvent> for DiffPanel {}
 enum LeftTab {
     Changes,
     History,
+    Worktrees,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +108,7 @@ struct LoadedGitState {
     raw_file_diffs: HashMap<String, String>,
     status: Vec<GitStatusEntry>,
     commits: Vec<CommitEntry>,
+    worktrees: Vec<crate::backend::GitWorktree>,
 }
 
 pub struct DiffPanel {
@@ -115,10 +118,12 @@ pub struct DiffPanel {
     left_tab: LeftTab,
     state: Entity<DiffState>,
     commit_input: Entity<TextareaState>,
+    worktree_branch_input: Entity<TextareaState>,
     all_files: Vec<DiffFile>,
     raw_file_diffs: HashMap<String, String>,
     status_entries: Vec<GitStatusEntry>,
     commits: Vec<CommitEntry>,
+    worktrees: Vec<crate::backend::GitWorktree>,
     selected_file: Option<SharedString>,
     selected_hunk: usize,
     selected_commit: Option<String>,
@@ -126,6 +131,8 @@ pub struct DiffPanel {
     loading: bool,
     busy: bool,
     confirm_discard: Option<String>,
+    confirm_revert_hunk: Option<(String, usize)>,
+    confirm_remove_worktree: Option<String>,
     notice: Option<(String, bool)>,
     error: Option<String>,
     refresh_generation: u64,
@@ -139,6 +146,11 @@ impl DiffPanel {
                 .auto_grow(2, 5)
                 .placeholder("Commit message… (Ctrl+Enter to commit)")
         });
+        let worktree_branch_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("New branch (e.g. feat/my-task)")
+        });
         let mut this = Self {
             workspace,
             scope: DiffScope::AllHead,
@@ -146,10 +158,12 @@ impl DiffPanel {
             left_tab: LeftTab::Changes,
             state,
             commit_input,
+            worktree_branch_input,
             all_files: Vec::new(),
             raw_file_diffs: HashMap::new(),
             status_entries: Vec::new(),
             commits: Vec::new(),
+            worktrees: Vec::new(),
             selected_file: None,
             selected_hunk: 0,
             selected_commit: None,
@@ -157,6 +171,8 @@ impl DiffPanel {
             loading: false,
             busy: false,
             confirm_discard: None,
+            confirm_revert_hunk: None,
+            confirm_remove_worktree: None,
             notice: None,
             error: None,
             refresh_generation: 0,
@@ -176,6 +192,8 @@ impl DiffPanel {
         self.selected_commit = None;
         self.left_tab = LeftTab::Changes;
         self.confirm_discard = None;
+        self.confirm_revert_hunk = None;
+        self.confirm_remove_worktree = None;
         self.notice = None;
         self.refresh(cx);
     }
@@ -208,6 +226,9 @@ impl DiffPanel {
                         this.all_files = loaded.files;
                         this.raw_file_diffs = loaded.raw_file_diffs;
                         this.commits = loaded.commits;
+                        this.worktrees = loaded.worktrees;
+                        this.confirm_revert_hunk = None;
+                        this.confirm_remove_worktree = None;
                         if let Some(selected) = &this.selected_file {
                             if !this.all_files.iter().any(|f| f.path() == selected) {
                                 this.selected_file = None;
@@ -224,6 +245,7 @@ impl DiffPanel {
                         this.raw_file_diffs.clear();
                         this.status_entries.clear();
                         this.commits.clear();
+                        this.worktrees.clear();
                         this.selected_file = None;
                         this.selected_commit = None;
                         this.state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
@@ -437,11 +459,14 @@ impl DiffPanel {
             return;
         };
         let Some((patch, total)) = build_single_hunk_patch(raw, self.selected_hunk) else {
+            self.notice = Some(("Cannot apply hunk for binary or empty patch.".into(), true));
+            cx.notify();
             return;
         };
         if self.selected_hunk >= total {
             self.selected_hunk = total.saturating_sub(1);
         }
+        self.confirm_revert_hunk = None;
         self.busy = true;
         self.notice = None;
         cx.notify();
@@ -675,17 +700,174 @@ impl DiffPanel {
         );
     }
 
+    fn scroll_to_selected_hunk(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(raw) = self.raw_file_diffs.get(selected.as_ref()) else {
+            return;
+        };
+        if let Some(line) = hunk_start_line(raw, self.selected_hunk) {
+            self.state.update(cx, |s, cx| {
+                s.scroll_to_line(
+                    DiffLinePosition::new(selected, DiffSide::Modified, line),
+                    cx,
+                );
+            });
+        }
+    }
+
+    fn create_worktree_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let branch = self
+            .worktree_branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if branch.is_empty() {
+            self.notice = Some(("Enter a branch name for the new worktree.".into(), true));
+            cx.notify();
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let target_path = crate::backend::git_suggest_worktree_path(&workspace, &branch);
+        self.busy = true;
+        self.notice = Some((format!("Creating worktree '{branch}'…"), false));
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::backend::git_add_worktree(
+                &workspace,
+                &target_path,
+                &branch,
+                None,
+                true,
+            ));
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    match res {
+                        Ok(wt) => {
+                            this.worktree_branch_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            let open_path = PathBuf::from(&wt.path);
+                            this.notice = Some((
+                                format!(
+                                    "Created worktree '{}' — switching workspace.",
+                                    wt.branch.as_deref().unwrap_or(&wt.path)
+                                ),
+                                false,
+                            ));
+                            cx.emit(DiffPanelEvent::SwitchWorkspace(open_path));
+                            this.refresh(cx);
+                        }
+                        Err(err) => {
+                            this.notice = Some((err, true));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn remove_worktree_now(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.confirm_remove_worktree = None;
+        self.busy = true;
+        self.notice = Some((format!("Removing worktree {path}…"), false));
+        cx.notify();
+
+        let workspace = self.workspace.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::backend::git_remove_worktree(&workspace, &path, true));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(()) => {
+                        this.notice = Some(("Removed worktree.".into(), false));
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn prune_worktrees_now(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let workspace = self.workspace.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::backend::git_prune_worktrees(&workspace));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(out) => {
+                        let msg = if out.trim().is_empty() {
+                            "Worktrees already clean (nothing to prune).".into()
+                        } else {
+                            format!("Pruned stale worktrees: {}", out.trim())
+                        };
+                        this.notice = Some((msg, false));
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn switch_left_tab(&mut self, tab: LeftTab, cx: &mut Context<Self>) {
         if self.left_tab == tab {
             return;
         }
         self.left_tab = tab;
+        self.confirm_remove_worktree = None;
         if tab == LeftTab::Changes {
             self.selected_commit = None;
             self.apply_filter(cx);
-        } else if let Some(first) = self.commits.first().map(|c| c.hash.clone()) {
-            self.inspect_commit(first, cx);
-            return;
+        } else if tab == LeftTab::History {
+            if let Some(first) = self.commits.first().map(|c| c.hash.clone()) {
+                self.inspect_commit(first, cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -1080,6 +1262,33 @@ impl Render for DiffPanel {
                                                 this.switch_left_tab(LeftTab::History, cx);
                                             }))
                                             .child(format!("History ({})", self.commits.len())),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("git-tab-worktrees")
+                                            .flex_1()
+                                            .row_compact()
+                                            .justify_center()
+                                            .radius_control()
+                                            .text_meta()
+                                            .cursor_pointer()
+                                            .when(self.left_tab == LeftTab::Worktrees, |d| {
+                                                d.bg(c::element_selected())
+                                                    .text_color(c::text())
+                                                    .font_medium()
+                                            })
+                                            .when(self.left_tab != LeftTab::Worktrees, |d| {
+                                                d.text_color(c::text_muted()).hover(|s| {
+                                                    s.bg(c::element_hover()).text_color(c::text())
+                                                })
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.switch_left_tab(LeftTab::Worktrees, cx);
+                                            }))
+                                            .child(format!(
+                                                "Trees ({})",
+                                                self.worktrees.len()
+                                            )),
                                     ),
                             )
                             .when(self.left_tab == LeftTab::Changes, |sidebar| {
@@ -1665,6 +1874,247 @@ impl Render for DiffPanel {
                                             },
                                         )),
                                 )
+                            })
+                            .when(self.left_tab == LeftTab::Worktrees, |sidebar| {
+                                let worktrees = self.worktrees.clone();
+                                let cur_ws_key = crate::normalize_path_key(Path::new(&self.workspace));
+                                let armed_rm = self.confirm_remove_worktree.clone();
+                                sidebar
+                                    .child(
+                                        v_flex()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .flex_none()
+                                            .border_b_1()
+                                            .border_color(c::border())
+                                            .child(
+                                                div()
+                                                    .radius_control()
+                                                    .border_1()
+                                                    .border_color(c::border_strong())
+                                                    .bg(c::editor_dark())
+                                                    .px_2()
+                                                    .py_1()
+                                                    .on_key_down(cx.listener(
+                                                        |this, event: &KeyDownEvent, window, cx| {
+                                                            if event.keystroke.key == "enter" {
+                                                                this.create_worktree_now(window, cx);
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        Textarea::new(&self.worktree_branch_input)
+                                                            .appearance(false)
+                                                            .bordered(false),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("git-wt-create")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .icon(IconName::Plus)
+                                                            .label("Create & Open")
+                                                            .disabled(self.busy)
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.create_worktree_now(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("git-wt-prune")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Prune")
+                                                            .tooltip(
+                                                                "Clean up stale git worktree records",
+                                                            )
+                                                            .disabled(self.busy)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.prune_worktrees_now(cx);
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .id("git-worktrees-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p_1p5()
+                                            .gap_1()
+                                            .when(worktrees.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_3()
+                                                        .text_meta()
+                                                        .text_color(c::text_subtle())
+                                                        .child("No git worktrees detected."),
+                                                )
+                                            })
+                                            .children(worktrees.into_iter().enumerate().map(
+                                                |(ix, wt)| {
+                                                    let wt_key = crate::normalize_path_key(
+                                                        Path::new(&wt.path),
+                                                    );
+                                                    let is_current = wt_key == cur_ws_key;
+                                                    let branch_label = wt
+                                                        .branch
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            if wt.is_detached {
+                                                                "(detached)".into()
+                                                            } else {
+                                                                "(bare)".into()
+                                                            }
+                                                        });
+                                                    let short_head: String =
+                                                        wt.head.chars().take(7).collect();
+                                                    let open_path = PathBuf::from(&wt.path);
+                                                    let rm_path = wt.path.clone();
+                                                    let rm_armed =
+                                                        armed_rm.as_deref() == Some(wt.path.as_str());
+                                                    v_flex()
+                                                        .id(("wt-row", ix))
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_1()
+                                                        .radius_control()
+                                                        .bg(if is_current {
+                                                            c::element_selected()
+                                                        } else {
+                                                            c::bg()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_current {
+                                                            c::accent()
+                                                        } else {
+                                                            c::border()
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_meta()
+                                                                        .font_semibold()
+                                                                        .text_color(c::text())
+                                                                        .child(branch_label),
+                                                                )
+                                                                .when(wt.is_main, |r| {
+                                                                    r.child(
+                                                                        div()
+                                                                            .px_1()
+                                                                            .rounded_sm()
+                                                                            .bg(c::element())
+                                                                            .text_label()
+                                                                            .text_color(c::accent())
+                                                                            .child("MAIN"),
+                                                                    )
+                                                                })
+                                                                .when(is_current, |r| {
+                                                                    r.child(
+                                                                        div()
+                                                                            .px_1()
+                                                                            .rounded_sm()
+                                                                            .bg(c::green()
+                                                                                .opacity(0.18))
+                                                                            .text_label()
+                                                                            .text_color(c::green())
+                                                                            .child("ACTIVE"),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_label()
+                                                                .text_color(c::text_subtle())
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "{short_head} · {}",
+                                                                    wt.path
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .when(!is_current, |r| {
+                                                                    r.child(
+                                                                        Button::new((
+                                                                            "wt-open", ix,
+                                                                        ))
+                                                                        .primary()
+                                                                        .xsmall()
+                                                                        .label("Switch")
+                                                                        .on_click(cx.listener(
+                                                                            move |_, _, _, cx| {
+                                                                                cx.emit(
+                                                                                    DiffPanelEvent::SwitchWorkspace(
+                                                                                        open_path.clone(),
+                                                                                    ),
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                })
+                                                                .when(!wt.is_main && !is_current, |r| {
+                                                                    r.child(
+                                                                        Button::new((
+                                                                            "wt-rm", ix,
+                                                                        ))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label(if rm_armed {
+                                                                            "Confirm Remove?"
+                                                                        } else {
+                                                                            "Remove"
+                                                                        })
+                                                                        .disabled(self.busy)
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if this
+                                                                                    .confirm_remove_worktree
+                                                                                    .as_deref()
+                                                                                    == Some(
+                                                                                        rm_path
+                                                                                            .as_str(),
+                                                                                    )
+                                                                                {
+                                                                                    this.remove_worktree_now(
+                                                                                        rm_path
+                                                                                            .clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                } else {
+                                                                                    this.confirm_remove_worktree =
+                                                                                        Some(
+                                                                                            rm_path
+                                                                                                .clone(),
+                                                                                        );
+                                                                                    cx.notify();
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                }),
+                                                        )
+                                                },
+                                            )),
+                                    )
                             }),
                     )
                     .child(
@@ -1716,6 +2166,18 @@ impl Render for DiffPanel {
                             } else {
                                 self.selected_hunk.min(hunk_count - 1)
                             };
+                            let active_hunk_line = self
+                                .selected_file
+                                .as_ref()
+                                .and_then(|sel| self.raw_file_diffs.get(sel.as_ref()))
+                                .and_then(|raw| hunk_start_line(raw, active_hunk));
+                            let revert_armed = self.selected_file.as_ref().is_some_and(|sel| {
+                                self.confirm_revert_hunk
+                                    .as_ref()
+                                    .is_some_and(|(p, idx)| p == sel.as_ref() && *idx == active_hunk)
+                            });
+                            let sel_file_for_revert =
+                                self.selected_file.as_ref().map(|s| s.to_string());
                             let is_staged_scope = self.scope == DiffScope::Staged;
                             v_flex()
                                 .flex_1()
@@ -1734,7 +2196,16 @@ impl Render for DiffPanel {
                                             .border_color(c::border())
                                             .text_meta()
                                             .child(div().text_color(c::text_muted()).child(
-                                                format!("Hunk {} / {hunk_count}", active_hunk + 1),
+                                                match active_hunk_line {
+                                                    Some(ln) => format!(
+                                                        "Hunk {} / {hunk_count} · L{ln}",
+                                                        active_hunk + 1
+                                                    ),
+                                                    None => format!(
+                                                        "Hunk {} / {hunk_count}",
+                                                        active_hunk + 1
+                                                    ),
+                                                },
                                             ))
                                             .when(hunk_count > 1, |bar| {
                                                 bar.child(
@@ -1750,6 +2221,8 @@ impl Render for DiffPanel {
                                                                     } else {
                                                                         active_hunk - 1
                                                                     };
+                                                                this.confirm_revert_hunk = None;
+                                                                this.scroll_to_selected_hunk(cx);
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -1763,6 +2236,8 @@ impl Render for DiffPanel {
                                                             move |this, _, _, cx| {
                                                                 this.selected_hunk =
                                                                     (active_hunk + 1) % hunk_count;
+                                                                this.confirm_revert_hunk = None;
+                                                                this.scroll_to_selected_hunk(cx);
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -1781,7 +2256,6 @@ impl Render for DiffPanel {
                                                                 vec![
                                                                     "apply".into(),
                                                                     "--cached".into(),
-                                                                    "--unidiff-zero".into(),
                                                                     "-".into(),
                                                                 ],
                                                                 "Staged hunk.".into(),
@@ -1793,20 +2267,45 @@ impl Render for DiffPanel {
                                                     Button::new("git-hunk-revert")
                                                         .ghost()
                                                         .xsmall()
-                                                        .label("Revert Hunk")
+                                                        .label(if revert_armed {
+                                                            "Confirm Revert?"
+                                                        } else {
+                                                            "Revert Hunk"
+                                                        })
                                                         .disabled(self.busy)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.apply_selected_hunk(
-                                                                vec![
-                                                                    "apply".into(),
-                                                                    "-R".into(),
-                                                                    "--unidiff-zero".into(),
-                                                                    "-".into(),
-                                                                ],
-                                                                "Reverted hunk.".into(),
-                                                                cx,
-                                                            );
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let Some(ref f) =
+                                                                    sel_file_for_revert
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                let armed_now = this
+                                                                    .confirm_revert_hunk
+                                                                    .as_ref()
+                                                                    .is_some_and(|(p, i)| {
+                                                                        p == f && *i == active_hunk
+                                                                    });
+                                                                if armed_now {
+                                                                    this.apply_selected_hunk(
+                                                                        vec![
+                                                                            "apply".into(),
+                                                                            "-R".into(),
+                                                                            "-".into(),
+                                                                        ],
+                                                                        "Reverted hunk.".into(),
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    this.confirm_revert_hunk =
+                                                                        Some((
+                                                                            f.clone(),
+                                                                            active_hunk,
+                                                                        ));
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .when(is_staged_scope, |bar| {
@@ -1822,7 +2321,6 @@ impl Render for DiffPanel {
                                                                     "apply".into(),
                                                                     "--cached".into(),
                                                                     "-R".into(),
-                                                                    "--unidiff-zero".into(),
                                                                     "-".into(),
                                                                 ],
                                                                 "Unstaged hunk.".into(),
@@ -1997,9 +2495,30 @@ fn count_diff_hunks(file_diff: &str) -> usize {
     file_diff.lines().filter(|l| l.starts_with("@@ ")).count()
 }
 
+/// Returns the 1-based modified-side starting line for the `hunk_index`-th `@@ ... @@` header.
+fn hunk_start_line(file_diff: &str, hunk_index: usize) -> Option<usize> {
+    let header = file_diff
+        .lines()
+        .filter(|l| l.starts_with("@@ "))
+        .nth(hunk_index)?;
+    let rest = header.strip_prefix("@@ ")?;
+    let (range_part, _) = rest.split_once(" @@")?;
+    let new_tok = range_part.split_whitespace().nth(1)?;
+    let (start, _) = parse_range_pair(new_tok)?;
+    Some(start.max(1))
+}
+
 /// Builds a standalone unified patch containing only the `hunk_index`-th hunk
 /// of a single-file `git diff`, returning `(patch, total_hunks)`.
+/// Returns `None` for binary patches or diffs with no valid hunks.
 fn build_single_hunk_patch(file_diff: &str, hunk_index: usize) -> Option<(String, usize)> {
+    if file_diff.contains("GIT binary patch")
+        || file_diff
+            .lines()
+            .any(|l| l.starts_with("Binary files ") && l.ends_with(" differ"))
+    {
+        return None;
+    }
     let mut header = String::new();
     let mut hunks: Vec<String> = Vec::new();
     for line in file_diff.split_inclusive('\n') {
@@ -2011,7 +2530,7 @@ fn build_single_hunk_patch(file_diff: &str, hunk_index: usize) -> Option<(String
             header.push_str(line);
         }
     }
-    if hunks.is_empty() {
+    if hunks.is_empty() || !header.contains("+++ ") {
         return None;
     }
     let total = hunks.len();
@@ -2189,11 +2708,14 @@ fn load_git_state(workspace: &str, scope: DiffScope) -> Result<LoadedGitState, S
     .map(|out| parse_git_log(&out))
     .unwrap_or_default();
 
+    let worktrees = crate::backend::git_list_worktrees(workspace).unwrap_or_default();
+
     Ok(LoadedGitState {
         files,
         raw_file_diffs,
         status,
         commits,
+        worktrees,
     })
 }
 
@@ -2631,5 +3153,30 @@ mod tests {
         assert_eq!(files[0].path().as_ref(), "src/lib.rs");
         assert_eq!(files[0].additions(), 2);
         assert_eq!(files[0].deletions(), 1);
+    }
+
+    #[test]
+    fn extracts_single_hunk_patch_and_rejects_binary() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-old1\n",
+            "+new1\n",
+            " ctx\n",
+            "@@ -10,2 +10,3 @@\n",
+            " ctx2\n",
+            "+added\n",
+            " end\n",
+        );
+        let (h1, total) = super::build_single_hunk_patch(patch, 1).expect("hunk 1");
+        assert_eq!(total, 2);
+        assert!(h1.contains("@@ -10,2 +10,3 @@"));
+        assert!(!h1.contains("-old1"));
+        assert_eq!(super::hunk_start_line(patch, 1), Some(10));
+
+        let bin = "diff --git a/a.png b/a.png\nBinary files a/a.png and b/a.png differ\n";
+        assert!(super::build_single_hunk_patch(bin, 0).is_none());
     }
 }

@@ -39,6 +39,9 @@ pub struct DiagnosticUpdate {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Resolved `textDocument/definition` target `(path, 1-based line, 1-based col)`.
+pub type DefinitionTargetRx = oneshot::Receiver<Result<Option<(PathBuf, u32, u32)>, String>>;
+
 /// One symbol item returned by `textDocument/documentSymbol` or `workspace/symbol`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolItem {
@@ -1046,8 +1049,9 @@ impl LspManager {
         ))
     }
 
-    /// Requests executable LSP code actions / quick fixes (`Ctrl+.`) and extracts
-    /// their workspace edits ready to apply.
+    /// Requests executable LSP code actions / quick fixes (`Ctrl+.`), resolving
+    /// lazy `codeAction/resolve` edits (required by `rust-analyzer` and others),
+    /// and extracts workspace edits ready to apply.
     pub fn fetch_code_actions(
         &self,
         path: &Path,
@@ -1055,12 +1059,83 @@ impl LspManager {
         start: Position,
         end: Position,
     ) -> Option<oneshot::Receiver<Result<Vec<QuickFixItem>, String>>> {
+        let client = self.ready_client_for_doc(path, language_id)?;
         let rx = self.request_code_actions(path, language_id, start, end)?;
         let (tx, out_rx) = oneshot::channel();
         std::thread::spawn(move || {
             let res = match futures::executor::block_on(rx) {
-                Ok(Ok(val)) if !val.is_null() => Ok(parse_quick_fixes(val)),
+                Ok(Ok(val)) if !val.is_null() => {
+                    let mut items = parse_quick_fixes(val.clone());
+                    // Resolve lazy code actions that omit `edit` until `codeAction/resolve`.
+                    if let Ok(raw_actions) = serde_json::from_value::<Vec<CodeActionOrCommand>>(val)
+                    {
+                        let mut resolved_count = 0usize;
+                        for entry in raw_actions {
+                            if resolved_count >= 6 {
+                                break;
+                            }
+                            let CodeActionOrCommand::CodeAction(action) = entry else {
+                                continue;
+                            };
+                            if action.edit.is_some() || action.data.is_none() {
+                                continue;
+                            }
+                            resolved_count += 1;
+                            if let Ok(params) = serde_json::to_value(&action) {
+                                let r_rx = client.request("codeAction/resolve", params);
+                                if let Ok(Ok(resolved_val)) = futures::executor::block_on(r_rx) {
+                                    if let Ok(resolved_action) =
+                                        serde_json::from_value::<lsp_types::CodeAction>(
+                                            resolved_val,
+                                        )
+                                    {
+                                        if let Some(edit) = resolved_action.edit {
+                                            let edits = extract_workspace_edits(&edit);
+                                            if !edits.is_empty() {
+                                                let kind = resolved_action
+                                                    .kind
+                                                    .map(|k| k.as_str().to_owned())
+                                                    .unwrap_or_else(|| "quickfix".into());
+                                                items.push(QuickFixItem {
+                                                    title: resolved_action.title,
+                                                    kind,
+                                                    is_preferred: resolved_action
+                                                        .is_preferred
+                                                        .unwrap_or(false),
+                                                    edits,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        items.sort_by_key(|a| std::cmp::Reverse(a.is_preferred));
+                    }
+                    Ok(items)
+                }
                 Ok(Ok(_)) => Ok(Vec::new()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Language server disconnected".into()),
+            };
+            let _ = tx.send(res);
+        });
+        Some(out_rx)
+    }
+
+    /// Requests `textDocument/definition` at `pos` (`F12`), returning `(path, 1-based line, 1-based col)`.
+    pub fn request_definition_target(
+        &self,
+        path: &Path,
+        language_id: &str,
+        pos: Position,
+    ) -> Option<DefinitionTargetRx> {
+        let rx = self.request_definition(path, language_id, pos)?;
+        let (tx, out_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let res = match futures::executor::block_on(rx) {
+                Ok(Ok(val)) if !val.is_null() => Ok(extract_first_definition_location(&val)),
+                Ok(Ok(_)) => Ok(None),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("Language server disconnected".into()),
             };
@@ -1615,6 +1690,31 @@ impl CodeActionProvider for LspEditorProvider {
         }
         Task::ready(Ok(()))
     }
+}
+
+/// Extracts the first `(PathBuf, 1-based line, 1-based column)` from a
+/// `textDocument/definition` JSON response (`Location`, `Vec<Location>`, or `Vec<LocationLink>`).
+pub fn extract_first_definition_location(val: &Value) -> Option<(PathBuf, u32, u32)> {
+    let first = if let Some(arr) = val.as_array() {
+        arr.first()?
+    } else {
+        val
+    };
+    let uri_str = first["uri"]
+        .as_str()
+        .or_else(|| first["targetUri"].as_str())?;
+    let uri: lsp_types::Uri = uri_str.parse().ok()?;
+    let path = uri_to_path(&uri)?;
+    let start = if !first["range"]["start"].is_null() {
+        &first["range"]["start"]
+    } else if !first["targetSelectionRange"]["start"].is_null() {
+        &first["targetSelectionRange"]["start"]
+    } else {
+        &first["targetRange"]["start"]
+    };
+    let line = start["line"].as_u64().unwrap_or(0) as u32 + 1;
+    let col = start["character"].as_u64().unwrap_or(0) as u32 + 1;
+    Some((path, line, col))
 }
 
 /// Extracts executable `QuickFixItem`s from a raw `textDocument/codeAction` JSON response.

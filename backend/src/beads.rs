@@ -353,7 +353,20 @@ fn now_iso() -> String {
 }
 
 fn beads_dir(workspace: &Path) -> PathBuf {
-    workspace.join(BEADS_DIR)
+    if let Some(root) = std::env::var_os("VELUM_BEADS_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(root).join(BEADS_DIR);
+    }
+    let direct = workspace.join(BEADS_DIR);
+    if direct.exists() {
+        return direct;
+    }
+    if let Some(common_root) = crate::worktrees::resolve_git_common_root(workspace) {
+        let common_beads = common_root.join(BEADS_DIR);
+        if common_beads.exists() {
+            return common_beads;
+        }
+    }
+    direct
 }
 
 fn config_path(workspace: &Path) -> PathBuf {
