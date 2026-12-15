@@ -2549,27 +2549,41 @@ impl EditorPane {
                     .w_full()
                     .max_w(px(560.))
                     .gap_3()
-                    .child(stage)
+                    .child(crate::motion::appear_stagger(
+                        "editor-empty-stage",
+                        0,
+                        40,
+                        8.0,
+                        div().child(stage),
+                    ))
                     .child(
                         v_flex()
                             .w_full()
                             .gap_2()
-                            .child(
+                            .child(crate::motion::appear_stagger(
+                                "editor-empty-keys-0",
+                                1,
+                                40,
+                                6.0,
                                 h_flex()
                                     .w_full()
                                     .gap_2()
                                     .child(shortcut_chip("Ctrl+P", "Quick Open"))
                                     .child(shortcut_chip("Ctrl+S", "Save"))
                                     .child(shortcut_chip("Ctrl+F", "Find")),
-                            )
-                            .child(
+                            ))
+                            .child(crate::motion::appear_stagger(
+                                "editor-empty-keys-1",
+                                2,
+                                40,
+                                6.0,
                                 h_flex()
                                     .w_full()
                                     .gap_2()
                                     .child(shortcut_chip("Ctrl+B", "Explorer"))
                                     .child(shortcut_chip("Ctrl+Shift+A", "Agent"))
                                     .child(shortcut_chip("Ctrl+`", "Terminal")),
-                            ),
+                            )),
                     ),
             )
     }

@@ -259,6 +259,7 @@ pub fn hud_badge(
 
 /// Glowing radial ring dial rendered natively by DX12 WGSL (`MAT_RING_DIAL`)
 /// with centered crisp value readout.
+#[allow(dead_code)]
 pub fn hud_ring_dial(
     diameter: Pixels,
     ratio: f32,
@@ -296,6 +297,51 @@ pub fn hud_ring_dial(
         .into_any_element()
 }
 
+/// GPU-tweened radial ring dial (`MAT_RING_DIAL`): smoothly sweeps its luminous
+/// arc from `0.0 -> ratio` over `motion::HERO_SWEEP` with `ease_out_expo`, then
+/// rests cleanly with zero idle frames.
+pub fn hud_ring_dial_animated(
+    id: impl Into<ElementId>,
+    diameter: Pixels,
+    ratio: f32,
+    thickness: f32,
+    value_text: impl Into<SharedString>,
+    sub_label: Option<SharedString>,
+    accent: Hsla,
+) -> AnyElement {
+    let val_size = if diameter >= px(90.) {
+        px(20.)
+    } else {
+        px(12.)
+    };
+    let surface = c::surface();
+    let target = ratio.clamp(0.0, 1.0);
+    v_flex()
+        .size(diameter)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(val_size)
+                .font_semibold()
+                .text_color(c::text())
+                .child(value_text.into()),
+        )
+        .when_some(sub_label, |col, sub| {
+            col.child(div().text_caption().text_color(c::text_subtle()).child(sub))
+        })
+        .with_animation(
+            id,
+            Animation::new(motion::HERO_SWEEP).with_easing(motion::ease_out_expo),
+            move |el, t| {
+                let sweep = (target * motion::clamp01(t)).clamp(0.0, 1.0);
+                el.bg(HudMaterial::ring_dial(surface, accent, sweep, thickness))
+            },
+        )
+        .into_any_element()
+}
+
 /// Standalone GPU-shaded segmented slanted energy bar.
 pub fn hud_gauge_bar(ratio: f32, segments: u8, accent: Hsla, height: Pixels) -> AnyElement {
     div()
@@ -313,7 +359,36 @@ pub fn hud_gauge_bar(ratio: f32, segments: u8, accent: Hsla, height: Pixels) -> 
         .into_any_element()
 }
 
+/// GPU-tweened luminous slider bar (`MAT_GAUGE`): smoothly glides fill and tip
+/// glow from `0.0 -> ratio` over `motion::GAUGE_SWEEP` with `ease_out_expo`.
+pub fn hud_gauge_bar_animated(
+    id: impl Into<ElementId>,
+    ratio: f32,
+    segments: u8,
+    accent: Hsla,
+    height: Pixels,
+) -> AnyElement {
+    let track = c::editor_dark();
+    let target = ratio.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(height)
+        .chamfer_gauge()
+        .border_1()
+        .border_color(c::border_strong())
+        .with_animation(
+            id,
+            Animation::new(motion::GAUGE_SWEEP).with_easing(motion::ease_out_expo),
+            move |el, t| {
+                let fill = (target * motion::clamp01(t)).clamp(0.0, 1.0);
+                el.bg(HudMaterial::gauge(track, accent, fill, segments))
+            },
+        )
+        .into_any_element()
+}
+
 /// Labeled GPU-shaded telemetry gauge with header caption and value readout.
+#[allow(dead_code)]
 pub fn hud_gauge(
     label: impl Into<SharedString>,
     readout: impl Into<SharedString>,
@@ -346,6 +421,43 @@ pub fn hud_gauge(
                 ),
         )
         .child(hud_gauge_bar(ratio, segments, accent, px(5.)))
+        .into_any_element()
+}
+
+/// Labeled GPU-tweened telemetry gauge whose bar smoothly sweeps on mount.
+pub fn hud_gauge_animated(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    readout: impl Into<SharedString>,
+    ratio: f32,
+    segments: u8,
+    accent: Hsla,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_caption()
+                        .font_semibold()
+                        .text_color(c::text_subtle())
+                        .child(label.into()),
+                )
+                .child(
+                    div()
+                        .text_caption()
+                        .font_semibold()
+                        .text_color(accent)
+                        .child(readout.into()),
+                ),
+        )
+        .child(hud_gauge_bar_animated(id, ratio, segments, accent, px(5.)))
         .into_any_element()
 }
 

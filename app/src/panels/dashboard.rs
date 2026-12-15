@@ -8,9 +8,10 @@ use gpui_component::{h_flex, v_flex, Icon, IconName, StyledExt as _};
 
 use super::folder_name;
 use crate::hud::{
-    hud_badge, hud_gauge, hud_metric_row, hud_ring_dial, HudButton, HudChamfer as _, HudMaterial,
-    HudPanel,
+    hud_badge, hud_gauge_animated, hud_metric_row, hud_ring_dial_animated, HudButton,
+    HudChamfer as _, HudMaterial, HudPanel,
 };
+use crate::motion;
 use crate::ui::UiStyled as _;
 use crate::{palette as c, ViewKind, Workspace};
 
@@ -47,12 +48,14 @@ struct MiniRingSpec {
     ratio: f32,
     accent: Hsla,
     kind: ViewKind,
+    gen: u64,
 }
 
 fn mini_ring_stat(spec: MiniRingSpec, cx: &mut Context<Workspace>) -> AnyElement {
     let surf = c::surface();
     let accent = spec.accent;
     let kind = spec.kind;
+    let anim_id = (spec.id, spec.gen);
     h_flex()
         .id(spec.id)
         .flex_1()
@@ -71,7 +74,8 @@ fn mini_ring_stat(spec: MiniRingSpec, cx: &mut Context<Workspace>) -> AnyElement
                 .bg(HudMaterial::tile(surf, accent, 0.75, 0.0))
         })
         .on_click(cx.listener(move |this, _, _, cx| this.open_view(kind, cx)))
-        .child(hud_ring_dial(
+        .child(hud_ring_dial_animated(
+            anim_id,
             px(40.),
             spec.ratio,
             0.14,
@@ -358,6 +362,7 @@ impl Workspace {
                     ),
             );
 
+        let gen = self.view_gen;
         // ── Hero Telemetry Bento Row (Rings + Counters | Hero Ring Dial) ──
         let telemetry_left = v_flex()
             .flex_1()
@@ -386,6 +391,7 @@ impl Workspace {
                             ratio: forge_qa_ratio,
                             accent: primary,
                             kind: ViewKind::Forge,
+                            gen,
                         },
                         cx,
                     ))
@@ -398,6 +404,7 @@ impl Workspace {
                             ratio: beads_ratio,
                             accent: primary,
                             kind: ViewKind::Beads,
+                            gen,
                         },
                         cx,
                     ))
@@ -414,6 +421,7 @@ impl Workspace {
                             ratio: diag_health_ratio,
                             accent: diag_accent,
                             kind: ViewKind::Editor,
+                            gen,
                         },
                         cx,
                     )),
@@ -475,7 +483,8 @@ impl Workspace {
             .border_1()
             .border_color(c::border().opacity(0.65))
             .bg(HudMaterial::panel(c::surface(), primary, 0.45, 0.0))
-            .child(hud_ring_dial(
+            .child(hud_ring_dial_animated(
+                ("dash-hero-ring", gen),
                 px(102.),
                 readiness_ratio,
                 0.13,
@@ -533,7 +542,8 @@ impl Workspace {
                 format!("{skills_bundled} bundled"),
                 None,
             ))
-            .child(div().pt_1().child(hud_gauge(
+            .child(div().pt_1().child(hud_gauge_animated(
+                ("dash-gauge-forge", gen),
                 "QA Pass Rate",
                 format!("{forge_qa_pass}/{forge_assets_count}"),
                 forge_qa_ratio,
@@ -577,7 +587,8 @@ impl Workspace {
                 format!("{beads_memories} fact(s)"),
                 None,
             ))
-            .child(div().pt_1().child(hud_gauge(
+            .child(div().pt_1().child(hud_gauge_animated(
+                ("dash-gauge-beads", gen),
                 "Completion",
                 format!("{beads_closed}/{beads_total}"),
                 beads_ratio,
@@ -617,7 +628,8 @@ impl Workspace {
                 format!("{running} running"),
                 None,
             ))
-            .child(div().pt_1().child(hud_gauge(
+            .child(div().pt_1().child(hud_gauge_animated(
+                ("dash-gauge-agent", gen),
                 "Activity",
                 format!("{running} active"),
                 agent_load_ratio,
@@ -684,7 +696,8 @@ impl Workspace {
                 self.lsp_warnings.to_string(),
                 None,
             ))
-            .child(div().pt_1().child(hud_gauge(
+            .child(div().pt_1().child(hud_gauge_animated(
+                ("dash-gauge-diag", gen),
                 "Diagnostics",
                 format!("{diag_pct}%"),
                 diag_health_ratio,
@@ -837,11 +850,41 @@ impl Workspace {
             .bg(HudMaterial::stage(c::editor_dark(), primary, 0.35, 0.25))
             .p_3()
             .gap_2p5()
-            .child(command_strip)
-            .child(hero_bento)
-            .child(subsystems_row_1)
-            .child(subsystems_row_2)
-            .child(quick_launch)
+            .child(motion::appear_stagger(
+                ("dash-stagger-0", gen),
+                0,
+                35,
+                6.0,
+                command_strip,
+            ))
+            .child(motion::appear_stagger(
+                ("dash-stagger-1", gen),
+                1,
+                35,
+                8.0,
+                hero_bento,
+            ))
+            .child(motion::appear_stagger(
+                ("dash-stagger-2", gen),
+                2,
+                35,
+                8.0,
+                subsystems_row_1,
+            ))
+            .child(motion::appear_stagger(
+                ("dash-stagger-3", gen),
+                3,
+                35,
+                8.0,
+                subsystems_row_2,
+            ))
+            .child(motion::appear_stagger(
+                ("dash-stagger-4", gen),
+                4,
+                35,
+                8.0,
+                quick_launch,
+            ))
             .into_any_element();
 
         self.panel_frame("Dashboard", content, cx)

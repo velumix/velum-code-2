@@ -4,6 +4,7 @@ use gpui_component::{h_flex, input::Textarea, v_flex};
 
 use crate::backend::Provider;
 use crate::hud::{HudChamfer as _, HudMaterial};
+use crate::motion;
 use crate::ui::UiStyled as _;
 use crate::{palette as c, SymbolMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
@@ -670,76 +671,80 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .px_6()
-            .flex()
-            .items_start()
-            .justify_center()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .chamfer_modal()
-                    .border_1()
-                    .border_color(c::accent().opacity(0.75))
-                    .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.88, 0.85))
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_1p5()
-                    .gap_1()
-                    .child(
-                        div()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::bg())
-                            .px_1p5()
-                            .child(
-                                Textarea::new(&self.palette_query)
-                                    .appearance(false)
-                                    .bordered(false),
-                            ),
-                    )
-                    .when(rows.is_empty(), |d| {
-                        d.child(
+        motion::backdrop_fade(
+            "palette-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .px_6()
+                .flex()
+                .items_start()
+                .justify_center()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "palette-sheet",
+                    v_flex()
+                        .w_full()
+                        .max_w(px(CONTENT_WIDTH))
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent().opacity(0.75))
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.88, 0.85))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_1p5()
+                        .gap_1()
+                        .child(
                             div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("Nothing matches."),
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_1p5()
+                                .child(
+                                    Textarea::new(&self.palette_query)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
                         )
-                    })
-                    .child(
-                        v_flex()
-                            .id("palette-scroll")
-                            .max_h(px(360.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.modal_scroll)
-                            .gap_0p5()
-                            .children(rows),
-                    )
-                    .when(total > 40, |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_meta()
-                                .text_color(c::text_subtle())
-                                .child(format!("…and {} more — keep typing", total - 40)),
+                        .when(rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child("Nothing matches."),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .id("palette-scroll")
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.modal_scroll)
+                                .gap_0p5()
+                                .children(rows),
                         )
-                    }),
-            )
-            .into_any_element()
+                        .when(total > 40, |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
+                                    .child(format!("…and {} more — keep typing", total - 40)),
+                            )
+                        }),
+                )),
+        )
+        .into_any_element()
     }
 }
 

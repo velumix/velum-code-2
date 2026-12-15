@@ -293,6 +293,8 @@ struct Workspace {
     sidebar_mode: SidebarMode,
     agent_dock_open: bool,
     view: ViewKind,
+    /// Monotonic generation bumped on every view transition so entrance tweens replay cleanly.
+    view_gen: u64,
     /// User-chosen workspace folder override (persisted in `settings.gpui`).
     workspace_override: Option<String>,
     /// Shared workspace LSP manager feeding both editor panes.
@@ -1667,6 +1669,7 @@ impl Workspace {
             sidebar_mode: SidebarMode::Files,
             agent_dock_open: true,
             view: ViewKind::Editor,
+            view_gen: 0,
             workspace_override: None,
             lsp: lsp_manager,
             editor,
@@ -1988,6 +1991,7 @@ impl Workspace {
         this.load_branch(cx);
         this.refresh_file_index(cx);
         this.scan_toolchains(cx);
+        this.refresh_beads_hub(cx);
         this
     }
 }
@@ -2110,6 +2114,15 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.settings_panel(cx))
                 .into_any_element(),
+        };
+        let center: AnyElement = if matches!(self.view, ViewKind::Editor | ViewKind::Forge) {
+            center
+        } else {
+            motion::view_enter(
+                ("view-enter", self.view_gen),
+                div().size_full().child(center),
+            )
+            .into_any_element()
         };
         let show_sidebar = self.sidebar_open && !self.view.is_studio_panel();
         let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;

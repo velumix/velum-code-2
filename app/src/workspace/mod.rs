@@ -20,7 +20,7 @@ mod team;
 mod tools;
 
 pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
-pub(crate) use beads::BeadsHubState;
+pub(crate) use beads::{BeadsHubState, ChatBeadsTab};
 pub(crate) use bots::BotStudioState;
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 pub(crate) use github::{GitHubHubTab, GitHubStateFilter};
@@ -400,7 +400,7 @@ impl Workspace {
                     ToastKind::Success => (IconName::CircleCheck, c::success()),
                     ToastKind::Error => (IconName::CircleX, c::error()),
                 };
-                crate::motion::appear(
+                crate::motion::toast_slide(
                     ("toast-in", id),
                     h_flex()
                         .id(("toast", id))
