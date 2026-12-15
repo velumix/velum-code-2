@@ -133,6 +133,7 @@ fn tail_lines(text: &str, n: usize) -> String {
 /// one of the panels reachable from the sidebar footer.
 #[derive(Clone, Copy, PartialEq)]
 enum ViewKind {
+    Dashboard,
     Editor,
     Notebook,
     Colab,
@@ -156,7 +157,10 @@ impl ViewKind {
     /// active, the left sidebar automatically steps aside so the opened view
     /// gets clean space instead of leaving Explorer/Search/Threads dangling.
     pub(crate) fn is_studio_panel(self) -> bool {
-        !matches!(self, Self::Editor | Self::Notebook | Self::Chat)
+        !matches!(
+            self,
+            Self::Editor | Self::Notebook | Self::Chat | Self::Dashboard
+        )
     }
 }
 
@@ -2008,6 +2012,10 @@ impl Render for Workspace {
             .update(cx, |f, cx| f.set_obscured(forge_obscured, cx));
 
         let center: AnyElement = match self.view {
+            ViewKind::Dashboard => v_flex()
+                .size_full()
+                .child(self.dashboard_panel(cx))
+                .into_any_element(),
             ViewKind::Editor => {
                 let split = h_resizable("editor-preview-split")
                     .child(
@@ -2480,6 +2488,7 @@ impl Workspace {
                         self.view = ViewKind::Editor;
                         self.preview_open = true;
                     }
+                    "dashboard" => self.show_view(ViewKind::Dashboard, cx),
                     "kanban" => self.show_view(ViewKind::Kanban, cx),
                     "bots" => self.show_view(ViewKind::Bots, cx),
                     "team" => self.show_view(ViewKind::Team, cx),

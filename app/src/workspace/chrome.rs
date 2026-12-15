@@ -149,6 +149,24 @@ impl Workspace {
                     })
                     .child(
                         chip(
+                            "dashboard-chip",
+                            IconName::LayoutDashboard,
+                            "Dashboard".into(),
+                            c::accent(),
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gojo_menu_open = false;
+                            this.forge_menu_open = false;
+                            this.branch_menu_open = false;
+                            this.palette_open = false;
+                            this.quick_open_open = false;
+                            this.symbol_picker_open = false;
+                            this.open_view(ViewKind::Dashboard, cx);
+                        })),
+                    )
+                    .child(
+                        chip(
                             "gojo-chip",
                             IconName::RefreshCw,
                             if self.gojo_busy {

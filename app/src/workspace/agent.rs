@@ -26,6 +26,11 @@ impl Workspace {
         };
         self.panel_error = None;
         match self.view {
+            ViewKind::Dashboard => {
+                self.refresh_forge_status(cx);
+                self.refresh_beads_hub(cx);
+                self.load_velum_skills(cx);
+            }
             ViewKind::Colab => self.refresh_colab_hub(cx),
             ViewKind::Forge => self.open_forge_view(cx),
             ViewKind::Gojo => self.open_gojo_view(cx),

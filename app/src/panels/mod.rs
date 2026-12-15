@@ -1,6 +1,7 @@
 //! Sidebar panels (Kanban, Bots, Memory, Extensions, Settings), command palette,
 //! and floating modals/popovers. Data comes from the same backend stores the
 //! WebView app uses; every load and mutation runs on a worker thread.
+mod dashboard;
 mod extensions;
 mod menus;
 mod modals;
@@ -59,6 +60,11 @@ impl Workspace {
             self.view = kind;
             self.panel_error = None;
             match kind {
+                ViewKind::Dashboard => {
+                    self.refresh_forge_status(cx);
+                    self.refresh_beads_hub(cx);
+                    self.load_velum_skills(cx);
+                }
                 ViewKind::Colab => self.refresh_colab_hub(cx),
                 ViewKind::Forge => self.open_forge_view(cx),
                 ViewKind::Gojo => self.open_gojo_view(cx),
