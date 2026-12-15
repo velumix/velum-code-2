@@ -15,7 +15,38 @@ use gpui_component::{
 use serde_json::Value;
 
 use crate::backend;
-use crate::{palette as c, Notification, ViewKind, Workspace, MONO};
+use crate::hud::{
+    hud_badge, hud_gauge_bar, hud_gauge_bar_animated, HudButton, HudChamfer as _, HudMaterial,
+};
+use crate::motion;
+use crate::ui::UiStyled as _;
+use crate::{palette as c, Notification, ViewKind, Workspace, CONTENT_WIDTH, MONO};
+
+pub(crate) struct ActiveBeadInfo {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub convoy: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatBeadsTab {
+    Queue,
+    Memory,
+    Molecules,
+}
+
+impl ChatBeadsTab {
+    const ALL: [Self; 3] = [Self::Queue, Self::Memory, Self::Molecules];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queue => "Queue",
+            Self::Memory => "Memory",
+            Self::Molecules => "Molecules",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BeadsFilter {
@@ -45,6 +76,12 @@ pub(crate) struct BeadsHubState {
     pub new_title_input: Entity<TextareaState>,
     pub mem_key_input: Entity<TextareaState>,
     pub mem_fact_input: Entity<TextareaState>,
+    pub chat_drawer_open: bool,
+    pub chat_drawer_gen: u64,
+    pub chat_drawer_tab: ChatBeadsTab,
+    pub chat_quick_input: Entity<TextareaState>,
+    pub chat_mem_key_input: Entity<TextareaState>,
+    pub chat_mem_fact_input: Entity<TextareaState>,
 }
 
 impl BeadsHubState {
@@ -64,6 +101,21 @@ impl BeadsHubState {
                 .auto_grow(1, 2)
                 .placeholder("Durable architectural fact to remember across sessions…")
         });
+        let chat_quick_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Quick-add bead title…")
+        });
+        let chat_mem_key_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Key (e.g. auth-flow)")
+        });
+        let chat_mem_fact_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Durable fact to remember…")
+        });
         Self {
             snapshot: None,
             filter: BeadsFilter::Ready,
@@ -71,6 +123,12 @@ impl BeadsHubState {
             new_title_input,
             mem_key_input,
             mem_fact_input,
+            chat_drawer_open: false,
+            chat_drawer_gen: 0,
+            chat_drawer_tab: ChatBeadsTab::Queue,
+            chat_quick_input,
+            chat_mem_key_input,
+            chat_mem_fact_input,
         }
     }
 }
@@ -219,9 +277,164 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.beads_work_in_chat(id, title, window, cx);
+    }
+
+    pub(crate) fn beads_ready_count(&self) -> u64 {
+        self.beads_hub
+            .snapshot
+            .as_ref()
+            .and_then(|s| s["prime"]["counts"]["ready"].as_u64())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn active_bead_info(&self) -> Option<ActiveBeadInfo> {
+        let active_id = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.active_bead_id.as_ref())?
+            .clone();
+        let snap = self.beads_hub.snapshot.as_ref();
+        let bead = snap.and_then(|s| s["beads"].as_array()).and_then(|arr| {
+            arr.iter()
+                .find(|b| b["id"].as_str() == Some(active_id.as_str()))
+        });
+        let title = bead
+            .and_then(|b| b["title"].as_str())
+            .unwrap_or(active_id.as_str())
+            .to_string();
+        let status = bead
+            .and_then(|b| b["status"].as_str())
+            .unwrap_or("in_progress")
+            .to_string();
+        let parent_id = bead
+            .and_then(|b| b["parent_id"].as_str())
+            .unwrap_or(active_id.as_str());
+        let convoy = snap
+            .and_then(|s| s["prime"]["convoys"].as_array())
+            .and_then(|arr| {
+                arr.iter().find(|cv| {
+                    cv["id"].as_str() == Some(parent_id)
+                        || cv["id"].as_str() == Some(active_id.as_str())
+                })
+            })
+            .and_then(|cv| {
+                let done = cv["done"].as_u64()?;
+                let total = cv["total"].as_u64()?;
+                (total > 0).then_some((done, total))
+            });
+        Some(ActiveBeadInfo {
+            id: active_id,
+            title,
+            status,
+            convoy,
+        })
+    }
+
+    fn next_ready_bead(&self) -> Option<(String, String)> {
+        let ready = self.beads_hub.snapshot.as_ref()?.get("ready")?.as_array()?;
+        let pick = ready
+            .iter()
+            .find(|b| b["kind"].as_str() != Some("molecule"))
+            .or_else(|| ready.first())?;
+        let id = pick["id"].as_str()?.to_string();
+        let title = pick["title"].as_str().unwrap_or(&id).to_string();
+        Some((id, title))
+    }
+
+    pub(crate) fn toggle_chat_beads_drawer(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = !self.beads_hub.chat_drawer_open;
+        self.beads_hub.chat_drawer_open = opening;
+        if opening {
+            self.beads_hub.chat_drawer_gen = self.beads_hub.chat_drawer_gen.wrapping_add(1);
+            self.skills_menu = false;
+            self.model_menu = false;
+            self.thread_picker_open = false;
+            self.more_menu = false;
+            self.refresh_beads_hub(cx);
+            if let Some(window) = window {
+                if self.beads_hub.chat_drawer_tab == ChatBeadsTab::Queue {
+                    self.beads_hub
+                        .chat_quick_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_chat_beads_drawer_tab(
+        &mut self,
+        tab: ChatBeadsTab,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.beads_hub.chat_drawer_tab = tab;
+        self.beads_hub.chat_drawer_open = true;
+        self.beads_hub.chat_drawer_gen = self.beads_hub.chat_drawer_gen.wrapping_add(1);
+        self.skills_menu = false;
+        self.model_menu = false;
+        self.thread_picker_open = false;
+        self.more_menu = false;
+        self.refresh_beads_hub(cx);
+        if let Some(window) = window {
+            match tab {
+                ChatBeadsTab::Queue => self
+                    .beads_hub
+                    .chat_quick_input
+                    .update(cx, |s, cx| s.focus(window, cx)),
+                ChatBeadsTab::Memory => self
+                    .beads_hub
+                    .chat_mem_key_input
+                    .update(cx, |s, cx| s.focus(window, cx)),
+                ChatBeadsTab::Molecules => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn beads_pin_to_chat(&mut self, id: String, claim: bool, cx: &mut Context<Self>) {
+        if claim {
+            let ws = self.workspace_path();
+            let _ = backend::beads_claim(&ws, &id, "velum-agent");
+            self.refresh_beads_hub(cx);
+        }
+        if let Some(t) = self.threads.get_mut(self.active) {
+            t.active_bead_id = Some(id.clone());
+        }
+        self.toast(
+            format!("Pinned bead `{id}` to this conversation."),
+            super::ToastKind::Info,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn beads_unpin_from_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.threads.get_mut(self.active) {
+            t.active_bead_id = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn beads_work_in_chat(
+        &mut self,
+        id: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ws = self.workspace_path();
         let _ = backend::beads_claim(&ws, &id, "velum-agent");
         self.refresh_beads_hub(cx);
+        if let Some(t) = self.threads.get_mut(self.active) {
+            t.active_bead_id = Some(id.clone());
+        }
+        self.beads_hub.chat_drawer_open = false;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
         }
@@ -234,11 +447,1191 @@ impl Workspace {
             s.set_value(prompt, window, cx);
             s.focus(window, cx);
         });
-        self.beads_notify(
-            format!("Claimed `{id}` and loaded prompt into Agent Dock."),
-            false,
+        self.toast(
+            format!("Claimed & pinned `{id}` into Chat."),
+            super::ToastKind::Success,
             cx,
         );
+        cx.notify();
+    }
+
+    pub(crate) fn beads_claim_next_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_beads_hub(cx);
+        if let Some((id, title)) = self.next_ready_bead() {
+            self.beads_work_in_chat(id, title, window, cx);
+        } else {
+            self.toast(
+                "No ready beads in queue — create one with /bead <title>.",
+                super::ToastKind::Info,
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn beads_close_active_in_chat(
+        &mut self,
+        summary: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.active_bead_id.clone())
+        else {
+            self.toast(
+                "No active bead pinned to this chat.",
+                super::ToastKind::Info,
+                cx,
+            );
+            return;
+        };
+        let ws = self.workspace_path();
+        match backend::beads_close(&ws, &id, summary.as_deref(), false) {
+            Ok(_) => {
+                if let Some(t) = self.threads.get_mut(self.active) {
+                    t.active_bead_id = None;
+                }
+                self.refresh_beads_hub(cx);
+                self.toast(
+                    format!("Closed bead `{id}`."),
+                    super::ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => self.toast(e, super::ToastKind::Error, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn beads_quick_create_in_chat(
+        &mut self,
+        title: String,
+        pin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let ws = self.workspace_path();
+        match backend::beads_create(&ws, &title, "task", 1, "") {
+            Ok(created) => {
+                let id = created["id"].as_str().unwrap_or("bead").to_string();
+                if pin {
+                    let _ = backend::beads_claim(&ws, &id, "velum-agent");
+                    if let Some(t) = self.threads.get_mut(self.active) {
+                        t.active_bead_id = Some(id.clone());
+                    }
+                }
+                self.refresh_beads_hub(cx);
+                self.toast(
+                    if pin {
+                        format!("Created & pinned `{id}`: {title}")
+                    } else {
+                        format!("Created bead `{id}`: {title}")
+                    },
+                    super::ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => self.toast(e, super::ToastKind::Error, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn beads_remember_inline(&mut self, key: &str, fact: &str, cx: &mut Context<Self>) {
+        let ws = self.workspace_path();
+        match backend::beads_remember(&ws, key, fact) {
+            Ok(_) => {
+                self.refresh_beads_hub(cx);
+                self.toast(
+                    format!("Saved Beads memory `{key}`."),
+                    super::ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(e) => self.toast(e, super::ToastKind::Error, cx),
+        }
+        cx.notify();
+    }
+
+    /// Slim live Beads strip docked at the top of Chat (below `agent_toolbar`).
+    pub(crate) fn beads_chat_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self.beads_hub.snapshot.as_ref();
+        let initialized = snap
+            .and_then(|s| s["prime"]["initialized"].as_bool())
+            .unwrap_or(false);
+        let ready_count = snap
+            .and_then(|s| s["prime"]["counts"]["ready"].as_u64())
+            .unwrap_or(0);
+        let mem_count = snap
+            .and_then(|s| s["prime"]["counts"]["memories"].as_u64())
+            .unwrap_or(0);
+        let drawer_open = self.beads_hub.chat_drawer_open;
+        let primary = c::accent();
+
+        if !initialized {
+            return h_flex()
+                .h(px(30.))
+                .px_3p5()
+                .gap_2()
+                .items_center()
+                .flex_none()
+                .bg(HudMaterial::chrome_bar(c::surface(), primary, false, 0.10))
+                .border_b_1()
+                .border_color(c::border().opacity(0.65))
+                .child(
+                    Icon::new(IconName::CircleCheck)
+                        .xsmall()
+                        .text_color(c::text_subtle()),
+                )
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(c::text_subtle())
+                        .child("Beads · Workspace graph inactive"),
+                )
+                .child(div().flex_1())
+                .child(
+                    HudButton::new("chat-beads-init", "Init .beads")
+                        .accent(primary)
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.beads_init_workspace(cx);
+                        }))
+                        .build(),
+                )
+                .into_any_element();
+        }
+
+        let active_bead = self.active_bead_info();
+        let next_ready = self.next_ready_bead();
+
+        let toggle_chip = h_flex()
+            .id("chat-beads-strip-toggle")
+            .h(px(22.))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .flex_none()
+            .chamfer_badge()
+            .border_1()
+            .border_color(if drawer_open {
+                primary.opacity(0.75)
+            } else {
+                c::border().opacity(0.65)
+            })
+            .bg(if drawer_open {
+                HudMaterial::badge(c::element_selected(), primary, 0.65)
+            } else {
+                HudMaterial::badge(c::surface(), primary, 0.16)
+            })
+            .cursor_pointer()
+            .text_caption()
+            .text_color(if drawer_open {
+                primary
+            } else {
+                c::text_muted()
+            })
+            .hover(move |s| {
+                s.border_color(primary.opacity(0.8))
+                    .text_color(c::text())
+                    .bg(HudMaterial::badge(c::element_hover(), primary, 0.45))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_chat_beads_drawer(Some(window), cx);
+            }))
+            .child(if ready_count > 0 {
+                format!("Beads · {ready_count}")
+            } else {
+                "Beads".to_string()
+            })
+            .child(
+                Icon::new(if drawer_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(px(10.)),
+            );
+
+        let mut bar = h_flex()
+            .h(px(32.))
+            .px_3p5()
+            .gap_2()
+            .items_center()
+            .flex_none()
+            .bg(HudMaterial::chrome_bar(
+                c::surface(),
+                primary,
+                false,
+                if active_bead.is_some() { 0.24 } else { 0.12 },
+            ))
+            .border_b_1()
+            .border_color(c::border().opacity(0.7));
+
+        if let Some(ActiveBeadInfo {
+            id,
+            title,
+            status,
+            convoy,
+        }) = active_bead
+        {
+            let is_closed = status == "closed";
+            let status_col = if is_closed { c::green() } else { primary };
+            let badge_anim_id = ElementId::Name(format!("chat-active-bead-in-{id}").into());
+            bar = bar
+                .child(motion::appear(
+                    badge_anim_id,
+                    div().child(hud_badge(
+                        "chat-beads-active-id",
+                        id.clone(),
+                        status_col,
+                        !is_closed,
+                    )),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_caption()
+                        .font_medium()
+                        .text_color(c::text())
+                        .child(title),
+                )
+                .when_some(convoy, |row, (done, total)| {
+                    let ratio = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                    row.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_none()
+                            .child(div().w(px(40.)).child(hud_gauge_bar_animated(
+                                ElementId::Name(format!("chat-strip-convoy-{id}").into()),
+                                ratio,
+                                4,
+                                primary,
+                                px(4.),
+                            )))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .child(format!("{done}/{total}")),
+                            ),
+                    )
+                })
+                .when(!is_closed, |row| {
+                    row.child(
+                        h_flex()
+                            .id("chat-beads-close-active")
+                            .h(px(22.))
+                            .px_1p5()
+                            .gap_1()
+                            .items_center()
+                            .flex_none()
+                            .chamfer_badge()
+                            .border_1()
+                            .border_color(c::green().opacity(0.45))
+                            .bg(HudMaterial::badge(c::surface(), c::green(), 0.25))
+                            .cursor_pointer()
+                            .text_caption()
+                            .text_color(c::green())
+                            .hover(|s| {
+                                s.border_color(c::green()).bg(HudMaterial::badge(
+                                    c::element_hover(),
+                                    c::green(),
+                                    0.55,
+                                ))
+                            })
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("Close active bead (/done)")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.beads_close_active_in_chat(None, cx);
+                            }))
+                            .child(Icon::new(IconName::Check).size(px(11.)))
+                            .child("Done"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("chat-beads-unpin")
+                        .w(px(20.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .chamfer_badge()
+                        .cursor_pointer()
+                        .text_color(c::text_subtle())
+                        .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("Unpin bead from this chat")
+                                .build(w, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.beads_unpin_from_chat(cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.))),
+                )
+                .child(toggle_chip);
+        } else {
+            bar = bar
+                .child(
+                    Icon::new(IconName::CircleCheck)
+                        .size(px(12.))
+                        .text_color(if ready_count > 0 { primary } else { c::green() }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_caption()
+                        .text_color(c::text_subtle())
+                        .child(if ready_count > 0 {
+                            format!("{ready_count} ready · {mem_count} memory")
+                        } else {
+                            format!("Queue clear · {mem_count} memory")
+                        }),
+                )
+                .when_some(next_ready, |row, (next_id, next_title)| {
+                    let tip = format!("Claim & work on {next_id}: {next_title}");
+                    let id_click = next_id.clone();
+                    let title_click = next_title.clone();
+                    row.child(
+                        h_flex()
+                            .id("chat-beads-next")
+                            .h(px(22.))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .flex_none()
+                            .chamfer_badge()
+                            .border_1()
+                            .border_color(primary.opacity(0.55))
+                            .bg(HudMaterial::badge(c::surface(), primary, 0.30))
+                            .cursor_pointer()
+                            .text_caption()
+                            .text_color(c::text())
+                            .hover(move |s| {
+                                s.border_color(primary).bg(HudMaterial::badge(
+                                    c::element_hover(),
+                                    primary,
+                                    0.65,
+                                ))
+                            })
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.beads_work_in_chat(
+                                    id_click.clone(),
+                                    title_click.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                Icon::new(IconName::ArrowRight)
+                                    .size(px(10.))
+                                    .text_color(primary),
+                            )
+                            .child(format!("Next: {next_id}")),
+                    )
+                })
+                .child(toggle_chip);
+        }
+
+        bar.into_any_element()
+    }
+
+    /// Compact "Up Next from Beads" card embedded directly in the empty Chat welcome stage.
+    pub(crate) fn beads_welcome_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(snap) = self.beads_hub.snapshot.as_ref() else {
+            return div().into_any_element();
+        };
+        if !snap["prime"]["initialized"].as_bool().unwrap_or(false) {
+            return div().into_any_element();
+        }
+        let mut queue: Vec<Value> = snap["beads"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b["status"].as_str() == Some("in_progress"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(ready) = snap["ready"].as_array() {
+            for r in ready {
+                if r["kind"].as_str() == Some("molecule") {
+                    continue;
+                }
+                let rid = r["id"].as_str();
+                if !queue.iter().any(|q| q["id"].as_str() == rid) {
+                    queue.push(r.clone());
+                }
+            }
+            if queue.is_empty() {
+                queue.extend(ready.iter().cloned());
+            }
+        }
+        if queue.is_empty() {
+            return div().into_any_element();
+        }
+
+        let primary = c::accent();
+        let ready_count = snap["prime"]["counts"]["ready"].as_u64().unwrap_or(0);
+        let mem_count = snap["prime"]["counts"]["memories"].as_u64().unwrap_or(0);
+        let active_id = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.active_bead_id.clone());
+
+        v_flex()
+            .w_full()
+            .p_2p5()
+            .gap_2()
+            .chamfer_panel()
+            .border_1()
+            .border_color(c::border().opacity(0.65))
+            .bg(HudMaterial::panel(c::surface(), primary, 0.30, 0.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::CircleCheck)
+                                    .xsmall()
+                                    .text_color(primary),
+                            )
+                            .child(
+                                div()
+                                    .text_label()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child("Up Next · Beads"),
+                            )
+                            .child(hud_badge(
+                                "welcome-beads-count",
+                                format!("{ready_count} ready · {mem_count} mem"),
+                                primary,
+                                false,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("welcome-beads-open-drawer")
+                            .text_caption()
+                            .text_color(c::text_subtle())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c::text()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_chat_beads_drawer(Some(window), cx);
+                            }))
+                            .child("Manage ▾"),
+                    ),
+            )
+            .children(queue.into_iter().take(3).enumerate().map(|(ix, b)| {
+                let id = b["id"].as_str().unwrap_or("").to_string();
+                let title = b["title"].as_str().unwrap_or("").to_string();
+                let status = b["status"].as_str().unwrap_or("open");
+                let prio = b["priority"].as_u64().unwrap_or(1);
+                let is_active =
+                    status == "in_progress" || active_id.as_deref() == Some(id.as_str());
+                let id_work = id.clone();
+                let title_work = title.clone();
+                let surf = c::surface();
+
+                h_flex()
+                    .id(("welcome-bead-row", ix))
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .chamfer_tile()
+                    .border_1()
+                    .border_color(if is_active {
+                        primary.opacity(0.65)
+                    } else {
+                        c::border().opacity(0.50)
+                    })
+                    .bg(HudMaterial::tile(
+                        surf,
+                        primary,
+                        if is_active { 0.35 } else { 0.0 },
+                        0.0,
+                    ))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.border_color(primary.opacity(0.85))
+                            .bg(HudMaterial::tile(surf, primary, 0.72, 0.0))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.beads_work_in_chat(id_work.clone(), title_work.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(primary)
+                            .flex_none()
+                            .child(id),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .chamfer_badge()
+                            .bg(c::element())
+                            .font_family(MONO)
+                            .text_size(px(10.))
+                            .text_color(c::text_subtle())
+                            .flex_none()
+                            .child(format!("P{prio}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_meta()
+                            .text_color(c::text())
+                            .child(title),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_none()
+                            .text_caption()
+                            .text_color(primary)
+                            .child("Work")
+                            .child(Icon::new(IconName::ArrowRight).size(px(11.))),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// Collapsible DX12 satin obsidian Beads drawer directly inside Chat (above composer).
+    pub(crate) fn beads_chat_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.beads_hub.chat_drawer_open {
+            return div().into_any_element();
+        }
+        let snap = self.beads_hub.snapshot.as_ref();
+        let initialized = snap
+            .and_then(|s| s["prime"]["initialized"].as_bool())
+            .unwrap_or(false);
+        let ready_count = snap
+            .and_then(|s| s["prime"]["counts"]["ready"].as_u64())
+            .unwrap_or(0);
+        let mem_count = snap
+            .and_then(|s| s["prime"]["counts"]["memories"].as_u64())
+            .unwrap_or(0);
+        let active_id = self
+            .threads
+            .get(self.active)
+            .and_then(|t| t.active_bead_id.clone());
+        let primary = c::accent();
+        let tab = self.beads_hub.chat_drawer_tab;
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(c::border().opacity(0.65))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .children(ChatBeadsTab::ALL.into_iter().map(|t| {
+                        let active = tab == t;
+                        let label = match t {
+                            ChatBeadsTab::Queue => format!("{} ({ready_count})", t.label()),
+                            ChatBeadsTab::Memory => format!("{} ({mem_count})", t.label()),
+                            ChatBeadsTab::Molecules => t.label().to_string(),
+                        };
+                        div()
+                            .id(("chat-beads-tab", t as usize))
+                            .px_2()
+                            .py_0p5()
+                            .chamfer_badge()
+                            .border_1()
+                            .border_color(if active {
+                                primary.opacity(0.75)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .bg(if active {
+                                HudMaterial::badge(c::element_selected(), primary, 0.55)
+                            } else {
+                                gpui::transparent_black().into()
+                            })
+                            .cursor_pointer()
+                            .text_caption()
+                            .font_medium()
+                            .text_color(if active { c::text() } else { c::text_subtle() })
+                            .hover(|s| s.text_color(c::text()).bg(c::element_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.beads_hub.chat_drawer_tab = t;
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("chat-beads-open-hub")
+                            .ghost()
+                            .xsmall()
+                            .label("Full Hub")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.beads_hub.chat_drawer_open = false;
+                                this.open_view(ViewKind::Beads, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-beads-drawer-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_beads_hub(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-beads-drawer-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.beads_hub.chat_drawer_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let body: AnyElement = if !initialized {
+            h_flex()
+                .p_3()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_meta().text_color(c::text_muted()).child(
+                    "Initialize `.beads/` to track tasks, molecules, and durable memory in Chat.",
+                ))
+                .child(
+                    HudButton::new("chat-beads-drawer-init", "Init .beads")
+                        .accent(primary)
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.beads_init_workspace(cx);
+                        }))
+                        .build(),
+                )
+                .into_any_element()
+        } else {
+            match tab {
+                ChatBeadsTab::Queue => {
+                    let mut items: Vec<Value> = snap
+                        .and_then(|s| s["beads"].as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|b| b["status"].as_str() == Some("in_progress"))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(ready) = snap.and_then(|s| s["ready"].as_array()) {
+                        for r in ready {
+                            let rid = r["id"].as_str();
+                            if !items.iter().any(|b| b["id"].as_str() == rid) {
+                                items.push(r.clone());
+                            }
+                        }
+                    }
+
+                    v_flex()
+                        .p_2()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Textarea::new(&self.beads_hub.chat_quick_input)),
+                                )
+                                .child(
+                                    HudButton::new("chat-beads-quick-add", "Add & Pin")
+                                        .icon(IconName::Plus)
+                                        .accent(primary)
+                                        .primary()
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let title = this
+                                                .beads_hub
+                                                .chat_quick_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            if !title.is_empty() {
+                                                this.beads_hub
+                                                    .chat_quick_input
+                                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                                this.beads_quick_create_in_chat(title, true, cx);
+                                            }
+                                        }))
+                                        .build(),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("chat-beads-queue-scroll")
+                                .max_h(px(210.))
+                                .overflow_y_scroll()
+                                .gap_1()
+                                .when(items.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .px_2()
+                                            .py_3()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child("No active or ready beads. Add one above or use /bead <title>."),
+                                    )
+                                })
+                                .children(items.into_iter().take(12).enumerate().map(|(ix, b)| {
+                                    let id = b["id"].as_str().unwrap_or("").to_string();
+                                    let title = b["title"].as_str().unwrap_or("").to_string();
+                                    let status = b["status"].as_str().unwrap_or("open");
+                                    let is_pinned = active_id.as_deref() == Some(id.as_str());
+                                    let id_pin = id.clone();
+                                    let id_work = id.clone();
+                                    let title_work = title.clone();
+                                    let id_close = id.clone();
+
+                                    h_flex()
+                                        .id(("chat-bead-item", ix))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .chamfer_button()
+                                        .border_1()
+                                        .border_color(if is_pinned {
+                                            primary.opacity(0.65)
+                                        } else {
+                                            c::border().opacity(0.45)
+                                        })
+                                        .bg(HudMaterial::tile(
+                                            c::surface(),
+                                            primary,
+                                            if is_pinned { 0.35 } else { 0.0 },
+                                            0.0,
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .flex_none()
+                                                .bg(if is_pinned || status == "in_progress" {
+                                                    c::green()
+                                                } else {
+                                                    primary
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .font_semibold()
+                                                .text_color(primary)
+                                                .flex_none()
+                                                .child(id),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_caption()
+                                                .text_color(c::text())
+                                                .child(title),
+                                        )
+                                        .child(
+                                            Button::new(("chat-bead-pin", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(if is_pinned { "Pinned" } else { "Pin" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if is_pinned {
+                                                        this.beads_unpin_from_chat(cx);
+                                                    } else {
+                                                        this.beads_pin_to_chat(
+                                                            id_pin.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("chat-bead-work", ix))
+                                                .primary()
+                                                .xsmall()
+                                                .label("Work")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.beads_work_in_chat(
+                                                            id_work.clone(),
+                                                            title_work.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("chat-bead-done", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Check)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let ws = this.workspace_path();
+                                                    match backend::beads_close(&ws, &id_close, None, false)
+                                                    {
+                                                        Ok(_) => {
+                                                            if this
+                                                                .threads
+                                                                .get(this.active)
+                                                                .and_then(|t| {
+                                                                    t.active_bead_id.as_deref()
+                                                                })
+                                                                == Some(id_close.as_str())
+                                                            {
+                                                                this.beads_unpin_from_chat(cx);
+                                                            }
+                                                            this.refresh_beads_hub(cx);
+                                                            this.toast(
+                                                                format!("Closed `{id_close}`."),
+                                                                super::ToastKind::Success,
+                                                                cx,
+                                                            );
+                                                        }
+                                                        Err(e) => this.toast(
+                                                            e,
+                                                            super::ToastKind::Error,
+                                                            cx,
+                                                        ),
+                                                    }
+                                                })),
+                                        )
+                                })),
+                        )
+                        .into_any_element()
+                }
+                ChatBeadsTab::Memory => {
+                    let memories = snap
+                        .and_then(|s| s["memories"].as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    v_flex()
+                        .p_2()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .flex_none()
+                                        .child(Textarea::new(&self.beads_hub.chat_mem_key_input)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Textarea::new(&self.beads_hub.chat_mem_fact_input)),
+                                )
+                                .child(
+                                    HudButton::new("chat-beads-mem-save", "Save")
+                                        .accent(primary)
+                                        .primary()
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let key = this
+                                                .beads_hub
+                                                .chat_mem_key_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            let fact = this
+                                                .beads_hub
+                                                .chat_mem_fact_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            if !key.is_empty() && !fact.is_empty() {
+                                                this.beads_hub.chat_mem_key_input.update(
+                                                    cx,
+                                                    |s, cx| s.set_value("", window, cx),
+                                                );
+                                                this.beads_hub.chat_mem_fact_input.update(
+                                                    cx,
+                                                    |s, cx| s.set_value("", window, cx),
+                                                );
+                                                this.beads_remember_inline(&key, &fact, cx);
+                                            }
+                                        }))
+                                        .build(),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("chat-beads-mem-scroll")
+                                .max_h(px(200.))
+                                .overflow_y_scroll()
+                                .gap_1()
+                                .when(memories.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .px_2()
+                                            .py_3()
+                                            .text_caption()
+                                            .text_color(c::text_subtle())
+                                            .child("No Beads memories saved yet. Use /remember <key>: <fact>."),
+                                    )
+                                })
+                                .children(memories.into_iter().take(12).enumerate().map(
+                                    |(ix, m)| {
+                                        let key = m["key"].as_str().unwrap_or("").to_string();
+                                        let fact = m["fact"].as_str().unwrap_or("").to_string();
+                                        let cite = format!("[Beads Memory `{key}`]: {fact}");
+                                        h_flex()
+                                            .id(("chat-bead-mem", ix))
+                                            .w_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .items_start()
+                                            .chamfer_button()
+                                            .border_1()
+                                            .border_color(c::border().opacity(0.45))
+                                            .bg(HudMaterial::tile(c::surface(), primary, 0.0, 0.0))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO)
+                                                            .text_caption()
+                                                            .font_semibold()
+                                                            .text_color(primary)
+                                                            .truncate()
+                                                            .child(key),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_caption()
+                                                            .text_color(c::text_muted())
+                                                            .truncate()
+                                                            .child(fact),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new(("chat-bead-mem-cite", ix))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("+ Cite")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let cur = this
+                                                                .composer
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let next = if cur.trim().is_empty() {
+                                                                cite.clone()
+                                                            } else {
+                                                                format!("{cur}\n\n{cite}")
+                                                            };
+                                                            this.composer.update(cx, |s, cx| {
+                                                                s.set_value(next, window, cx);
+                                                                s.focus(window, cx);
+                                                            });
+                                                            this.beads_hub.chat_drawer_open = false;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                )),
+                        )
+                        .into_any_element()
+                }
+                ChatBeadsTab::Molecules => {
+                    let convoys = snap
+                        .and_then(|s| s["prime"]["convoys"].as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    v_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    HudButton::new("chat-beads-mol-feat", "+ Feature Delivery")
+                                        .accent(primary)
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.beads_pour_builtin("feature-delivery", cx);
+                                        }))
+                                        .build(),
+                                )
+                                .child(
+                                    HudButton::new("chat-beads-mol-bug", "+ Bugfix Triage")
+                                        .accent(primary)
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.beads_pour_builtin("bugfix-triage", cx);
+                                        }))
+                                        .build(),
+                                )
+                                .child(
+                                    HudButton::new("chat-beads-mol-sync", "Sync")
+                                        .icon(IconName::RefreshCw)
+                                        .accent(primary)
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let ws = this.workspace_path();
+                                            match backend::beads_sync(&ws) {
+                                                Ok(_) => {
+                                                    this.refresh_beads_hub(cx);
+                                                    this.toast(
+                                                        "Synced .beads/beads.jsonl.",
+                                                        super::ToastKind::Success,
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    this.toast(e, super::ToastKind::Error, cx)
+                                                }
+                                            }
+                                        }))
+                                        .build(),
+                                ),
+                        )
+                        .when(convoys.is_empty(), |d| {
+                            d.child(div().text_caption().text_color(c::text_subtle()).child(
+                                "No active molecules/convoys. Pour a workflow template above.",
+                            ))
+                        })
+                        .children(convoys.into_iter().take(6).map(|cv| {
+                            let id = cv["id"].as_str().unwrap_or("").to_string();
+                            let title = cv["title"].as_str().unwrap_or("").to_string();
+                            let done = cv["done"].as_u64().unwrap_or(0);
+                            let total = cv["total"].as_u64().unwrap_or(0);
+                            let ratio = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                            v_flex()
+                                .p_2()
+                                .gap_1()
+                                .chamfer_button()
+                                .border_1()
+                                .border_color(c::border().opacity(0.45))
+                                .bg(HudMaterial::tile(c::surface(), primary, 0.0, 0.0))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_caption()
+                                                .font_medium()
+                                                .text_color(c::text())
+                                                .truncate()
+                                                .child(format!("{id} · {title}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .text_color(primary)
+                                                .child(format!("{done}/{total}")),
+                                        ),
+                                )
+                                .child(hud_gauge_bar_animated(
+                                    ElementId::Name(
+                                        format!(
+                                            "chat-beads-convoy-{}-{}",
+                                            id, self.beads_hub.chat_drawer_gen
+                                        )
+                                        .into(),
+                                    ),
+                                    ratio,
+                                    4,
+                                    primary,
+                                    px(4.),
+                                ))
+                        }))
+                        .into_any_element()
+                }
+            }
+        };
+
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_3()
+            .pb_1p5()
+            .flex()
+            .justify_center()
+            .child(motion::drawer_rise(
+                ("chat-beads-drawer", self.beads_hub.chat_drawer_gen),
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .chamfer_modal()
+                    .border_1()
+                    .border_color(primary.opacity(0.45))
+                    .bg(HudMaterial::modal(c::elevated(), primary, 0.42, 0.78))
+                    .shadow_md()
+                    .child(header)
+                    .child(body),
+            ))
+            .into_any_element()
     }
 
     pub(crate) fn beads_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -259,15 +1652,22 @@ impl Workspace {
             .and_then(|s| s["prime"]["counts"]["closed"].as_u64())
             .unwrap_or(0);
 
+        let ratio = if total > 0 {
+            closed_count as f32 / total as f32
+        } else {
+            0.0
+        };
         let header = h_flex()
-            .h(px(40.))
+            .h(px(42.))
             .flex_none()
             .px_3()
             .gap_2()
-            .bg(c::surface())
+            .items_center()
+            .bg(HudMaterial::chrome_bar(c::surface(), c::purple(), false, 0.18))
             .border_b_1()
             .border_color(c::border())
             .text_xs()
+            .child(div().w(px(3.)).h(px(14.)).flex_none().bg(c::purple()))
             .child(
                 Icon::new(IconName::CircleCheck)
                     .xsmall()
@@ -279,39 +1679,26 @@ impl Workspace {
                     .text_color(c::text())
                     .child("Velum Beads · Rust Gas Town"),
             )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c::element())
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if initialized {
-                                c::green()
-                            } else {
-                                c::yellow()
-                            }),
+            .child(hud_badge(
+                "beads-hdr-status",
+                if initialized {
+                    format!(
+                        "{ready_count} READY · {in_prog} ACTIVE · {closed_count}/{total} DONE"
                     )
-                    .child(
-                        div()
-                            .text_color(if initialized {
-                                c::green()
-                            } else {
-                                c::yellow()
-                            })
-                            .child(if initialized {
-                                format!(
-                                    "{ready_count} ready · {in_prog} active · {closed_count}/{total} done"
-                                )
-                            } else {
-                                "Not initialized".to_string()
-                            }),
-                    ),
-            )
+                } else {
+                    "NOT INITIALIZED".to_string()
+                },
+                if initialized { c::green() } else { c::yellow() },
+                in_prog > 0,
+            ))
+            .when(initialized && total > 0, |row| {
+                row.child(div().w(px(72.)).child(hud_gauge_bar(
+                    ratio,
+                    8,
+                    c::purple(),
+                    px(7.),
+                )))
+            })
             .child(div().flex_1())
             .when(!initialized, |d| {
                 d.child(

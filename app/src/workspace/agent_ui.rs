@@ -11,6 +11,7 @@ use gpui_kit_assets::IconName as KitIcon;
 
 use crate::backend::{QueueRequest, Request};
 use crate::explorer;
+use crate::hud::{HudChamfer as _, HudMaterial};
 use crate::motion;
 use crate::palette as c;
 use crate::panels::bot_color;
@@ -61,7 +62,15 @@ pub(crate) fn phase_indicator(id: impl Into<ElementId>, phase: ModelPhase) -> An
 }
 
 /// Slash commands offered by the composer popup.
-const SLASH_COMMANDS: [(&str, &str); 8] = [
+const SLASH_COMMANDS: [(&str, &str); 13] = [
+    ("/beads", "Toggle inline Beads queue, memory & molecules"),
+    ("/bead", "Create & pin a new bead (/bead <title>)"),
+    ("/next", "Claim & work on the next ready bead"),
+    ("/done", "Close the active pinned bead (/done [summary])"),
+    (
+        "/remember",
+        "Save a durable Beads memory (/remember key: fact)",
+    ),
     ("/new", "Start a new agent thread"),
     ("/diff", "Open Source Control & Git Diff"),
     ("/terminal", "Toggle docked terminal"),
@@ -71,6 +80,10 @@ const SLASH_COMMANDS: [(&str, &str); 8] = [
     ("/stop", "Stop the active agent turn"),
     ("/checkpoint", "Restore the latest agent checkpoint"),
 ];
+
+fn slash_needs_arg(cmd: &str) -> bool {
+    matches!(cmd, "/bead" | "/remember")
+}
 
 fn slash_matches(input: &str) -> Vec<(&'static str, &'static str)> {
     let needle = input.trim_start().to_ascii_lowercase();
@@ -164,30 +177,31 @@ impl Workspace {
 
         let toolbar_frame_btn =
             |id: &'static str, icon: IconName, active: bool, tip: &'static str| {
+                let accent = c::accent();
                 div()
                     .id(id)
                     .w(px(28.))
                     .h(px(26.))
-                    .rounded(px(6.))
+                    .chamfer_badge()
                     .border_1()
                     .border_color(if active {
-                        c::accent().opacity(0.55)
+                        accent.opacity(0.65)
                     } else {
-                        c::border()
+                        c::border_strong()
                     })
                     .bg(if active {
-                        c::element_selected()
+                        HudMaterial::badge(c::element_selected(), accent, 0.65)
                     } else {
-                        c::surface()
+                        HudMaterial::badge(c::surface(), accent, 0.12)
                     })
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_color(if active { c::accent() } else { c::text_muted() })
-                    .hover(|s| {
-                        s.bg(c::element_hover())
-                            .border_color(c::border_strong())
+                    .text_color(if active { accent } else { c::text_muted() })
+                    .hover(move |s| {
+                        s.bg(HudMaterial::badge(c::element_hover(), accent, 0.50))
+                            .border_color(accent)
                             .text_color(c::text())
                     })
                     .tooltip(move |window, cx| {
@@ -202,7 +216,12 @@ impl Workspace {
             .gap_2()
             .items_center()
             .flex_none()
-            .bg(c::bg())
+            .bg(HudMaterial::chrome_bar(
+                c::surface(),
+                c::accent(),
+                false,
+                0.22,
+            ))
             .border_b_1()
             .border_color(c::border())
             // Left: Hermes-style framed active chat title pill (click switches chats, right-click or menu renames)
@@ -292,6 +311,7 @@ impl Workspace {
                         this.more_menu = false;
                         this.model_menu = false;
                         this.skills_menu = false;
+                        this.beads_hub.chat_drawer_open = false;
                         if opening {
                             if this.bots_view.is_none() {
                                 this.load_bots(cx);
@@ -781,7 +801,8 @@ impl Workspace {
             .pb_1()
             .flex()
             .justify_center()
-            .child(
+            .child(motion::dropdown_drop(
+                "thread-picker-drop",
                 v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
@@ -942,7 +963,7 @@ impl Workspace {
                                     .child("Esc to close"),
                             ),
                     ),
-            )
+            ))
             .into_any_element()
     }
 
@@ -1047,7 +1068,8 @@ impl Workspace {
             .pb_2()
             .flex()
             .justify_center()
-            .child(
+            .child(motion::drawer_rise(
+                "skills-menu-rise",
                 v_flex()
                     .id("skills-menu-scroll")
                     .w_full()
@@ -1062,7 +1084,7 @@ impl Workspace {
                     .bg(c::elevated())
                     .shadow_lg()
                     .children(rows),
-            )
+            ))
             .into_any_element()
     }
 
@@ -1324,7 +1346,7 @@ impl Workspace {
             .pb_2()
             .flex()
             .justify_center()
-            .child(card)
+            .child(motion::drawer_rise("model-menu-rise", card))
             .into_any_element()
     }
 
@@ -2183,9 +2205,17 @@ impl Workspace {
         if trimmed.starts_with('/') && !trimmed.contains(' ') {
             let matches = slash_matches(trimmed);
             let (cmd, _) = matches[self.suggestion_ix.min(matches.len() - 1)];
-            self.composer
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.try_run_slash_command(cmd, window, cx);
+            if slash_needs_arg(cmd) {
+                let prefill = format!("{cmd} ");
+                self.composer.update(cx, |s, cx| {
+                    s.set_value(prefill, window, cx);
+                    s.focus(window, cx);
+                });
+            } else {
+                self.composer
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.try_run_slash_command(cmd, window, cx);
+            }
         } else {
             let query = at_query(&raw).unwrap_or_default();
             let hits = explorer::filter_files(&self.workspace_files, query, 8);
@@ -2253,9 +2283,17 @@ impl Workspace {
                                 .when(ix == selected, |d| d.bg(c::element_selected()))
                                 .hover(|s| s.bg(c::element_hover()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.composer
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.try_run_slash_command(&run_cmd, window, cx);
+                                    if slash_needs_arg(&run_cmd) {
+                                        let prefill = format!("{run_cmd} ");
+                                        this.composer.update(cx, |s, cx| {
+                                            s.set_value(prefill, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                    } else {
+                                        this.composer
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.try_run_slash_command(&run_cmd, window, cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(
@@ -2408,17 +2446,30 @@ impl Workspace {
                     .filter(|e| !e.is_empty())
                     .map(|e| reasoning_label(&e));
 
+                let focus_accent = live_color.unwrap_or_else(c::accent);
+                let focus_energy = if live_color.is_some() {
+                    0.95
+                } else if composer_focused {
+                    0.82
+                } else {
+                    0.22
+                };
                 let card = v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded(px(14.))
+                    .chamfer_modal()
                     .border_1()
-                    .border_color(if composer_focused {
-                        c::accent().opacity(0.75)
+                    .border_color(if composer_focused || live_color.is_some() {
+                        focus_accent.opacity(0.85)
                     } else {
                         c::border_strong()
                     })
-                    .bg(c::elevated())
+                    .bg(HudMaterial::modal(
+                        c::elevated(),
+                        focus_accent,
+                        focus_energy,
+                        0.72,
+                    ))
                     .shadow_md()
                     .child(
                         div()
@@ -2606,12 +2657,54 @@ impl Workspace {
                                         this.model_menu = false;
                                         this.thread_picker_open = false;
                                         this.more_menu = false;
+                                        this.beads_hub.chat_drawer_open = false;
                                         if this.skills_menu {
                                             this.load_velum_skills(cx);
                                         }
                                         cx.notify();
                                     })),
                             )
+                            .child({
+                                let active_bead_id = self
+                                    .threads
+                                    .get(self.active)
+                                    .and_then(|t| t.active_bead_id.clone());
+                                let ready_count = self.beads_ready_count();
+                                let drawer_open = self.beads_hub.chat_drawer_open;
+                                let highlighted = drawer_open || active_bead_id.is_some();
+                                let label = if let Some(id) = active_bead_id.as_ref() {
+                                    Some(id.clone())
+                                } else if ready_count > 0 {
+                                    Some(ready_count.to_string())
+                                } else {
+                                    None
+                                };
+                                let tip = if let Some(id) = active_bead_id {
+                                    format!("Active Bead {id} — click to open Beads drawer (/beads)")
+                                } else if ready_count > 0 {
+                                    format!("{ready_count} ready bead(s) — click to open Beads drawer (/beads)")
+                                } else {
+                                    "Velum Beads queue & memory (/beads)".into()
+                                };
+                                div()
+                                    .radius_control()
+                                    .when(highlighted, |d| {
+                                        d.bg(c::accent().opacity(0.14))
+                                            .border_1()
+                                            .border_color(c::accent().opacity(0.45))
+                                    })
+                                    .child(
+                                        Button::new("composer-beads-picker")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::CircleCheck)
+                                            .when_some(label, |b, lbl| b.label(lbl))
+                                            .tooltip(tip)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_chat_beads_drawer(Some(window), cx);
+                                            })),
+                                    )
+                            })
                             .child(
                                 div()
                                     .radius_control()
@@ -2693,6 +2786,7 @@ impl Workspace {
                                         this.skills_menu = false;
                                         this.thread_picker_open = false;
                                         this.more_menu = false;
+                                        this.beads_hub.chat_drawer_open = false;
                                         cx.notify();
                                     }))
                                     .child(
@@ -2896,6 +2990,8 @@ impl Workspace {
             .unwrap_or_default()
             .to_owned();
 
+        let beads_welcome = self.beads_welcome_strip(cx);
+
         let starter_card = |ix: usize,
                             (title, sub, prompt, icon): (
             &'static str,
@@ -2903,18 +2999,25 @@ impl Workspace {
             &'static str,
             IconName,
         )| {
+            let card_accent = c::accent();
+            let surf = c::surface();
             v_flex()
                 .id(("welcome-starter", ix))
                 .flex_1()
                 .min_w_0()
-                .p_3()
-                .gap_1()
-                .radius_surface()
+                .h(px(74.))
+                .px_3()
+                .py_2p5()
+                .justify_between()
+                .chamfer_tile()
                 .border_1()
-                .border_color(c::border())
-                .bg(c::surface())
+                .border_color(c::border().opacity(0.60))
+                .bg(HudMaterial::tile(surf, card_accent, 0.0, 0.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
+                .hover(move |s| {
+                    s.bg(HudMaterial::tile(surf, card_accent, 0.85, 0.0))
+                        .border_color(card_accent.opacity(0.75))
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.composer.update(cx, |s, cx| {
                         s.set_value(prompt, window, cx);
@@ -2931,7 +3034,7 @@ impl Workspace {
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(Icon::new(icon).xsmall().text_color(c::accent()))
+                                .child(Icon::new(icon).xsmall().text_color(card_accent))
                                 .child(
                                     div()
                                         .text_label()
@@ -2943,28 +3046,18 @@ impl Workspace {
                         .child(
                             Icon::new(IconName::ArrowRight)
                                 .xsmall()
-                                .text_color(c::text_subtle()),
+                                .text_color(card_accent.opacity(0.8)),
                         ),
                 )
                 .child(div().text_caption().text_color(c::text_subtle()).child(sub))
         };
 
-        let quick_pill = |id: &'static str, label: &'static str, view: ViewKind| {
-            div()
-                .id(id)
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .border_1()
-                .border_color(c::border())
-                .bg(c::surface())
-                .cursor_pointer()
-                .hover(|s| s.bg(c::element_hover()).border_color(c::accent()))
-                .text_caption()
-                .font_medium()
-                .text_color(c::text_muted())
+        let quick_pill = |id: &'static str, label: &'static str, accent: Hsla, view: ViewKind| {
+            crate::hud::HudButton::new(id, label)
+                .accent(accent)
+                .compact()
                 .on_click(cx.listener(move |this, _, _, cx| this.open_view(view, cx)))
-                .child(label)
+                .build()
         };
 
         v_flex()
@@ -2973,7 +3066,7 @@ impl Workspace {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .bg(c::bg())
+            .bg(HudMaterial::stage(c::bg(), c::accent(), 0.58, 0.25))
             .items_center()
             .justify_center()
             .px_4()
@@ -2990,41 +3083,23 @@ impl Workspace {
                                     .flex_wrap()
                                     .gap_2()
                                     .items_center()
-                                    .child(
-                                        h_flex()
-                                            .px_2p5()
-                                            .py_0p5()
-                                            .gap_1p5()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(c::border())
-                                            .bg(c::surface())
-                                            .items_center()
-                                            .child(dot(c::accent()))
-                                            .child(
-                                                div()
-                                                    .text_caption()
-                                                    .font_medium()
-                                                    .text_color(c::text_muted())
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        self.active_provider().label(),
-                                                        self.model_label()
-                                                    )),
-                                            ),
-                                    )
+                                    .child(crate::hud::hud_badge(
+                                        "welcome-provider-badge",
+                                        format!(
+                                            "{} · {}",
+                                            self.active_provider().label(),
+                                            self.model_label()
+                                        ),
+                                        c::accent(),
+                                        false,
+                                    ))
                                     .when(!folder.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(c::element())
-                                                .font_family(MONO)
-                                                .text_caption()
-                                                .text_color(c::text_subtle())
-                                                .child(folder.clone()),
-                                        )
+                                        row.child(crate::hud::hud_badge(
+                                            "welcome-folder-badge",
+                                            folder.clone(),
+                                            c::purple(),
+                                            false,
+                                        ))
                                     }),
                             )
                             .child(
@@ -3038,40 +3113,91 @@ impl Workspace {
                                 div()
                                     .text_label()
                                     .text_color(c::text_subtle())
-                                    .child("Type @ to attach files, / for commands, or Steer mid-turn without interrupting."),
+                                    .child("Type @ for files, /bead or /next for Beads, or Steer mid-turn without interrupting."),
                             ),
                     )
+                    .child(motion::appear_stagger(
+                        "welcome-beads-stagger",
+                        0,
+                        40,
+                        6.0,
+                        div().child(beads_welcome),
+                    ))
                     .child(
                         v_flex()
-                            .gap_2()
-                            .child(
+                            .gap_2p5()
+                            .child(crate::hud::hud_section_header(
+                                "01",
+                                "Suggested",
+                                None,
+                                c::accent(),
+                            ))
+                            .child(motion::appear_stagger(
+                                "welcome-suggest-row-0",
+                                1,
+                                40,
+                                6.0,
                                 h_flex()
-                                    .gap_2()
+                                    .w_full()
+                                    .items_stretch()
+                                    .gap_2p5()
                                     .child(starter_card(0, STARTERS[0].clone()))
                                     .child(starter_card(1, STARTERS[1].clone())),
-                            )
-                            .child(
+                            ))
+                            .child(motion::appear_stagger(
+                                "welcome-suggest-row-1",
+                                2,
+                                40,
+                                6.0,
                                 h_flex()
-                                    .gap_2()
+                                    .w_full()
+                                    .items_stretch()
+                                    .gap_2p5()
                                     .child(starter_card(2, STARTERS[2].clone()))
                                     .child(starter_card(3, STARTERS[3].clone())),
-                            ),
+                            )),
                     )
                     .child(
                         h_flex()
                             .flex_wrap()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(
                                 div()
                                     .text_caption()
                                     .text_color(c::text_subtle())
-                                    .child("Quick open:"),
+                                    .child("Open"),
                             )
-                            .child(quick_pill("welcome-market", "Velum Market", ViewKind::Extensions))
-                            .child(quick_pill("welcome-routines", "Routines", ViewKind::Automations))
-                            .child(quick_pill("welcome-bots", "Bots Studio", ViewKind::Bots))
-                            .child(quick_pill("welcome-team", "Team Room", ViewKind::Team)),
+                            .child(quick_pill(
+                                "welcome-beads",
+                                "Beads",
+                                c::accent(),
+                                ViewKind::Beads,
+                            ))
+                            .child(quick_pill(
+                                "welcome-market",
+                                "Market",
+                                c::accent(),
+                                ViewKind::Extensions,
+                            ))
+                            .child(quick_pill(
+                                "welcome-routines",
+                                "Routines",
+                                c::accent(),
+                                ViewKind::Automations,
+                            ))
+                            .child(quick_pill(
+                                "welcome-bots",
+                                "Bots",
+                                c::accent(),
+                                ViewKind::Bots,
+                            ))
+                            .child(quick_pill(
+                                "welcome-team",
+                                "Team",
+                                c::accent(),
+                                ViewKind::Team,
+                            )),
                     )
                     .children(notices.into_iter().map(|(text, error)| {
                         h_flex()
@@ -3096,6 +3222,7 @@ impl Workspace {
             .size_full()
             .bg(c::bg())
             .child(self.agent_toolbar(cx))
+            .child(self.beads_chat_strip(cx))
             .child(self.thread_picker_menu(cx))
             .child(self.more_menu_panel(cx))
             .child(if self.conversation_is_empty() {
@@ -3111,6 +3238,7 @@ impl Workspace {
             .child(self.status_monitor_panel(cx))
             .child(self.queue_panel(cx))
             .child(self.composer_suggestions(cx))
+            .child(self.beads_chat_drawer(cx))
             .child(self.skills_menu(cx))
             .child(self.model_menu(cx))
             .child(self.composer(window, cx))

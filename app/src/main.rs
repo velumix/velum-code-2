@@ -10,6 +10,7 @@ mod ext_host;
 mod extensions;
 mod forge;
 mod gpu_viewport;
+mod hud;
 mod jupyter;
 mod languages;
 mod lsp;
@@ -133,6 +134,7 @@ fn tail_lines(text: &str, n: usize) -> String {
 /// one of the panels reachable from the sidebar footer.
 #[derive(Clone, Copy, PartialEq)]
 enum ViewKind {
+    Dashboard,
     Editor,
     Notebook,
     Colab,
@@ -156,7 +158,10 @@ impl ViewKind {
     /// active, the left sidebar automatically steps aside so the opened view
     /// gets clean space instead of leaving Explorer/Search/Threads dangling.
     pub(crate) fn is_studio_panel(self) -> bool {
-        !matches!(self, Self::Editor | Self::Notebook | Self::Chat)
+        !matches!(
+            self,
+            Self::Editor | Self::Notebook | Self::Chat | Self::Dashboard
+        )
     }
 }
 
@@ -288,6 +293,8 @@ struct Workspace {
     sidebar_mode: SidebarMode,
     agent_dock_open: bool,
     view: ViewKind,
+    /// Monotonic generation bumped on every view transition so entrance tweens replay cleanly.
+    view_gen: u64,
     /// User-chosen workspace folder override (persisted in `settings.gpui`).
     workspace_override: Option<String>,
     /// Shared workspace LSP manager feeding both editor panes.
@@ -1662,6 +1669,7 @@ impl Workspace {
             sidebar_mode: SidebarMode::Files,
             agent_dock_open: true,
             view: ViewKind::Editor,
+            view_gen: 0,
             workspace_override: None,
             lsp: lsp_manager,
             editor,
@@ -1983,6 +1991,7 @@ impl Workspace {
         this.load_branch(cx);
         this.refresh_file_index(cx);
         this.scan_toolchains(cx);
+        this.refresh_beads_hub(cx);
         this
     }
 }
@@ -2008,6 +2017,10 @@ impl Render for Workspace {
             .update(cx, |f, cx| f.set_obscured(forge_obscured, cx));
 
         let center: AnyElement = match self.view {
+            ViewKind::Dashboard => v_flex()
+                .size_full()
+                .child(self.dashboard_panel(cx))
+                .into_any_element(),
             ViewKind::Editor => {
                 let split = h_resizable("editor-preview-split")
                     .child(
@@ -2101,6 +2114,15 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.settings_panel(cx))
                 .into_any_element(),
+        };
+        let center: AnyElement = if matches!(self.view, ViewKind::Editor | ViewKind::Forge) {
+            center
+        } else {
+            motion::view_enter(
+                ("view-enter", self.view_gen),
+                div().size_full().child(center),
+            )
+            .into_any_element()
         };
         let show_sidebar = self.sidebar_open && !self.view.is_studio_panel();
         let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;
@@ -2480,6 +2502,7 @@ impl Workspace {
                         self.view = ViewKind::Editor;
                         self.preview_open = true;
                     }
+                    "dashboard" => self.show_view(ViewKind::Dashboard, cx),
                     "kanban" => self.show_view(ViewKind::Kanban, cx),
                     "bots" => self.show_view(ViewKind::Bots, cx),
                     "team" => self.show_view(ViewKind::Team, cx),

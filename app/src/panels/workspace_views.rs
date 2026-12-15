@@ -10,6 +10,7 @@ use gpui_component::{
 
 use super::{excerpt, COLUMNS};
 use crate::backend::{self, KanbanRequest, MemoryRequest};
+use crate::hud::{HudChamfer as _, HudMaterial};
 use crate::ui::UiStyled as _;
 use crate::workspace::ToastKind;
 use crate::{markdown_style, palette as c, Entry, Workspace, MONO};
@@ -265,30 +266,39 @@ impl Workspace {
                             .map(|(pos, card)| (pos, card.clone()))
                             .collect();
                         let count = cards.len();
+                        let col_accent = match col_ix {
+                            0 => c::accent(),
+                            1 => c::yellow(),
+                            2 => c::purple(),
+                            _ => c::green(),
+                        };
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .radius_surface()
+                            .chamfer_panel()
                             .border_1()
-                            .border_color(c::border())
-                            .bg(c::surface())
+                            .border_color(c::border_strong())
+                            .bg(HudMaterial::panel(c::surface(), col_accent, 0.45, 0.65))
                             .child(
                                 h_flex()
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_1()
+                                    .px_2p5()
+                                    .py_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(c::border().opacity(0.6))
                                     .text_meta()
                                     .font_semibold()
-                                    .text_color(c::text_muted())
+                                    .text_color(c::text())
+                                    .child(div().w(px(3.)).h(px(12.)).flex_none().bg(col_accent))
                                     .child(div().flex_1().child(*label))
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .rounded_full()
-                                            .bg(c::element())
-                                            .child(count.to_string()),
-                                    ),
+                                    .child(crate::hud::hud_badge(
+                                        ("kanban-cnt", col_ix),
+                                        count.to_string(),
+                                        col_accent,
+                                        false,
+                                    )),
                             )
                             .child(
                                 v_flex()
@@ -497,17 +507,30 @@ impl Workspace {
                             format!(" · {}", note.meta.tags.join(", "))
                         }
                     );
+                    let note_accent = if note.meta.pinned {
+                        c::yellow()
+                    } else if expanded {
+                        c::accent()
+                    } else {
+                        c::green()
+                    };
                     let mut row = v_flex()
                         .id(("note", ix))
-                        .radius_surface()
+                        .chamfer_tile()
                         .border_1()
                         .border_color(if expanded {
-                            c::border_strong()
+                            note_accent.opacity(0.75)
                         } else {
-                            c::border()
+                            c::border_strong()
                         })
-                        .bg(c::surface())
+                        .bg(HudMaterial::tile(
+                            c::surface(),
+                            note_accent,
+                            if expanded { 0.45 } else { 0.0 },
+                            0.0,
+                        ))
                         .p_3()
+                        .pl(px(14.))
                         .gap_1()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -658,10 +681,10 @@ impl Workspace {
                 .p_3()
                 .gap_2()
                 .flex_none()
-                .radius_surface()
-                .bg(c::surface())
+                .chamfer_panel()
+                .bg(HudMaterial::panel(c::surface(), c::purple(), 0.34, 0.75))
                 .border_1()
-                .border_color(c::border())
+                .border_color(c::border_strong())
                 .child(
                     div()
                         .text_label()
@@ -795,10 +818,19 @@ impl Workspace {
                 .p_3()
                 .gap_2()
                 .flex_none()
-                .radius_surface()
-                .bg(c::surface())
+                .chamfer_panel()
+                .bg(HudMaterial::panel(
+                    c::surface(),
+                    if reflecting { c::accent() } else { c::green() },
+                    0.34,
+                    0.75,
+                ))
                 .border_1()
-                .border_color(if reflecting { c::accent() } else { c::border() })
+                .border_color(if reflecting {
+                    c::accent()
+                } else {
+                    c::border_strong()
+                })
                 .child(
                     h_flex()
                         .items_center()

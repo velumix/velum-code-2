@@ -24,8 +24,14 @@ impl Workspace {
         } else {
             kind
         };
+        self.view_gen = self.view_gen.wrapping_add(1);
         self.panel_error = None;
         match self.view {
+            ViewKind::Dashboard => {
+                self.refresh_forge_status(cx);
+                self.refresh_beads_hub(cx);
+                self.load_velum_skills(cx);
+            }
             ViewKind::Colab => self.refresh_colab_hub(cx),
             ViewKind::Forge => self.open_forge_view(cx),
             ViewKind::Gojo => self.open_gojo_view(cx),
@@ -240,6 +246,7 @@ impl Workspace {
         if view != ViewKind::Chat && view != ViewKind::Editor {
             self.view = view;
         }
+        self.refresh_beads_hub(cx);
     }
 
     /// Starts a fresh chat (Ctrl+N or "New chat"), reveals the chat pane, and focuses the composer.
@@ -248,6 +255,7 @@ impl Workspace {
         self.more_menu = false;
         self.model_menu = false;
         self.skills_menu = false;
+        self.beads_hub.chat_drawer_open = false;
         self.chat_title_editing = false;
         if self.view.is_studio_panel() {
             self.view = ViewKind::Chat;
@@ -513,48 +521,89 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match cmd.trim().to_ascii_lowercase().as_str() {
-            "/new" => {
+        let trimmed = cmd.trim();
+        let (head, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((h, r)) => (h.to_ascii_lowercase(), r.trim()),
+            None => (trimmed.to_ascii_lowercase(), ""),
+        };
+        match head.as_str() {
+            "/new" if rest.is_empty() => {
                 self.new_thread(cx);
                 true
             }
-            "/diff" => {
+            "/diff" if rest.is_empty() => {
                 self.show_view(ViewKind::Diff, cx);
                 true
             }
-            "/terminal" => {
+            "/terminal" if rest.is_empty() => {
                 self.toggle_terminal(window, cx);
                 true
             }
-            "/search" => {
+            "/search" if rest.is_empty() => {
                 self.open_workspace_search(window, cx);
                 true
             }
-            "/colab" => {
+            "/colab" if rest.is_empty() => {
                 self.show_view(ViewKind::Colab, cx);
                 true
             }
-            "/forge" => {
+            "/forge" if rest.is_empty() => {
                 self.show_view(ViewKind::Forge, cx);
                 true
             }
-            "/gojo" => {
+            "/gojo" if rest.is_empty() => {
                 self.show_view(ViewKind::Gojo, cx);
                 true
             }
             "/beads" => {
-                self.show_view(ViewKind::Beads, cx);
+                if rest.eq_ignore_ascii_case("hub") || rest.eq_ignore_ascii_case("full") {
+                    self.show_view(ViewKind::Beads, cx);
+                } else {
+                    self.toggle_chat_beads_drawer(Some(window), cx);
+                }
                 true
             }
-            "/kernel" => {
+            "/bead" => {
+                if rest.is_empty() {
+                    self.open_chat_beads_drawer_tab(super::ChatBeadsTab::Queue, Some(window), cx);
+                } else {
+                    self.beads_quick_create_in_chat(rest.to_string(), true, cx);
+                }
+                true
+            }
+            "/next" if rest.is_empty() => {
+                self.beads_claim_next_in_chat(window, cx);
+                true
+            }
+            "/done" => {
+                let summary = (!rest.is_empty()).then(|| rest.to_string());
+                self.beads_close_active_in_chat(summary, cx);
+                true
+            }
+            "/remember" => {
+                if let Some((key, fact)) = rest
+                    .split_once(':')
+                    .or_else(|| rest.split_once(char::is_whitespace))
+                {
+                    let key = key.trim();
+                    let fact = fact.trim();
+                    if !key.is_empty() && !fact.is_empty() {
+                        self.beads_remember_inline(key, fact, cx);
+                        return true;
+                    }
+                }
+                self.open_chat_beads_drawer_tab(super::ChatBeadsTab::Memory, Some(window), cx);
+                true
+            }
+            "/kernel" if rest.is_empty() => {
                 self.open_kernel_picker(window, cx);
                 true
             }
-            "/stop" => {
+            "/stop" if rest.is_empty() => {
                 self.stop(cx);
                 true
             }
-            "/checkpoint" => {
+            "/checkpoint" if rest.is_empty() => {
                 self.restore_last_checkpoint(Some(window), cx);
                 true
             }
@@ -628,10 +677,7 @@ impl Workspace {
             );
             return;
         }
-        if text.starts_with('/')
-            && !text.contains(' ')
-            && self.try_run_slash_command(&text, window, cx)
-        {
+        if text.starts_with('/') && self.try_run_slash_command(&text, window, cx) {
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             cx.notify();
@@ -656,7 +702,13 @@ impl Workspace {
             self.push(self.active, note, cx);
             return;
         };
-        // Attached paths ride at the top of the prompt as @references.
+        // Attached paths ride at the top of the prompt as @references, and a
+        // pinned Active Bead carries a concise focus line so the agent stays
+        // synced with the workspace Beads graph.
+        let active_bead_prefix = self
+            .active_bead_info()
+            .filter(|info| !text.contains(info.id.as_str()))
+            .map(|info| format!("[Active Bead `{}`: {}]", info.id, info.title));
         let pending = std::mem::take(&mut self.threads[self.active].pending_context);
         let text = if pending.is_empty() {
             text
@@ -671,6 +723,11 @@ impl Workspace {
             } else {
                 format!("{refs}\n\n{text}")
             }
+        };
+        let text = match active_bead_prefix {
+            Some(prefix) if !text.is_empty() => format!("{prefix}\n\n{text}"),
+            Some(prefix) => prefix,
+            None => text,
         };
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1358,8 +1415,10 @@ impl Workspace {
                         cx,
                     );
                 }
-                // Pull any files the agent edited on disk into unmodified tabs & Explorer.
+                // Pull any files the agent edited on disk into unmodified tabs & Explorer,
+                // and refresh the live Beads graph so claims/closes/memories appear in Chat.
                 self.sync_disk_changes(None, cx);
+                self.refresh_beads_hub(cx);
                 if let Some(target_ref) = self.inline_edit_pending_ref.take() {
                     self.inline_edit_diff_ready = Some(target_ref);
                 }

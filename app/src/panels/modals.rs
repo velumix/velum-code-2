@@ -11,6 +11,8 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as KitIcon;
 
+use crate::hud::{HudChamfer as _, HudMaterial};
+use crate::motion;
 use crate::ui::UiStyled as _;
 use crate::{palette as c, ProblemsFilter, SymbolMode, Workspace, CONTENT_WIDTH, MONO};
 
@@ -143,84 +145,88 @@ impl Workspace {
                 .collect()
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .px_6()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_quick_open(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w(px(580.))
-                    .max_w_full()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .px_1()
-                            .child(Icon::new(IconName::Search).small().text_color(c::accent()))
-                            .child(
-                                div().flex_1().child(
-                                    Textarea::new(&self.quick_open_query)
-                                        .appearance(false)
-                                        .bordered(false),
+        motion::backdrop_fade(
+            "modal-quick-open-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .px_6()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_quick_open(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-quick-open-sheet",
+                    v_flex()
+                        .w(px(580.))
+                        .max_w_full()
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent().opacity(0.70))
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.85, 0.80))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_2()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .px_1()
+                                .child(Icon::new(IconName::Search).small().text_color(c::accent()))
+                                .child(
+                                    div().flex_1().child(
+                                        Textarea::new(&self.quick_open_query)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("quick-open-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(KitIcon::X)
+                                        .tooltip("Close (Esc)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_quick_open(window, cx);
+                                        })),
                                 ),
-                            )
-                            .child(
-                                Button::new("quick-open-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(KitIcon::X)
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_quick_open(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().h(px(1.)).bg(c::border()))
-                    .when(self.quick_open_loading && rows.is_empty(), |d| {
-                        d.child(crate::motion::loading_rows(
-                            "quick-open-loading",
-                            "Indexing workspace files…",
-                            4,
-                        ))
-                    })
-                    .when(!self.quick_open_loading && rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("No matching files in this workspace."),
                         )
-                    })
-                    .child(
-                        v_flex()
-                            .id("quick-open-scroll")
-                            .max_h(px(360.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.modal_scroll)
-                            .gap_0p5()
-                            .children(rows),
-                    ),
-            )
-            .into_any_element()
+                        .child(div().h(px(1.)).bg(c::border()))
+                        .when(self.quick_open_loading && rows.is_empty(), |d| {
+                            d.child(crate::motion::loading_rows(
+                                "quick-open-loading",
+                                "Indexing workspace files…",
+                                4,
+                            ))
+                        })
+                        .when(!self.quick_open_loading && rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child("No matching files in this workspace."),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .id("quick-open-scroll")
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.modal_scroll)
+                                .gap_0p5()
+                                .children(rows),
+                        ),
+                )),
+        )
+        .into_any_element()
     }
 
     /// Floating Go-to-Symbol modal (`Ctrl+Shift+O` document outline / `Ctrl+T` workspace symbols).
@@ -329,27 +335,30 @@ impl Workspace {
                 .child(label)
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .px_6()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_symbol_picker(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w(px(620.))
-                    .max_w_full()
-                    .radius_surface()
+        motion::backdrop_fade(
+            "modal-symbol-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .px_6()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_symbol_picker(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-symbol-sheet",
+                    v_flex()
+                        .w(px(620.))
+                        .max_w_full()
+                    .chamfer_modal()
                     .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
+                    .border_color(c::accent().opacity(0.70))
+                    .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.85, 0.80))
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -433,8 +442,9 @@ impl Workspace {
                             .gap_0p5()
                             .children(rows),
                     ),
-            )
-            .into_any_element()
+                )),
+        )
+        .into_any_element()
     }
 
     /// Floating Inline AI Edit prompt (`Ctrl+K`) anchored over the active editor.
@@ -465,128 +475,132 @@ impl Workspace {
             self.model_label()
         );
 
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .px_6()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_inline_edit(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w(px(640.))
-                    .max_w_full()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::accent())
-                    .bg(c::elevated())
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2p5()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Icon::new(IconName::Bot).small().text_color(c::accent()))
-                            .child(
-                                div()
-                                    .text_meta()
-                                    .font_semibold()
-                                    .text_color(c::text())
-                                    .child("INLINE AI EDIT (Ctrl+K)"),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .radius_control()
-                                    .bg(c::element())
-                                    .text_meta()
-                                    .text_color(c::accent())
-                                    .truncate()
-                                    .child(target_label),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("inline-edit-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(KitIcon::X)
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_inline_edit(window, cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(preview_snippet, |d, snippet| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1p5()
-                                .radius_control()
-                                .bg(c::editor_dark())
-                                .border_1()
-                                .border_color(c::border())
-                                .font_family(crate::MONO)
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child(snippet),
+        motion::backdrop_fade(
+            "modal-inline-edit-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .px_6()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_inline_edit(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-inline-edit-sheet",
+                    v_flex()
+                        .w(px(640.))
+                        .max_w_full()
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent())
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.95, 0.85))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_2p5()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(Icon::new(IconName::Bot).small().text_color(c::accent()))
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .font_semibold()
+                                        .text_color(c::text())
+                                        .child("INLINE AI EDIT (Ctrl+K)"),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .radius_control()
+                                        .bg(c::element())
+                                        .text_meta()
+                                        .text_color(c::accent())
+                                        .truncate()
+                                        .child(target_label),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("inline-edit-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(KitIcon::X)
+                                        .tooltip("Close")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_inline_edit(window, cx);
+                                        })),
+                                ),
                         )
-                    })
-                    .child(
-                        div()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::bg())
-                            .px_2()
-                            .py_1()
-                            .child(
-                                Textarea::new(&self.inline_edit_input)
-                                    .appearance(false)
-                                    .bordered(false),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
+                        .when_some(preview_snippet, |d, snippet| {
+                            d.child(
                                 div()
-                                    .flex_1()
-                                    .truncate()
+                                    .px_2()
+                                    .py_1p5()
+                                    .radius_control()
+                                    .bg(c::editor_dark())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .font_family(crate::MONO)
                                     .text_meta()
-                                    .text_color(c::text_subtle())
-                                    .child(format!("Sending via {provider_hint}")),
+                                    .text_color(c::text_muted())
+                                    .child(snippet),
                             )
-                            .child(
-                                Button::new("inline-edit-cancel")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_inline_edit(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("inline-edit-submit")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Bot)
-                                    .label("Apply with Agent")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_inline_edit(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    Textarea::new(&self.inline_edit_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child(format!("Sending via {provider_hint}")),
+                                )
+                                .child(
+                                    Button::new("inline-edit-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_inline_edit(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("inline-edit-submit")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::Bot)
+                                        .label("Apply with Agent")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_inline_edit(window, cx);
+                                        })),
+                                ),
+                        ),
+                )),
+        )
+        .into_any_element()
     }
 
     /// Floating Go-to-Line modal (`Ctrl+G`) supporting `line` and `line:col`.
@@ -599,90 +613,94 @@ impl Workspace {
             Some(total) => format!("Type line or line:col (1–{total}) — Enter jumps, Esc cancels"),
             None => "Open a file to jump to a line.".into(),
         };
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .px_6()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_goto_line(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w(px(420.))
-                    .max_w_full()
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .px_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_caption()
-                                    .font_semibold()
-                                    .text_color(c::text_muted())
-                                    .child("GO TO LINE (Ctrl+G)"),
-                            )
-                            .child(
-                                Button::new("goto-line-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(KitIcon::X)
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_goto_line(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::bg())
-                            .child(
-                                div().flex_1().child(
-                                    Textarea::new(&self.goto_line_query)
-                                        .appearance(false)
-                                        .bordered(false),
+        motion::backdrop_fade(
+            "modal-goto-line-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .px_6()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_goto_line(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-goto-line-sheet",
+                    v_flex()
+                        .w(px(420.))
+                        .max_w_full()
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent().opacity(0.70))
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.85, 0.80))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_2()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .px_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(c::text_muted())
+                                        .child("GO TO LINE (Ctrl+G)"),
+                                )
+                                .child(
+                                    Button::new("goto-line-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(KitIcon::X)
+                                        .tooltip("Close (Esc)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_goto_line(window, cx);
+                                        })),
                                 ),
-                            )
-                            .child(
-                                Button::new("goto-line-go")
-                                    .primary()
-                                    .xsmall()
-                                    .label("Go")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_goto_line(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_1()
-                            .text_meta()
-                            .text_color(c::text_subtle())
-                            .child(hint),
-                    ),
-            )
-            .into_any_element()
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .child(
+                                    div().flex_1().child(
+                                        Textarea::new(&self.goto_line_query)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("goto-line-go")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Go")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_goto_line(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .text_meta()
+                                .text_color(c::text_subtle())
+                                .child(hint),
+                        ),
+                )),
+        )
+        .into_any_element()
     }
 
     /// Floating `Ctrl+.` LSP Quick Fix / Code Actions modal.
@@ -745,81 +763,87 @@ impl Workspace {
             })
             .collect();
 
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(58.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w(px(520.))
-                    .max_w(px(640.))
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_caption()
-                                    .font_semibold()
-                                    .text_color(c::text_muted())
-                                    .child("QUICK FIX & CODE ACTIONS (Ctrl+.) · Up/Down, Enter"),
-                            )
-                            .child(
-                                Button::new("quick-fix-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(KitIcon::X)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.quick_fix_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(self.quick_fix_loading, |d| {
-                        d.child(crate::motion::loading_rows(
-                            "quick-fix-loading",
-                            "Querying language server code actions…",
-                            3,
-                        ))
-                    })
-                    .when(!self.quick_fix_loading && rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("No quick fixes or refactorings available at cursor."),
+        motion::backdrop_fade(
+            "modal-quick-fix-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(58.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-quick-fix-sheet",
+                    v_flex()
+                        .w(px(520.))
+                        .max_w(px(640.))
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent().opacity(0.70))
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.85, 0.80))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_2()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(c::text_muted())
+                                        .child(
+                                            "QUICK FIX & CODE ACTIONS (Ctrl+.) · Up/Down, Enter",
+                                        ),
+                                )
+                                .child(
+                                    Button::new("quick-fix-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(KitIcon::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.quick_fix_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
-                    })
-                    .child(
-                        v_flex()
-                            .id("quick-fix-scroll")
-                            .max_h(px(300.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.modal_scroll)
-                            .gap_0p5()
-                            .children(rows),
-                    ),
-            )
-            .into_any_element()
+                        .when(self.quick_fix_loading, |d| {
+                            d.child(crate::motion::loading_rows(
+                                "quick-fix-loading",
+                                "Querying language server code actions…",
+                                3,
+                            ))
+                        })
+                        .when(!self.quick_fix_loading && rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child("No quick fixes or refactorings available at cursor."),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .id("quick-fix-scroll")
+                                .max_h(px(300.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.modal_scroll)
+                                .gap_0p5()
+                                .children(rows),
+                        ),
+                )),
+        )
+        .into_any_element()
     }
 
     /// Floating LSP Find All References picker (`Shift+F12`).
@@ -881,87 +905,94 @@ impl Workspace {
             })
             .collect();
 
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .px_6()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .px_1()
-                            .gap_2()
-                            .child(
+        motion::backdrop_fade(
+            "modal-refs-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .px_6()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-refs-sheet",
+                    v_flex()
+                        .w_full()
+                        .max_w(px(CONTENT_WIDTH))
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent().opacity(0.70))
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.85, 0.80))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_2()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .px_1()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_meta()
+                                        .font_semibold()
+                                        .text_color(c::text_muted())
+                                        .child(format!(
+                                            "REFERENCES ({})",
+                                            self.references_items.len()
+                                        )),
+                                )
+                                .child(
+                                    Button::new("references-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(KitIcon::X)
+                                        .tooltip("Close (Esc)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_all_overlays(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(div().h(px(1.)).bg(c::border()))
+                        .when(self.references_loading, |d| {
+                            d.child(
                                 div()
-                                    .flex_1()
+                                    .px_2()
+                                    .py_2()
                                     .text_meta()
-                                    .font_semibold()
                                     .text_color(c::text_muted())
-                                    .child(format!("REFERENCES ({})", self.references_items.len())),
+                                    .child("Searching language server references…"),
                             )
-                            .child(
-                                Button::new("references-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(KitIcon::X)
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_all_overlays(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().h(px(1.)).bg(c::border()))
-                    .when(self.references_loading, |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("Searching language server references…"),
-                        )
-                    })
-                    .when(!self.references_loading && rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("No references found at cursor."),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .id("references-scroll")
-                            .max_h(px(360.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.modal_scroll)
-                            .gap_0p5()
-                            .children(rows),
-                    ),
-            )
-            .into_any_element()
+                        })
+                        .when(!self.references_loading && rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child("No references found at cursor."),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .id("references-scroll")
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.modal_scroll)
+                                .gap_0p5()
+                                .children(rows),
+                        ),
+                )),
+        )
+        .into_any_element()
     }
 
     /// Floating Workspace Problems panel (`Ctrl+Shift+M`) with severity filters
@@ -1062,114 +1093,118 @@ impl Workspace {
             }))
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .pt(px(46.))
-            .flex()
-            .items_start()
-            .justify_center()
-            .px_6()
-            .bg(c::overlay())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .radius_surface()
-                    .border_1()
-                    .border_color(c::border_strong())
-                    .bg(c::elevated())
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .px_1()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_meta()
-                                    .font_semibold()
-                                    .text_color(c::text_muted())
-                                    .child("PROBLEMS"),
-                            )
-                            .child(filter_pill(
-                                "prob-filter-all",
-                                format!("All ({total_all})"),
-                                ProblemsFilter::All,
-                                self.problems_filter == ProblemsFilter::All,
-                            ))
-                            .child(filter_pill(
-                                "prob-filter-err",
-                                format!("Errors ({total_err})"),
-                                ProblemsFilter::Errors,
-                                self.problems_filter == ProblemsFilter::Errors,
-                            ))
-                            .child(filter_pill(
-                                "prob-filter-warn",
-                                format!("Warnings ({total_warn})"),
-                                ProblemsFilter::Warnings,
-                                self.problems_filter == ProblemsFilter::Warnings,
-                            ))
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("problems-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(KitIcon::X)
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_all_overlays(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .px_2()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::bg())
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .xsmall()
-                                    .text_color(c::text_subtle()),
-                            )
-                            .child(
-                                div().flex_1().child(
-                                    Textarea::new(&self.problems_query)
-                                        .appearance(false)
-                                        .bordered(false),
+        motion::backdrop_fade(
+            "modal-problems-scrim",
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(46.))
+                .flex()
+                .items_start()
+                .justify_center()
+                .px_6()
+                .bg(c::overlay())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_all_overlays(window, cx)),
+                )
+                .child(motion::sheet_enter(
+                    "modal-problems-sheet",
+                    v_flex()
+                        .w_full()
+                        .max_w(px(CONTENT_WIDTH))
+                        .chamfer_modal()
+                        .border_1()
+                        .border_color(c::accent().opacity(0.70))
+                        .bg(HudMaterial::modal(c::elevated(), c::accent(), 0.85, 0.80))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .p_2()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .px_1()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_meta()
+                                        .font_semibold()
+                                        .text_color(c::text_muted())
+                                        .child("PROBLEMS"),
+                                )
+                                .child(filter_pill(
+                                    "prob-filter-all",
+                                    format!("All ({total_all})"),
+                                    ProblemsFilter::All,
+                                    self.problems_filter == ProblemsFilter::All,
+                                ))
+                                .child(filter_pill(
+                                    "prob-filter-err",
+                                    format!("Errors ({total_err})"),
+                                    ProblemsFilter::Errors,
+                                    self.problems_filter == ProblemsFilter::Errors,
+                                ))
+                                .child(filter_pill(
+                                    "prob-filter-warn",
+                                    format!("Warnings ({total_warn})"),
+                                    ProblemsFilter::Warnings,
+                                    self.problems_filter == ProblemsFilter::Warnings,
+                                ))
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("problems-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(KitIcon::X)
+                                        .tooltip("Close (Esc)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_all_overlays(window, cx);
+                                        })),
                                 ),
-                            ),
-                    )
-                    .when(rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_3()
-                                .text_meta()
-                                .text_color(c::text_muted())
-                                .child("No matching problems."),
                         )
-                    })
-                    .child(
-                        v_flex()
-                            .id("problems-scroll")
-                            .max_h(px(360.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.modal_scroll)
-                            .gap_0p5()
-                            .children(rows),
-                    ),
-            )
-            .into_any_element()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .px_2()
+                                .radius_control()
+                                .border_1()
+                                .border_color(c::border_strong())
+                                .bg(c::bg())
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .xsmall()
+                                        .text_color(c::text_subtle()),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        Textarea::new(&self.problems_query)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                ),
+                        )
+                        .when(rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .py_3()
+                                    .text_meta()
+                                    .text_color(c::text_muted())
+                                    .child("No matching problems."),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .id("problems-scroll")
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.modal_scroll)
+                                .gap_0p5()
+                                .children(rows),
+                        ),
+                )),
+        )
+        .into_any_element()
     }
 }

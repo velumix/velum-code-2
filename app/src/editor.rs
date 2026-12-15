@@ -2458,75 +2458,133 @@ impl EditorPane {
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::hud::{hud_badge, HudButton, HudMaterial, HudStage};
+
+        let shortcut_chip = |keys: &'static str, desc: &'static str| {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .h(px(28.))
+                .px_2p5()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(c::border().opacity(0.55))
+                .bg(HudMaterial::badge(c::surface(), c::accent(), 0.10))
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(c::text_subtle())
+                        .truncate()
+                        .child(desc),
+                )
+                .child(
+                    div()
+                        .font_family(crate::MONO)
+                        .text_caption()
+                        .font_medium()
+                        .text_color(c::accent())
+                        .flex_none()
+                        .child(keys),
+                )
+        };
+
+        let stage = HudStage::new(
+            "Workspace",
+            "Velum Code 2.0",
+            format!(
+                "Tree-sitter syntax highlighting across 36 languages · {}",
+                c::theme_name()
+            ),
+        )
+        .accent(c::accent())
+        .badge(hud_badge("editor-empty-ready", "Ready", c::green(), false))
+        .action(
+            HudButton::new("empty-quick-open", "Quick Open")
+                .icon(IconName::Search)
+                .meta("Ctrl+P")
+                .accent(c::accent())
+                .primary()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(EditorEvent::OpenQuickFile);
+                }))
+                .build(),
+        )
+        .action(
+            HudButton::new("empty-open-file", "Open File…")
+                .icon(IconName::FileText)
+                .accent(c::green())
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(EditorEvent::OpenFilePicker);
+                }))
+                .build(),
+        )
+        .action(
+            HudButton::new("empty-focus-agent", "Focus Agent")
+                .icon(IconName::Bot)
+                .accent(c::purple())
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(EditorEvent::FocusAgent);
+                }))
+                .build(),
+        )
+        .build();
+
         v_flex()
             .flex_1()
             .size_full()
-            .bg(c::editor_dark())
+            .bg(HudMaterial::stage(
+                c::editor_dark(),
+                c::accent(),
+                0.45,
+                0.30,
+            ))
             .items_center()
             .justify_center()
-            .gap_4()
             .p_6()
             .child(
                 v_flex()
-                    .items_center()
-                    .gap_1()
+                    .w_full()
+                    .max_w(px(560.))
+                    .gap_3()
+                    .child(crate::motion::appear_stagger(
+                        "editor-empty-stage",
+                        0,
+                        40,
+                        8.0,
+                        div().child(stage),
+                    ))
                     .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .text_color(c::text())
-                            .child("Velum Code 2.0"),
-                    )
-                    .child(
-                        div()
-                            .text_meta()
-                            .text_color(c::text_subtle())
-                            .child(format!(
-                                "Tree-sitter syntax highlighting across 36 languages · {}",
-                                c::theme_name()
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(crate::motion::appear_stagger(
+                                "editor-empty-keys-0",
+                                1,
+                                40,
+                                6.0,
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(shortcut_chip("Ctrl+P", "Quick Open"))
+                                    .child(shortcut_chip("Ctrl+S", "Save"))
+                                    .child(shortcut_chip("Ctrl+F", "Find")),
+                            ))
+                            .child(crate::motion::appear_stagger(
+                                "editor-empty-keys-1",
+                                2,
+                                40,
+                                6.0,
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(shortcut_chip("Ctrl+B", "Explorer"))
+                                    .child(shortcut_chip("Ctrl+Shift+A", "Agent"))
+                                    .child(shortcut_chip("Ctrl+`", "Terminal")),
                             )),
                     ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("empty-quick-open")
-                            .primary()
-                            .small()
-                            .icon(IconName::Search)
-                            .label("Quick Open (Ctrl+P)")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(EditorEvent::OpenQuickFile);
-                            })),
-                    )
-                    .child(
-                        Button::new("empty-open-file")
-                            .small()
-                            .icon(IconName::FileText)
-                            .label("Open File…")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(EditorEvent::OpenFilePicker);
-                            })),
-                    )
-                    .child(
-                        Button::new("empty-focus-agent")
-                            .small()
-                            .icon(IconName::Bot)
-                            .label("Focus Agent")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(EditorEvent::FocusAgent);
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .text_meta()
-                    .text_color(c::text_subtle())
-                    .items_center()
-                    .child("Ctrl+P  Quick Open File   ·   Ctrl+S  Save   ·   Ctrl+F  Find in File")
-                    .child("Ctrl+B  Toggle Explorer   ·   Ctrl+Shift+A  Toggle Agent   ·   Ctrl+`  Terminal"),
             )
     }
 }

@@ -1,6 +1,7 @@
 //! Sidebar panels (Kanban, Bots, Memory, Extensions, Settings), command palette,
 //! and floating modals/popovers. Data comes from the same backend stores the
 //! WebView app uses; every load and mutation runs on a worker thread.
+mod dashboard;
 mod extensions;
 mod menus;
 mod modals;
@@ -9,12 +10,9 @@ mod settings;
 mod workspace_views;
 
 use gpui::{prelude::FluentBuilder as _, *};
-use gpui_component::{
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Sizable as _, StyledExt as _,
-};
-use gpui_kit_assets::IconName as KitIcon;
+use gpui_component::{h_flex, v_flex, IconName, StyledExt as _};
 
+use crate::hud::{HudButton, HudMaterial};
 use crate::ui::UiStyled as _;
 use crate::{palette as c, ViewKind, Workspace};
 
@@ -57,8 +55,14 @@ impl Workspace {
     pub(crate) fn show_view(&mut self, kind: ViewKind, cx: &mut Context<Self>) {
         if self.view != kind {
             self.view = kind;
+            self.view_gen = self.view_gen.wrapping_add(1);
             self.panel_error = None;
             match kind {
+                ViewKind::Dashboard => {
+                    self.refresh_forge_status(cx);
+                    self.refresh_beads_hub(cx);
+                    self.load_velum_skills(cx);
+                }
                 ViewKind::Colab => self.refresh_colab_hub(cx),
                 ViewKind::Forge => self.open_forge_view(cx),
                 ViewKind::Gojo => self.open_gojo_view(cx),
@@ -97,10 +101,23 @@ impl Workspace {
                     .row_tall()
                     .px_3()
                     .gap_2()
+                    .items_center()
                     .flex_none()
+                    .bg(HudMaterial::chrome_bar(
+                        c::surface(),
+                        c::accent(),
+                        false,
+                        0.14,
+                    ))
                     .border_b_1()
                     .border_color(c::border())
-                    .child(div().text_body().font_semibold().child(title))
+                    .child(
+                        div()
+                            .text_body()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child(title),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -110,14 +127,14 @@ impl Workspace {
                             .child(folder_name(&self.workspace_path())),
                     )
                     .child(
-                        Button::new("panel-back")
-                            .ghost()
-                            .xsmall()
-                            .icon(KitIcon::X)
-                            .label("Back to editor")
+                        HudButton::new("panel-back", "Back to editor")
+                            .icon(IconName::ArrowRight)
+                            .accent(c::accent())
+                            .compact()
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.show_view(ViewKind::Editor, cx)),
-                            ),
+                            )
+                            .build(),
                     ),
             )
             .when_some(self.panel_error.clone(), |d, error| {

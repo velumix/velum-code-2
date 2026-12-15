@@ -492,7 +492,7 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        let (dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
             (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -513,9 +513,9 @@ impl WindowsWindow {
 
             (dwexstyle, dwstyle)
         };
-        if !disable_direct_composition {
-            dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
-        }
+        // VELUM PATCH: DX12 (wgpu) presents via DXGI CreateSwapChainForHwnd, which
+        // requires a standard Win32 surface without WS_EX_NOREDIRECTIONBITMAP.
+        let _ = disable_direct_composition;
 
         let hinstance = get_module_handle();
         let display = if let Some(display_id) = params.display_id {

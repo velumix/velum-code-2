@@ -20,7 +20,7 @@ mod team;
 mod tools;
 
 pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
-pub(crate) use beads::BeadsHubState;
+pub(crate) use beads::{BeadsHubState, ChatBeadsTab};
 pub(crate) use bots::BotStudioState;
 pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, ExtQuickPickState};
 pub(crate) use github::{GitHubHubTab, GitHubStateFilter};
@@ -44,6 +44,7 @@ use gpui_component::{
 };
 
 use crate::backend::{AgentEvent, Catalog, Provider};
+use crate::hud::{HudChamfer as _, HudMaterial};
 use crate::palette as c;
 use crate::sample::{self, Entry, ToolState};
 use crate::ui::UiStyled as _;
@@ -269,10 +270,18 @@ pub(crate) fn chip(id: &'static str, icon: IconName, label: String, color: Hsla)
     h_flex()
         .id(id)
         .gap_1()
-        .px_1p5()
+        .px_2()
         .row_compact()
-        .radius_control()
-        .hover(|s| s.bg(c::element_hover()))
+        .chamfer_badge()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(move |s| {
+            s.border_color(color.opacity(0.6)).bg(HudMaterial::badge(
+                c::element_hover(),
+                color,
+                0.55,
+            ))
+        })
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
         })
@@ -281,14 +290,23 @@ pub(crate) fn chip(id: &'static str, icon: IconName, label: String, color: Hsla)
 }
 
 pub(crate) fn chip_button(id: &'static str, label: String) -> Stateful<Div> {
+    let accent = c::accent();
     h_flex()
         .id(id)
         .gap_0p5()
-        .px_1p5()
+        .px_2()
         .row_compact()
-        .radius_control()
+        .chamfer_badge()
+        .border_1()
+        .border_color(gpui::transparent_black())
         .font_medium()
-        .hover(|s| s.bg(c::element_hover()))
+        .hover(move |s| {
+            s.border_color(accent.opacity(0.45)).bg(HudMaterial::badge(
+                c::element_hover(),
+                accent,
+                0.35,
+            ))
+        })
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
         })
@@ -382,7 +400,7 @@ impl Workspace {
                     ToastKind::Success => (IconName::CircleCheck, c::success()),
                     ToastKind::Error => (IconName::CircleX, c::error()),
                 };
-                crate::motion::appear(
+                crate::motion::toast_slide(
                     ("toast-in", id),
                     h_flex()
                         .id(("toast", id))
@@ -390,13 +408,13 @@ impl Workspace {
                         .overflow_hidden()
                         .max_w(px(380.))
                         .gap_2()
-                        .pl_3()
+                        .pl(px(14.))
                         .pr_3()
                         .py_2()
-                        .radius_surface()
+                        .chamfer_tile()
                         .border_1()
-                        .border_color(c::border_strong())
-                        .bg(c::elevated())
+                        .border_color(color.opacity(0.65))
+                        .bg(HudMaterial::tile(c::elevated(), color, 0.38, 0.0))
                         .shadow_lg()
                         .text_label()
                         .text_color(c::text())
@@ -405,16 +423,6 @@ impl Workspace {
                             this.toasts.retain(|t| t.id != id);
                             cx.notify();
                         }))
-                        // A stripe in the kind's color down the left edge.
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(3.))
-                                .bg(color),
-                        )
                         .child(Icon::new(icon).small().text_color(color))
                         .child(div().flex_1().min_w_0().child(toast.text.clone())),
                 )
@@ -464,13 +472,34 @@ pub(crate) fn activity_item(
         })
         .child(
             div()
-                .size(px(32.))
+                .size(px(30.))
                 .rounded(px(9.))
+                .border_1()
+                .border_color(if active {
+                    c::tab_indicator().opacity(0.42)
+                } else {
+                    gpui::transparent_black()
+                })
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(active, |d| d.bg(c::element_selected()))
-                .when(!active, |d| d.hover(|s| s.bg(c::element_hover())))
+                .when(active, |d| {
+                    d.bg(HudMaterial::badge(
+                        c::element_selected(),
+                        c::tab_indicator(),
+                        0.45,
+                    ))
+                })
+                .when(!active, |d| {
+                    let accent = c::accent();
+                    d.hover(move |s| {
+                        s.border_color(accent.opacity(0.35)).bg(HudMaterial::badge(
+                            c::element_hover(),
+                            accent,
+                            0.25,
+                        ))
+                    })
+                })
                 .child(Icon::new(icon).size(px(18.))),
         )
         .when_some(badge.filter(|b| b != "0"), |d, b| {
@@ -485,7 +514,7 @@ pub(crate) fn activity_item(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_full()
+                    .chamfer_badge()
                     .bg(c::badge())
                     .text_color(c::badge_fg())
                     .text_caption()
