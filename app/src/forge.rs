@@ -94,6 +94,7 @@ pub enum ForgeEvent {
         dimensions_studs: Option<[f64; 3]>,
     },
     ToggleAgentDock,
+    ForgeUpdated,
     Notify {
         text: String,
         error: bool,
@@ -307,8 +308,16 @@ impl ForgePane {
             return;
         }
         self.workspace_dir = workspace_dir.clone();
-        if self.forge_dir.is_none() {
-            self.forge_dir = resolve_forge_root(&workspace_dir);
+        let resolved = resolve_forge_root(&workspace_dir);
+        let dir_changed = resolved != self.forge_dir;
+        if dir_changed {
+            self.forge_dir = resolved;
+            if let Some(dir) = &self.forge_dir {
+                self.git_info = read_local_git_info(dir);
+            }
+            if let Ok(mut guard) = self.remote_etag.lock() {
+                *guard = None;
+            }
         }
         if let Some(url) = self.active_url() {
             let ws_str = workspace_dir.to_string_lossy().into_owned();
@@ -318,6 +327,9 @@ impl ForgePane {
                     &serde_json::json!({ "workspace_dir": ws_str }),
                 );
             });
+        }
+        if dir_changed && self.auto_update && !self.git_busy && !self.setup_busy {
+            self.run_auto_update_cycle(false, cx);
         }
         cx.notify();
     }
@@ -548,6 +560,7 @@ impl ForgePane {
                             text: summary,
                             error: false,
                         });
+                        cx.emit(ForgeEvent::ForgeUpdated);
                         if was_running {
                             this.restart_server(cx);
                         } else if was_setup_needed {
@@ -659,6 +672,7 @@ impl ForgePane {
                             text: msg,
                             error: false,
                         });
+                        cx.emit(ForgeEvent::ForgeUpdated);
                         this.start_server(cx);
                     }
                     Err(err) => {
@@ -1301,13 +1315,15 @@ fn is_valid_forge_dir(dir: &Path) -> bool {
     dir.join("velum_forge").join("studio_server.py").is_file()
 }
 
-/// Locates the `velum-forge` installation: workspace submodule first, then alongside
-/// the executable, then the managed `%LOCALAPPDATA%\Velum Code GPUI\velum-forge` copy.
+/// Locates the `velum-forge` installation: explicit env var (`VELUM_FORGE_DIR` / `VELUM_FORGE_HOME`),
+/// workspace submodule, alongside the executable, then the managed `%LOCALAPPDATA%\Velum Code GPUI\velum-forge` copy.
 pub fn resolve_forge_root(workspace_dir: &Path) -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("VELUM_FORGE_DIR") {
-        let p = PathBuf::from(env_dir);
-        if is_valid_forge_dir(&p) {
-            return Some(p);
+    for env_key in ["VELUM_FORGE_DIR", "VELUM_FORGE_HOME"] {
+        if let Some(env_dir) = std::env::var_os(env_key) {
+            let p = PathBuf::from(env_dir);
+            if is_valid_forge_dir(&p) {
+                return Some(p);
+            }
         }
     }
 
@@ -1341,6 +1357,21 @@ enum LaunchError {
     Failed(String),
 }
 
+fn read_configured_forge_python() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)?;
+    let cfg_path = home.join(".velum-forge").join("config.json");
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let py = val["python_exe"].as_str().map(PathBuf::from)?;
+    if py.is_file() {
+        Some(py)
+    } else {
+        None
+    }
+}
+
 fn find_forge_python(forge_dir: &Path) -> Option<(PathBuf, bool)> {
     #[cfg(windows)]
     let venv_py = forge_dir.join(".venv").join("Scripts").join("python.exe");
@@ -1349,6 +1380,10 @@ fn find_forge_python(forge_dir: &Path) -> Option<(PathBuf, bool)> {
 
     if venv_py.is_file() {
         return Some((venv_py, true));
+    }
+
+    if let Some(cfg_py) = read_configured_forge_python() {
+        return Some((cfg_py, true));
     }
 
     for cand in ["python", "python3"] {
@@ -1692,11 +1727,170 @@ fn fetch_remote_main_commit_etag(
     })
 }
 
+/// Checks whether tracked files in the git checkout have uncommitted modifications.
+/// Untracked files (`.venv`, generated asset renders, logs) are ignored so they never
+/// permanently block Velum Forge auto-updates.
 fn is_git_dirty(dir: &Path) -> bool {
     if !dir.join(".git").exists() {
         return false;
     }
-    git_stdout(dir, &["status", "--porcelain"]).is_some()
+    git_stdout(dir, &["status", "--porcelain", "--untracked-files=no"]).is_some()
+}
+
+fn git_current_branch(dir: &Path) -> Option<String> {
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    git_stdout(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+fn is_auto_updatable_branch(branch: Option<&str>) -> bool {
+    matches!(branch, None | Some("main") | Some("HEAD"))
+}
+
+fn parse_ls_remote_main_sha(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let sha = parts.next()?;
+        let reference = parts.next().unwrap_or_default();
+        if (reference == "refs/heads/main" || reference == "HEAD")
+            && sha.len() == 40
+            && sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(sha.to_owned());
+        }
+    }
+    None
+}
+
+fn fetch_remote_main_sha_via_git(dir: Option<&Path>) -> Option<String> {
+    let mut cmd = hidden_cmd("git");
+    if let Some(d) = dir.filter(|p| p.join(".git").exists()) {
+        cmd.arg("-C")
+            .arg(d)
+            .args(["ls-remote", "origin", "refs/heads/main"]);
+    } else {
+        cmd.args(["ls-remote", FORGE_REPO_URL, "refs/heads/main"]);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ls_remote_main_sha(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn is_git_shallow(dir: &Path) -> bool {
+    git_stdout(dir, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true")
+}
+
+/// Keeps an installed `velumix.velum-forge` VSX extension synchronized with the freshly
+/// updated `velum-forge/vscode-extension` sources (only when that extension is already installed).
+fn sync_installed_vsx_extension(forge_dir: &Path) {
+    let src_dir = forge_dir.join("vscode-extension");
+    if !src_dir.join("extension.js").is_file() {
+        return;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dst_dir = PathBuf::from(local)
+        .join("Velum Code GPUI")
+        .join("extensions")
+        .join("velumix.velum-forge")
+        .join("extension");
+    if !dst_dir.is_dir() {
+        return;
+    }
+    for file in ["extension.js", "package.json", "README.md"] {
+        let src = src_dir.join(file);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, dst_dir.join(file));
+        }
+    }
+}
+
+/// Core git updater for a `velum-forge` checkout. Supports:
+/// - normal `main` branches (`git merge --ff-only FETCH_HEAD`),
+/// - detached `HEAD` git submodules (`git merge --ff-only FETCH_HEAD` + clean align fallback),
+/// - shallow `--depth 1` clones and upstream squashes/force-pushes on clean managed/shallow checkouts.
+///
+/// Never clobbers tracked local edits or named feature branches.
+fn update_git_checkout_to_origin_main(
+    target_dir: &Path,
+    allow_hard_align: bool,
+) -> Result<(), String> {
+    let branch = git_current_branch(target_dir);
+    if !is_auto_updatable_branch(branch.as_deref()) {
+        let b = branch.unwrap_or_else(|| "unknown".into());
+        return Err(format!(
+            "Checkout is on branch '{b}' — switch to 'main' before pulling Velum Forge updates."
+        ));
+    }
+    if is_git_dirty(target_dir) {
+        return Err(
+            "Local uncommitted changes in tracked Velum Forge files — commit or stash before pulling."
+                .into(),
+        );
+    }
+
+    let shallow = is_git_shallow(target_dir);
+    let mut fetch_args = vec!["fetch"];
+    if shallow {
+        fetch_args.extend(["--depth", "1"]);
+    }
+    fetch_args.extend(["origin", "main"]);
+    let fetch = hidden_cmd("git")
+        .arg("-C")
+        .arg(target_dir)
+        .args(&fetch_args)
+        .output()
+        .map_err(|e| format!("git fetch failed: {e}"))?;
+    if !fetch.status.success() {
+        return Err(String::from_utf8_lossy(&fetch.stderr).trim().to_owned());
+    }
+
+    // Fast-forward works cleanly on both `main` and detached `HEAD` submodules.
+    let ff = hidden_cmd("git")
+        .arg("-C")
+        .arg(target_dir)
+        .args(["merge", "--ff-only", "FETCH_HEAD"])
+        .output()
+        .map_err(|e| format!("git merge --ff-only failed: {e}"))?;
+    if ff.status.success() {
+        return Ok(());
+    }
+
+    // If `--ff-only` failed (e.g., shallow clone cut-off or upstream squash/force-push),
+    // cleanly align managed or shallow checkouts, or checkouts with zero unpushed commits.
+    let ahead = git_stdout(target_dir, &["rev-list", "--count", "FETCH_HEAD..HEAD"])
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    if allow_hard_align || shallow || ahead == 0 {
+        let reset = hidden_cmd("git")
+            .arg("-C")
+            .arg(target_dir)
+            .args(["reset", "--hard", "FETCH_HEAD"])
+            .output()
+            .map_err(|e| format!("git reset --hard failed: {e}"))?;
+        if reset.status.success() {
+            return Ok(());
+        }
+        return Err(String::from_utf8_lossy(&reset.stderr).trim().to_owned());
+    }
+
+    let err_msg = String::from_utf8_lossy(&ff.stderr).trim().to_owned();
+    Err(if err_msg.is_empty() {
+        "Local Velum Forge branch has diverged from origin/main — reconcile manually.".into()
+    } else {
+        err_msg
+    })
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1749,7 +1943,17 @@ fn check_and_auto_sync(
 
     let remote_check = match fetch_remote_main_commit_etag(etag_slot) {
         Ok(res) => res,
-        Err(err) => return AutoSyncOutcome::Failed(err),
+        Err(api_err) => {
+            // Resilient fallback when GitHub REST API is rate-limited (403/429) or unreachable.
+            if let Some(sha) = fetch_remote_main_sha_via_git(exists.then_some(target_dir)) {
+                RemoteCommitCheck::Commit {
+                    sha,
+                    subject: String::new(),
+                }
+            } else {
+                return AutoSyncOutcome::Failed(api_err);
+            }
+        }
     };
 
     match remote_check {
@@ -1769,6 +1973,17 @@ fn check_and_auto_sync(
     info.update_available = needs_sync;
     if !needs_sync {
         return AutoSyncOutcome::UpToDate(info);
+    }
+
+    if exists && target_dir.join(".git").exists() {
+        let branch = git_current_branch(target_dir);
+        if !is_auto_updatable_branch(branch.as_deref()) {
+            let b = branch.unwrap_or_else(|| "unknown".into());
+            return AutoSyncOutcome::Deferred {
+                info,
+                reason: format!("On branch '{b}' — switch to main to auto-update"),
+            };
+        }
     }
 
     if exists && is_git_dirty(target_dir) {
@@ -1827,7 +2042,14 @@ fn check_remote_git_info(dir: Option<&Path>) -> ForgeGitInfo {
                 !info.remote_sha.is_empty() && info.local_sha != info.remote_sha;
         }
         Err(err) => {
-            info.error = Some(err);
+            if let Some(sha) = fetch_remote_main_sha_via_git(dir) {
+                info.remote_short = sha.chars().take(7).collect();
+                info.remote_sha = sha;
+                info.update_available =
+                    !info.remote_sha.is_empty() && info.local_sha != info.remote_sha;
+            } else {
+                info.error = Some(err);
+            }
         }
     }
     info
@@ -1842,24 +2064,15 @@ fn sync_forge_from_github(target_dir: &Path) -> Result<(PathBuf, ForgeGitInfo, S
         .map(|s| s.success())
         .unwrap_or(false);
 
+    let managed = managed_forge_dir();
+    let is_managed = same_canonical_path(target_dir, &managed);
+
     if target_dir.join(".git").exists() && has_git_bin {
-        let fetch = hidden_cmd("git")
-            .arg("-C")
-            .arg(target_dir)
-            .args(["fetch", "origin", "main"])
-            .output()
-            .map_err(|e| format!("git fetch failed: {e}"))?;
-        if !fetch.status.success() {
-            return Err(String::from_utf8_lossy(&fetch.stderr).trim().to_owned());
-        }
-        let pull = hidden_cmd("git")
-            .arg("-C")
-            .arg(target_dir)
-            .args(["pull", "--ff-only", "origin", "main"])
-            .output()
-            .map_err(|e| format!("git pull failed: {e}"))?;
-        if !pull.status.success() {
-            return Err(String::from_utf8_lossy(&pull.stderr).trim().to_owned());
+        update_git_checkout_to_origin_main(target_dir, is_managed)?;
+        sync_installed_vsx_extension(target_dir);
+        // Best-effort keep the managed fallback copy in sync too when updating a workspace submodule.
+        if !is_managed && managed.join(".git").exists() && !is_git_dirty(&managed) {
+            let _ = update_git_checkout_to_origin_main(&managed, true);
         }
         let info = check_remote_git_info(Some(target_dir));
         let msg = format!(
@@ -1883,6 +2096,7 @@ fn sync_forge_from_github(target_dir: &Path) -> Result<(PathBuf, ForgeGitInfo, S
             .output()
             .map_err(|e| format!("git clone failed: {e}"))?;
         if clone.status.success() {
+            sync_installed_vsx_extension(target_dir);
             let info = check_remote_git_info(Some(target_dir));
             let msg = format!(
                 "Cloned Velum Forge from GitHub (@{}).",
@@ -1899,7 +2113,7 @@ fn sync_forge_from_github(target_dir: &Path) -> Result<(PathBuf, ForgeGitInfo, S
     // Fallback: download official GitHub main tarball (works even without Git installed!).
     let (remote_sha, remote_subject) = fetch_remote_main_commit()?;
     let client = reqwest::blocking::Client::builder()
-        .user_agent("VelumCode-Forge/2.2")
+        .user_agent("VelumCode-Forge/2.5")
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1915,8 +2129,14 @@ fn sync_forge_from_github(target_dir: &Path) -> Result<(PathBuf, ForgeGitInfo, S
     }
     let bytes = resp.bytes().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+    // Remove stale Python modules inside velum_forge/ before unpacking while preserving .venv & user assets.
+    let pkg_dir = target_dir.join("velum_forge");
+    if pkg_dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&pkg_dir);
+    }
     extract_github_tarball(&bytes, target_dir)?;
     let _ = std::fs::write(target_dir.join(COMMIT_MARKER_FILE), &remote_sha);
+    sync_installed_vsx_extension(target_dir);
 
     let short: String = remote_sha.chars().take(7).collect();
     let info = ForgeGitInfo {
@@ -2006,7 +2226,7 @@ fn hidden_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
-        .user_agent("VelumCode-Forge/2.2")
+        .user_agent("VelumCode-Forge/2.5")
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(6))
         .build()
@@ -2035,7 +2255,26 @@ fn parse_ipc_command(raw: &str) -> Result<ForgeIpcCommand, serde_json::Error> {
 mod tests {
     use std::path::Path;
 
-    use super::{is_safe_tar_rel_path, parse_ipc_command, ForgeIpcCommand};
+    use super::{
+        git_stdout, hidden_cmd, is_auto_updatable_branch, is_git_dirty, is_safe_tar_rel_path,
+        parse_ipc_command, parse_ls_remote_main_sha, update_git_checkout_to_origin_main,
+        ForgeIpcCommand,
+    };
+
+    fn run_git_ok(dir: &Path, args: &[&str]) {
+        let out = hidden_cmd("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn parses_send_to_agent_ipc() {
@@ -2079,5 +2318,107 @@ mod tests {
         assert!(is_safe_tar_rel_path(Path::new("velum_forge/ui/index.html")));
         assert!(!is_safe_tar_rel_path(Path::new("../evil.py")));
         assert!(!is_safe_tar_rel_path(Path::new("a/../../evil.py")));
+    }
+
+    #[test]
+    fn parses_ls_remote_main_sha_output() {
+        let sample = "6327c77b1f07bff91b9bfb292240483bb3d6ae0c\trefs/heads/main\n";
+        assert_eq!(
+            parse_ls_remote_main_sha(sample).as_deref(),
+            Some("6327c77b1f07bff91b9bfb292240483bb3d6ae0c")
+        );
+        assert!(parse_ls_remote_main_sha("not-a-sha\trefs/heads/main").is_none());
+    }
+
+    #[test]
+    fn branch_guard_allows_main_and_detached_head_only() {
+        assert!(is_auto_updatable_branch(Some("main")));
+        assert!(is_auto_updatable_branch(Some("HEAD")));
+        assert!(is_auto_updatable_branch(None));
+        assert!(!is_auto_updatable_branch(Some("feat/my-branch")));
+    }
+
+    #[test]
+    fn auto_update_handles_detached_head_untracked_files_and_squashed_shallow_clone() {
+        let root = std::env::temp_dir().join(format!(
+            "velum-forge-autoupdate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let upstream = root.join("upstream");
+        let detached = root.join("detached_sub");
+        let shallow = root.join("shallow_managed");
+        std::fs::create_dir_all(&upstream).unwrap();
+
+        // Create upstream repo with initial commit on main.
+        run_git_ok(&upstream, &["init", "-b", "main"]);
+        run_git_ok(&upstream, &["config", "user.email", "test@velum.local"]);
+        run_git_ok(&upstream, &["config", "user.name", "Velum Test"]);
+        std::fs::write(upstream.join("ver.txt"), "v1\n").unwrap();
+        run_git_ok(&upstream, &["add", "."]);
+        run_git_ok(&upstream, &["commit", "-m", "v1"]);
+
+        // Clone detached (submodule-style) and shallow (--depth 1 managed-style).
+        let up_url = format!("file:///{}", upstream.to_string_lossy().replace('\\', "/"));
+        let out = hidden_cmd("git")
+            .args(["clone", "--branch", "main", &up_url])
+            .arg(&detached)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        run_git_ok(&detached, &["checkout", "--detach", "HEAD"]);
+        // Add an untracked file — must NOT block auto-update.
+        std::fs::write(detached.join("local_untracked.log"), "ok\n").unwrap();
+        assert!(!is_git_dirty(&detached));
+
+        let out = hidden_cmd("git")
+            .args(["clone", "--branch", "main", "--depth", "1", &up_url])
+            .arg(&shallow)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        // Advance upstream with a new commit, then force-rewrite main (simulating squash).
+        std::fs::write(upstream.join("ver.txt"), "v2.5\n").unwrap();
+        run_git_ok(&upstream, &["add", "."]);
+        run_git_ok(&upstream, &["commit", "-m", "v2.5"]);
+        let target_sha = git_stdout(&upstream, &["rev-parse", "HEAD"]).unwrap();
+
+        // Detached submodule updates cleanly via ff-only!
+        update_git_checkout_to_origin_main(&detached, false).expect("detached update");
+        assert_eq!(
+            git_stdout(&detached, &["rev-parse", "HEAD"]).as_deref(),
+            Some(target_sha.as_str())
+        );
+
+        // Now simulate a force-pushed / squashed history on upstream!
+        run_git_ok(&upstream, &["commit", "--amend", "-m", "v2.5 squashed"]);
+        let squashed_sha = git_stdout(&upstream, &["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(squashed_sha, target_sha);
+
+        // Managed shallow clone auto-updates cleanly across squashed main!
+        update_git_checkout_to_origin_main(&shallow, true).expect("shallow squash update");
+        assert_eq!(
+            git_stdout(&shallow, &["rev-parse", "HEAD"]).as_deref(),
+            Some(squashed_sha.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(shallow.join("ver.txt"))
+                .unwrap()
+                .trim(),
+            "v2.5"
+        );
+
+        // Feature branch must be refused safely.
+        run_git_ok(&detached, &["checkout", "-b", "feat/local-work"]);
+        assert!(update_git_checkout_to_origin_main(&detached, false).is_err());
+
+        // Tracked dirty file on main must be refused safely.
+        run_git_ok(&shallow, &["checkout", "main"]);
+        std::fs::write(shallow.join("ver.txt"), "dirty\n").unwrap();
+        assert!(is_git_dirty(&shallow));
+        assert!(update_git_checkout_to_origin_main(&shallow, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
