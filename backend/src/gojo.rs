@@ -1039,16 +1039,41 @@ return HttpService:JSONEncode({{
 local requested = HttpService:JSONDecode({services_lit})
 local maxDepth = {depth}
 local files = {{}}
+local function hasScriptDescendant(inst)
+	for _, ch in ipairs(inst:GetChildren()) do
+		if ch:IsA("LuaSourceContainer") or ch:FindFirstChildWhichIsA("LuaSourceContainer", true) then
+			return true
+		end
+	end
+	return false
+end
+-- Roblox allows same-named siblings, but a filesystem tree cannot hold two
+-- identical paths. Encode the 2nd, 3rd, ... sibling that would map to the
+-- same on-disk segment as `Name__dup2`, `Name__dup3`, ... so no script is
+-- dropped. Scripts that become plain files only clash with same-name
+-- siblings of the same class (the extension differs otherwise), while
+-- anything that becomes a directory clashes by name alone.
+local function childSegments(parent)
+	local counts = {{}}
+	local segs = {{}}
+	for _, ch in ipairs(parent:GetChildren()) do
+		local isScript = ch:IsA("Script") or ch:IsA("LocalScript") or ch:IsA("ModuleScript")
+		local key
+		if isScript and not hasScriptDescendant(ch) then
+			key = "file\0" .. ch.Name .. "\0" .. ch.ClassName
+		else
+			key = "dir\0" .. ch.Name
+		end
+		local n = (counts[key] or 0) + 1
+		counts[key] = n
+		segs[ch] = if n > 1 then ch.Name .. "__dup" .. n else ch.Name
+	end
+	return segs
+end
 local function walk(inst, segments, d)
 	if d > maxDepth then return end
 	local isScript = inst:IsA("Script") or inst:IsA("LocalScript") or inst:IsA("ModuleScript")
-	local hasScriptChild = false
-	for _, ch in ipairs(inst:GetChildren()) do
-		if ch:IsA("LuaSourceContainer") or ch:FindFirstChildWhichIsA("LuaSourceContainer", true) then
-			hasScriptChild = true
-			break
-		end
-	end
+	local hasScriptChild = hasScriptDescendant(inst)
 	if isScript then
 		local ok, src = pcall(function() return inst.Source end)
 		if ok then
@@ -1060,18 +1085,20 @@ local function walk(inst, segments, d)
 			}})
 		end
 	end
+	local childSegs = childSegments(inst)
 	for _, ch in ipairs(inst:GetChildren()) do
 		local nextSegs = {{}}
 		for i, s in ipairs(segments) do nextSegs[i] = s end
-		table.insert(nextSegs, ch.Name)
+		table.insert(nextSegs, childSegs[ch])
 		walk(ch, nextSegs, d + 1)
 	end
 end
 for _, svcName in ipairs(requested) do
 	local ok, svc = pcall(function() return game:GetService(svcName) end)
 	if ok and svc then
+		local svcSegs = childSegments(svc)
 		for _, ch in ipairs(svc:GetChildren()) do
-			walk(ch, {{svcName, ch.Name}}, 1)
+			walk(ch, {{svcName, svcSegs[ch]}}, 1)
 		end
 	end
 end
@@ -1130,11 +1157,25 @@ return HttpService:JSONEncode({{
             } else {
                 rel.push(format!("{leaf}{ext}"));
             }
+            // The plugin already encodes same-named siblings as
+            // `__dup2`/`__dup3` segments. This fallback only fires when
+            // distinct names still map to one path after sanitising or
+            // case-folding; rename instead of dropping the script.
             let key = rel.to_string_lossy().to_ascii_lowercase();
-            if !seen_paths.insert(key) {
+            if seen_paths.contains(&key) {
                 collisions += 1;
-                continue;
+                let mut n = 2usize;
+                loop {
+                    let candidate = with_dup_suffix(&rel, n);
+                    let candidate_key = candidate.to_string_lossy().to_ascii_lowercase();
+                    if !seen_paths.contains(&candidate_key) {
+                        rel = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
             }
+            seen_paths.insert(rel.to_string_lossy().to_ascii_lowercase());
             let full = workspace.join(&rel);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1234,6 +1275,10 @@ return HttpService:JSONEncode({{
             &serde_json::to_string(&item.segments).unwrap_or_else(|_| "[]".into()),
         );
         let cls_lit = lua_string_literal(&item.class_name);
+        let occs_lit = lua_string_literal(
+            &serde_json::to_string(&item.occurrences).unwrap_or_else(|_| "[]".into()),
+        );
+        let is_init_file = item.is_init;
         let chunks: Vec<&str> = split_utf8_chunks(&item.source, MAX_PUSH_CHUNK_BYTES);
         let total_chunks = chunks.len().max(1);
 
@@ -1245,6 +1290,8 @@ return HttpService:JSONEncode({{
             let code = format!(
                 r#"local HttpService = game:GetService("HttpService")
 local segs = HttpService:JSONDecode({segs_lit})
+local occs = HttpService:JSONDecode({occs_lit})
+local leafByNameOnly = {is_init_file}
 local expectedClass = {cls_lit}
 local dryRun = {dry_run}
 local createMissing = {create_missing}
@@ -1254,7 +1301,15 @@ local chunk = {chunk_lit}
 local cur = game:GetService(segs[1])
 if not cur then return HttpService:JSONEncode({{ status = "missing_service" }}) end
 for i = 2, #segs - 1 do
-	local nextInst = cur:FindFirstChild(segs[i])
+	local want = occs[i] or 1
+	local seenCount = 0
+	local nextInst = nil
+	for _, ch in ipairs(cur:GetChildren()) do
+		if ch.Name == segs[i] then
+			seenCount += 1
+			if seenCount == want then nextInst = ch break end
+		end
+	end
 	if not nextInst then
 		if createMissing and not dryRun then
 			local f = Instance.new("Folder")
@@ -1268,12 +1323,17 @@ for i = 2, #segs - 1 do
 	cur = nextInst
 end
 local leafName = segs[#segs]
+local wantLeaf = occs[#segs] or 1
+local seenLeaf = 0
 local target = nil
 for _, ch in ipairs(cur:GetChildren()) do
-	if ch.Name == leafName and ch.ClassName == expectedClass then
-		target = ch
-		break
+	if ch.Name == leafName and (leafByNameOnly or ch.ClassName == expectedClass) then
+		seenLeaf += 1
+		if seenLeaf == wantLeaf then target = ch break end
 	end
+end
+if target and target.ClassName ~= expectedClass then
+	return HttpService:JSONEncode({{ status = "class_mismatch", actual = target.ClassName }})
 end
 if not target then
 	local sameName = cur:FindFirstChild(leafName)
@@ -1767,7 +1827,13 @@ enum PushOutcome {
 
 struct LocalScript {
     path: PathBuf,
+    /// Roblox instance names with any `__dupN` pull encoding stripped.
     segments: Vec<String>,
+    /// 1-based sibling occurrence per segment, parallel to `segments`.
+    occurrences: Vec<usize>,
+    /// True when the file was an `init.*` script (its last segment is the
+    /// script itself, so leaf lookup matches by name, not name + class).
+    is_init: bool,
     class_name: String,
     source: String,
 }
@@ -1860,14 +1926,14 @@ fn collect_local_scripts(
         if !filter_set.is_empty() && !filter_set.contains(&svc.to_ascii_lowercase()) {
             continue;
         }
-        walk_luau_dir(&root, &mut vec![svc], &mut out)?;
+        walk_luau_dir(&root, &mut vec![(svc, 1)], &mut out)?;
     }
     Ok(out)
 }
 
 fn walk_luau_dir(
     dir: &Path,
-    prefix: &mut Vec<String>,
+    prefix: &mut Vec<(String, usize)>,
     out: &mut Vec<LocalScript>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
@@ -1878,19 +1944,22 @@ fn walk_luau_dir(
             continue;
         };
         if path.is_dir() {
-            prefix.push(name.to_string());
+            prefix.push(parse_dup_segment(name));
             walk_luau_dir(&path, prefix, out)?;
             prefix.pop();
         } else if let Some((stem, class_name)) = parse_luau_filename(name) {
             let source = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut segments = prefix.clone();
-            if stem != "init" {
-                segments.push(stem.to_string());
+            let is_init = stem == "init";
+            let mut parsed = prefix.clone();
+            if !is_init {
+                parsed.push(parse_dup_segment(stem));
             }
-            if segments.len() >= 2 {
+            if parsed.len() >= 2 {
                 out.push(LocalScript {
                     path,
-                    segments,
+                    segments: parsed.iter().map(|(name, _)| name.clone()).collect(),
+                    occurrences: parsed.iter().map(|(_, occ)| *occ).collect(),
+                    is_init,
                     class_name: class_name.to_string(),
                     source,
                 });
@@ -1925,6 +1994,45 @@ fn count_local_luau_scripts(workspace: &Path) -> usize {
     collect_local_scripts(workspace, &[])
         .map(|v| v.len())
         .unwrap_or(0)
+}
+
+/// Splits a pull-encoded segment (`Name__dup2`) into its Roblox name and
+/// 1-based sibling occurrence. Plain names are occurrence 1.
+fn parse_dup_segment(seg: &str) -> (String, usize) {
+    if let Some(idx) = seg.rfind("__dup") {
+        let suffix = &seg[idx + "__dup".len()..];
+        if idx > 0
+            && !suffix.is_empty()
+            && suffix.chars().all(|c| c.is_ascii_digit())
+            && suffix.parse::<usize>().is_ok_and(|n| n >= 2)
+        {
+            return (seg[..idx].to_string(), suffix.parse().unwrap());
+        }
+    }
+    (seg.to_string(), 1)
+}
+
+/// Returns `rel` with `__dup{n}` appended to its leaf segment: the file
+/// stem for a plain script file, or the parent folder for an `init.*` file.
+fn with_dup_suffix(rel: &Path, n: usize) -> PathBuf {
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if let Some(file_name) = parts.last().cloned() {
+        if file_name.starts_with("init.") && parts.len() >= 2 {
+            let idx = parts.len() - 2;
+            parts[idx] = format!("{}__dup{n}", parts[idx]);
+        } else if let Some(dot) = file_name.find('.') {
+            parts
+                .last_mut()
+                .unwrap()
+                .insert_str(dot, &format!("__dup{n}"));
+        } else {
+            parts.last_mut().unwrap().push_str(&format!("__dup{n}"));
+        }
+    }
+    parts.iter().collect()
 }
 
 fn sanitize_segment(seg: &str) -> String {
@@ -2215,5 +2323,72 @@ mod tests {
         )));
         let p_mod = script_workspace_file_path(ws, &segs, "ModuleScript", true).unwrap();
         assert!(p_mod.ends_with(Path::new("src/ServerScriptService/Combat/Damage/init.luau")));
+    }
+
+    #[test]
+    fn dup_segments_roundtrip_through_local_collection() {
+        assert_eq!(parse_dup_segment("Script"), ("Script".to_string(), 1));
+        assert_eq!(parse_dup_segment("Script__dup2"), ("Script".to_string(), 2));
+        assert_eq!(
+            parse_dup_segment("Script__dup12"),
+            ("Script".to_string(), 12)
+        );
+        // Only a trailing `__dup<digits >= 2>` is an encoding.
+        assert_eq!(
+            parse_dup_segment("My__dupScript"),
+            ("My__dupScript".to_string(), 1)
+        );
+        assert_eq!(
+            parse_dup_segment("Script__dup1"),
+            ("Script__dup1".to_string(), 1)
+        );
+
+        assert_eq!(
+            with_dup_suffix(Path::new("src/Svc/Foo/Script.server.luau"), 2),
+            PathBuf::from("src/Svc/Foo/Script__dup2.server.luau")
+        );
+        assert_eq!(
+            with_dup_suffix(Path::new("src/Svc/Foo/init.luau"), 3),
+            PathBuf::from("src/Svc/Foo__dup3/init.luau")
+        );
+
+        let dir = std::env::temp_dir().join("velum-gojo-dup-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/ServerStorage/Cars/Car/Scripts")).unwrap();
+        fs::write(
+            dir.join("src/ServerStorage/Cars/Car/Scripts/Driver.client.luau"),
+            "first",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/ServerStorage/Cars/Car/Scripts/Driver__dup2.client.luau"),
+            "second",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("src/ServerStorage/Rig")).unwrap();
+        fs::create_dir_all(dir.join("src/ServerStorage/Rig__dup2")).unwrap();
+        fs::write(dir.join("src/ServerStorage/Rig/init.luau"), "rig one").unwrap();
+        fs::write(dir.join("src/ServerStorage/Rig__dup2/init.luau"), "rig two").unwrap();
+
+        let scripts = collect_local_scripts(&dir, &[]).unwrap();
+        assert_eq!(scripts.len(), 4);
+        let driver2 = scripts
+            .iter()
+            .find(|s| s.source == "second")
+            .expect("second Driver collected");
+        assert_eq!(
+            driver2.segments,
+            vec!["ServerStorage", "Cars", "Car", "Scripts", "Driver"]
+        );
+        assert_eq!(driver2.occurrences, vec![1, 1, 1, 1, 2]);
+        assert!(!driver2.is_init);
+        let rig2 = scripts
+            .iter()
+            .find(|s| s.source == "rig two")
+            .expect("second Rig collected");
+        assert_eq!(rig2.segments, vec!["ServerStorage", "Rig"]);
+        assert_eq!(rig2.occurrences, vec![1, 2]);
+        assert!(rig2.is_init);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
