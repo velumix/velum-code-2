@@ -4,7 +4,7 @@
 //! 6-Gate 3D production pipeline (`new`, `generate`, `qa`, `bake`, `inspect`,
 //! `review`, `run`, `doctor`) off-thread with `CREATE_NO_WINDOW`, discovers
 //! local 3D assets (`asset_spec.json`, QA verdicts, renders, GLB/OBJ/BLEND),
-//! and syncs Velum Forge's 5 official 3D Engineering Skills directly into
+//! and syncs Velum Forge's official 3D Engineering Skills directly into
 //! VelumCode's local procedural Skills store.
 
 use crate::app_handle::AppHandle;
@@ -68,9 +68,11 @@ fn user_home() -> Option<PathBuf> {
 /// or a `VelumForge` folder inside the active workspace).
 pub fn find_forge_root(workspace: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(env_root) = std::env::var("VELUM_FORGE_HOME") {
-        if !env_root.trim().is_empty() {
-            candidates.push(PathBuf::from(env_root));
+    for env_key in ["VELUM_FORGE_HOME", "VELUM_FORGE_DIR"] {
+        if let Ok(env_root) = std::env::var(env_key) {
+            if !env_root.trim().is_empty() {
+                candidates.push(PathBuf::from(env_root));
+            }
         }
     }
     if let Some(ws) = workspace {
@@ -117,6 +119,18 @@ pub fn find_forge_python(forge_root: Option<&Path>) -> Option<PathBuf> {
             let p = root.join(rel);
             if p.is_file() {
                 return Some(p);
+            }
+        }
+    }
+    if let Some(home) = user_home() {
+        let cfg_path = home.join(".velum-forge").join("config.json");
+        if let Ok(raw) = fs::read_to_string(cfg_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(p) = val["python_exe"].as_str().map(PathBuf::from) {
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
             }
         }
     }
@@ -753,78 +767,110 @@ pub fn analyze_ref(
     run_vforge_args(workspace, &args)
 }
 
-fn build_verify_args(
-    asset_dir: &str,
-    mode: &str,
-    autofix: bool,
-    no_craft: bool,
-    compact: bool,
+fn build_verify_ref_args(
+    target: &str,
+    ref_path: &str,
+    solve_pose: bool,
+    update_spec: bool,
 ) -> Vec<String> {
-    let mut args = vec!["verify".into(), asset_dir.trim().into()];
-    let m = mode.trim();
-    if !m.is_empty() && m != "auto" {
-        args.extend(["--mode".into(), m.into()]);
+    let mut args = vec!["verify-ref".into(), target.trim().into()];
+    if !ref_path.trim().is_empty() {
+        args.extend(["--ref".into(), ref_path.trim().into()]);
     }
-    if autofix {
-        args.push("--autofix".into());
+    if solve_pose {
+        args.push("--solve-pose".into());
     }
-    if no_craft {
-        args.push("--no-craft".into());
+    if update_spec {
+        args.push("--update-spec".into());
     }
-    if compact {
-        args.push("--compact".into());
-    }
+    args.push("--json".into());
     args
 }
 
-/// Runs Velum Forge's 5-layer software-first 3D verification (`vforge verify`):
-/// returns a compact ~220-token JSON defect ticket (0 vision tokens while
-/// software gates fail) instead of multi-sheet PNGs.
-pub fn verify_asset(
+/// Runs Velum Forge v2.5 Stage 2.5 Reference Verification (`vforge verify-ref`):
+/// solves camera pose and renders a 4-panel Ghost Overlay + Red/Cyan Diff sheet.
+pub fn verify_ref(
     workspace: &Path,
-    asset_dir: &str,
-    mode: &str,
-    autofix: bool,
-    no_craft: bool,
+    target: &str,
+    ref_path: &str,
+    solve_pose: bool,
+    update_spec: bool,
 ) -> Result<Value, String> {
-    if asset_dir.trim().is_empty() {
-        return Err("Provide `asset_dir` to run software-first 3D verification.".into());
+    if target.trim().is_empty() {
+        return Err("Provide `target` (path to build_*.py script or .blend file).".into());
     }
-    let args = build_verify_args(asset_dir, mode, autofix, no_craft, true);
+    let args = build_verify_ref_args(target, ref_path, solve_pose, update_spec);
     run_vforge_args(workspace, &args)
 }
 
-/// Runs deterministic zero-token Blender mesh & material hygiene repair (`vforge autofix`).
-pub fn autofix_asset(workspace: &Path, asset_dir: &str) -> Result<Value, String> {
-    if asset_dir.trim().is_empty() {
-        return Err("Provide `asset_dir` to auto-repair mesh and material hygiene.".into());
+fn build_verify_export_args(target: &str, fbx: &str, glb: &str, pure_python: bool) -> Vec<String> {
+    let mut args = vec!["verify-export".into(), target.trim().into()];
+    if !fbx.trim().is_empty() {
+        args.extend(["--fbx".into(), fbx.trim().into()]);
     }
-    run_vforge_args(workspace, &["autofix".into(), asset_dir.trim().into()])
+    if !glb.trim().is_empty() {
+        args.extend(["--glb".into(), glb.trim().into()]);
+    }
+    if pure_python {
+        args.push("--pure-python".into());
+    }
+    args.push("--json".into());
+    args
 }
 
-fn build_autofit_args(asset_dir: &str, max_evals: u32, apply: bool) -> Vec<String> {
-    let mut args = vec!["autofit".into(), asset_dir.trim().into()];
-    if max_evals > 0 {
-        args.extend(["--max-evals".into(), max_evals.to_string()]);
+/// Runs Velum Forge v2.5 Stage 6B post-export round-trip verification (`vforge verify-export`):
+/// validates `.blend`/`.fbx`/`.glb` (ZERO_UV, NEG_VOL, glass, rigs, pure-Python GLB & PBR audits).
+pub fn verify_export(
+    workspace: &Path,
+    target: &str,
+    fbx: &str,
+    glb: &str,
+    pure_python: bool,
+) -> Result<Value, String> {
+    if target.trim().is_empty() {
+        return Err("Provide `target` (asset directory or .blend path).".into());
     }
-    if apply {
-        args.push("--apply".into());
+    let args = build_verify_export_args(target, fbx, glb, pure_python);
+    run_vforge_args(workspace, &args)
+}
+
+fn build_brief_args(
+    asset_dir: &str,
+    kind: &str,
+    subcategory: &str,
+    write_brief: bool,
+    as_json: bool,
+) -> Vec<String> {
+    let mut args = vec!["brief".into(), asset_dir.trim().into()];
+    if !kind.trim().is_empty() {
+        args.extend(["--kind".into(), kind.trim().into()]);
+    }
+    if !subcategory.trim().is_empty() {
+        args.extend(["--subcategory".into(), subcategory.trim().into()]);
+    }
+    if write_brief {
+        args.push("--write-brief".into());
+    }
+    if as_json {
+        args.push("--json".into());
     }
     args
 }
 
-/// Runs Velum Forge's zero-token derivative-free parametric proportion solver (`vforge autofit`)
-/// against reference silhouette masks without spending LLM tokens.
-pub fn autofit_asset(
+/// Builds or prints the Velum Forge v2.5 Stage 0 `asset_brief.json`, `PROPORTION_SHEET.md`,
+/// and AI Agent Handoff Prompt (`vforge brief`).
+pub fn build_brief(
     workspace: &Path,
     asset_dir: &str,
-    max_evals: u32,
-    apply: bool,
+    kind: &str,
+    subcategory: &str,
+    write_brief: bool,
+    as_json: bool,
 ) -> Result<Value, String> {
     if asset_dir.trim().is_empty() {
-        return Err("Provide `asset_dir` containing tunable_params and references/.".into());
+        return Err("Provide `asset_dir` to generate or inspect the Stage 0 brief.".into());
     }
-    let args = build_autofit_args(asset_dir, max_evals, apply);
+    let args = build_brief_args(asset_dir, kind, subcategory, write_brief, as_json);
     run_vforge_args(workspace, &args)
 }
 
@@ -833,7 +879,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_v22_analyze_ref_cli_args() {
+    fn builds_v25_analyze_ref_cli_args() {
         let args = build_analyze_ref_args("examples/cmp9_smg", "weapon", true, false);
         assert_eq!(
             args,
@@ -848,32 +894,62 @@ mod tests {
     }
 
     #[test]
-    fn builds_software_verify_cli_args() {
-        let args = build_verify_args("examples/cmp9_smg", "hybrid", true, false, true);
+    fn builds_v25_verify_ref_cli_args() {
+        let args = build_verify_ref_args(
+            "examples/cmp9_smg/build_cmp9_smg.py",
+            "examples/cmp9_smg/references/side.png",
+            true,
+            true,
+        );
         assert_eq!(
             args,
             vec![
-                "verify",
-                "examples/cmp9_smg",
-                "--mode",
-                "hybrid",
-                "--autofix",
-                "--compact",
+                "verify-ref",
+                "examples/cmp9_smg/build_cmp9_smg.py",
+                "--ref",
+                "examples/cmp9_smg/references/side.png",
+                "--solve-pose",
+                "--update-spec",
+                "--json",
             ]
         );
     }
 
     #[test]
-    fn builds_autofit_cli_args() {
-        let args = build_autofit_args("examples/cmp9_smg", 40, true);
+    fn builds_v25_verify_export_cli_args() {
+        let args = build_verify_export_args(
+            "examples/cmp9_smg",
+            "",
+            "examples/cmp9_smg/export/cmp9.glb",
+            true,
+        );
         assert_eq!(
             args,
             vec![
-                "autofit",
+                "verify-export",
                 "examples/cmp9_smg",
-                "--max-evals",
-                "40",
-                "--apply",
+                "--glb",
+                "examples/cmp9_smg/export/cmp9.glb",
+                "--pure-python",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_v25_brief_cli_args() {
+        let args = build_brief_args("examples/cmp9_smg", "weapon", "smg", true, true);
+        assert_eq!(
+            args,
+            vec![
+                "brief",
+                "examples/cmp9_smg",
+                "--kind",
+                "weapon",
+                "--subcategory",
+                "smg",
+                "--write-brief",
+                "--json",
             ]
         );
     }

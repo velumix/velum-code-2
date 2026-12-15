@@ -524,12 +524,21 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "gojo_read_output"
         | "gojo_create_instance"
         | "gojo_delete_instance" => scope.permissions.gojo && current.gojo,
-        "forge_doctor" | "forge_list_assets" | "forge_new_asset" | "forge_generate"
-        | "forge_qa" | "forge_verify" | "forge_autofix" | "forge_autofit" | "forge_bake"
-        | "forge_inspect" | "forge_review" | "forge_run_blender" | "forge_retexture"
-        | "forge_analyze_ref" | "forge_sync_skills" => {
-            scope.permissions.velum_forge && current.velum_forge
-        }
+        "forge_doctor"
+        | "forge_list_assets"
+        | "forge_new_asset"
+        | "forge_generate"
+        | "forge_qa"
+        | "forge_verify_ref"
+        | "forge_verify_export"
+        | "forge_brief"
+        | "forge_bake"
+        | "forge_inspect"
+        | "forge_review"
+        | "forge_run_blender"
+        | "forge_retexture"
+        | "forge_analyze_ref"
+        | "forge_sync_skills" => scope.permissions.velum_forge && current.velum_forge,
         "ui_focus_pane" | "ui_read_terminal" | "ui_preview" => crate::ui_bridge::available(),
         "team_read" | "team_post" => scope.bot.is_some(),
         _ => false,
@@ -668,16 +677,16 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         // Built-in standalone Velum Forge 3D Engine tools
         define("forge_doctor","Check built-in Velum Forge 3D engine health: Blender 5.2+/5.3+, build123d CAD venv, bundled 3D skills, and discovered assets.",json!({}),vec![],true),
         define("forge_list_assets","Discover 3D assets (asset_spec.json, build/bake scripts, QA verdicts, renders, GLB/OBJ exports) in workspace and Velum Forge.",json!({}),vec![],true),
-        define("forge_new_asset","Scaffold a new Velum Forge v2.2 3D asset generator (`weapon`,`building`,`arch`,`ugc`,`prop`,`cad`,`vehicle`,`boat`,`organic`,`fish`,`retexture`) with optional subcategory, detail tier & opt-in toggles.",json!({"kind":string,"name":string,"subcategory":string,"detail_tier":{"enum":["low","standard","high","ultra"]},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"}}),vec!["kind","name"],false),
-        define("forge_generate","Generate a 3D asset via Velum Forge v2.2 (`vforge generate`) with prompt, kind, subcategory, real-world length, detail tier, opt-in toggles, and optional reference images.",json!({"name":string,"kind":string,"subcategory":string,"prompt":code_string,"length":{"type":"number"},"detail_tier":{"enum":["low","standard","high","ultra"]},"high_poly":{"type":"boolean"},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"},"refs":{"type":"array","items":string}}),vec!["name"],false),
-        define("forge_analyze_ref","Run Velum Forge v2.2 Stage 0 Reference Analyzer (`vforge analyze-ref`): synthesizes Depth/Normal relief sheets, per-part feature cards, and cross-ref variant/rail-offset reconciliation.",json!({"asset_dir":string,"kind":string,"nanobanana":{"type":"boolean"},"turnaround":{"type":"boolean"}}),vec!["asset_dir"],false),
-        define("forge_qa","Run Velum Forge's 10-view visual, topology hygiene & geometric QA gate (`vforge qa`) on an asset build script.",json!({"asset_script":string,"profile":{"enum":["auto","roblox","roblox-ugc","game"]},"detail_tier":{"enum":["low","standard","high","ultra"]},"fast":{"type":"boolean"},"high_poly":{"type":"boolean"}}),vec!["asset_script"],false),
-        define("forge_verify","Run Velum Forge's 5-layer software-first 3D verifier (`vforge verify`, ~85-95% fewer tokens): checks bevels, sliver tris, quad planarity, UV seams, texel density, silhouette IoU, CIELAB Delta-E & optional local ONNX DINOv2, returning a compact ~220-token JSON defect ticket with zero PNG bloat.",json!({"asset_dir":string,"mode":{"enum":["hybrid","software","full_critic"]},"autofix":{"type":"boolean"},"no_craft":{"type":"boolean"}}),vec!["asset_dir"],false),
-        define("forge_autofix","Run deterministic zero-token Blender mesh & material hygiene repair (`vforge autofix`): fixes signed-volume normals, duplicate verts, degenerate faces, Z=0 grounding, WeightedNormal modifiers & Non-Color textures.",json!({"asset_dir":string}),vec!["asset_dir"],false),
-        define("forge_autofit","Run Velum Forge's zero-token derivative-free parametric proportion solver (`vforge autofit`) against reference silhouettes to snap dimensions to high IoU without spending LLM turns.",json!({"asset_dir":string,"max_evals":{"type":"integer"},"apply":{"type":"boolean"}}),vec!["asset_dir"],false),
+        define("forge_new_asset","Scaffold a new Velum Forge v2.5 3D asset generator (`weapon`,`building`,`arch`,`ugc`,`prop`,`cad`,`vehicle`,`boat`,`organic`,`fish`,`retexture`) with optional subcategory, detail tier & opt-in toggles.",json!({"kind":string,"name":string,"subcategory":string,"detail_tier":{"enum":["low","standard","high","ultra"]},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"}}),vec!["kind","name"],false),
+        define("forge_generate","Generate a 3D asset via Velum Forge v2.5 (`vforge generate`) with prompt, kind, subcategory, real-world length, detail tier, opt-in toggles, and optional reference images.",json!({"name":string,"kind":string,"subcategory":string,"prompt":code_string,"length":{"type":"number"},"detail_tier":{"enum":["low","standard","high","ultra"]},"high_poly":{"type":"boolean"},"botanics":{"type":"boolean"},"roads":{"type":"boolean"},"lods":{"type":"boolean"},"variants":{"type":"boolean"},"refs":{"type":"array","items":string}}),vec!["name"],false),
+        define("forge_analyze_ref","Run Velum Forge v2.5 Stage 0 Reference Analyzer (`vforge analyze-ref`): synthesizes Depth/Normal relief sheets, per-part feature cards, and cross-ref variant/rail-offset reconciliation.",json!({"asset_dir":string,"kind":string,"nanobanana":{"type":"boolean"},"turnaround":{"type":"boolean"}}),vec!["asset_dir"],false),
+        define("forge_brief","Generate or inspect Velum Forge v2.5 Stage 0 `asset_brief.json`, `PROPORTION_SHEET.md`, and AI Agent Handoff Prompt (`vforge brief`).",json!({"asset_dir":string,"kind":string,"subcategory":string,"write_brief":{"type":"boolean"},"json":{"type":"boolean"}}),vec!["asset_dir"],false),
+        define("forge_qa","Run Velum Forge v2.5's visual, 16-slice contour & geometric QA gate (`vforge qa`) on an asset build script.",json!({"asset_script":string,"profile":{"enum":["auto","roblox","roblox-ugc","game"]},"detail_tier":{"enum":["low","standard","high","ultra"]},"fast":{"type":"boolean"},"high_poly":{"type":"boolean"}}),vec!["asset_script"],false),
+        define("forge_verify_ref","Run Velum Forge v2.5 Stage 2.5 automated camera-pose solver & 4-panel Ghost Overlay + Red/Cyan Diff reference check (`vforge verify-ref`).",json!({"target":string,"ref_path":string,"solve_pose":{"type":"boolean"},"update_spec":{"type":"boolean"}}),vec!["target"],false),
+        define("forge_verify_export","Run Velum Forge v2.5 Stage 6B post-export round-trip check (`vforge verify-export`) on `.blend`/`.fbx`/`.glb` (ZERO_UV, NEG_VOL, glass, rigs, pure-Python GLB & PBR audits).",json!({"target":string,"fbx":string,"glb":string,"pure_python":{"type":"boolean"}}),vec!["target"],false),
         define("forge_bake","Run Velum Forge's hardware-safe headless 2K Cycles GPU PBR bake (`vforge bake`) with opt-in variants and LODs.",json!({"bake_script":string,"variants":{"type":"boolean"},"lods":{"type":"boolean"},"device":{"enum":["auto","gpu","optix","cuda","cpu"]}}),vec!["bake_script"],false),
         define("forge_inspect","Inspect a 3D mesh (.glb/.fbx/.obj/.blend) for watertightness, Euler number, meters/studs scale & tri cap.",json!({"mesh_path":string}),vec!["mesh_path"],true),
-        define("forge_review","Run Velum Forge v2.2's Iterative 10.0/10 Visual Critic Loop (`status`,`config`,`snapshot`,`log`,`prompt`,`new-session` to unlock +10 iteration budget).",json!({"subcommand":{"enum":["status","config","snapshot","log","prompt","new-session"]},"asset_dir":string,"budget":{"type":"integer"},"reason":string,"extra_args":{"type":"array","items":string}}),vec!["asset_dir"],false),
+        define("forge_review","Run Velum Forge v2.5's Iterative 10.0/10 Visual Critic Loop (`status`,`config`,`snapshot`,`log`,`prompt`,`new-session` to unlock +10 iteration budget).",json!({"subcommand":{"enum":["status","config","snapshot","log","prompt","new-session"]},"asset_dir":string,"budget":{"type":"integer"},"reason":string,"extra_args":{"type":"array","items":string}}),vec!["asset_dir"],false),
         define("forge_run_blender","Run any custom headless Blender script through Velum Forge's GPU-only & thermal guardrails (`vforge run`).",json!({"script_path":string}),vec!["script_path"],false),
         define("forge_retexture","Run Velum Forge v2.1 in-place .blend UV unwrapping, 1:1 ridge-snapped engraving/decal tracing & Substance-grade PBR retexturing (`vforge retexture`).",json!({"source_blend":string,"object_name":string,"subcategory":{"enum":["stone_engraving","painted_decal","sculpt_bake","pbr_resurface"]},"in_place":{"type":"boolean"}}),vec!["source_blend"],false),
         define("forge_sync_skills","Sync Velum Forge's official 3D Engineering Skills directly into VelumCode's local Skills library.",json!({}),vec![],false),
@@ -1849,19 +1858,27 @@ fn call(
             args["fast"].as_bool().unwrap_or(false),
             args["high_poly"].as_bool().unwrap_or(false),
         ),
-        "forge_verify" => crate::velum_forge::verify_asset(
+        "forge_brief" => crate::velum_forge::build_brief(
             &scope.workspace,
             string("asset_dir"),
-            string("mode"),
-            args["autofix"].as_bool().unwrap_or(false),
-            args["no_craft"].as_bool().unwrap_or(false),
+            string("kind"),
+            string("subcategory"),
+            args["write_brief"].as_bool().unwrap_or(false),
+            args["json"].as_bool().unwrap_or(false),
         ),
-        "forge_autofix" => crate::velum_forge::autofix_asset(&scope.workspace, string("asset_dir")),
-        "forge_autofit" => crate::velum_forge::autofit_asset(
+        "forge_verify_ref" => crate::velum_forge::verify_ref(
             &scope.workspace,
-            string("asset_dir"),
-            args["max_evals"].as_u64().unwrap_or(32) as u32,
-            args["apply"].as_bool().unwrap_or(true),
+            string("target"),
+            string("ref_path"),
+            args["solve_pose"].as_bool().unwrap_or(false),
+            args["update_spec"].as_bool().unwrap_or(false),
+        ),
+        "forge_verify_export" => crate::velum_forge::verify_export(
+            &scope.workspace,
+            string("target"),
+            string("fbx"),
+            string("glb"),
+            args["pure_python"].as_bool().unwrap_or(false),
         ),
         "forge_bake" => crate::velum_forge::run_bake(
             &scope.workspace,

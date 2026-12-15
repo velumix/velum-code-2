@@ -307,6 +307,15 @@ return "Staged " .. assetName .. " in ReplicatedStorage.VelumForgeAssets + Works
                 self.save_shell_preferences();
                 cx.notify();
             }
+            ForgeEvent::ForgeUpdated => {
+                self.refresh_forge_status(cx);
+                if let Some(app) = self.app_handle() {
+                    let ws = self.workspace_path();
+                    std::thread::spawn(move || {
+                        let _ = backend::forge_sync_skills(&app, &ws);
+                    });
+                }
+            }
             ForgeEvent::Notify { text, error } => {
                 self.notifications.push(Notification {
                     tab: None,
