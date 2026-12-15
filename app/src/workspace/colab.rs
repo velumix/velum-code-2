@@ -394,6 +394,51 @@ impl Workspace {
                 let opened = open_external_url(&url);
                 self.ext_host.reply_ui(id, json!({ "opened": opened }));
             }
+            ExtHostEvent::WebviewPanelRequest {
+                id,
+                panel_id,
+                view_type,
+                title,
+            } => {
+                self.ext_webview_panel = Some(panel_id.clone());
+                self.view = crate::ViewKind::Editor;
+                self.preview_open = true;
+                self.notifications.push(Notification {
+                    tab: None,
+                    text: format!("Extension webview opened: {title} ({view_type})"),
+                    error: false,
+                });
+                self.ext_host.reply_ui(id, json!({ "panelId": panel_id }));
+                cx.notify();
+            }
+            ExtHostEvent::WebviewPanelContent { panel_id, html } => {
+                if self.ext_webview_panel.as_deref() == Some(panel_id.as_str()) {
+                    self.view = crate::ViewKind::Editor;
+                    self.preview_open = true;
+                    self.preview
+                        .update(cx, |p, cx| p.open_web_html(html, window, cx));
+                }
+            }
+            ExtHostEvent::WebviewPanelPostMessage { panel_id, message } => {
+                if self.ext_webview_panel.as_deref() == Some(panel_id.as_str()) {
+                    self.preview
+                        .update(cx, |p, _cx| p.post_webview_message(&message));
+                }
+            }
+            ExtHostEvent::WebviewPanelReveal { panel_id } => {
+                if self.ext_webview_panel.as_deref() == Some(panel_id.as_str()) {
+                    self.view = crate::ViewKind::Editor;
+                    self.preview_open = true;
+                    cx.notify();
+                }
+            }
+            ExtHostEvent::WebviewPanelDispose { panel_id } => {
+                if self.ext_webview_panel.as_deref() == Some(panel_id.as_str()) {
+                    self.ext_webview_panel = None;
+                    self.preview_open = false;
+                    cx.notify();
+                }
+            }
             ExtHostEvent::Progress { title, active } => {
                 self.ext_progress = if active && !title.is_empty() {
                     Some(title)

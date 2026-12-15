@@ -98,6 +98,26 @@ pub enum ExtHostEvent {
         id: u64,
         url: String,
     },
+    WebviewPanelRequest {
+        id: u64,
+        panel_id: String,
+        view_type: String,
+        title: String,
+    },
+    WebviewPanelContent {
+        panel_id: String,
+        html: String,
+    },
+    WebviewPanelPostMessage {
+        panel_id: String,
+        message: Value,
+    },
+    WebviewPanelReveal {
+        panel_id: String,
+    },
+    WebviewPanelDispose {
+        panel_id: String,
+    },
     Progress {
         title: String,
         active: bool,
@@ -1072,6 +1092,61 @@ pub(crate) fn parse_host_event(
             let url = p.get("url")?.as_str()?.to_owned();
             Some(ExtHostEvent::OpenExternal { id, url })
         }
+        "ui/createWebviewPanel" => {
+            let id = id?;
+            Some(ExtHostEvent::WebviewPanelRequest {
+                id,
+                panel_id: p
+                    .get("panelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                view_type: p
+                    .get("viewType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                title: p
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        }
+        "ui/webviewPanelContent" => Some(ExtHostEvent::WebviewPanelContent {
+            panel_id: p
+                .get("panelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            html: p
+                .get("html")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        "ui/webviewPanelPostMessage" => Some(ExtHostEvent::WebviewPanelPostMessage {
+            panel_id: p
+                .get("panelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            message: p.get("message").cloned().unwrap_or(Value::Null),
+        }),
+        "ui/webviewPanelReveal" => Some(ExtHostEvent::WebviewPanelReveal {
+            panel_id: p
+                .get("panelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        "ui/webviewPanelDispose" => Some(ExtHostEvent::WebviewPanelDispose {
+            panel_id: p
+                .get("panelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
         "ui/progress" => Some(ExtHostEvent::Progress {
             title: p
                 .get("title")
@@ -1323,6 +1398,40 @@ pub(crate) fn unprotect_secret(ciphertext: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_webview_panel_events() {
+        use serde_json::json;
+        let created = super::parse_host_event(
+            "ui/createWebviewPanel",
+            Some(7),
+            Some(
+                &json!({"panelId": "wv-1", "viewType": "velumForge.dashboard", "title": "Velum Forge"}),
+            ),
+        );
+        assert!(matches!(
+            created,
+            Some(super::ExtHostEvent::WebviewPanelRequest { id: 7, .. })
+        ));
+        let content = super::parse_host_event(
+            "ui/webviewPanelContent",
+            None,
+            Some(&json!({"panelId": "wv-1", "html": "<b>hi</b>"})),
+        );
+        assert!(matches!(
+            content,
+            Some(super::ExtHostEvent::WebviewPanelContent { ref html, .. }) if html == "<b>hi</b>"
+        ));
+        let posted = super::parse_host_event(
+            "ui/webviewPanelPostMessage",
+            None,
+            Some(&json!({"panelId": "wv-1", "message": {"kind": "ping"}})),
+        );
+        assert!(matches!(
+            posted,
+            Some(super::ExtHostEvent::WebviewPanelPostMessage { .. })
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn dpapi_secret_round_trip_protects_tokens() {
