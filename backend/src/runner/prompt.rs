@@ -435,7 +435,8 @@ pub(super) fn prepare_turn_prompt(
     let beads_prime_block = if check_access {
         String::new()
     } else {
-        let block = crate::beads::prompt_block(workspace, Some(id));
+        let beads_agent = crate::beads::canonical_agent_id(provider, bot.map(|b| b.name.as_str()));
+        let block = crate::beads::prompt_block(workspace, Some(&beads_agent));
         next_reuse.prepare_beads_prime(&block, can_reuse)
     };
     prepared = format!(

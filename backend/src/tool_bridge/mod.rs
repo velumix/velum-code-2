@@ -148,6 +148,8 @@ pub struct Scope {
     bot: Option<String>,
     /// Velum session id of the turn; sets Team Room reply depth.
     session: String,
+    /// Stable Gas Town / Beads agent identity (bot slug or provider name).
+    agent_id: String,
     team_posts: std::sync::atomic::AtomicUsize,
     shared_vault: bool,
     permissions: Permissions,
@@ -358,15 +360,20 @@ pub fn begin(
     }
     let workspace = std::fs::canonicalize(workspace)
         .map_err(|_| "Cannot bind Velum tools to this workspace.")?;
-    let shared_vault = bot
+    let bot_profile = bot
         .as_deref()
-        .map(|id| {
-            app.state::<crate::bots::Store>()
-                .get(id)
-                .map(|b| b.shared_memory)
-        })
-        .transpose()?
+        .map(|id| app.state::<crate::bots::Store>().get(id))
+        .transpose()?;
+    let shared_vault = bot_profile
+        .as_ref()
+        .map(|b| b.shared_memory)
         .unwrap_or(true);
+    let provider = measurement
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .provider;
+    let agent_id =
+        crate::beads::canonical_agent_id(provider, bot_profile.as_ref().map(|b| b.name.as_str()));
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -376,6 +383,7 @@ pub fn begin(
         workspace,
         bot,
         session: session.into(),
+        agent_id,
         team_posts: std::sync::atomic::AtomicUsize::new(0),
         shared_vault,
         permissions,
@@ -622,7 +630,7 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         define("tool_describe","Load full JSON input schemas for one or more tool names returned by `tool_search`.",json!({"names":{"type":"array","items":string}}),vec!["names"],true),
         define("tool_call","Invoke any enabled Velum MCP tool (including deferred tools) by exact name and JSON arguments object.",json!({"name":string,"arguments":{"type":"object"}}),vec!["name"],false),
         define("subagent","Spawn and manage isolated multi-provider subagents (`spawn` parallel tasks with optional `output_schema`, `list`, `steer`, `stop`, or `continue` a finished child's session).",json!({"action":{"enum":["spawn","list","steer","stop","continue"]},"subagent_id":string,"message":code_string,"provider":string,"timeout_sec":{"type":"integer","minimum":15,"maximum":600},"tasks":{"type":"array","items":{"type":"object","properties":{"goal":string,"context":code_string,"provider":string,"model":string,"effort":string,"output_schema":{"type":"object"}},"required":["goal"]}}}),vec!["action"],false),
-        define("ui_focus_pane","Focus a VelumCode GPUI workspace pane (`explorer`, `search`, `git`, `terminal`, `preview`, `kanban`, `bots`, `team`, `memory`, `settings`, `editor`) and optionally open a workspace-relative `path` at `line`.",json!({"pane":{"enum":["explorer","search","git","terminal","preview","kanban","bots","team","memory","settings","editor"]},"path":string,"line":{"type":"integer","minimum":1,"maximum":1000000}}),vec!["pane"],false),
+        define("ui_focus_pane","Focus a VelumCode GPUI workspace pane (`dashboard`, `explorer`, `search`, `git`, `terminal`, `preview`, `beads`, `forge`, `kanban`, `bots`, `team`, `memory`, `settings`, `editor`) and optionally open a workspace-relative `path` at `line`.",json!({"pane":{"enum":["dashboard","explorer","search","git","terminal","preview","beads","forge","kanban","bots","team","memory","settings","editor"]},"path":string,"line":{"type":"integer","minimum":1,"maximum":1000000}}),vec!["pane"],false),
         define("ui_read_terminal","Read recent output lines from VelumCode's embedded ConPTY terminal tab.",json!({"lines":{"type":"integer","minimum":1,"maximum":400}}),vec![],true),
         define("ui_preview","Open, close, or inspect VelumCode's native Split Preview pane (HTML mockups/apps, Markdown files, SVG/images, or localhost URLs).",json!({"action":{"enum":["open","close","status"]},"target":string}),vec!["action"],false),
         define("ui_artifact","Render an interactive inline artifact card directly in the GPUI chat transcript with optional metrics, preview link, and clickable action buttons that open files, open preview, or send a follow-up prompt back to the agent.",json!({"title":string,"subtitle":string,"body":code_string,"preview_path":string,"metrics":{"type":"array","items":{"type":"object","properties":{"label":string,"value":string,"tone":string},"required":["label","value"]}},"actions":{"type":"array","items":{"type":"object","properties":{"label":string,"send_prompt":string,"open_path":string,"line":{"type":"integer","minimum":1,"maximum":1000000},"preview_url":string,"style":string},"required":["label"]}}}),vec!["title"],false),
@@ -1039,7 +1047,7 @@ fn call(
             let agent = args["agent"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .or(Some(scope.session.as_str()));
+                .or(Some(scope.agent_id.as_str()));
             crate::beads::prime(&scope.workspace, agent)
         }
         "beads_ready" => {
@@ -1189,7 +1197,7 @@ fn call(
                 let agent = args["agent"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(scope.session.as_str());
+                    .unwrap_or(scope.agent_id.as_str());
                 let bead = crate::beads::claim_bead(&scope.workspace, string("id"), agent)?;
                 serde_json::to_value(bead).map_err(|e| e.to_string())
             }
@@ -1228,7 +1236,7 @@ fn call(
             let agent = args["agent"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(scope.session.as_str());
+                .unwrap_or(scope.agent_id.as_str());
             match string("action") {
                 "pin" => {
                     let hook = crate::beads::pin_hook(
@@ -1279,13 +1287,13 @@ fn call(
             let default_agent = args["agent"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(scope.session.as_str());
+                .unwrap_or(scope.agent_id.as_str());
             match string("action") {
                 "send" => {
                     let from = args["from"]
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(scope.session.as_str());
+                        .unwrap_or(scope.agent_id.as_str());
                     let msg = crate::beads::send_mail(
                         &scope.workspace,
                         from,

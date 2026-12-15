@@ -40,6 +40,45 @@ fn store_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Stable Gas Town / Beads agent identity shared by runner prompt injection,
+/// MCP `beads_*` tool defaults, and GPUI Chat pin/claim actions so GUPP hooks
+/// and mail survive thread switches and app restarts.
+pub fn canonical_agent_id(provider: crate::providers::Provider, bot_name: Option<&str>) -> String {
+    if let Some(raw) = bot_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut slug = String::with_capacity(raw.len());
+        let mut prev_dash = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if ch == '_' {
+                slug.push('_');
+                prev_dash = false;
+            } else if !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let slug = slug.trim_matches('-').to_string();
+        if !slug.is_empty() {
+            return slug;
+        }
+    }
+    match provider {
+        crate::providers::Provider::Muse => "muse",
+        crate::providers::Provider::Codex => "codex",
+        crate::providers::Provider::Claude => "claude",
+        crate::providers::Provider::Hermes => "hermes",
+        crate::providers::Provider::Antigravity => "antigravity",
+        crate::providers::Provider::Bonsai => "bonsai",
+        crate::providers::Provider::OpenCode => "opencode",
+        crate::providers::Provider::SubQ => "subq",
+        crate::providers::Provider::MiMo => "mimo",
+        crate::providers::Provider::SillyTavern => "sillytavern",
+    }
+    .to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BeadKind {
@@ -986,14 +1025,14 @@ pub fn claim_bead(workspace: &Path, bead_id: &str, agent: &str) -> Result<Bead, 
     Ok(claimed)
 }
 
-/// Release a claimed bead back to `open`.
+/// Release a claimed bead back to `open` and clear any GUPP hooks pointing to it.
 pub fn release_bead(workspace: &Path, bead_id: &str) -> Result<Bead, String> {
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut beads = read_beads_unlocked(workspace)?;
     let now = now_iso();
-    let updated = {
+    let (updated, prev_assignee) = {
         let bead = beads
             .iter_mut()
             .find(|b| b.id == bead_id)
@@ -1001,12 +1040,22 @@ pub fn release_bead(workspace: &Path, bead_id: &str) -> Result<Bead, String> {
         if bead.status == BeadStatus::Closed {
             return Err(format!("Cannot release closed bead `{bead_id}`."));
         }
+        let prev = bead.assignee.clone();
         bead.status = BeadStatus::Open;
         bead.assignee = None;
         bead.updated_at = now;
-        bead.clone()
+        (bead.clone(), prev)
     };
     write_beads_unlocked(workspace, &mut beads)?;
+    let mut hooks = read_hooks_unlocked(workspace)?;
+    let before = hooks.len();
+    hooks.retain(|_, h| h.bead_id != bead_id);
+    if hooks.len() != before {
+        let _ = write_hooks_unlocked(workspace, &hooks);
+    }
+    if let Some(agent_name) = prev_assignee {
+        touch_agent_unlocked(workspace, &agent_name, None, "idle", Some(None), false);
+    }
     Ok(updated)
 }
 
@@ -1251,6 +1300,14 @@ pub fn pin_hook(
     };
     hooks.insert(agent.to_string(), hook.clone());
     write_hooks_unlocked(workspace, &hooks)?;
+    touch_agent_unlocked(
+        workspace,
+        agent,
+        Some(hook.role.as_str()),
+        "working",
+        Some(Some(bead_id.to_string())),
+        false,
+    );
     Ok(hook)
 }
 
@@ -1277,15 +1334,19 @@ pub fn check_hook(workspace: &Path, agent: &str) -> Result<Value, String> {
     }
 }
 
-/// Clear an agent's GUPP hook.
+/// Clear an agent's GUPP hook and mark the agent idle in the roster.
 pub fn clear_hook(workspace: &Path, agent: &str) -> Result<Value, String> {
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let clean = agent.trim();
     let mut hooks = read_hooks_unlocked(workspace)?;
-    let removed = hooks.remove(agent.trim()).is_some();
+    let removed = hooks.remove(clean).is_some();
     write_hooks_unlocked(workspace, &hooks)?;
-    Ok(json!({ "ok": true, "agent": agent.trim(), "cleared": removed }))
+    if removed && !clean.is_empty() {
+        touch_agent_unlocked(workspace, clean, None, "idle", Some(None), false);
+    }
+    Ok(json!({ "ok": true, "agent": clean, "cleared": removed }))
 }
 
 /// List all active Gas Town hooks across the workspace.
@@ -1705,9 +1766,11 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
         }
     }
 
+    let agent_clean = agent.map(str::trim).filter(|a| !a.is_empty());
     Ok(json!({
         "ok": true,
         "initialized": beads_dir(workspace).is_dir(),
+        "agent": agent_clean,
         "counts": {
             "total": beads.len(),
             "open": open_count,
@@ -2168,8 +2231,20 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
     if raw.is_empty() {
         return String::new();
     }
+    let identity_hint = agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|a| format!(" (your stable agent identity is `{a}`)"))
+        .unwrap_or_default();
     format!(
-        "Velum Beads workspace graph & Gas Town hooks (use beads_* MCP tools to claim/close/remember):\n<velum-beads>\n{raw}\n</velum-beads>\n\n"
+        "Velum Beads workspace graph & Gas Town hooks{identity_hint}:\n\
+         <velum-beads>\n{raw}\n</velum-beads>\n\
+         <velum-beads-loop>\n\
+         Active Beads workflow (this workspace has `.beads/` initialized):\n\
+         1. GUPP first: if `active_hook` or `unread_mail` is present above, resume that hooked bead or acknowledge mail before starting unrelated work.\n\
+         2. Track multi-step work: before editing code for a non-trivial task, claim a matching ready bead (or create + claim one) via `beads_manage` and pin it via `beads_hook(action=\"pin\")`. Skip creating beads for trivial 1-turn Q&A.\n\
+         3. Close & remember: close completed beads with a concrete `summary` via `beads_manage(action=\"close\")` (auto-clears the hook), and save durable architecture facts or pitfalls via `beads_memory(action=\"remember\")`.\n\
+         </velum-beads-loop>\n\n"
     )
 }
 
@@ -2438,6 +2513,99 @@ mod tests {
         assert!(fs::read_to_string(ws.join("AGENTS.md"))
             .expect("read agents")
             .contains("## Velum Beads"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn canonical_identity_active_loop_and_hook_lifecycle() {
+        use crate::providers::Provider;
+
+        assert_eq!(
+            canonical_agent_id(Provider::Antigravity, None),
+            "antigravity"
+        );
+        assert_eq!(canonical_agent_id(Provider::Claude, Some("   ")), "claude");
+        assert_eq!(
+            canonical_agent_id(Provider::Bonsai, Some("Bonsai Builder")),
+            "bonsai-builder"
+        );
+        assert_eq!(
+            canonical_agent_id(Provider::Antigravity, Some("Neon")),
+            "neon"
+        );
+
+        let ws = temp_workspace("active_workflow");
+        init(&ws, Some("vb")).expect("init");
+        let task = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Wire active Beads workflow".into(),
+                description: "Verify hook + roster + prompt_block alignment".into(),
+                kind: BeadKind::Task,
+                priority: 1,
+                parent_id: None,
+                labels: vec!["beads".into()],
+                blocked_by: vec![],
+            },
+        )
+        .expect("create");
+
+        let agent = canonical_agent_id(Provider::Antigravity, None);
+        claim_bead(&ws, &task.id, &agent).expect("claim");
+        pin_hook(
+            &ws,
+            &agent,
+            &task.id,
+            Some("polecat"),
+            Some("feat/beads-active-workflow"),
+            None,
+            Some("Resume step 1"),
+        )
+        .expect("pin");
+
+        // Roster reflects working status on pin_hook
+        let roster = list_agents(&ws).expect("roster");
+        let ag = roster
+            .iter()
+            .find(|a| a.name == agent)
+            .expect("agent registered");
+        assert_eq!(ag.status, "working");
+        assert_eq!(ag.active_bead.as_deref(), Some(task.id.as_str()));
+
+        // prime & prompt_block surface canonical agent identity, active_hook, and active loop
+        let p = prime(&ws, Some(&agent)).expect("prime");
+        assert_eq!(p["agent"].as_str(), Some(agent.as_str()));
+        assert_eq!(
+            p["active_hook"]["hook"]["bead_id"].as_str(),
+            Some(task.id.as_str())
+        );
+        let block = prompt_block(&ws, Some(&agent));
+        assert!(block.contains("your stable agent identity is `antigravity`"));
+        assert!(block.contains("<velum-beads-loop>"));
+        assert!(block.contains("ACTIVE HOOK"));
+
+        // release_bead clears hooks pointing to the released bead and marks agent idle
+        release_bead(&ws, &task.id).expect("release");
+        assert!(list_hooks(&ws).expect("hooks").is_empty());
+        let roster_after = list_agents(&ws).expect("roster after release");
+        let ag_after = roster_after
+            .iter()
+            .find(|a| a.name == agent)
+            .expect("agent still present");
+        assert_eq!(ag_after.status, "idle");
+        assert!(ag_after.active_bead.is_none());
+
+        // clear_hook also marks agent idle
+        pin_hook(&ws, &agent, &task.id, None, None, None, None).expect("re-pin");
+        clear_hook(&ws, &agent).expect("clear");
+        let roster_cleared = list_agents(&ws).expect("roster after clear");
+        let ag_cleared = roster_cleared
+            .iter()
+            .find(|a| a.name == agent)
+            .expect("agent after clear");
+        assert_eq!(ag_cleared.status, "idle");
+        assert!(ag_cleared.active_bead.is_none());
 
         let _ = fs::remove_dir_all(&ws);
     }
