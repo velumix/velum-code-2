@@ -2427,16 +2427,17 @@ impl Workspace {
                         .map(|b| format!(" · {}", crate::updater::format_size(b)))
                         .unwrap_or_default();
                     (
-                        format!(
-                            "Update v{} available{size} · SHA-256 + Ed25519 verified",
-                            info.version
-                        ),
+                        format!("Update v{} available{size}", info.version),
                         c::green(),
                     )
                 }
-                crate::updater::UpdateState::Downloading { version } => (
-                    format!("Downloading VelumCode v{version} installer & verifying SHA-256…"),
+                crate::updater::UpdateState::Downloading { version, received, total } => (
+                    format!("VelumCode v{version} · {}", crate::updater::download_label(*received, *total)),
                     c::accent(),
+                ),
+                crate::updater::UpdateState::Ready { info, .. } => (
+                    format!("VelumCode v{} verified. Restart to install.", info.version),
+                    c::green(),
                 ),
                 crate::updater::UpdateState::Installing { version } => (
                     format!("Launching silent upgrade to v{version} — restarting…"),
@@ -2450,20 +2451,12 @@ impl Workspace {
                 }
                 _ => None,
             };
-            let available_version = match &self.update_state {
-                crate::updater::UpdateState::Available(info) => Some(info.version.clone()),
-                _ => None,
-            };
             let release_url = match &self.update_state {
-                crate::updater::UpdateState::Available(info) => info.release_url.clone(),
+                crate::updater::UpdateState::Available(info)
+                | crate::updater::UpdateState::Ready { info, .. } => info.release_url.clone(),
                 _ => crate::updater::RELEASES_PAGE_URL.to_owned(),
             };
-            let busy = matches!(
-                self.update_state,
-                crate::updater::UpdateState::Checking
-                    | crate::updater::UpdateState::Downloading { .. }
-                    | crate::updater::UpdateState::Installing { .. }
-            );
+            let busy = !self.update_state.can_check();
 
             let status_row = v_flex()
                 .px_3p5()
@@ -2499,14 +2492,14 @@ impl Workspace {
                                     this.check_for_updates(true, cx);
                                 })),
                         )
-                        .when_some(available_version, |d, ver| {
+                        .when_some(self.update_state.action_label(), |d, label| {
                             d.child(
                                 Button::new("settings-install-update")
                                     .xsmall()
                                     .primary()
-                                    .label(format!("Install v{ver}"))
+                                    .label(label)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.install_available_update(cx);
+                                        this.open_update(cx);
                                     })),
                             )
                         })

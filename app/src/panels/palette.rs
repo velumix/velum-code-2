@@ -393,9 +393,9 @@ impl Workspace {
             "Updates",
             PaletteItem::CheckForUpdates,
         );
-        if let crate::updater::UpdateState::Available(info) = &self.update_state {
+        if let Some(label) = self.update_state.action_label() {
             push(
-                format!("Install Update v{} & Restart", info.version),
+                format!("Update: {label}"),
                 "Updates",
                 PaletteItem::InstallUpdate,
             );
@@ -610,7 +610,7 @@ impl Workspace {
             PaletteItem::NewTerminalTab => self.new_terminal_tab(window, cx),
             PaletteItem::InstallDetectedToolchains => self.install_all_detected_toolchains(cx),
             PaletteItem::CheckForUpdates => self.check_for_updates(true, cx),
-            PaletteItem::InstallUpdate => self.install_available_update(cx),
+            PaletteItem::InstallUpdate => self.open_update(cx),
             PaletteItem::Theme(theme) => self.set_theme(theme, cx),
             PaletteItem::Thread(ix) => self.select(ix, cx),
             PaletteItem::History(tab) => self.resume(tab, cx),

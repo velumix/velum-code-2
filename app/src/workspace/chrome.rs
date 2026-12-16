@@ -14,7 +14,6 @@ use crate::palette as c;
 use crate::sample::Entry;
 use crate::tray;
 use crate::ui::UiStyled as _;
-use crate::updater;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
 use crate::workspace::{
     activity_item, chip, chip_button, dot, icon_button, pulse_dot,
@@ -227,29 +226,7 @@ impl Workspace {
                             this.open_view(ViewKind::Beads, cx);
                         })),
                     )
-                    .when_some(
-                        match &self.update_state {
-                            updater::UpdateState::Available(info) => {
-                                Some((format!("Update v{}", info.version), c::green()))
-                            }
-                            updater::UpdateState::Downloading { version } => {
-                                Some((format!("Downloading v{version}…"), c::accent()))
-                            }
-                            updater::UpdateState::Installing { version } => {
-                                Some((format!("Installing v{version}…"), c::accent()))
-                            }
-                            _ => None,
-                        },
-                        |d, (label, color)| {
-                            d.child(
-                                chip("update-chip", IconName::ArrowDown, label, color)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_view(ViewKind::Settings, cx);
-                                    })),
-                            )
-                        },
-                    ),
+                    .children(self.update_chip(cx)),
             )
             // Dedicated OS drag & double-click-to-maximize region between left chips and right tools.
             .child(

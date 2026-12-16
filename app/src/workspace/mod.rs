@@ -18,6 +18,7 @@ mod preferences;
 mod remote;
 mod team;
 mod tools;
+mod updates;
 
 pub(crate) use auth::{ActiveOAuthFlow, OAuthTarget};
 pub(crate) use beads::{BeadsHubState, ChatBeadsTab};

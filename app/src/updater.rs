@@ -5,7 +5,6 @@
 //! verification, Windows Authenticode publisher checks, downloading, and
 //! installer launching live in the single backend implementation.
 
-use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
 pub use velum_code_lib::updates::{ReleaseInfo, UpdateCheckResult, RELEASES_PAGE_URL, REPO_SLUG};
@@ -16,10 +15,23 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum UpdateState {
     Idle,
     Checking,
-    UpToDate { latest: Option<String> },
+    UpToDate {
+        latest: Option<String>,
+    },
     Available(ReleaseInfo),
-    Downloading { version: String },
-    Installing { version: String },
+    Downloading {
+        version: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    Ready {
+        info: ReleaseInfo,
+        path: PathBuf,
+        prompt: bool,
+    },
+    Installing {
+        version: String,
+    },
     Error(String),
 }
 
@@ -36,19 +48,58 @@ fn updates_dir() -> PathBuf {
     }
 }
 
-/// Downloads the setup executable, verifies its mandatory 64-hex SHA-256 digest
-/// and cryptographic signature (Authenticode or Ed25519), and launches `/quiet /relaunch`.
-pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf> {
-    let dir = updates_dir();
-    let path = velum_code_lib::updates::download_and_verify_installer(
+impl UpdateState {
+    /// Only an explicit confirmation on a visible prompt may launch setup.
+    pub fn restart_candidate(&self) -> Option<(&ReleaseInfo, &std::path::Path)> {
+        match self {
+            Self::Ready {
+                info,
+                path,
+                prompt: true,
+            } => Some((info, path)),
+            _ => None,
+        }
+    }
+
+    pub fn can_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::UpToDate { .. } | Self::Available(_) | Self::Error(_)
+        )
+    }
+
+    pub fn action_label(&self) -> Option<String> {
+        match self {
+            Self::Available(info) => Some(format!("Download v{}", info.version)),
+            Self::Ready { info, .. } => Some(format!("Review restart for v{}", info.version)),
+            _ => None,
+        }
+    }
+}
+
+/// Keep the app usable while the signed installer is staged. Launching it
+/// starts the installer's wait-for-exit timer, so defer that until consent.
+pub fn stage_installer(
+    info: &ReleaseInfo,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    velum_code_lib::updates::download_and_verify_installer(
         info,
-        &dir,
+        &updates_dir(),
         CURRENT_VERSION,
-        |_, _| {},
+        progress,
     )
-    .map_err(|e| anyhow!("{e}"))?;
-    velum_code_lib::updates::launch_verified_installer(&path, info).map_err(|e| anyhow!("{e}"))?;
-    Ok(path)
+}
+
+pub use velum_code_lib::updates::launch_verified_installer;
+
+pub fn download_label(received: u64, total: Option<u64>) -> String {
+    match total.filter(|n| *n > 0) {
+        Some(n) if received >= n => "Verifying…".into(),
+        Some(n) => format!("Downloading {}%", (received as u128 * 100) / n as u128),
+        None if received > 0 => format!("Downloading {}", format_size(received)),
+        None => "Downloading…".into(),
+    }
 }
 
 /// Formats a byte size cleanly for the Settings updater readout.
@@ -75,6 +126,64 @@ pub fn open_releases_page(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_handles_unknown_and_inaccurate_sizes() {
+        assert_eq!(download_label(0, None), "Downloading…");
+        assert_eq!(download_label(2048, Some(0)), "Downloading 2 KB");
+        assert_eq!(download_label(75, Some(100)), "Downloading 75%");
+        assert_eq!(download_label(102, Some(100)), "Verifying…");
+    }
+
+    #[test]
+    fn later_preserves_the_download_but_blocks_restart() {
+        let info = ReleaseInfo {
+            version: "9.0.0".into(),
+            tag: String::new(),
+            notes: String::new(),
+            release_url: String::new(),
+            installer_url: String::new(),
+            sha256: String::new(),
+            ed25519_sig: None,
+            size_bytes: None,
+            published_at: None,
+        };
+        let path = PathBuf::from("staged.exe");
+        let mut state = UpdateState::Ready {
+            info: info.clone(),
+            path: path.clone(),
+            prompt: false,
+        };
+        assert!(!state.can_check());
+        assert!(state.action_label().is_some());
+        assert!(state.restart_candidate().is_none());
+        if let UpdateState::Ready { prompt, .. } = &mut state {
+            *prompt = true;
+        }
+        assert_eq!(state.restart_candidate(), Some((&info, path.as_path())));
+    }
+
+    #[test]
+    fn busy_states_reject_duplicate_actions_and_errors_allow_retry() {
+        for state in [
+            UpdateState::Checking,
+            UpdateState::Downloading {
+                version: "9".into(),
+                received: 10,
+                total: Some(10),
+            },
+            UpdateState::Installing {
+                version: "9".into(),
+            },
+        ] {
+            assert!(!state.can_check());
+            assert!(state.action_label().is_none());
+            assert!(state.restart_candidate().is_none());
+        }
+        let failed = UpdateState::Error("Verification failed".into());
+        assert!(failed.can_check());
+        assert!(failed.restart_candidate().is_none());
+    }
 
     #[test]
     fn delegates_to_unified_backend_updater() {

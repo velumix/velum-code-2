@@ -1180,6 +1180,9 @@ pub fn download_and_verify_installer(
         ));
     }
 
+    // All bytes have arrived. Report verification separately from the
+    // successful return, which alone indicates a launchable installer.
+    on_progress(total, Some(total));
     let actual_sha = format_sha256_digest(&hasher.finalize());
     let expected_sha = info.sha256.to_ascii_lowercase();
     if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
@@ -1206,7 +1209,6 @@ pub fn download_and_verify_installer(
         let _ = fs::remove_file(&part_path);
         return Err(format!("Failed finalizing installer executable: {e}"));
     }
-    on_progress(total, Some(total));
     Ok(final_path)
 }
 

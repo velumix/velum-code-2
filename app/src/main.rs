@@ -2485,6 +2485,7 @@ impl Render for Workspace {
                 this.open_view(ViewKind::Settings, cx);
             }))
             .child(self.title_bar(window, cx))
+            .children(self.update_prompt(cx))
             .child(
                 h_flex()
                     .relative()

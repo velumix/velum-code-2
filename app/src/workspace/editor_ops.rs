@@ -1,4 +1,4 @@
-//! Editor event handling, split panes, toolchains, GitHub auto-updater,
+//! Editor event handling, split panes, toolchains,
 //! inline AI edits, pre-turn checkpoints, and LSP quick fixes.
 use std::path::PathBuf;
 
@@ -16,7 +16,6 @@ use crate::palette as c;
 use crate::sample::Entry;
 use crate::toolchains;
 use crate::ui::UiStyled as _;
-use crate::updater;
 use crate::watcher;
 use crate::workspace::record_recent_workspace;
 use crate::{Backend, EditorGroup, Notification, ViewKind, Workspace};
@@ -353,147 +352,6 @@ impl Workspace {
                     cx.notify();
                 }
             });
-        })
-        .detach();
-    }
-
-    pub(crate) fn check_for_updates(&mut self, interactive: bool, cx: &mut Context<Self>) {
-        if matches!(
-            self.update_state,
-            updater::UpdateState::Checking
-                | updater::UpdateState::Downloading { .. }
-                | updater::UpdateState::Installing { .. }
-        ) {
-            return;
-        }
-        self.update_state = updater::UpdateState::Checking;
-        cx.notify();
-
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(updater::check_for_updates());
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(outcome) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                match outcome {
-                    updater::UpdateCheckResult::Available(info) => {
-                        let msg = format!(
-                            "VelumCode v{} is available on GitHub (current v{}).",
-                            info.version,
-                            updater::CURRENT_VERSION
-                        );
-                        this.update_state = updater::UpdateState::Available(info);
-                        this.notifications.push(Notification {
-                            tab: None,
-                            text: msg,
-                            error: false,
-                        });
-                    }
-                    updater::UpdateCheckResult::UpToDate { latest, .. } => {
-                        this.update_state = updater::UpdateState::UpToDate { latest };
-                    }
-                    updater::UpdateCheckResult::Failed(err) => {
-                        if interactive {
-                            this.update_state = updater::UpdateState::Error(err.clone());
-                            this.notifications.push(Notification {
-                                tab: None,
-                                text: format!("Update check failed: {err}"),
-                                error: true,
-                            });
-                        } else {
-                            this.update_state = updater::UpdateState::Idle;
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn install_available_update(&mut self, cx: &mut Context<Self>) {
-        let info = match &self.update_state {
-            updater::UpdateState::Available(info) => info.clone(),
-            _ => return,
-        };
-        let app = self.app_handle();
-        if let Some(ref handle) = app {
-            if let Err(err) = backend::begin_update(handle) {
-                self.update_state = updater::UpdateState::Error(err.clone());
-                self.notifications.push(Notification {
-                    tab: None,
-                    text: err,
-                    error: true,
-                });
-                cx.notify();
-                return;
-            }
-        }
-        let version = info.version.clone();
-        self.update_state = updater::UpdateState::Downloading {
-            version: version.clone(),
-        };
-        cx.notify();
-
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let app_for_worker = app;
-        std::thread::spawn(move || {
-            let outcome = (|| -> anyhow::Result<PathBuf> {
-                if let Some(ref handle) = app_for_worker {
-                    backend::flush_history(handle).map_err(|e| anyhow::anyhow!("{e}"))?;
-                }
-                updater::download_and_launch_installer(&info)
-            })();
-            if outcome.is_err() {
-                if let Some(ref handle) = app_for_worker {
-                    backend::cancel_update(handle);
-                }
-            }
-            let _ = tx.send(outcome);
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
-            let should_quit = this
-                .update(cx, |this, cx| match result {
-                    Ok(_) => {
-                        this.update_state = updater::UpdateState::Installing {
-                            version: version.clone(),
-                        };
-                        this.notifications.push(Notification {
-                            tab: None,
-                            text: format!(
-                                "Installing VelumCode v{version} — app will restart automatically…"
-                            ),
-                            error: false,
-                        });
-                        cx.notify();
-                        true
-                    }
-                    Err(err) => {
-                        let msg = format!("Update install failed: {err}");
-                        this.update_state = updater::UpdateState::Error(msg.clone());
-                        this.notifications.push(Notification {
-                            tab: None,
-                            text: msg,
-                            error: true,
-                        });
-                        cx.notify();
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if should_quit {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(350))
-                    .await;
-                backend::shutdown_active();
-                cx.update(|cx| cx.quit());
-            }
         })
         .detach();
     }
