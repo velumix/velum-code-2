@@ -70,6 +70,39 @@ pub struct EmailConfig {
 }
 
 impl EmailConfig {
+    /// Publisher registration compiled into the desktop release. Client IDs
+    /// and Google's installed-app client value are public in distributed apps.
+    /// Never supply a web/confidential-client secret here.
+    pub fn bundled(provider: EmailProvider) -> Option<Self> {
+        let (id, desktop_value) = match provider {
+            EmailProvider::Gmail => (
+                option_env!("VELUM_GOOGLE_DESKTOP_CLIENT_ID").unwrap_or(""),
+                option_env!("VELUM_GOOGLE_DESKTOP_CLIENT_SECRET").unwrap_or(""),
+            ),
+            EmailProvider::Outlook => (
+                option_env!("VELUM_MICROSOFT_DESKTOP_CLIENT_ID").unwrap_or(""),
+                "",
+            ),
+        };
+        Self::from_registration(provider, id, desktop_value)
+    }
+
+    fn from_registration(provider: EmailProvider, id: &str, desktop_value: &str) -> Option<Self> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            provider,
+            client_id: id.into(),
+            client_secret: if provider == EmailProvider::Gmail {
+                desktop_value.trim().into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        })
+    }
     pub fn redirect_uri_or_default(&self) -> &str {
         if self.redirect_uri.trim().is_empty() {
             DEFAULT_REDIRECT_URI
@@ -843,6 +876,22 @@ mod tests {
         assert!(config.validate_connect().is_ok());
         config.redirect_uri = "http://example.com/oauth/email".into();
         assert!(EmailSignIn::start(&config, Arc::new(AtomicBool::new(false))).is_err());
+    }
+
+    #[test]
+    fn bundled_registration_is_provider_scoped_and_missing_is_not_connected() {
+        assert!(EmailConfig::from_registration(EmailProvider::Gmail, " ", "x").is_none());
+        let gmail =
+            EmailConfig::from_registration(EmailProvider::Gmail, " google-id ", " desktop-value ")
+                .unwrap();
+        assert_eq!(gmail.client_id, "google-id");
+        assert_eq!(gmail.client_secret, "desktop-value");
+        assert!(gmail.validate_connected().is_err());
+        let outlook =
+            EmailConfig::from_registration(EmailProvider::Outlook, "ms-id", "must-not-bundle")
+                .unwrap();
+        assert!(outlook.client_secret.is_empty());
+        assert_eq!(outlook.provider, EmailProvider::Outlook);
     }
 
     #[test]

@@ -38,6 +38,11 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
+  # Desktop registrations only: these values are embedded in the executable.
+  # Never configure a confidential/web-client secret here.
+  VELUM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.VELUM_GOOGLE_DESKTOP_CLIENT_ID }}
+  VELUM_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VELUM_GOOGLE_DESKTOP_CLIENT_SECRET }}
+  VELUM_MICROSOFT_DESKTOP_CLIENT_ID: ${{ vars.VELUM_MICROSOFT_DESKTOP_CLIENT_ID }}
 
 jobs:
   release-windows:

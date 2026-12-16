@@ -928,6 +928,7 @@ impl Workspace {
                         cx.notify();
                     }))
                 };
+                let bundled_email = backend::EmailConfig::bundled(self.gw_email_provider);
                 let email_input = |input: &Entity<gpui_component::input::TextareaState>| {
                     div()
                         .flex_1()
@@ -956,11 +957,12 @@ impl Workspace {
                                     div()
                                         .text_caption()
                                         .text_color(c::text_muted())
-                                        .child("Use a desktop OAuth app with redirect http://127.0.0.1:8400/oauth/email. Sign-in finishes automatically."),
+                                        .child(if bundled_email.is_some() { "Sign in securely in your browser. Your account connects automatically." } else { "This build has no publisher sign-in registration. Use your own desktop OAuth app below." }),
                                 ),
                         )
-                        .child(email_input(&self.gw_email_client_id_input))
-                        .child(email_input(&self.gw_email_client_secret_input))
+                        .when(bundled_email.is_none(), |panel| panel
+                            .child(email_input(&self.gw_email_client_id_input))
+                            .child(email_input(&self.gw_email_client_secret_input)))
                         .child(
                             h_flex()
                                 .gap_1p5()
@@ -977,12 +979,12 @@ impl Workspace {
                                                 return;
                                             }
                                             let Some(app) = this.app_handle() else { return; };
-                                            let email = backend::EmailConfig {
+                                            let email = backend::EmailConfig::bundled(this.gw_email_provider).unwrap_or_else(|| backend::EmailConfig {
                                                 provider: this.gw_email_provider,
                                                 client_id: this.gw_email_client_id_input.read(cx).value().trim().to_string(),
                                                 client_secret: this.gw_email_client_secret_input.read(cx).value().trim().to_string(),
                                                 ..Default::default()
-                                            };
+                                            });
                                             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                                             let sign_in = match backend::EmailSignIn::start(&email, cancel.clone()) {
                                                 Ok(sign_in) => sign_in,
