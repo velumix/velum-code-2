@@ -560,7 +560,7 @@ impl Workspace {
                 .child(toggle_row(
                     "mcp-ctrl",
                     "Desktop Control",
-                    "Use your signed-in Brave and other apps: click, type, scroll and keyboard shortcuts. Pair with Native Screenshots.",
+                    "Separate AI pointer and background controls in supported apps; shared mouse/keyboard takeover also available when requested. Pair with Native Screenshots.",
                     perms.native_control,
                     p_ctrl,
                     true,

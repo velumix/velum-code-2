@@ -51,6 +51,11 @@ pub use crate::usb::Device as UsbDevice;
 /// first in `main`: the backend launches its own executable as the adapter,
 /// so without it every turn would open another shell window.
 pub fn tool_adapter_main() -> bool {
+    if std::env::args().any(|arg| arg == "--velum-desktop-agent") {
+        #[cfg(windows)]
+        crate::desktop_agent::stdio();
+        return true;
+    }
     if !std::env::args().any(|arg| arg == "--velum-tool-stdio") {
         return false;
     }

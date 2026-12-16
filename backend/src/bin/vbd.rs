@@ -491,6 +491,9 @@ fn run(workspace: &Path, cmd: &str, args: &[String]) -> Result<Value, String> {
 }
 
 fn main() {
+    if velum_code_lib::headless::tool_adapter_main() {
+        return;
+    }
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.is_empty() {
         println!("{}", usage());

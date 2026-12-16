@@ -3,6 +3,46 @@
 Velum exposes browser and Windows desktop tools through the same per-turn MCP
 bridge used by all harness providers. Discover them with `tool_search`.
 
+## Separate AI pointer on your existing desktop
+
+Enable **Native Screenshots** and **Desktop Control**. For background actions,
+use `native_windows`, then `native_snapshot(window_id)`, then
+`native_agent_action(window_id, element_id, action, ...)`. This operates on your
+existing apps, not a VM or a separate browser profile.
+
+A cyan arrow marked **AI** appears at the target during each action. The overlay
+is click-through and never activates itself. The helper uses Windows UI Automation
+with `AutoSetFocus=false`; it never injects system mouse or keyboard input.
+Your system pointer remains available to you. Background actions include:
+
+- `set_value` with `text` for editable fields.
+- `invoke` for buttons, `set_checked` for checkboxes, and `select` for list items.
+- `expand`, `collapse`, and `scroll` for controls that expose those patterns.
+- `point` to show the agent pointer at a discovered control without activating it.
+
+Use only the actions advertised in the snapshot and refresh stale element IDs.
+Snapshots are paginated and bounded to 2,000 controls per window. Password values
+are omitted. The helper runs in a separate process with a 25-second host timeout.
+
+This is **background accessibility control, not a second Windows system mouse**.
+Games, custom canvases, dragging, arbitrary hotkeys, and controls without usable
+accessibility patterns cannot be operated this way. Unsupported operations fail;
+agents must not fall back to shared `native_input` without explicit authorization.
+An app can itself focus a newly opened dialog even when automatic UIA focus is
+disabled. Inspect `foreground_changed` and verify the resulting state.
+
+An opt-in regression test uses two disposable native WinForms windows and checks
+that the agent edits one while the other keeps foreground focus and the physical
+cursor stays fixed. Do not move your mouse during this check:
+
+```powershell
+cargo build -p velum-code --bin vbd
+python backend/tests/desktop_agent_check.py target/debug/vbd.exe
+```
+
+Background focus behavior follows Microsoft's
+[UI Automation AutoSetFocus documentation](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation2-put_autosetfocus).
+
 ## Use your existing Brave session
 
 Enable **Native Screenshots** and **Desktop Control** in Velum's Agent Tools
