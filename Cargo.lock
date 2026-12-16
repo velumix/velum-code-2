@@ -8827,7 +8827,7 @@ dependencies = [
 
 [[package]]
 name = "velum-code-2"
-version = "2.60.1"
+version = "2.60.2"
 dependencies = [
  "agent-bridge-discord",
  "agent-core",
