@@ -75,7 +75,7 @@ fn helper_timeout(mut command: Command, input: &Value, timeout: Duration) -> Res
     let bytes = out.join().unwrap_or_default();
     let errors = err.join().unwrap_or_default();
     #[cfg(test)]
-    if !status.as_ref().is_some_and(|s| s.success()) {
+    if !errors.is_empty() || !status.as_ref().is_some_and(|s| s.success()) {
         eprintln!(
             "Control fixture helper: {}",
             String::from_utf8_lossy(&errors)
@@ -382,9 +382,12 @@ pub fn native(name: &str, args: &Value) -> Result<Value, String> {
         return Err("Native window controls are available on Windows only.".into());
     }
     let mut command = Command::new("powershell.exe");
+    let script = include_str!("tool-native.ps1");
+    #[cfg(test)]
+    let script = script.replace("# Do not return raw PowerShell errors", "[Console]::Error.WriteLine($_.Exception.Message + ' at line ' + $_.InvocationInfo.ScriptLineNumber)\n  # Do not return raw PowerShell errors");
     command
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-        .arg(include_str!("tool-native.ps1"));
+        .arg(script);
     helper(command, &json!({"tool":name,"args":args}))
 }
 
@@ -393,3 +396,7 @@ thread_local! {
     static TEST_BROWSER_PROFILE: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(test)]
+#[path = "tool_control_tests.rs"]
+mod tests;

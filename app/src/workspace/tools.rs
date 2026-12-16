@@ -528,7 +528,7 @@ impl Workspace {
                 .child(toggle_row(
                     "mcp-browser",
                     "Browser Automation",
-                    "Enable headless/live browser inspection and navigation tools.",
+                    "Browse and fill forms in Brave (Edge/Chrome fallback) with a separate persistent Velum profile.",
                     perms.browser,
                     p_browser,
                     true,
@@ -552,7 +552,7 @@ impl Workspace {
                 .child(toggle_row(
                     "mcp-shot",
                     "Native Screenshots",
-                    "Allow capturing desktop or window screenshots for visual debugging.",
+                    "Let agents see selected app windows, including your existing Brave browser.",
                     perms.native_screenshot,
                     p_shot,
                     true,
@@ -560,7 +560,7 @@ impl Workspace {
                 .child(toggle_row(
                     "mcp-ctrl",
                     "Desktop Control",
-                    "Allow OS-level pointer and keyboard automation via native bridge.",
+                    "Use your signed-in Brave and other apps: click, type, scroll and keyboard shortcuts. Pair with Native Screenshots.",
                     perms.native_control,
                     p_ctrl,
                     true,
