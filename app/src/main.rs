@@ -159,6 +159,7 @@ enum ViewKind {
     Colab,
     Gojo,
     Beads,
+    Email,
     GitHub,
     Diff,
     Chat,
@@ -685,6 +686,7 @@ struct Workspace {
     gw_email_client_secret_input: Entity<TextareaState>,
     gw_email_sign_in: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     gw_notice: Option<(String, bool)>,
+    email_hub: workspace::EmailHubState,
     wh_name_input: Entity<TextareaState>,
     routine_name_input: Entity<TextareaState>,
     routine_cron_input: Entity<TextareaState>,
@@ -2020,6 +2022,7 @@ impl Workspace {
             ),
             gw_email_sign_in: None,
             gw_notice: None,
+            email_hub: workspace::EmailHubState::new(window, cx),
             wh_name_input: input("Webhook route name (e.g. GitHub CI Alert)", 1, window, cx),
             routine_name_input: input("Routine name (e.g. Morning Health Check)", 1, window, cx),
             routine_cron_input: input("Cron (e.g. 0 9 * * 1-5)", 1, window, cx),
@@ -2161,6 +2164,10 @@ impl Render for Workspace {
             ViewKind::Beads => v_flex()
                 .size_full()
                 .child(self.beads_panel(cx))
+                .into_any_element(),
+            ViewKind::Email => v_flex()
+                .size_full()
+                .child(self.email_panel(cx))
                 .into_any_element(),
             ViewKind::GitHub => v_flex()
                 .size_full()
@@ -2607,6 +2614,7 @@ impl Workspace {
                     }
                     "dashboard" => self.show_view(ViewKind::Dashboard, cx),
                     "beads" => self.show_view(ViewKind::Beads, cx),
+                    "email" => self.open_email_inbox(None, cx),
                     "forge" => self.open_forge_extension(cx),
                     "kanban" => self.show_view(ViewKind::Kanban, cx),
                     "bots" => self.show_view(ViewKind::Bots, cx),

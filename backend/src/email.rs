@@ -131,18 +131,187 @@ impl EmailConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmailFolder {
+    #[default]
+    Inbox,
+    Unread,
+    Starred,
+    Sent,
+    Drafts,
+    Archive,
+    Trash,
+    All,
+}
+
+impl EmailFolder {
+    pub const ALL_FOLDERS: [Self; 8] = [
+        Self::Inbox,
+        Self::Unread,
+        Self::Starred,
+        Self::Sent,
+        Self::Drafts,
+        Self::Archive,
+        Self::Trash,
+        Self::All,
+    ];
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "inbox" => Some(Self::Inbox),
+            "unread" => Some(Self::Unread),
+            "starred" | "flagged" => Some(Self::Starred),
+            "sent" => Some(Self::Sent),
+            "drafts" | "draft" => Some(Self::Drafts),
+            "archive" | "archived" => Some(Self::Archive),
+            "trash" | "deleted" => Some(Self::Trash),
+            "all" | "all_mail" | "allmail" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Unread => "unread",
+            Self::Starred => "starred",
+            Self::Sent => "sent",
+            Self::Drafts => "drafts",
+            Self::Archive => "archive",
+            Self::Trash => "trash",
+            Self::All => "all",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Unread => "Unread",
+            Self::Starred => "Starred",
+            Self::Sent => "Sent",
+            Self::Drafts => "Drafts",
+            Self::Archive => "Archive",
+            Self::Trash => "Trash",
+            Self::All => "All Mail",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailAction {
+    MarkRead,
+    MarkUnread,
+    Star,
+    Unstar,
+    Archive,
+    Trash,
+}
+
+impl EmailAction {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mark_read" | "read" => Ok(Self::MarkRead),
+            "mark_unread" | "unread" => Ok(Self::MarkUnread),
+            "star" | "flag" => Ok(Self::Star),
+            "unstar" | "unflag" => Ok(Self::Unstar),
+            "archive" => Ok(Self::Archive),
+            "trash" | "delete" => Ok(Self::Trash),
+            other => Err(format!(
+                "Unknown email action '{other}'. Use mark_read, mark_unread, star, unstar, archive, or trash."
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailAttachmentMeta {
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EmailMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub from: String,
+    pub to: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cc: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reply_to: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message_id_header: String,
+    pub subject: String,
+    pub snippet: String,
+    pub body_text: String,
+    pub date: String,
+    pub unread: bool,
+    pub starred: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<EmailAttachmentMeta>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub body_truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailSummary {
     pub id: String,
     pub thread_id: String,
     pub from: String,
     pub to: String,
     pub subject: String,
     pub snippet: String,
-    pub body_text: String,
     pub date: String,
     pub unread: bool,
+    pub starred: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub has_attachments: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailListPage {
+    pub gateway_id: String,
+    pub account_email: String,
+    pub provider: EmailProvider,
+    pub folder: String,
+    pub query: String,
+    pub messages: Vec<EmailSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_page_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_size_estimate: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SendEmailOptions {
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    pub reply_to_message_id: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub const DEFAULT_MAX_BODY_CHARS: usize = 16_000;
 
 #[derive(Clone, Debug)]
 pub struct TokenSet {
@@ -464,8 +633,13 @@ pub fn extract_code(input: &str) -> String {
         .to_string()
 }
 
-fn get_json(cfg: &EmailConfig, token: &str, url: &str) -> Result<Value, String> {
-    let resp = http_client()?
+fn get_json_with(
+    client: &reqwest::blocking::Client,
+    cfg: &EmailConfig,
+    token: &str,
+    url: &str,
+) -> Result<Value, String> {
+    let resp = client
         .get(url)
         .bearer_auth(token)
         .send()
@@ -482,6 +656,10 @@ fn get_json(cfg: &EmailConfig, token: &str, url: &str) -> Result<Value, String> 
     serde_json::from_str(&body).map_err(|e| e.to_string())
 }
 
+fn get_json(cfg: &EmailConfig, token: &str, url: &str) -> Result<Value, String> {
+    get_json_with(&http_client()?, cfg, token, url)
+}
+
 fn post_json(cfg: &EmailConfig, token: &str, url: &str, payload: &Value) -> Result<Value, String> {
     let resp = http_client()?
         .post(url)
@@ -490,6 +668,29 @@ fn post_json(cfg: &EmailConfig, token: &str, url: &str, payload: &Value) -> Resu
         .body(payload.to_string())
         .send()
         .map_err(|e| format!("{} send failed: {e}", cfg.provider.label()))?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "{} HTTP {status}: {}",
+            cfg.provider.label(),
+            body.chars().take(300).collect::<String>()
+        ));
+    }
+    if body.trim().is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+fn patch_json(cfg: &EmailConfig, token: &str, url: &str, payload: &Value) -> Result<Value, String> {
+    let resp = http_client()?
+        .patch(url)
+        .bearer_auth(token)
+        .header("Content-Type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .map_err(|e| format!("{} update failed: {e}", cfg.provider.label()))?;
     let status = resp.status();
     let body = resp.text().map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -523,77 +724,494 @@ pub fn fetch_account_email(cfg: &EmailConfig, token: &str) -> Result<String, Str
     }
 }
 
-/// List inbox messages (newest first). `query` is a Gmail search string for
-/// Gmail and is ignored for Outlook (Graph inbox, unread first not forced).
+/// Compose the Gmail `q` parameter from an optional folder and search query.
+pub fn compose_gmail_query(folder: Option<EmailFolder>, query: &str) -> String {
+    let q = query.trim();
+    let folder_expr = match folder {
+        Some(EmailFolder::Inbox) => Some("in:inbox"),
+        Some(EmailFolder::Unread) => Some("in:inbox is:unread"),
+        Some(EmailFolder::Starred) => Some("is:starred"),
+        Some(EmailFolder::Sent) => Some("in:sent"),
+        Some(EmailFolder::Drafts) => Some("in:drafts"),
+        Some(EmailFolder::Archive) => Some("-in:inbox -in:trash -in:spam"),
+        Some(EmailFolder::Trash) => Some("in:trash"),
+        Some(EmailFolder::All) => None,
+        None => {
+            if q.is_empty() {
+                Some("in:inbox")
+            } else {
+                None
+            }
+        }
+    };
+    match (folder_expr, q.is_empty()) {
+        (Some(f), true) => f.to_string(),
+        (Some(f), false) => format!("{f} ({q})"),
+        (None, true) => String::new(),
+        (None, false) => q.to_string(),
+    }
+}
+
+/// Fast, paginated message listing for browsing folders and search results.
+/// When `include_body` is false (default for browsing), Gmail uses
+/// `format=metadata` with concurrent header fetches so 20 messages load in a
+/// fraction of a second with compact output.
+pub fn list_messages_page(
+    cfg: &EmailConfig,
+    folder: Option<EmailFolder>,
+    query: &str,
+    limit: usize,
+    page_token: Option<&str>,
+    include_body: bool,
+) -> Result<EmailListPage, String> {
+    let token = refresh_access_token(cfg)?;
+    let client = http_client()?;
+    let limit = limit.clamp(1, 50);
+    let effective_folder = folder.map(|f| f.as_str().to_string()).unwrap_or_else(|| {
+        if query.trim().is_empty() {
+            "inbox".to_string()
+        } else {
+            "all".to_string()
+        }
+    });
+
+    match cfg.provider {
+        EmailProvider::Gmail => {
+            let mut url =
+                url::Url::parse(&format!("{GMAIL_API}/messages")).map_err(|e| e.to_string())?;
+            let composed = compose_gmail_query(folder, query);
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("maxResults", &limit.to_string());
+                if !composed.is_empty() {
+                    q.append_pair("q", &composed);
+                }
+                if matches!(folder, Some(EmailFolder::Trash | EmailFolder::All)) {
+                    q.append_pair("includeSpamTrash", "true");
+                }
+                if let Some(pt) = page_token.map(str::trim).filter(|s| !s.is_empty()) {
+                    q.append_pair("pageToken", pt);
+                }
+            }
+            let list = get_json_with(&client, cfg, &token, url.as_str())?;
+            let ids: Vec<String> = list["messages"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .take(limit)
+                        .filter_map(|item| item["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let messages =
+                fetch_gmail_summaries_parallel(&client, cfg, &token, &ids, include_body)?;
+            let next_page_token = list["nextPageToken"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let result_size_estimate = list["resultSizeEstimate"].as_u64();
+
+            Ok(EmailListPage {
+                gateway_id: String::new(),
+                account_email: cfg.account_email.clone(),
+                provider: cfg.provider,
+                folder: effective_folder,
+                query: query.trim().to_string(),
+                messages,
+                next_page_token,
+                result_size_estimate,
+            })
+        }
+        EmailProvider::Outlook => {
+            let folder_path = match folder {
+                Some(EmailFolder::Inbox) | Some(EmailFolder::Unread) | None
+                    if query.trim().is_empty() =>
+                {
+                    format!("{GRAPH_API}/mailFolders/inbox/messages")
+                }
+                Some(EmailFolder::Sent) => format!("{GRAPH_API}/mailFolders/sentitems/messages"),
+                Some(EmailFolder::Drafts) => format!("{GRAPH_API}/mailFolders/drafts/messages"),
+                Some(EmailFolder::Archive) => format!("{GRAPH_API}/mailFolders/archive/messages"),
+                Some(EmailFolder::Trash) => {
+                    format!("{GRAPH_API}/mailFolders/deleteditems/messages")
+                }
+                _ => format!("{GRAPH_API}/messages"),
+            };
+            let skip: usize = page_token
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut url = url::Url::parse(&folder_path).map_err(|e| e.to_string())?;
+            let q_trimmed = query.trim();
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("$top", &limit.to_string());
+                if skip > 0 && q_trimmed.is_empty() {
+                    q.append_pair("$skip", &skip.to_string());
+                }
+                if !q_trimmed.is_empty() {
+                    let escaped = q_trimmed.replace('"', "");
+                    q.append_pair("$search", &format!("\"{escaped}\""));
+                } else {
+                    q.append_pair("$orderby", "receivedDateTime desc");
+                    match folder {
+                        Some(EmailFolder::Unread) => {
+                            q.append_pair("$filter", "isRead eq false");
+                        }
+                        Some(EmailFolder::Starred) => {
+                            q.append_pair("$filter", "flag/flagStatus eq 'flagged'");
+                        }
+                        _ => {}
+                    }
+                }
+                let select = if include_body {
+                    "id,subject,sender,toRecipients,ccRecipients,bodyPreview,body,receivedDateTime,isRead,flag,hasAttachments,conversationId"
+                } else {
+                    "id,subject,sender,toRecipients,bodyPreview,receivedDateTime,isRead,flag,hasAttachments,conversationId"
+                };
+                q.append_pair("$select", select);
+            }
+            let val = get_json_with(&client, cfg, &token, url.as_str())?;
+            let messages: Vec<EmailSummary> = val["value"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| {
+                            let full = normalize_graph(v);
+                            EmailSummary {
+                                id: full.id,
+                                thread_id: full.thread_id,
+                                from: full.from,
+                                to: full.to,
+                                subject: full.subject,
+                                snippet: full.snippet,
+                                date: full.date,
+                                unread: full.unread,
+                                starred: full.starred,
+                                labels: full.labels,
+                                has_attachments: v["hasAttachments"].as_bool().unwrap_or(false),
+                                body_text: if include_body {
+                                    Some(full.body_text)
+                                } else {
+                                    None
+                                },
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let next_page_token = if val["@odata.nextLink"].as_str().is_some()
+                && q_trimmed.is_empty()
+                && !messages.is_empty()
+            {
+                Some((skip + messages.len()).to_string())
+            } else {
+                None
+            };
+            Ok(EmailListPage {
+                gateway_id: String::new(),
+                account_email: cfg.account_email.clone(),
+                provider: cfg.provider,
+                folder: effective_folder,
+                query: q_trimmed.to_string(),
+                messages,
+                next_page_token,
+                result_size_estimate: None,
+            })
+        }
+    }
+}
+
+fn fetch_gmail_summaries_parallel(
+    client: &reqwest::blocking::Client,
+    cfg: &EmailConfig,
+    token: &str,
+    ids: &[String],
+    include_body: bool,
+) -> Result<Vec<EmailSummary>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = ids.len().min(6);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<EmailSummary, String>>>> = (0..ids.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let next_idx = &next_idx;
+            let results = &results;
+            s.spawn(move || loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= ids.len() {
+                    break;
+                }
+                let id = &ids[idx];
+                let res = if include_body {
+                    get_json_with(client, cfg, token, &format!("{GMAIL_API}/messages/{id}?format=full"))
+                        .map(|val| {
+                            let full = normalize_gmail(&val);
+                            EmailSummary {
+                                id: full.id,
+                                thread_id: full.thread_id,
+                                from: full.from,
+                                to: full.to,
+                                subject: full.subject,
+                                snippet: full.snippet,
+                                date: full.date,
+                                unread: full.unread,
+                                starred: full.starred,
+                                labels: full.labels,
+                                has_attachments: !full.attachments.is_empty(),
+                                body_text: Some(full.body_text),
+                            }
+                        })
+                } else {
+                    let url = format!(
+                        "{GMAIL_API}/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date"
+                    );
+                    get_json_with(client, cfg, token, &url).map(|val| normalize_gmail_summary(&val))
+                };
+                if let Ok(mut slot) = results[idx].lock() {
+                    *slot = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(ids.len());
+    for slot in results {
+        let res = slot
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Err("Email fetch worker failed.".into()))?;
+        out.push(res);
+    }
+    Ok(out)
+}
+
+/// List inbox messages (newest first) with full bodies (used by background
+/// inbox poller and legacy callers).
 pub fn list_messages(
     cfg: &EmailConfig,
     query: &str,
     limit: usize,
 ) -> Result<Vec<EmailMessage>, String> {
-    let token = refresh_access_token(cfg)?;
-    let limit = limit.clamp(1, 50);
-    match cfg.provider {
-        EmailProvider::Gmail => {
-            let mut url =
-                url::Url::parse(&format!("{GMAIL_API}/messages")).map_err(|e| e.to_string())?;
-            {
-                let mut q = url.query_pairs_mut();
-                q.append_pair("maxResults", &limit.to_string());
-                let query = if query.trim().is_empty() {
-                    "in:inbox"
-                } else {
-                    query.trim()
-                };
-                q.append_pair("q", query);
-            }
-            let list = get_json(cfg, &token, url.as_str())?;
-            let mut out = Vec::new();
-            if let Some(items) = list["messages"].as_array() {
-                for item in items.iter().take(limit) {
-                    if let Some(id) = item["id"].as_str() {
-                        out.push(get_message_with_token(cfg, &token, id)?);
-                    }
-                }
-            }
-            Ok(out)
-        }
-        EmailProvider::Outlook => {
-            let mut url = url::Url::parse(&format!("{GRAPH_API}/mailFolders/inbox/messages"))
-                .map_err(|e| e.to_string())?;
-            {
-                let mut q = url.query_pairs_mut();
-                q.append_pair("$top", &limit.to_string());
-                q.append_pair("$orderby", "receivedDateTime desc");
-                q.append_pair("$select", "id,subject,sender,toRecipients,bodyPreview,body,receivedDateTime,isRead,conversationId");
-            }
-            let val = get_json(cfg, &token, url.as_str())?;
-            Ok(val["value"]
-                .as_array()
-                .map(|arr| arr.iter().map(normalize_graph).collect())
-                .unwrap_or_default())
-        }
-    }
+    let page = list_messages_page(cfg, Some(EmailFolder::Inbox), query, limit, None, true)?;
+    Ok(page
+        .messages
+        .into_iter()
+        .map(|s| EmailMessage {
+            id: s.id,
+            thread_id: s.thread_id,
+            from: s.from,
+            to: s.to,
+            subject: s.subject,
+            snippet: s.snippet,
+            body_text: s.body_text.unwrap_or_default(),
+            date: s.date,
+            unread: s.unread,
+            starred: s.starred,
+            labels: s.labels,
+            ..Default::default()
+        })
+        .collect())
 }
 
 pub fn get_message(cfg: &EmailConfig, id: &str) -> Result<EmailMessage, String> {
+    get_message_opts(cfg, id, None)
+}
+
+pub fn get_message_opts(
+    cfg: &EmailConfig,
+    id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<EmailMessage, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Provide a message_id.".into());
+    }
     let token = refresh_access_token(cfg)?;
-    get_message_with_token(cfg, &token, id)
+    let mut msg = get_message_with_token(&http_client()?, cfg, &token, id)?;
+    if let Some(max_chars) = max_body_chars {
+        truncate_message_body(&mut msg, max_chars);
+    }
+    Ok(msg)
+}
+
+pub fn get_thread(
+    cfg: &EmailConfig,
+    thread_id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<Vec<EmailMessage>, String> {
+    let thread_id = thread_id.trim();
+    if thread_id.is_empty() {
+        return Err("Provide a thread_id.".into());
+    }
+    let token = refresh_access_token(cfg)?;
+    let client = http_client()?;
+    let mut messages = match cfg.provider {
+        EmailProvider::Gmail => {
+            let val = get_json_with(
+                &client,
+                cfg,
+                &token,
+                &format!("{GMAIL_API}/threads/{thread_id}?format=full"),
+            )?;
+            val["messages"]
+                .as_array()
+                .map(|arr| arr.iter().map(normalize_gmail).collect())
+                .unwrap_or_default()
+        }
+        EmailProvider::Outlook => {
+            let mut url =
+                url::Url::parse(&format!("{GRAPH_API}/messages")).map_err(|e| e.to_string())?;
+            let escaped = thread_id.replace('\'', "''");
+            url.query_pairs_mut()
+                .append_pair("$filter", &format!("conversationId eq '{escaped}'"))
+                .append_pair("$orderby", "receivedDateTime asc")
+                .append_pair("$top", "30");
+            let val = get_json_with(&client, cfg, &token, url.as_str())?;
+            val["value"]
+                .as_array()
+                .map(|arr| arr.iter().map(normalize_graph).collect())
+                .unwrap_or_default()
+        }
+    };
+    if let Some(max_chars) = max_body_chars {
+        for msg in &mut messages {
+            truncate_message_body(msg, max_chars);
+        }
+    }
+    Ok(messages)
+}
+
+pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Provide a message_id.".into());
+    }
+    let token = refresh_access_token(cfg)?;
+    match cfg.provider {
+        EmailProvider::Gmail => match action {
+            EmailAction::Trash => {
+                post_json(
+                    cfg,
+                    &token,
+                    &format!("{GMAIL_API}/messages/{id}/trash"),
+                    &json!({}),
+                )?;
+                Ok(())
+            }
+            other => {
+                let (add, remove): (Vec<&str>, Vec<&str>) = match other {
+                    EmailAction::MarkRead => (vec![], vec!["UNREAD"]),
+                    EmailAction::MarkUnread => (vec!["UNREAD"], vec![]),
+                    EmailAction::Star => (vec!["STARRED"], vec![]),
+                    EmailAction::Unstar => (vec![], vec!["STARRED"]),
+                    EmailAction::Archive => (vec![], vec!["INBOX"]),
+                    EmailAction::Trash => unreachable!(),
+                };
+                post_json(
+                    cfg,
+                    &token,
+                    &format!("{GMAIL_API}/messages/{id}/modify"),
+                    &json!({ "addLabelIds": add, "removeLabelIds": remove }),
+                )?;
+                Ok(())
+            }
+        },
+        EmailProvider::Outlook => match action {
+            EmailAction::MarkRead => {
+                patch_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{id}"),
+                    &json!({ "isRead": true }),
+                )?;
+                Ok(())
+            }
+            EmailAction::MarkUnread => {
+                patch_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{id}"),
+                    &json!({ "isRead": false }),
+                )?;
+                Ok(())
+            }
+            EmailAction::Star => {
+                patch_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{id}"),
+                    &json!({ "flag": { "flagStatus": "flagged" } }),
+                )?;
+                Ok(())
+            }
+            EmailAction::Unstar => {
+                patch_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{id}"),
+                    &json!({ "flag": { "flagStatus": "notFlagged" } }),
+                )?;
+                Ok(())
+            }
+            EmailAction::Archive => {
+                post_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{id}/move"),
+                    &json!({ "destinationId": "archive" }),
+                )?;
+                Ok(())
+            }
+            EmailAction::Trash => {
+                post_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{id}/move"),
+                    &json!({ "destinationId": "deleteditems" }),
+                )?;
+                Ok(())
+            }
+        },
+    }
 }
 
 fn get_message_with_token(
+    client: &reqwest::blocking::Client,
     cfg: &EmailConfig,
     token: &str,
     id: &str,
 ) -> Result<EmailMessage, String> {
     match cfg.provider {
         EmailProvider::Gmail => {
-            let val = get_json(cfg, token, &format!("{GMAIL_API}/messages/{id}"))?;
+            let val = get_json_with(
+                client,
+                cfg,
+                token,
+                &format!("{GMAIL_API}/messages/{id}?format=full"),
+            )?;
             Ok(normalize_gmail(&val))
         }
         EmailProvider::Outlook => {
-            let val = get_json(cfg, token, &format!("{GRAPH_API}/messages/{id}"))?;
+            let val = get_json_with(client, cfg, token, &format!("{GRAPH_API}/messages/{id}"))?;
             Ok(normalize_graph(&val))
         }
+    }
+}
+
+fn truncate_message_body(msg: &mut EmailMessage, max_chars: usize) {
+    let max_chars = max_chars.max(200);
+    if msg.body_text.chars().count() > max_chars {
+        let clipped: String = msg.body_text.chars().take(max_chars).collect();
+        msg.body_text = format!("{clipped}\n\n[… truncated at {max_chars} chars]");
+        msg.body_truncated = true;
     }
 }
 
@@ -604,55 +1222,174 @@ pub fn send_message(
     subject: &str,
     body: &str,
 ) -> Result<String, String> {
-    if to.trim().is_empty() || !to.contains('@') {
+    send_message_opts(
+        cfg,
+        &SendEmailOptions {
+            to: to.to_string(),
+            subject: subject.to_string(),
+            body: body.to_string(),
+            ..Default::default()
+        },
+    )
+}
+
+/// Send or reply to an email message (with optional CC and reply threading).
+pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<String, String> {
+    let reply_id = opts
+        .reply_to_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if reply_id.is_none() && (opts.to.trim().is_empty() || !opts.to.contains('@')) {
         return Err("Provide a valid recipient email address.".into());
     }
-    if subject.trim().is_empty() {
+    if reply_id.is_none() && opts.subject.trim().is_empty() {
         return Err("Provide a subject.".into());
     }
     let token = refresh_access_token(cfg)?;
+    let client = http_client()?;
     match cfg.provider {
         EmailProvider::Gmail => {
+            let mut to = opts.to.trim().to_string();
+            let mut subject = opts.subject.trim().to_string();
+            let mut thread_id = opts
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut in_reply_to = String::new();
+            let mut references = String::new();
+
+            if let Some(rid) = reply_id {
+                let orig = get_message_with_token(&client, cfg, &token, rid)?;
+                if to.is_empty() {
+                    to = if !orig.reply_to.trim().is_empty() {
+                        orig.reply_to.clone()
+                    } else {
+                        orig.from.clone()
+                    };
+                }
+                if subject.is_empty() {
+                    let s = orig.subject.trim();
+                    subject = if s.to_ascii_lowercase().starts_with("re:") {
+                        s.to_string()
+                    } else {
+                        format!("Re: {s}")
+                    };
+                }
+                if thread_id.is_none() && !orig.thread_id.is_empty() {
+                    thread_id = Some(orig.thread_id.clone());
+                }
+                if !orig.message_id_header.is_empty() {
+                    in_reply_to = orig.message_id_header.clone();
+                    references = orig.message_id_header;
+                }
+            }
+            if to.is_empty() || !to.contains('@') {
+                return Err("Provide a valid recipient email address.".into());
+            }
+            if subject.is_empty() {
+                return Err("Provide a subject.".into());
+            }
             let from = if cfg.account_email.trim().is_empty() {
                 "me"
             } else {
                 cfg.account_email.trim()
             };
-            let raw =
-                base64_url_encode(build_rfc822(from, to.trim(), subject.trim(), body).as_bytes());
-            let val = post_json(
-                cfg,
-                &token,
-                &format!("{GMAIL_API}/messages/send"),
-                &json!({ "raw": raw }),
-            )?;
+            let raw_msg = build_rfc822_full(
+                from,
+                &to,
+                opts.cc.trim(),
+                &subject,
+                &in_reply_to,
+                &references,
+                &opts.body,
+            );
+            let raw = base64_url_encode(raw_msg.as_bytes());
+            let mut payload = json!({ "raw": raw });
+            if let Some(tid) = thread_id {
+                payload["threadId"] = Value::String(tid);
+            }
+            let val = post_json(cfg, &token, &format!("{GMAIL_API}/messages/send"), &payload)?;
             Ok(val["id"].as_str().unwrap_or_default().to_string())
         }
         EmailProvider::Outlook => {
-            let recipients: Vec<Value> = to
+            if let Some(rid) = reply_id {
+                if opts.to.trim().is_empty() && opts.cc.trim().is_empty() {
+                    let payload = json!({ "comment": opts.body });
+                    let val = post_json(
+                        cfg,
+                        &token,
+                        &format!("{GRAPH_API}/messages/{rid}/reply"),
+                        &payload,
+                    )?;
+                    return Ok(val["id"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            if opts.to.trim().is_empty() || !opts.to.contains('@') {
+                return Err("Provide a valid recipient email address.".into());
+            }
+            if opts.subject.trim().is_empty() {
+                return Err("Provide a subject.".into());
+            }
+            let to_recipients: Vec<Value> = opts
+                .to
                 .split([';', ','])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|addr| json!({ "emailAddress": { "address": addr } }))
                 .collect();
-            let payload = json!({
-                "message": {
-                    "subject": subject.trim(),
-                    "body": { "contentType": "Text", "content": body },
-                    "toRecipients": recipients
-                },
-                "saveToSentItems": true
+            let cc_recipients: Vec<Value> = opts
+                .cc
+                .split([';', ','])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|addr| json!({ "emailAddress": { "address": addr } }))
+                .collect();
+            let mut msg = json!({
+                "subject": opts.subject.trim(),
+                "body": { "contentType": "Text", "content": opts.body },
+                "toRecipients": to_recipients
             });
+            if !cc_recipients.is_empty() {
+                msg["ccRecipients"] = Value::Array(cc_recipients);
+            }
+            let payload = json!({ "message": msg, "saveToSentItems": true });
             let val = post_json(cfg, &token, &format!("{GRAPH_API}/sendMail"), &payload)?;
             Ok(val["id"].as_str().unwrap_or_default().to_string())
         }
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_rfc822(from: &str, to: &str, subject: &str, body: &str) -> String {
-    format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\n{body}"
-    )
+    build_rfc822_full(from, to, "", subject, "", "", body)
+}
+
+pub fn build_rfc822_full(
+    from: &str,
+    to: &str,
+    cc: &str,
+    subject: &str,
+    in_reply_to: &str,
+    references: &str,
+    body: &str,
+) -> String {
+    let mut out = format!("From: {from}\r\nTo: {to}\r\n");
+    if !cc.trim().is_empty() {
+        out.push_str(&format!("Cc: {}\r\n", cc.trim()));
+    }
+    out.push_str(&format!("Subject: {subject}\r\n"));
+    if !in_reply_to.trim().is_empty() {
+        out.push_str(&format!("In-Reply-To: {}\r\n", in_reply_to.trim()));
+    }
+    if !references.trim().is_empty() {
+        out.push_str(&format!("References: {}\r\n", references.trim()));
+    }
+    out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\n");
+    out.push_str(body);
+    out
 }
 
 fn header_value(headers: &Value, name: &str) -> String {
@@ -670,24 +1407,182 @@ fn header_value(headers: &Value, name: &str) -> String {
         .to_string()
 }
 
-fn gmail_body(payload: &Value) -> String {
-    if let Some(data) = payload["body"]["data"].as_str() {
-        if let Some(text) = base64_url_decode(data) {
-            return text;
+/// Decode common HTML entities and strip invisible marketing preheader spacers
+/// (combining grapheme joiner U+034F, zero-width joiners/spaces, BOM, soft hyphen).
+pub fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = input[i..].find(';').filter(|&n| n <= 12) {
+                let entity = &input[i + 1..i + semi_rel];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "ndash" => Some('–'),
+                    "mdash" => Some('—'),
+                    "hellip" => Some('…'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "zwnj" | "zwj" | "shy" => None,
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if matches!(entity, "zwnj" | "zwj" | "shy") {
+                    i += semi_rel + 1;
+                    continue;
+                }
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    strip_invisible_spacers(&out)
+}
+
+fn strip_invisible_spacers(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{034F}'
+                    | '\u{200B}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2060}'
+                    | '\u{FEFF}'
+                    | '\u{00AD}'
+            )
+        })
+        .collect()
+}
+
+pub fn clean_email_snippet(input: &str) -> String {
+    let decoded = decode_html_entities(input);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Convert an HTML email body into clean, readable plain text by stripping
+/// `<style>`, `<script>`, `<head>`, comments, and tags while preserving line breaks.
+pub fn html_to_readable_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        if html[i..].starts_with("<!--") {
+            if let Some(end) = html[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let mut skipped_block = false;
+        for tag in ["<style", "<script", "<head", "<title"] {
+            if lower[i..].starts_with(tag) {
+                let close = format!("</{}", &tag[1..]);
+                if let Some(end) = lower[i..].find(&close) {
+                    if let Some(gt) = lower[i + end..].find('>') {
+                        i += end + gt + 1;
+                        skipped_block = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if skipped_block {
+            continue;
+        }
+        if html.as_bytes()[i] == b'<' {
+            if let Some(gt) = html[i..].find('>') {
+                let tag_raw = lower[i + 1..i + gt].trim();
+                let tag_name = tag_raw
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if matches!(
+                    tag_name,
+                    "br" | "p"
+                        | "div"
+                        | "tr"
+                        | "li"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "hr"
+                ) {
+                    stripped.push('\n');
+                } else if matches!(tag_name, "td" | "th") {
+                    stripped.push(' ');
+                }
+                i += gt + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let decoded = decode_html_entities(&stripped);
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_empty = false;
+    for raw_line in decoded.lines() {
+        let collapsed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !prev_empty && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            prev_empty = true;
+        } else {
+            lines.push(collapsed);
+            prev_empty = false;
         }
     }
-    if let Some(parts) = payload["parts"].as_array() {
-        for part in parts {
-            if part["mimeType"].as_str() == Some("text/plain") {
-                let text = gmail_body(part);
-                if !text.is_empty() {
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn gmail_body_for_mime(payload: &Value, wanted_mime: &str) -> String {
+    if payload["mimeType"].as_str() == Some(wanted_mime) {
+        if let Some(data) = payload["body"]["data"].as_str() {
+            if let Some(text) = base64_url_decode(data) {
+                if !text.trim().is_empty() {
                     return text;
                 }
             }
         }
+    }
+    if let Some(parts) = payload["parts"].as_array() {
         for part in parts {
-            let text = gmail_body(part);
-            if !text.is_empty() {
+            let text = gmail_body_for_mime(part, wanted_mime);
+            if !text.trim().is_empty() {
                 return text;
             }
         }
@@ -695,26 +1590,114 @@ fn gmail_body(payload: &Value) -> String {
     String::new()
 }
 
-pub fn normalize_gmail(val: &Value) -> EmailMessage {
+fn gmail_body(payload: &Value) -> String {
+    let plain = gmail_body_for_mime(payload, "text/plain");
+    if !plain.trim().is_empty() {
+        return strip_invisible_spacers(&plain).trim().to_string();
+    }
+    let html = gmail_body_for_mime(payload, "text/html");
+    if !html.trim().is_empty() {
+        let readable = html_to_readable_text(&html);
+        if !readable.trim().is_empty() {
+            return readable;
+        }
+    }
+    if let Some(data) = payload["body"]["data"].as_str() {
+        if let Some(text) = base64_url_decode(data) {
+            if payload["mimeType"]
+                .as_str()
+                .is_some_and(|m| m.contains("html"))
+            {
+                return html_to_readable_text(&text);
+            }
+            return strip_invisible_spacers(&text).trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn collect_gmail_attachments(payload: &Value, out: &mut Vec<EmailAttachmentMeta>) {
+    let filename = payload["filename"].as_str().unwrap_or_default().trim();
+    if !filename.is_empty() {
+        out.push(EmailAttachmentMeta {
+            filename: filename.to_string(),
+            mime_type: payload["mimeType"].as_str().unwrap_or_default().to_string(),
+            size: payload["body"]["size"].as_u64().unwrap_or(0),
+        });
+    }
+    if let Some(parts) = payload["parts"].as_array() {
+        for part in parts {
+            collect_gmail_attachments(part, out);
+        }
+    }
+}
+
+fn gmail_labels(val: &Value) -> Vec<String> {
+    val["labelIds"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn normalize_gmail_summary(val: &Value) -> EmailSummary {
     let payload = &val["payload"];
     let headers = &payload["headers"];
-    let labels = val["labelIds"].as_array();
-    let unread = labels.is_some_and(|l| l.iter().any(|x| x.as_str() == Some("UNREAD")));
-    let snippet = val["snippet"].as_str().unwrap_or_default().to_string();
-    let mut body = gmail_body(payload);
-    if body.trim().is_empty() {
-        body = snippet.clone();
-    }
-    EmailMessage {
+    let labels = gmail_labels(val);
+    let unread = labels.iter().any(|x| x == "UNREAD");
+    let starred = labels.iter().any(|x| x == "STARRED");
+    let snippet = clean_email_snippet(val["snippet"].as_str().unwrap_or_default());
+    let mut attachments = Vec::new();
+    collect_gmail_attachments(payload, &mut attachments);
+    EmailSummary {
         id: val["id"].as_str().unwrap_or_default().to_string(),
         thread_id: val["threadId"].as_str().unwrap_or_default().to_string(),
         from: header_value(headers, "From"),
         to: header_value(headers, "To"),
         subject: header_value(headers, "Subject"),
         snippet,
+        date: header_value(headers, "Date"),
+        unread,
+        starred,
+        labels,
+        has_attachments: !attachments.is_empty(),
+        body_text: None,
+    }
+}
+
+pub fn normalize_gmail(val: &Value) -> EmailMessage {
+    let payload = &val["payload"];
+    let headers = &payload["headers"];
+    let labels = gmail_labels(val);
+    let unread = labels.iter().any(|x| x == "UNREAD");
+    let starred = labels.iter().any(|x| x == "STARRED");
+    let snippet = clean_email_snippet(val["snippet"].as_str().unwrap_or_default());
+    let mut body = gmail_body(payload);
+    if body.trim().is_empty() {
+        body = snippet.clone();
+    }
+    let mut attachments = Vec::new();
+    collect_gmail_attachments(payload, &mut attachments);
+    EmailMessage {
+        id: val["id"].as_str().unwrap_or_default().to_string(),
+        thread_id: val["threadId"].as_str().unwrap_or_default().to_string(),
+        from: header_value(headers, "From"),
+        to: header_value(headers, "To"),
+        cc: header_value(headers, "Cc"),
+        reply_to: header_value(headers, "Reply-To"),
+        message_id_header: header_value(headers, "Message-ID"),
+        subject: header_value(headers, "Subject"),
+        snippet,
         body_text: body,
         date: header_value(headers, "Date"),
         unread,
+        starred,
+        labels,
+        attachments,
+        body_truncated: false,
     }
 }
 
@@ -734,14 +1717,42 @@ pub fn normalize_graph(val: &Value) -> EmailMessage {
                 .join(", ")
         })
         .unwrap_or_default();
-    let body = if val["body"]["contentType"].as_str() == Some("text") {
-        val["body"]["content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()
-    } else {
-        val["bodyPreview"].as_str().unwrap_or_default().to_string()
+    let cc = val["ccRecipients"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r["emailAddress"]["address"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let snippet = clean_email_snippet(val["bodyPreview"].as_str().unwrap_or_default());
+    let body = match val["body"]["contentType"].as_str() {
+        Some("text") => {
+            strip_invisible_spacers(val["body"]["content"].as_str().unwrap_or_default())
+                .trim()
+                .to_string()
+        }
+        Some("html") => {
+            let converted =
+                html_to_readable_text(val["body"]["content"].as_str().unwrap_or_default());
+            if converted.trim().is_empty() {
+                snippet.clone()
+            } else {
+                converted
+            }
+        }
+        _ => snippet.clone(),
     };
+    let unread = !val["isRead"].as_bool().unwrap_or(false);
+    let starred = val["flag"]["flagStatus"].as_str() == Some("flagged");
+    let mut labels = Vec::new();
+    if unread {
+        labels.push("UNREAD".to_string());
+    }
+    if starred {
+        labels.push("STARRED".to_string());
+    }
     EmailMessage {
         id: val["id"].as_str().unwrap_or_default().to_string(),
         thread_id: val["conversationId"]
@@ -750,14 +1761,24 @@ pub fn normalize_graph(val: &Value) -> EmailMessage {
             .to_string(),
         from,
         to,
+        cc,
+        reply_to: String::new(),
+        message_id_header: val["internetMessageId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         subject: val["subject"].as_str().unwrap_or_default().to_string(),
-        snippet: val["bodyPreview"].as_str().unwrap_or_default().to_string(),
+        snippet,
         body_text: body,
         date: val["receivedDateTime"]
             .as_str()
             .unwrap_or_default()
             .to_string(),
-        unread: !val["isRead"].as_bool().unwrap_or(false),
+        unread,
+        starred,
+        labels,
+        attachments: Vec::new(),
+        body_truncated: false,
     }
 }
 
@@ -1044,5 +2065,76 @@ mod tests {
         let legacy: EmailConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.provider, EmailProvider::Gmail);
         assert_eq!(legacy.redirect_uri_or_default(), DEFAULT_REDIRECT_URI);
+    }
+
+    #[test]
+    fn html_cleaning_and_entity_decoding_work() {
+        let html = "<html><head><style>body{color:red}</style></head><body><div>Hello &amp; welcome&#39;s</div><p>Line 2 &ndash; done<br/>Line 3</p></body></html>";
+        let clean = html_to_readable_text(html);
+        assert_eq!(clean, "Hello & welcome's\n\nLine 2 – done\nLine 3");
+
+        let noisy =
+            "Deals keep coming.\u{034F}\u{200C} \u{034F}\u{200C}  What&#39;s New &amp; More";
+        assert_eq!(
+            clean_email_snippet(noisy),
+            "Deals keep coming. What's New & More"
+        );
+    }
+
+    #[test]
+    fn compose_gmail_query_handles_folders_and_search() {
+        assert_eq!(compose_gmail_query(None, ""), "in:inbox");
+        assert_eq!(compose_gmail_query(None, "from:github"), "from:github");
+        assert_eq!(
+            compose_gmail_query(Some(EmailFolder::Unread), ""),
+            "in:inbox is:unread"
+        );
+        assert_eq!(
+            compose_gmail_query(Some(EmailFolder::Starred), "invoice"),
+            "is:starred (invoice)"
+        );
+        assert_eq!(compose_gmail_query(Some(EmailFolder::All), ""), "");
+    }
+
+    #[test]
+    fn normalizes_html_only_gmail_with_attachments_and_reply_rfc822() {
+        let gmail = json!({
+            "id": "m2", "threadId": "t2", "snippet": "What&#39;s up",
+            "labelIds": ["INBOX", "STARRED"],
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Sender <s@x.io>"},
+                    {"name": "Cc", "value": "c@x.io"},
+                    {"name": "Message-ID", "value": "<abc@x.io>"},
+                    {"name": "Subject", "value": "Invoice"}
+                ],
+                "parts": [
+                    {"mimeType": "text/html", "body": {"data": base64_url_encode(b"<style>p{}</style><p>Total: $42 &amp; tax</p>")}},
+                    {"mimeType": "application/pdf", "filename": "invoice.pdf", "body": {"size": 12345}}
+                ]
+            }
+        });
+        let msg = normalize_gmail(&gmail);
+        assert_eq!(msg.body_text, "Total: $42 & tax");
+        assert_eq!(msg.snippet, "What's up");
+        assert!(msg.starred);
+        assert!(!msg.unread);
+        assert_eq!(msg.cc, "c@x.io");
+        assert_eq!(msg.message_id_header, "<abc@x.io>");
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].filename, "invoice.pdf");
+
+        let raw = build_rfc822_full(
+            "me@x.io",
+            "s@x.io",
+            "c@x.io",
+            "Re: Invoice",
+            "<abc@x.io>",
+            "<abc@x.io>",
+            "Thanks!",
+        );
+        assert!(raw.contains("Cc: c@x.io\r\n"));
+        assert!(raw.contains("In-Reply-To: <abc@x.io>\r\n"));
+        assert!(raw.contains("References: <abc@x.io>\r\n"));
     }
 }

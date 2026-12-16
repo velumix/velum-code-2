@@ -1105,8 +1105,10 @@ impl Workspace {
             }
 
             for (gi, gw) in gw_snap.gateways.iter().enumerate() {
+                let id_inbox = gw.id.clone();
                 let id_test = gw.id.clone();
                 let id_del = gw.id.clone();
+                let is_email_gw = gw.kind == backend::GatewayKind::Email;
                 let kind_label = match (&gw.kind, &gw.email) {
                     (backend::GatewayKind::Email, Some(em)) => em.provider.label().to_string(),
                     _ => format!("{:?}", gw.kind),
@@ -1166,6 +1168,18 @@ impl Workspace {
                                     col.child(div().text_caption().text_color(c::red()).child(err))
                                 }),
                         )
+                        .when(is_email_gw, |row| {
+                            row.child(
+                                Button::new(("gw-inbox", gi))
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Inbox)
+                                    .label("Open Inbox")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_email_inbox(Some(id_inbox.clone()), cx);
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new(("gw-test", gi))
                                 .ghost()

@@ -66,6 +66,7 @@ impl Workspace {
                 ViewKind::Colab => self.refresh_colab_hub(cx),
                 ViewKind::Gojo => self.open_gojo_view(cx),
                 ViewKind::Beads => self.open_beads_view(cx),
+                ViewKind::Email => self.load_email_inbox(false, cx),
                 ViewKind::GitHub => self.load_github_hub(cx),
                 ViewKind::Diff => self.diff_panel.update(cx, |d, cx| d.refresh(cx)),
                 ViewKind::Kanban => self.load_board(cx),

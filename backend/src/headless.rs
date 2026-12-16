@@ -1130,7 +1130,11 @@ pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String>
         .send_outbound(id, text)
 }
 
-pub use crate::email::EmailSignIn;
+pub use crate::email::{
+    EmailAction, EmailAttachmentMeta, EmailFolder, EmailListPage, EmailSignIn, EmailSummary,
+    SendEmailOptions, DEFAULT_MAX_BODY_CHARS,
+};
+pub use crate::gateways::EmailAccountSummary;
 
 pub fn finish_email_sign_in(
     app: &AppHandle,
@@ -1159,6 +1163,11 @@ pub fn connect_email(
         .connect_email(gw, code)
 }
 
+pub fn list_email_accounts(app: &AppHandle) -> Vec<EmailAccountSummary> {
+    app.state::<crate::gateways::GatewayState>()
+        .list_email_accounts()
+}
+
 pub fn list_email(
     app: &AppHandle,
     gateway_id: &str,
@@ -1167,6 +1176,19 @@ pub fn list_email(
 ) -> Result<Vec<EmailMessage>, String> {
     app.state::<crate::gateways::GatewayState>()
         .list_email(gateway_id, query, limit)
+}
+
+pub fn list_email_page(
+    app: &AppHandle,
+    gateway_id: &str,
+    folder: Option<EmailFolder>,
+    query: &str,
+    limit: usize,
+    page_token: Option<&str>,
+    include_body: bool,
+) -> Result<EmailListPage, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .list_email_page(gateway_id, folder, query, limit, page_token, include_body)
 }
 
 pub fn read_email(
@@ -1178,6 +1200,36 @@ pub fn read_email(
         .read_email(gateway_id, message_id)
 }
 
+pub fn read_email_opts(
+    app: &AppHandle,
+    gateway_id: &str,
+    message_id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<EmailMessage, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .read_email_opts(gateway_id, message_id, max_body_chars)
+}
+
+pub fn read_email_thread(
+    app: &AppHandle,
+    gateway_id: &str,
+    thread_id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<Vec<EmailMessage>, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .read_email_thread(gateway_id, thread_id, max_body_chars)
+}
+
+pub fn modify_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    message_id: &str,
+    action: EmailAction,
+) -> Result<String, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .modify_email(gateway_id, message_id, action)
+}
+
 pub fn send_email(
     app: &AppHandle,
     gateway_id: &str,
@@ -1187,6 +1239,15 @@ pub fn send_email(
 ) -> Result<String, String> {
     app.state::<crate::gateways::GatewayState>()
         .send_email(gateway_id, to, subject, body)
+}
+
+pub fn send_email_opts(
+    app: &AppHandle,
+    gateway_id: &str,
+    opts: &SendEmailOptions,
+) -> Result<(String, String), String> {
+    app.state::<crate::gateways::GatewayState>()
+        .send_email_opts(gateway_id, opts)
 }
 pub fn save_webhook(app: &AppHandle, route: WebhookRoute) -> Result<WebhookRoute, String> {
     app.state::<crate::gateways::GatewayState>()

@@ -461,6 +461,11 @@ impl Workspace {
             PaletteItem::Show(ViewKind::GitHub),
         );
         push(
+            "Email: Open Email Inbox".into(),
+            "Email",
+            PaletteItem::Show(ViewKind::Email),
+        );
+        push(
             "Automations: Open Scheduled Agent Jobs".into(),
             "Automations",
             PaletteItem::Show(ViewKind::Automations),

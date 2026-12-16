@@ -116,6 +116,20 @@ pub struct GatewayStatus {
     pub last_error: Option<String>,
 }
 
+/// Non-secret summary of a connected email gateway for MCP discovery and UI
+/// account pickers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmailAccountSummary {
+    pub gateway_id: String,
+    pub name: String,
+    pub provider: crate::email::EmailProvider,
+    pub account_email: String,
+    pub enabled: bool,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 struct RuntimeSlot {
     stop: Arc<AtomicBool>,
     last_event: Arc<Mutex<Option<String>>>,
@@ -256,22 +270,114 @@ impl GatewayState {
         Ok(gw)
     }
 
+    /// Return non-secret summaries of all connected email gateways.
+    pub fn list_email_accounts(&self) -> Vec<EmailAccountSummary> {
+        let cfg = self.snapshot();
+        let statuses = self.statuses();
+        cfg.gateways
+            .into_iter()
+            .filter(|g| g.kind == GatewayKind::Email)
+            .filter_map(|g| {
+                let email = g.email.as_ref()?;
+                if email.validate_connected().is_err() {
+                    return None;
+                }
+                let st = statuses.iter().find(|s| s.id == g.id);
+                Some(EmailAccountSummary {
+                    gateway_id: g.id,
+                    name: g.name,
+                    provider: email.provider,
+                    account_email: email.account_email.clone(),
+                    enabled: g.enabled,
+                    running: st.is_some_and(|s| s.running),
+                    last_error: st.and_then(|s| s.last_error.clone()),
+                })
+            })
+            .collect()
+    }
+
+    fn format_available_email_accounts(
+        accounts: &[&(GatewayConfig, crate::email::EmailConfig)],
+    ) -> String {
+        accounts
+            .iter()
+            .map(|(g, e)| {
+                let acct = if e.account_email.trim().is_empty() {
+                    g.name.as_str()
+                } else {
+                    e.account_email.as_str()
+                };
+                format!("{} ({}: {})", g.id, e.provider.label(), acct)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn email_gateway(
         &self,
         gateway_id: &str,
     ) -> Result<(GatewayConfig, crate::email::EmailConfig), String> {
-        let gw = self
+        let connected: Vec<(GatewayConfig, crate::email::EmailConfig)> = self
             .snapshot()
             .gateways
             .into_iter()
-            .find(|g| g.id == gateway_id && g.kind == GatewayKind::Email)
-            .ok_or_else(|| format!("Email gateway '{gateway_id}' not found."))?;
-        let email = gw
-            .email
-            .clone()
-            .ok_or("Email gateway has no OAuth settings configured.")?;
-        email.validate_connected()?;
-        Ok((gw, email))
+            .filter(|g| g.kind == GatewayKind::Email)
+            .filter_map(|g| {
+                let email = g.email.clone()?;
+                if email.validate_connected().is_ok() {
+                    Some((g, email))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if connected.is_empty() {
+            return Err(
+                "No connected email account found. Connect Gmail or Outlook in Settings -> Tools & MCP -> Gateways."
+                    .into(),
+            );
+        }
+
+        let needle = gateway_id.trim();
+        let refs: Vec<&(GatewayConfig, crate::email::EmailConfig)> = connected.iter().collect();
+        if needle.is_empty() {
+            if connected.len() == 1 {
+                return Ok(connected.into_iter().next().unwrap());
+            }
+            return Err(format!(
+                "Multiple email accounts are connected. Specify `gateway_id` (or account email). Available: {}.",
+                Self::format_available_email_accounts(&refs)
+            ));
+        }
+
+        if let Some(found) = connected.iter().find(|(g, _)| g.id == needle) {
+            return Ok(found.clone());
+        }
+        if let Some(found) = connected.iter().find(|(g, e)| {
+            e.account_email.trim().eq_ignore_ascii_case(needle)
+                || g.name.trim().eq_ignore_ascii_case(needle)
+        }) {
+            return Ok(found.clone());
+        }
+        let provider_matches: Vec<&(GatewayConfig, crate::email::EmailConfig)> = connected
+            .iter()
+            .filter(|(_, e)| e.provider.label().eq_ignore_ascii_case(needle))
+            .collect();
+        if provider_matches.len() == 1 {
+            return Ok(provider_matches[0].clone());
+        }
+        if provider_matches.len() > 1 {
+            return Err(format!(
+                "Multiple {} accounts are connected. Specify one of: {}.",
+                needle,
+                Self::format_available_email_accounts(&provider_matches)
+            ));
+        }
+        Err(format!(
+            "Email gateway '{needle}' not found. Available connected accounts: {}.",
+            Self::format_available_email_accounts(&refs)
+        ))
     }
 
     /// Connect an email gateway: exchange the pasted OAuth code, fill the
@@ -316,6 +422,31 @@ impl GatewayState {
         crate::email::list_messages(&email, query, limit)
     }
 
+    pub fn list_email_page(
+        &self,
+        gateway_id: &str,
+        folder: Option<crate::email::EmailFolder>,
+        query: &str,
+        limit: usize,
+        page_token: Option<&str>,
+        include_body: bool,
+    ) -> Result<crate::email::EmailListPage, String> {
+        let (gw, email) = self.email_gateway(gateway_id)?;
+        let mut page = crate::email::list_messages_page(
+            &email,
+            folder,
+            query,
+            limit,
+            page_token,
+            include_body,
+        )?;
+        page.gateway_id = gw.id;
+        if page.account_email.trim().is_empty() {
+            page.account_email = gw.name;
+        }
+        Ok(page)
+    }
+
     pub fn read_email(
         &self,
         gateway_id: &str,
@@ -323,6 +454,37 @@ impl GatewayState {
     ) -> Result<crate::email::EmailMessage, String> {
         let (_, email) = self.email_gateway(gateway_id)?;
         crate::email::get_message(&email, message_id)
+    }
+
+    pub fn read_email_opts(
+        &self,
+        gateway_id: &str,
+        message_id: &str,
+        max_body_chars: Option<usize>,
+    ) -> Result<crate::email::EmailMessage, String> {
+        let (_, email) = self.email_gateway(gateway_id)?;
+        crate::email::get_message_opts(&email, message_id, max_body_chars)
+    }
+
+    pub fn read_email_thread(
+        &self,
+        gateway_id: &str,
+        thread_id: &str,
+        max_body_chars: Option<usize>,
+    ) -> Result<Vec<crate::email::EmailMessage>, String> {
+        let (_, email) = self.email_gateway(gateway_id)?;
+        crate::email::get_thread(&email, thread_id, max_body_chars)
+    }
+
+    pub fn modify_email(
+        &self,
+        gateway_id: &str,
+        message_id: &str,
+        action: crate::email::EmailAction,
+    ) -> Result<String, String> {
+        let (gw, email) = self.email_gateway(gateway_id)?;
+        crate::email::modify_message(&email, message_id, action)?;
+        Ok(gw.id)
     }
 
     pub fn send_email(
@@ -334,6 +496,16 @@ impl GatewayState {
     ) -> Result<String, String> {
         let (_, email) = self.email_gateway(gateway_id)?;
         crate::email::send_message(&email, to, subject, body)
+    }
+
+    pub fn send_email_opts(
+        &self,
+        gateway_id: &str,
+        opts: &crate::email::SendEmailOptions,
+    ) -> Result<(String, String), String> {
+        let (gw, email) = self.email_gateway(gateway_id)?;
+        let message_id = crate::email::send_message_opts(&email, opts)?;
+        Ok((gw.id, message_id))
     }
 
     fn record_email_seen(&self, gateway_id: &str, new_ids: &[String]) {
@@ -1044,5 +1216,62 @@ mod tests {
         let email_kind: GatewayConfig =
             serde_json::from_str(r#"{"name":"Mail","kind":"email"}"#).unwrap();
         assert_eq!(email_kind.kind, GatewayKind::Email);
+    }
+
+    #[test]
+    fn email_gateway_resolution_defaults_single_and_lists_multiple() {
+        let dir = std::env::temp_dir().join(format!(
+            "velum-gateways-resolve-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = GatewayState::load(AppHandle::new_unlocked(), dir.join("gateways.json"));
+        assert!(state
+            .email_gateway("")
+            .unwrap_err()
+            .contains("No connected email account"));
+
+        let first = state
+            .save_gateway(GatewayConfig {
+                kind: GatewayKind::Email,
+                enabled: false,
+                email: Some(crate::email::EmailConfig {
+                    provider: crate::email::EmailProvider::Gmail,
+                    client_id: "cid".into(),
+                    refresh_token: "rt1".into(),
+                    account_email: "alice@gmail.com".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(state.list_email_accounts().len(), 1);
+        assert_eq!(state.email_gateway("").unwrap().0.id, first.id);
+        assert_eq!(
+            state.email_gateway("ALICE@GMAIL.COM").unwrap().0.id,
+            first.id
+        );
+        assert_eq!(state.email_gateway("gmail").unwrap().0.id, first.id);
+
+        let second = state
+            .save_gateway(GatewayConfig {
+                kind: GatewayKind::Email,
+                enabled: false,
+                email: Some(crate::email::EmailConfig {
+                    provider: crate::email::EmailProvider::Outlook,
+                    client_id: "cid2".into(),
+                    refresh_token: "rt2".into(),
+                    account_email: "bob@outlook.com".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let multi_err = state.email_gateway("").unwrap_err();
+        assert!(multi_err.contains(&first.id) && multi_err.contains(&second.id));
+        assert_eq!(state.email_gateway("outlook").unwrap().0.id, second.id);
+        let missing_err = state.email_gateway("unknown").unwrap_err();
+        assert!(missing_err.contains("alice@gmail.com") && missing_err.contains("bob@outlook.com"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

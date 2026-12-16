@@ -823,7 +823,10 @@ pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String>
     headless::test_gateway(app, id, text)
 }
 
-pub use headless::EmailSignIn;
+pub use headless::{
+    EmailAccountSummary, EmailAction, EmailFolder, EmailListPage, EmailSignIn, EmailSummary,
+    SendEmailOptions, DEFAULT_MAX_BODY_CHARS,
+};
 
 pub fn finish_email_sign_in(
     app: &AppHandle,
@@ -832,6 +835,65 @@ pub fn finish_email_sign_in(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<GatewayConfig, String> {
     headless::finish_email_sign_in(app, gw, sign_in, cancel)
+}
+
+pub fn list_email_accounts(app: &AppHandle) -> Vec<EmailAccountSummary> {
+    headless::list_email_accounts(app)
+}
+
+pub fn list_email_page(
+    app: &AppHandle,
+    gateway_id: &str,
+    folder: Option<EmailFolder>,
+    query: &str,
+    limit: usize,
+    page_token: Option<&str>,
+    include_body: bool,
+) -> Result<EmailListPage, String> {
+    headless::list_email_page(
+        app,
+        gateway_id,
+        folder,
+        query,
+        limit,
+        page_token,
+        include_body,
+    )
+}
+
+pub fn read_email_opts(
+    app: &AppHandle,
+    gateway_id: &str,
+    message_id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<EmailMessage, String> {
+    headless::read_email_opts(app, gateway_id, message_id, max_body_chars)
+}
+
+pub fn read_email_thread(
+    app: &AppHandle,
+    gateway_id: &str,
+    thread_id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<Vec<EmailMessage>, String> {
+    headless::read_email_thread(app, gateway_id, thread_id, max_body_chars)
+}
+
+pub fn modify_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    message_id: &str,
+    action: EmailAction,
+) -> Result<String, String> {
+    headless::modify_email(app, gateway_id, message_id, action)
+}
+
+pub fn send_email_opts(
+    app: &AppHandle,
+    gateway_id: &str,
+    opts: &SendEmailOptions,
+) -> Result<(String, String), String> {
+    headless::send_email_opts(app, gateway_id, opts)
 }
 
 #[allow(dead_code)]

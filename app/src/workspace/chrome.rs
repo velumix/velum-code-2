@@ -29,6 +29,8 @@ impl Workspace {
             "Gojo Studio".into()
         } else if self.view == ViewKind::Beads {
             "Velum Beads".into()
+        } else if self.view == ViewKind::Email {
+            "Email Inbox".into()
         } else if self.view == ViewKind::GitHub {
             "GitHub Hub".into()
         } else if self.view == ViewKind::Automations {
@@ -461,6 +463,16 @@ impl Workspace {
                     None,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::GitHub, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-email",
+                    IconName::Bell,
+                    "Email Inbox",
+                    self.view == ViewKind::Email,
+                    self.email_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Email, cx))),
             )
             .child(
                 activity_item(

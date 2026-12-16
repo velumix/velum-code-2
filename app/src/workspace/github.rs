@@ -379,7 +379,7 @@ impl Workspace {
         self.prefill_agent_composer(prompt, window, cx);
     }
 
-    fn prefill_agent_composer(
+    pub(crate) fn prefill_agent_composer(
         &mut self,
         prompt: String,
         window: &mut Window,
