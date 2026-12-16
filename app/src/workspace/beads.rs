@@ -174,6 +174,9 @@ impl Workspace {
         if let Some(app) = self.app_handle() {
             self.beads_hub.convoy_run = backend::beads_convoy_status(&app, &ws);
         }
+        let beads_detail = crate::bootstrap::format_beads_summary(self.beads_hub.snapshot.as_ref());
+        self.bootstrap
+            .complete_stage(crate::bootstrap::BootStage::Beads, beads_detail);
         cx.notify();
     }
 

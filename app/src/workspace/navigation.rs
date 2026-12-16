@@ -451,6 +451,7 @@ impl Workspace {
             || self.ext_quick_pick.is_some()
             || self.ext_input_box.is_some()
             || self.ext_message.is_some()
+            || self.bootstrap.is_active()
     }
 
     pub(crate) fn close_all_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -502,6 +503,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bootstrap.is_active() {
+            if matches!(
+                event.keystroke.key.as_str(),
+                "escape" | "space" | "enter"
+            ) {
+                self.skip_bootstrap(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !self.has_any_overlay_open() {
             if event.keystroke.key == "escape" {
                 if self.view == ViewKind::Chat
@@ -990,8 +1001,16 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                let count = files.len();
                 this.workspace_files = files;
                 this.quick_open_loading = false;
+                let ws_detail = if this.branch.is_empty() {
+                    format!("{count} files")
+                } else {
+                    format!("{} · {count} files", this.branch)
+                };
+                this.bootstrap
+                    .complete_stage(crate::bootstrap::BootStage::Workspace, ws_detail);
                 cx.notify();
             });
         })

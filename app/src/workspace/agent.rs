@@ -2058,6 +2058,16 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 this.branch = branch;
+                if !this.quick_open_loading && !this.branch.is_empty() {
+                    let count = this.workspace_files.len();
+                    let detail = if count > 0 {
+                        format!("{} · {count} files", this.branch)
+                    } else {
+                        this.branch.clone()
+                    };
+                    this.bootstrap
+                        .complete_stage(crate::bootstrap::BootStage::Workspace, detail);
+                }
                 cx.notify();
             });
         })

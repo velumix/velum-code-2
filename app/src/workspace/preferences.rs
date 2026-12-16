@@ -55,6 +55,14 @@ impl Workspace {
         self.new_thread(cx);
         self.sync_workspace_views(cx);
         self.restore_saved_session_tabs(cx);
+        let tab_count = self.saved_primary_tabs.len() + self.saved_split_tabs.len();
+        let backend_detail = if tab_count > 0 {
+            format!("{} · {tab_count} tabs", self.theme.label())
+        } else {
+            format!("{} · Ready", self.theme.label())
+        };
+        self.bootstrap
+            .complete_stage(crate::bootstrap::BootStage::Backend, backend_detail);
         // Sidebar badges come from the real board and bot list.
         self.load_board(cx);
         self.load_bots(cx);

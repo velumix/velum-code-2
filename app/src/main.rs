@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Velum desktop shell prototype on GPUI, styled after Zed's One Dark.
 mod backend;
+mod bootstrap;
 mod checkpoints;
 mod colab_mcp;
 mod diff_view;
@@ -313,6 +314,10 @@ struct Workspace {
     view: ViewKind,
     /// Monotonic generation bumped on every view transition so entrance tweens replay cleanly.
     view_gen: u64,
+    /// Multi-stage startup bootstrap state machine & opening animation overlay.
+    bootstrap: bootstrap::BootstrapState,
+    /// Active ~60fps tick pump while the opening animation is visible (dropped on `Done`).
+    _bootstrap_tick: Option<Task<()>>,
     /// User-chosen workspace folder override (persisted in `settings.gpui`).
     workspace_override: Option<String>,
     /// Shared workspace LSP manager feeding both editor panes.
@@ -1597,7 +1602,13 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                let found = list.iter().filter(|p| p.installed).count();
+                let total = list.len();
                 this.provider_list = Some(list);
+                this.bootstrap.complete_stage(
+                    bootstrap::BootStage::Providers,
+                    format!("{found}/{total} CLIs"),
+                );
                 this.preload_installed_providers(cx);
                 cx.notify();
             });
@@ -1608,8 +1619,10 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let Ok(app) = ready.await else {
                 let _ = this.update(cx, |this, cx| {
-                    this.backend =
-                        Backend::Failed("The agent backend stopped during startup.".into());
+                    let msg = "The agent backend stopped during startup.";
+                    this.backend = Backend::Failed(msg.into());
+                    this.bootstrap
+                        .fail_stage(bootstrap::BootStage::Backend, msg);
                     cx.notify();
                 });
                 return;
@@ -1712,6 +1725,8 @@ impl Workspace {
             agent_dock_open: true,
             view: ViewKind::Editor,
             view_gen: 0,
+            bootstrap: bootstrap::BootstrapState::new(),
+            _bootstrap_tick: None,
             workspace_override: None,
             lsp: lsp_manager,
             editor,
@@ -2040,6 +2055,14 @@ impl Workspace {
                 explorer_events,
             ],
         };
+        let shell_detail = if this.installed_extensions.is_empty() {
+            "DX12 · 36 grammars".to_owned()
+        } else {
+            format!("DX12 · {} ext", this.installed_extensions.len())
+        };
+        this.bootstrap
+            .complete_stage(bootstrap::BootStage::Shell, shell_detail);
+        this.start_bootstrap_ticker(cx);
         this.load_branch(cx);
         this.refresh_file_index(cx);
         this.scan_toolchains(cx);
@@ -2496,6 +2519,7 @@ impl Render for Workspace {
             .child(self.render_ext_host_overlays(cx))
             .child(self.palette_panel(cx))
             .child(self.notifications_panel(cx))
+            .child(self.bootstrap_overlay(window, cx))
     }
 }
 
@@ -4010,7 +4034,7 @@ fn main() {
     // Teach the highlight registry the spellings files and fences use
     // (jsx, pyi, htm, kts, ...) before the first frame renders.
     languages::register_aliases();
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let app = gpui_platform::application().with_assets(bootstrap::VelumAssets);
     app.run(|cx: &mut App| {
         gpui_component::init(cx);
         cx.bind_keys([

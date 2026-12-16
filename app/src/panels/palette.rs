@@ -70,6 +70,7 @@ enum PaletteItem {
     NewColabNotebook,
     OpenColabWeb,
     PullForgeUpdate,
+    ReplayOpeningAnimation,
     ExtCommand(String),
 }
 
@@ -484,6 +485,11 @@ impl Workspace {
             "Notebook",
             PaletteItem::SelectKernel,
         );
+        push(
+            "Replay Opening Animation & Bootstrap Screen".into(),
+            "App",
+            PaletteItem::ReplayOpeningAnimation,
+        );
         for cmd in self.ext_commands.iter().take(24) {
             push(
                 format!("Extension: {cmd}"),
@@ -616,6 +622,7 @@ impl Workspace {
                 self.show_view(ViewKind::Forge, cx);
                 self.forge.update(cx, |f, cx| f.pull_github_update(cx));
             }
+            PaletteItem::ReplayOpeningAnimation => self.replay_opening_animation(cx),
             PaletteItem::ExtCommand(cmd) => self.ext_host.execute_command(cmd),
         }
     }

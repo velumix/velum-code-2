@@ -345,8 +345,11 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.workspace_path() == expected_ws {
+                    let summary = crate::bootstrap::format_toolchains_summary(&list);
                     this.has_gojo_place_file = has_place;
                     this.toolchains = list;
+                    this.bootstrap
+                        .complete_stage(crate::bootstrap::BootStage::Toolchains, summary);
                     cx.notify();
                 }
             });
