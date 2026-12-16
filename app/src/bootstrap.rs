@@ -23,20 +23,29 @@ use crate::panels::folder_name;
 use crate::ui::UiStyled as _;
 use crate::{Workspace, MONO};
 
-/// Minimum time the opening choreography stays visible before revealing the
-/// workspace on fast machines, preventing an abrupt 2-frame flash.
-const MIN_INTRO_MS: u64 = 1_150;
+/// Minimum time the opening choreography stays visible (measured after the
+/// first rendered frame is presented) before revealing the workspace on fast
+/// machines, preventing an abrupt flash.
+const MIN_INTRO_MS: u64 = 2_000;
 /// Maximum time we wait for non-critical soft stages (file index, PATH CLI
 /// scan, toolchains) after the backend is ready. Any still-running soft stages
 /// finish silently in the background once this grace window passes.
-const SOFT_WAIT_CAP_MS: u64 = 1_650;
-/// Hard safety watchdog so an unresponsive backend can never trap the user on
-/// the loading screen.
-const HARD_TIMEOUT_MS: u64 = 6_500;
-/// Brief celebratory 100% hold ("Workspace ready") before the curtain lifts.
-const COMPLETE_HOLD_MS: u64 = 260;
+const SOFT_WAIT_CAP_MS: u64 = 2_500;
+/// Hard safety watchdog (measured from app creation) so an unresponsive backend
+/// or headless test can never trap the user on the loading screen.
+const HARD_TIMEOUT_MS: u64 = 7_500;
+/// Satisfying 100% hold ("Workspace ready") before the curtain lifts.
+const COMPLETE_HOLD_MS: u64 = 550;
 /// Smooth lift-and-dissolve exit transition duration.
-const EXIT_DURATION_MS: u64 = 440;
+const EXIT_DURATION_MS: u64 = 480;
+/// Minimum visual settle beat (ms after first visible frame) for each of the 6
+/// subsystem tiles so ultra-fast launches visibly check off down the matrix
+/// after the tiles fade in rather than popping straight to 100% before frame 1.
+/// Genuine slow stages still wait honestly until their real work completes, and
+/// failures are surfaced immediately.
+const VISUAL_STAGGER_MS: [u64; 6] = [480, 740, 1_000, 1_260, 1_520, 1_760];
+/// Static running status returned while a fast-finished stage awaits its visual beat.
+const RUNNING_STATUS: StageStatus = StageStatus::Running;
 /// Tick cadence (~60 fps) while the opening screen is mounted.
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -165,7 +174,12 @@ pub(crate) struct TickOutcome {
 
 /// Deterministic state machine for VelumCode's startup bootstrap & opening screen.
 pub(crate) struct BootstrapState {
-    started_at: Instant,
+    created_at: Instant,
+    /// Latched on the second rendered frame (right after Frame 1 finishes DX12
+    /// shader compile & swapchain presentation) so cold-start window creation
+    /// never burns through the opening animation before the user sees it.
+    intro_started_at: Option<Instant>,
+    rendered_frames: u8,
     last_tick: Instant,
     phase: BootPhase,
     stages: [StageEntry; 6],
@@ -182,7 +196,9 @@ impl BootstrapState {
 
     pub(crate) fn new_at(now: Instant) -> Self {
         Self {
-            started_at: now,
+            created_at: now,
+            intro_started_at: None,
+            rendered_frames: 0,
             last_tick: now,
             phase: BootPhase::Booting,
             stages: BootStage::ALL.map(|stage| StageEntry {
@@ -197,6 +213,25 @@ impl BootstrapState {
         }
     }
 
+    /// Marks that `Workspace::render` painted a frame of the bootstrap screen.
+    /// Frame 1 draws `t = 0.0` while DX12 compiles shaders and presents the
+    /// window; Frame 2 latches the visible animation clock so 0ms of the intro
+    /// choreography is lost to cold-start window creation.
+    pub(crate) fn mark_frame_rendered(&mut self) {
+        self.mark_frame_rendered_at(Instant::now());
+    }
+
+    pub(crate) fn mark_frame_rendered_at(&mut self, now: Instant) {
+        if !self.is_active() || self.intro_started_at.is_some() {
+            return;
+        }
+        self.rendered_frames = self.rendered_frames.saturating_add(1);
+        if self.rendered_frames >= 2 {
+            self.intro_started_at = Some(now);
+            self.last_tick = now;
+        }
+    }
+
     /// Replays the opening animation using live telemetry snapshots from the
     /// already-hydrated workspace (triggered via Command Palette).
     pub(crate) fn start_replay(&mut self, details: [String; 6]) {
@@ -204,8 +239,9 @@ impl BootstrapState {
     }
 
     pub(crate) fn start_replay_at(&mut self, now: Instant, details: [String; 6]) {
-        const REPLAY_DELAYS_MS: [u64; 6] = [140, 320, 500, 680, 840, 980];
-        self.started_at = now;
+        self.created_at = now;
+        self.intro_started_at = Some(now);
+        self.rendered_frames = 2;
         self.last_tick = now;
         self.phase = BootPhase::Booting;
         self.display_progress = 0.0;
@@ -219,7 +255,7 @@ impl BootstrapState {
         let mut iter = details.into_iter();
         self.replay_targets = std::array::from_fn(|idx| {
             let detail = iter.next().unwrap_or_else(|| "Ready".into());
-            Some((REPLAY_DELAYS_MS[idx], detail))
+            Some((VISUAL_STAGGER_MS[idx], detail))
         });
     }
 
@@ -231,8 +267,16 @@ impl BootstrapState {
         self.phase
     }
 
+    /// Visible elapsed duration since the opening screen actually appeared on screen.
     pub(crate) fn elapsed(&self, now: Instant) -> Duration {
-        now.saturating_duration_since(self.started_at)
+        match self.intro_started_at {
+            Some(start) => now.saturating_duration_since(start),
+            None => Duration::ZERO,
+        }
+    }
+
+    fn created_elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.created_at)
     }
 
     pub(crate) fn complete_stage(&mut self, stage: BootStage, detail: impl Into<String>) {
@@ -248,7 +292,8 @@ impl BootstrapState {
         let entry = &mut self.stages[stage.index()];
         let detail = detail.into();
         if matches!(entry.status, StageStatus::Running | StageStatus::Deferred(_)) {
-            entry.settled_ms = Some(now.saturating_duration_since(self.started_at).as_millis() as u64);
+            entry.settled_ms =
+                Some(now.saturating_duration_since(self.created_at).as_millis() as u64);
         }
         entry.status = StageStatus::Done(detail);
     }
@@ -264,7 +309,7 @@ impl BootstrapState {
         now: Instant,
     ) {
         let entry = &mut self.stages[stage.index()];
-        entry.settled_ms = Some(now.saturating_duration_since(self.started_at).as_millis() as u64);
+        entry.settled_ms = Some(now.saturating_duration_since(self.created_at).as_millis() as u64);
         entry.status = StageStatus::Failed(error.into());
     }
 
@@ -272,6 +317,26 @@ impl BootstrapState {
         match &self.stages[BootStage::Backend.index()].status {
             StageStatus::Failed(err) => Some(err.as_str()),
             _ => None,
+        }
+    }
+
+    /// Returns the visually-paced status of stage `idx` at `now`.
+    /// Real failures always surface immediately; completed stages reveal on or
+    /// after their visual beat so fast launches visibly sweep through all 6 tiles.
+    fn visible_stage_status(&self, idx: usize, now: Instant) -> &StageStatus {
+        let entry = &self.stages[idx];
+        if matches!(
+            self.phase,
+            BootPhase::Completing { .. } | BootPhase::Exiting { .. } | BootPhase::Done
+        ) || matches!(entry.status, StageStatus::Failed(_) | StageStatus::Running)
+        {
+            return &entry.status;
+        }
+        let visible_ms = self.elapsed(now).as_millis() as u64;
+        if visible_ms >= VISUAL_STAGGER_MS[idx] {
+            &entry.status
+        } else {
+            &RUNNING_STATUS
         }
     }
 
@@ -307,7 +372,7 @@ impl BootstrapState {
     }
 
     fn defer_running_soft_stages(&mut self, now: Instant) {
-        let elapsed_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let elapsed_ms = now.saturating_duration_since(self.created_at).as_millis() as u64;
         for entry in &mut self.stages {
             if !entry.stage.required() && matches!(entry.status, StageStatus::Running) {
                 entry.status = StageStatus::Deferred("Background".into());
@@ -325,15 +390,18 @@ impl BootstrapState {
         ) {
             return 1.0;
         }
+        if self.intro_started_at.is_none() {
+            return 0.0;
+        }
         let secs = self.elapsed(now).as_secs_f32();
-        let creep = 1.0 - (-secs / 0.55).exp();
+        let creep = 1.0 - (-secs / 0.75).exp();
         let mut total = 0.0_f32;
-        for entry in &self.stages {
+        for (idx, entry) in self.stages.iter().enumerate() {
             let w = entry.stage.weight();
-            match &entry.status {
+            match self.visible_stage_status(idx, now) {
                 StageStatus::Done(_) | StageStatus::Deferred(_) => total += w,
                 StageStatus::Failed(_) => total += w * 0.5,
-                StageStatus::Running => total += w * 0.55 * creep,
+                StageStatus::Running => total += w * 0.50 * creep,
             }
         }
         // Hold just under 100% until we formally enter `Completing`.
@@ -355,12 +423,13 @@ impl BootstrapState {
             .clamp(0.0, 0.1);
         self.last_tick = now;
 
-        let elapsed_ms = self.elapsed(now).as_millis() as u64;
+        let visible_ms = self.elapsed(now).as_millis() as u64;
+        let total_ms = self.created_elapsed(now).as_millis() as u64;
 
         // Drive staggered replay stage check-offs if in replay mode.
         for idx in 0..self.replay_targets.len() {
             if let Some((target_ms, _)) = &self.replay_targets[idx] {
-                if elapsed_ms >= *target_ms {
+                if visible_ms >= *target_ms {
                     if let Some((_, detail)) = self.replay_targets[idx].take() {
                         self.complete_stage_at(BootStage::ALL[idx], detail, now);
                     }
@@ -377,19 +446,20 @@ impl BootstrapState {
                 let backend_done = matches!(backend_status, StageStatus::Done(_));
                 let all_settled = self.stages.iter().all(|s| s.status.is_settled());
 
-                if self.skip_requested && (backend_done || backend_failed || elapsed_ms >= 550) {
+                if self.skip_requested && (backend_done || backend_failed || visible_ms >= 550) {
                     self.defer_running_soft_stages(now);
                     self.phase = BootPhase::Exiting { started_at: now };
                     entered_exiting = true;
                 } else if !backend_failed {
-                    if elapsed_ms >= HARD_TIMEOUT_MS && !backend_done {
+                    if total_ms >= HARD_TIMEOUT_MS && !backend_done {
                         self.stages[BootStage::Backend.index()].status =
                             StageStatus::Deferred("Starting in background".into());
                         self.defer_running_soft_stages(now);
                         self.phase = BootPhase::Completing { started_at: now };
-                    } else if backend_done
-                        && elapsed_ms >= MIN_INTRO_MS
-                        && (all_settled || elapsed_ms >= SOFT_WAIT_CAP_MS)
+                    } else if self.intro_started_at.is_some()
+                        && backend_done
+                        && visible_ms >= MIN_INTRO_MS
+                        && (all_settled || visible_ms >= SOFT_WAIT_CAP_MS)
                     {
                         self.defer_running_soft_stages(now);
                         self.phase = BootPhase::Completing { started_at: now };
@@ -414,9 +484,9 @@ impl BootstrapState {
 
         let target = self.target_progress_at(now);
         let rate = if matches!(self.phase, BootPhase::Completing { .. }) {
-            16.0
+            14.0
         } else {
-            8.5
+            5.2
         };
         let alpha = 1.0 - (-dt * rate).exp();
         let next = self.display_progress + (target - self.display_progress) * alpha;
@@ -447,7 +517,7 @@ impl BootstrapState {
         }
     }
 
-    pub(crate) fn active_status_line(&self) -> &'static str {
+    pub(crate) fn active_status_line_at(&self, now: Instant) -> &'static str {
         if self.backend_error().is_some() {
             return "Agent backend reported a startup error";
         }
@@ -457,16 +527,18 @@ impl BootstrapState {
         ) {
             return "Workspace ready";
         }
-        for entry in &self.stages {
-            if matches!(entry.status, StageStatus::Running) {
+        for (idx, entry) in self.stages.iter().enumerate() {
+            if matches!(self.visible_stage_status(idx, now), StageStatus::Running) {
                 return entry.stage.active_verb();
             }
         }
         "Finalizing workspace…"
     }
 
-    pub(crate) fn settled_count(&self) -> usize {
-        self.stages.iter().filter(|e| e.status.is_settled()).count()
+    pub(crate) fn settled_count_at(&self, now: Instant) -> usize {
+        (0..self.stages.len())
+            .filter(|&idx| self.visible_stage_status(idx, now).is_settled())
+            .count()
     }
 }
 
@@ -625,7 +697,7 @@ impl Workspace {
         };
 
         // Subtle drifting ambient DX12 light beam across the obsidian stage.
-        let beam_x = 0.22 + 0.56 * motion::ease_out_cubic((elapsed_s / 1.8).clamp(0.0, 1.0));
+        let beam_x = 0.22 + 0.56 * motion::ease_out_cubic((elapsed_s / 2.4).clamp(0.0, 1.0));
         let can_skip = self.bootstrap.can_skip_at(now);
         let workspace_name = folder_name(&self.workspace_path());
         let version = env!("CARGO_PKG_VERSION");
@@ -636,7 +708,8 @@ impl Workspace {
             let row_t = motion::ease_out_expo(
                 ((elapsed_s - (0.30 + idx as f32 * 0.045)) / 0.32).clamp(0.0, 1.0),
             );
-            let (status_col, icon_el): (Hsla, AnyElement) = match &entry.status {
+            let status = self.bootstrap.visible_stage_status(idx, now);
+            let (status_col, icon_el): (Hsla, AnyElement) = match status {
                 StageStatus::Done(_) => (
                     c::green(),
                     Icon::new(IconName::CircleCheck)
@@ -669,7 +742,7 @@ impl Workspace {
                     .into_any_element(),
                 ),
             };
-            let tile_accent = match &entry.status {
+            let tile_accent = match status {
                 StageStatus::Done(_) => c::green(),
                 StageStatus::Failed(_) => c::red(),
                 StageStatus::Running => c::accent(),
@@ -685,7 +758,7 @@ impl Workspace {
                 .py_1p5()
                 .chamfer_tile()
                 .border_1()
-                .border_color(match &entry.status {
+                .border_color(match status {
                     StageStatus::Running => c::accent().opacity(0.36),
                     StageStatus::Failed(_) => c::red().opacity(0.55),
                     StageStatus::Done(_) => c::green().opacity(0.24),
@@ -694,7 +767,7 @@ impl Workspace {
                 .bg(HudMaterial::tile(
                     c::surface(),
                     tile_accent,
-                    if matches!(entry.status, StageStatus::Running) {
+                    if matches!(status, StageStatus::Running) {
                         0.45
                     } else {
                         0.12
@@ -731,14 +804,14 @@ impl Workspace {
                         .max_w(px(142.))
                         .font_family(MONO)
                         .text_size(px(10.5))
-                        .text_color(match &entry.status {
+                        .text_color(match status {
                             StageStatus::Done(_) => c::text_muted(),
                             StageStatus::Failed(_) => status_col,
                             StageStatus::Running => c::accent(),
                             StageStatus::Deferred(_) => c::text_subtle(),
                         })
                         .truncate()
-                        .child(entry.status.detail().to_owned()),
+                        .child(status.detail().to_owned()),
                 )
                 .into_any_element()
         };
@@ -749,7 +822,7 @@ impl Workspace {
                 .font_semibold()
                 .text_color(c::red())
                 .truncate()
-                .child(self.bootstrap.active_status_line())
+                .child(self.bootstrap.active_status_line_at(now))
                 .into_any_element()
         } else if is_completing {
             h_flex()
@@ -769,7 +842,7 @@ impl Workspace {
                 )
                 .into_any_element()
         } else {
-            ShimmerText::new(self.bootstrap.active_status_line())
+            ShimmerText::new(self.bootstrap.active_status_line_at(now))
                 .text_color(c::text())
                 .text_meta()
                 .font_medium()
@@ -816,7 +889,10 @@ impl Workspace {
                                     .text_caption()
                                     .font_semibold()
                                     .text_color(c::text_subtle())
-                                    .child(format!("VELUM CODE  //  BOOT {}/6", self.bootstrap.settled_count())),
+                                    .child(format!(
+                                        "VELUM CODE  //  BOOT {}/6",
+                                        self.bootstrap.settled_count_at(now)
+                                    )),
                             ),
                     )
                     .child(
@@ -1139,9 +1215,44 @@ mod tests {
     }
 
     #[test]
+    fn pre_paint_delay_does_not_consume_visible_intro_duration() {
+        let t0 = Instant::now();
+        let mut boot = BootstrapState::new_at(t0);
+
+        // All 6 real stages finish before the window has even presented.
+        let t_fast = t0 + Duration::from_millis(60);
+        for stage in BootStage::ALL {
+            boot.complete_stage_at(stage, "Ready", t_fast);
+        }
+
+        // Suppose cold-start DX12 shader compile & window show took 1_200ms.
+        let t_frame1 = t0 + Duration::from_millis(400);
+        boot.mark_frame_rendered_at(t_frame1);
+        assert_eq!(boot.elapsed(t_frame1), Duration::ZERO);
+        assert_eq!(boot.settled_count_at(t_frame1), 0);
+
+        let t_frame2 = t0 + Duration::from_millis(1_200);
+        boot.mark_frame_rendered_at(t_frame2);
+        // Right after presentation, visible clock starts at 0ms.
+        assert_eq!(boot.elapsed(t_frame2), Duration::ZERO);
+        boot.tick(t_frame2 + Duration::from_millis(600));
+        assert_eq!(boot.phase(), BootPhase::Booting);
+        // Only the first stage beat (480ms) has visually revealed at 600ms.
+        assert_eq!(boot.settled_count_at(t_frame2 + Duration::from_millis(600)), 1);
+
+        // Once MIN_INTRO_MS elapses *after* t_frame2, transitions cleanly to Completing.
+        let t_ready = t_frame2 + Duration::from_millis(MIN_INTRO_MS + 20);
+        boot.tick(t_ready);
+        assert!(matches!(boot.phase(), BootPhase::Completing { .. }));
+        assert_eq!(boot.settled_count_at(t_ready), 6);
+    }
+
+    #[test]
     fn normal_boot_respects_min_intro_and_transitions_cleanly_to_done() {
         let t0 = Instant::now();
         let mut boot = BootstrapState::new_at(t0);
+        boot.mark_frame_rendered_at(t0);
+        boot.mark_frame_rendered_at(t0);
         assert!(boot.is_active());
 
         // Complete every stage rapidly (at 60ms).
@@ -1149,8 +1260,8 @@ mod tests {
         for stage in BootStage::ALL {
             boot.complete_stage_at(stage, "Ready", t_fast);
         }
-        // Still inside MIN_INTRO_MS -> stays in Booting (no 2-frame flash).
-        let o1 = boot.tick(t0 + Duration::from_millis(200));
+        // Still inside MIN_INTRO_MS -> stays in Booting (no abrupt flash).
+        let o1 = boot.tick(t0 + Duration::from_millis(500));
         assert!(o1.active);
         assert_eq!(boot.phase(), BootPhase::Booting);
 
@@ -1180,11 +1291,13 @@ mod tests {
     fn slow_soft_stages_defer_after_grace_cap_once_backend_ready() {
         let t0 = Instant::now();
         let mut boot = BootstrapState::new_at(t0);
+        boot.mark_frame_rendered_at(t0);
+        boot.mark_frame_rendered_at(t0);
         boot.complete_stage_at(BootStage::Shell, "DX12", t0);
         boot.complete_stage_at(BootStage::Backend, "One Dark", t0 + Duration::from_millis(120));
 
-        // At 1200ms (past MIN_INTRO_MS, before SOFT_WAIT_CAP_MS), still waits for soft stages.
-        boot.tick(t0 + Duration::from_millis(1_200));
+        // Past MIN_INTRO_MS, before SOFT_WAIT_CAP_MS -> still waits for soft stages.
+        boot.tick(t0 + Duration::from_millis(MIN_INTRO_MS + 100));
         assert_eq!(boot.phase(), BootPhase::Booting);
 
         // Past SOFT_WAIT_CAP_MS, soft stages defer cleanly and boot completes.
@@ -1200,6 +1313,8 @@ mod tests {
     fn backend_failure_pauses_auto_dismiss_until_user_skips() {
         let t0 = Instant::now();
         let mut boot = BootstrapState::new_at(t0);
+        boot.mark_frame_rendered_at(t0);
+        boot.mark_frame_rendered_at(t0);
         boot.complete_stage_at(BootStage::Shell, "DX12", t0);
         boot.fail_stage_at(
             BootStage::Backend,
@@ -1242,12 +1357,13 @@ mod tests {
                 "12 mem".into(),
             ],
         );
-        assert_eq!(boot.settled_count(), 0);
-        boot.tick(t0 + Duration::from_millis(600));
-        assert_eq!(boot.settled_count(), 3);
+        assert_eq!(boot.settled_count_at(t0), 0);
+        let t_mid = t0 + Duration::from_millis(1_100);
+        boot.tick(t_mid);
+        assert_eq!(boot.settled_count_at(t_mid), 3);
         let t_ready = t0 + Duration::from_millis(MIN_INTRO_MS + 50);
         boot.tick(t_ready);
-        assert_eq!(boot.settled_count(), 6);
+        assert_eq!(boot.settled_count_at(t_ready), 6);
         assert!(matches!(boot.phase(), BootPhase::Completing { .. }));
     }
 }

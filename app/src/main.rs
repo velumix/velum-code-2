@@ -2073,6 +2073,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bootstrap.is_active() {
+            self.bootstrap.mark_frame_rendered();
+        }
         // Once this frame is drawn, take focus back if it sits outside the
         // drawn tree: after launch, or when a closed dialog's input still
         // holds it. Checked after the draw, since `contains_focused` reads
