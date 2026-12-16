@@ -245,20 +245,43 @@ impl EmailSignIn {
                 }
                 Err(e) => return Err(format!("Email callback failed: {e}")),
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            // On Windows (Winsock2), accepted sockets inherit non-blocking mode
+            // from the listening socket. Switch back to blocking mode before
+            // applying read/write timeouts so delayed or chunked browser
+            // requests do not fail immediately with WouldBlock.
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let mut request = Vec::new();
-            let request_deadline = Instant::now() + Duration::from_secs(2);
+            let request_deadline = Instant::now() + Duration::from_secs(3);
+            let mut buf = [0u8; 1024];
             while request.len() < 16384
-                && !request.ends_with(b"\r\n\r\n")
+                && !request.windows(4).any(|w| w == b"\r\n\r\n")
                 && Instant::now() < request_deadline
                 && !self.cancel.load(Ordering::Relaxed)
             {
-                let mut byte = [0u8; 1];
-                match stream.read(&mut byte) {
-                    Ok(1) => request.push(byte[0]),
-                    _ => break,
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if !request.is_empty() && request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
                 }
+            }
+            if request.is_empty() {
+                // Browsers often open speculative preconnect sockets and close
+                // them without sending HTTP bytes; ignore silently.
+                continue;
             }
             let request = String::from_utf8_lossy(&request);
             let mut parts = request
@@ -274,6 +297,10 @@ impl EmailSignIn {
             let Ok(url) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
                 continue;
             };
+            if url.path() == "/favicon.ico" {
+                respond(&mut stream, "404 Not Found", "Not found.");
+                continue;
+            }
             let pairs: Vec<_> = url.query_pairs().collect();
             let states: Vec<_> = pairs.iter().filter(|(k, _)| k == "state").collect();
             if url.path() != path || states.len() != 1 || states[0].1 != self.state {
@@ -321,6 +348,8 @@ fn random_secret() -> Result<String, String> {
 
 fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
@@ -836,6 +865,40 @@ mod tests {
         .contains("Authorization received"));
         assert_eq!(worker.join().unwrap().unwrap(), "hello+world");
         assert!(TcpListener::bind(addr).is_ok());
+    }
+
+    #[test]
+    fn browser_callback_handles_delayed_split_request_and_empty_preconnect() {
+        let session = test_sign_in();
+        let addr = session.listener.local_addr().unwrap();
+        let state = session.state.clone();
+        let worker = std::thread::spawn(move || session.wait_code(Duration::from_secs(5)));
+
+        // Simulate Chrome/Brave opening and closing a speculative empty socket.
+        {
+            let _preconnect = TcpStream::connect(addr).unwrap();
+        }
+        // Simulate favicon request followed by a delayed, split HTTP GET callback
+        // (regression test for Windows Winsock2 non-blocking socket inheritance).
+        assert!(callback(addr, "/favicon.ico").starts_with("HTTP/1.1 404"));
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        write!(stream, "GET /oauth/email?state={state}&code=delayed_").unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        write!(stream, "ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.contains("Authorization received"),
+            "got: {response}"
+        );
+        assert_eq!(worker.join().unwrap().unwrap(), "delayed_ok");
     }
 
     #[test]

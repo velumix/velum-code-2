@@ -181,7 +181,19 @@ impl GatewayState {
 
     pub fn save_gateway(&self, mut gw: GatewayConfig) -> Result<GatewayConfig, String> {
         if gw.name.trim().is_empty() {
-            return Err("Give the gateway a name.".into());
+            // Browser email sign-in completes before the user ever needs the
+            // shared "Add Gateway" name field, so derive the connected
+            // account's name instead of discarding a finished OAuth login.
+            match (&gw.kind, &gw.email) {
+                (GatewayKind::Email, Some(email)) => {
+                    gw.name = if email.account_email.trim().is_empty() {
+                        format!("{} email", email.provider.label())
+                    } else {
+                        email.account_email.trim().to_string()
+                    };
+                }
+                _ => return Err("Give the gateway a name.".into()),
+            }
         }
         if gw.kind == GatewayKind::Email {
             let email = gw
@@ -193,11 +205,40 @@ impl GatewayState {
         } else if gw.secret.trim().is_empty() {
             return Err("Provide a bot token or webhook URL.".into());
         }
-        if gw.id.trim().is_empty() {
-            gw.id = format!("gw_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        }
         {
             let mut snap = self.config.lock().unwrap_or_else(|p| p.into_inner());
+            if gw.id.trim().is_empty() && gw.kind == GatewayKind::Email {
+                if let Some(new_email) = gw.email.as_ref() {
+                    let acct = new_email.account_email.trim();
+                    if !acct.is_empty() {
+                        if let Some(existing) = snap.gateways.iter().find(|g| {
+                            g.kind == GatewayKind::Email
+                                && g.email.as_ref().is_some_and(|e| {
+                                    e.provider == new_email.provider
+                                        && e.account_email.trim().eq_ignore_ascii_case(acct)
+                                })
+                        }) {
+                            gw.id = existing.id.clone();
+                            if gw.bot_id.is_none() {
+                                gw.bot_id = existing.bot_id.clone();
+                            }
+                            if !gw.mirror_team_room {
+                                gw.mirror_team_room = existing.mirror_team_room;
+                            }
+                            if let (Some(dst), Some(src)) =
+                                (gw.email.as_mut(), existing.email.as_ref())
+                            {
+                                if dst.seen_message_ids.is_empty() {
+                                    dst.seen_message_ids = src.seen_message_ids.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if gw.id.trim().is_empty() {
+                gw.id = format!("gw_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            }
             if let Some(existing) = snap.gateways.iter_mut().find(|g| g.id == gw.id) {
                 *existing = gw.clone();
             } else {
@@ -894,6 +935,104 @@ mod tests {
             Some("sha256=deadbeef"),
             body
         ));
+    }
+
+    #[test]
+    fn email_sign_in_saves_without_a_pretyped_gateway_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "velum-gateways-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("gateways.json");
+        let state = GatewayState::load(AppHandle::new_unlocked(), path.clone());
+        let gw = GatewayConfig {
+            name: String::new(),
+            kind: GatewayKind::Email,
+            enabled: false,
+            email: Some(crate::email::EmailConfig {
+                provider: crate::email::EmailProvider::Gmail,
+                client_id: "test-client".into(),
+                refresh_token: "test-refresh".into(),
+                account_email: "person@example.com".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let saved = state
+            .save_gateway(gw)
+            .expect("completed email sign-in must save without a pre-typed name");
+        assert_eq!(saved.name, "person@example.com");
+        assert!(path.exists(), "gateway must persist to gateways.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Provider returned no account address: fall back to the provider.
+        let dir = std::env::temp_dir().join(format!(
+            "velum-gateways-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = GatewayState::load(AppHandle::new_unlocked(), dir.join("gateways.json"));
+        let gw = GatewayConfig {
+            kind: GatewayKind::Email,
+            enabled: false,
+            email: Some(crate::email::EmailConfig {
+                provider: crate::email::EmailProvider::Gmail,
+                client_id: "test-client".into(),
+                refresh_token: "test-refresh".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let saved = state.save_gateway(gw).expect("fallback name must save");
+        assert_eq!(saved.name, "Gmail email");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn email_sign_in_reconnect_updates_existing_account_instead_of_duplicating() {
+        let dir = std::env::temp_dir().join(format!(
+            "velum-gateways-reconnect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = GatewayState::load(AppHandle::new_unlocked(), dir.join("gateways.json"));
+        let first = state
+            .save_gateway(GatewayConfig {
+                kind: GatewayKind::Email,
+                enabled: false,
+                bot_id: Some("bot_1".into()),
+                email: Some(crate::email::EmailConfig {
+                    provider: crate::email::EmailProvider::Gmail,
+                    client_id: "cid".into(),
+                    refresh_token: "rt_old".into(),
+                    account_email: "User@Example.com".into(),
+                    seen_message_ids: vec!["m1".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let second = state
+            .save_gateway(GatewayConfig {
+                kind: GatewayKind::Email,
+                enabled: false,
+                email: Some(crate::email::EmailConfig {
+                    provider: crate::email::EmailProvider::Gmail,
+                    client_id: "cid".into(),
+                    refresh_token: "rt_new".into(),
+                    account_email: "user@example.com".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(state.snapshot().gateways.len(), 1);
+        assert_eq!(second.bot_id.as_deref(), Some("bot_1"));
+        assert_eq!(second.email.as_ref().unwrap().refresh_token, "rt_new");
+        assert_eq!(
+            second.email.as_ref().unwrap().seen_message_ids,
+            vec!["m1".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

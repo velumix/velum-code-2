@@ -10,7 +10,7 @@ use gpui_component::{
 
 use crate::backend::{self, Provider, ToolBridgePermissions};
 use crate::ui::UiStyled as _;
-use crate::{palette as c, ViewKind, Workspace, MONO};
+use crate::{palette as c, Notification, ViewKind, Workspace, MONO};
 
 impl Workspace {
     /// Updates the approval mode (`yolo`) for the active thread (or global default
@@ -803,6 +803,7 @@ impl Workspace {
         // Card 4: Interactive Omnichannel Gateways & Inbound Webhooks Manager
         if let crate::Backend::Ready { app, .. } = &self.backend {
             let gw_snap = backend::gateways_snapshot(app);
+            let gw_statuses = backend::gateways_statuses(app);
             let active_kind = self.gw_kind.clone();
             let kind_btn = |id: &'static str, label: &'static str, kind: backend::GatewayKind| {
                 let on = active_kind == kind;
@@ -837,22 +838,24 @@ impl Workspace {
                         )),
                 );
 
-            let mut inner = v_flex().px_3p5().py_3().gap_2p5().child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(kind_btn(
-                        "gw-k-discord",
-                        "Discord",
-                        backend::GatewayKind::Discord,
-                    ))
-                    .child(kind_btn("gw-k-slack", "Slack", backend::GatewayKind::Slack))
-                    .child(kind_btn(
-                        "gw-k-tg",
-                        "Telegram",
-                        backend::GatewayKind::Telegram,
-                    ))
-                    .child(kind_btn("gw-k-email", "Email", backend::GatewayKind::Email))
+            let mut top_row = h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(kind_btn(
+                    "gw-k-discord",
+                    "Discord",
+                    backend::GatewayKind::Discord,
+                ))
+                .child(kind_btn("gw-k-slack", "Slack", backend::GatewayKind::Slack))
+                .child(kind_btn(
+                    "gw-k-tg",
+                    "Telegram",
+                    backend::GatewayKind::Telegram,
+                ))
+                .child(kind_btn("gw-k-email", "Email", backend::GatewayKind::Email));
+
+            if active_kind != backend::GatewayKind::Email {
+                top_row = top_row
                     .child(
                         div()
                             .w(px(170.))
@@ -900,20 +903,24 @@ impl Workspace {
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                         this.gw_secret_input
                                             .update(cx, |s, cx| s.set_value("", window, cx));
-                                        this.tools_notice = Some((
-                                            format!(
-                                                "Saved gateway '{}' (id: {}).",
-                                                saved.name, saved.id
-                                            ),
-                                            false,
-                                        ));
+                                        let msg = format!(
+                                            "Saved gateway '{}' (id: {}).",
+                                            saved.name, saved.id
+                                        );
+                                        this.gw_notice = Some((msg.clone(), false));
+                                        this.tools_notice = Some((msg, false));
                                     }
-                                    Err(e) => this.tools_notice = Some((e, true)),
+                                    Err(e) => {
+                                        this.gw_notice = Some((e.clone(), true));
+                                        this.tools_notice = Some((e, true));
+                                    }
                                 }
                                 cx.notify();
                             })),
-                    ),
-            );
+                    );
+            }
+
+            let mut inner = v_flex().px_3p5().py_3().gap_2p5().child(top_row);
 
             if active_kind == backend::GatewayKind::Email {
                 let provider_btn = |id: &'static str,
@@ -965,7 +972,8 @@ impl Workspace {
                             .child(email_input(&self.gw_email_client_secret_input)))
                         .child(
                             h_flex()
-                                .gap_1p5()
+                                .gap_2()
+                                .items_center()
                                 .child(
                                     Button::new("gw-em-sign-in")
                                         .primary()
@@ -974,7 +982,9 @@ impl Workspace {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(cancel) = &this.gw_email_sign_in {
                                                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                                this.tools_notice = Some(("Cancelling email sign-in?".into(), false));
+                                                let msg = "Cancelling email sign-in…".to_string();
+                                                this.gw_notice = Some((msg.clone(), false));
+                                                this.tools_notice = Some((msg, false));
                                                 cx.notify();
                                                 return;
                                             }
@@ -988,7 +998,17 @@ impl Workspace {
                                             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                                             let sign_in = match backend::EmailSignIn::start(&email, cancel.clone()) {
                                                 Ok(sign_in) => sign_in,
-                                                Err(e) => { this.tools_notice = Some((e, true)); cx.notify(); return; }
+                                                Err(e) => {
+                                                    this.gw_notice = Some((e.clone(), true));
+                                                    this.tools_notice = Some((e.clone(), true));
+                                                    this.notifications.push(Notification {
+                                                        tab: None,
+                                                        text: e,
+                                                        error: true,
+                                                    });
+                                                    cx.notify();
+                                                    return;
+                                                }
                                             };
                                             let cfg = backend::GatewayConfig {
                                                 name: this.gw_name_input.read(cx).value().trim().to_string(),
@@ -1000,7 +1020,9 @@ impl Workspace {
                                             };
                                             cx.open_url(&sign_in.url);
                                             this.gw_email_sign_in = Some(cancel.clone());
-                                            this.tools_notice = Some(("Finish signing in in your browser. Velum will connect automatically.".into(), false));
+                                            let pending_msg = "Finish signing in in your browser. Velum will connect automatically.".to_string();
+                                            this.gw_notice = Some((pending_msg.clone(), false));
+                                            this.tools_notice = Some((pending_msg, false));
                                             let (tx, rx) = futures::channel::oneshot::channel();
                                             std::thread::spawn(move || {
                                                 let _ = tx.send(backend::finish_email_sign_in(&app, cfg, sign_in, &cancel));
@@ -1009,19 +1031,75 @@ impl Workspace {
                                                 let result = rx.await.unwrap_or_else(|_| Err("Email sign-in stopped. Please retry.".into()));
                                                 let _ = this.update(cx, |this, cx| {
                                                     this.gw_email_sign_in = None;
-                                                    this.tools_notice = Some(match result {
+                                                    let (msg, is_err) = match result {
                                                         Ok(saved) => {
-                                                            let account = saved.email.as_ref().map(|e| e.account_email.as_str()).unwrap_or_default();
-                                                            (format!("Connected {account}. Inbox polling started."), false)
+                                                            let account = saved
+                                                                .email
+                                                                .as_ref()
+                                                                .map(|e| e.account_email.trim())
+                                                                .filter(|s| !s.is_empty())
+                                                                .unwrap_or(saved.name.as_str());
+                                                            (
+                                                                format!(
+                                                                    "Connected {account}. Inbox polling started."
+                                                                ),
+                                                                false,
+                                                            )
                                                         }
                                                         Err(e) => (e, true),
+                                                    };
+                                                    this.gw_notice = Some((msg.clone(), is_err));
+                                                    this.tools_notice = Some((msg.clone(), is_err));
+                                                    this.notifications.push(Notification {
+                                                        tab: None,
+                                                        text: msg,
+                                                        error: is_err,
                                                     });
                                                     cx.notify();
                                                 });
                                             }).detach();
                                             cx.notify();
                                         })),
-                                ),
+                                )
+                                .when(self.gw_email_sign_in.is_some(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(c::accent())
+                                            .child("Waiting for browser OAuth callback (127.0.0.1:8400)…"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+
+            if let Some((msg, is_err)) = self.gw_notice.clone() {
+                inner = inner.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .radius_control()
+                        .bg(c::bg())
+                        .border_1()
+                        .border_color(if is_err { c::red() } else { c::green() })
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_meta()
+                                .text_color(if is_err { c::red() } else { c::green() })
+                                .child(msg),
+                        )
+                        .child(
+                            Button::new("gw-notice-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.gw_notice = None;
+                                    cx.notify();
+                                })),
                         ),
                 );
             }
@@ -1029,7 +1107,13 @@ impl Workspace {
             for (gi, gw) in gw_snap.gateways.iter().enumerate() {
                 let id_test = gw.id.clone();
                 let id_del = gw.id.clone();
-                let kind_label = format!("{:?}", gw.kind);
+                let kind_label = match (&gw.kind, &gw.email) {
+                    (backend::GatewayKind::Email, Some(em)) => em.provider.label().to_string(),
+                    _ => format!("{:?}", gw.kind),
+                };
+                let status = gw_statuses.iter().find(|s| s.id == gw.id);
+                let is_running = status.is_some_and(|s| s.running);
+                let last_error = status.and_then(|s| s.last_error.clone());
                 inner = inner.child(
                     h_flex()
                         .px_2p5()
@@ -1051,11 +1135,36 @@ impl Workspace {
                                 .child(kind_label),
                         )
                         .child(
-                            div()
+                            v_flex()
                                 .flex_1()
-                                .text_meta()
-                                .text_color(c::text())
-                                .child(format!("{} ({})", gw.name, gw.id)),
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_meta()
+                                                .text_color(c::text())
+                                                .child(format!("{} ({})", gw.name, gw.id)),
+                                        )
+                                        .when(is_running, |row| {
+                                            row.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(c::surface())
+                                                    .text_caption()
+                                                    .text_color(c::green())
+                                                    .child("Connected"),
+                                            )
+                                        }),
+                                )
+                                .when_some(last_error, |col, err| {
+                                    col.child(div().text_caption().text_color(c::red()).child(err))
+                                }),
                         )
                         .child(
                             Button::new(("gw-test", gi))
@@ -1070,10 +1179,14 @@ impl Workspace {
                                             "VelumCode 2.0 gateway test ping — connection healthy.",
                                         ) {
                                             Ok(()) => {
-                                                this.tools_notice =
-                                                    Some(("Test message delivered.".into(), false));
+                                                let msg = "Test message delivered.".to_string();
+                                                this.gw_notice = Some((msg.clone(), false));
+                                                this.tools_notice = Some((msg, false));
                                             }
-                                            Err(e) => this.tools_notice = Some((e, true)),
+                                            Err(e) => {
+                                                this.gw_notice = Some((e.clone(), true));
+                                                this.tools_notice = Some((e, true));
+                                            }
                                         }
                                         cx.notify();
                                     }

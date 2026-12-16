@@ -787,6 +787,11 @@ pub fn gateways_snapshot(app: &AppHandle) -> GatewaySnapshot {
 }
 
 #[allow(dead_code)]
+pub fn gateways_statuses(app: &AppHandle) -> Vec<GatewayStatus> {
+    headless::gateways_statuses(app)
+}
+
+#[allow(dead_code)]
 pub fn save_gateway(app: &AppHandle, gw: GatewayConfig) -> Result<GatewayConfig, String> {
     headless::save_gateway(app, gw)
 }
