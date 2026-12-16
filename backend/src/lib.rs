@@ -11,6 +11,7 @@ mod codex_control;
 mod context_pack;
 pub mod convoy_runner;
 mod desktop;
+mod email;
 mod events;
 mod gateways;
 mod github;

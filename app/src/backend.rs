@@ -12,18 +12,19 @@ use velum_code_lib::headless;
 pub use velum_code_lib::headless::{
     AgentEvent, Answer, ArtifactAction, ArtifactCard, ArtifactMetric, AuthSnapshot,
     AutomationAssignment, AutomationRequest, AutomationView, BotProfile, BotsView, Catalog,
-    ClaudeAuthStatus, CodexAuthStatus, Decision, ForgeAssetInfo, ForgeDoctorReport, GatewayConfig,
-    GatewayKind, GatewaySnapshot, GatewayStatus, GitHubIssue, GitHubPullRequest, GitHubRepoDetails,
-    GitHubUserProfile, GojoDoctorCheck, GojoDoctorReport, GojoStudioInfo, KanbanBoard, KanbanCard,
-    KanbanRequest, LearningEvent, LimitWindow, MarketItem, MarketKind, MemoryRequest, MemoryView,
-    NewInfo, PluginCatalogView, PluginInstalled, PluginPreview, ProfileMemoryOp,
-    ProfileMemorySnapshot, ProfileMemoryTarget, Provider, ProviderAccountStatus,
-    ProviderAuthOverview, ProviderInfo, ProviderQuota, QueueMessage, QueueRequest, QueueSnapshot,
-    RemoteInvitation, RemoteStatus, Request, Routine, RoutineDelivery, RoutineRun,
-    RoutinesSnapshot, RunOptions, SelfImproveConfig, SelfImproveSnapshot, SelfImproveStats,
-    SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot,
-    SubqKeyStatus, Summary, TeamMessage, TeamRequest, TeamView, ToolBridgePermissions, UiHandler,
-    UsbDevice, WebhookAction, WebhookRoute, WorkspaceAccess,
+    ClaudeAuthStatus, CodexAuthStatus, Decision, EmailConfig, EmailMessage, EmailProvider,
+    ForgeAssetInfo, ForgeDoctorReport, GatewayConfig, GatewayKind, GatewaySnapshot, GatewayStatus,
+    GitHubIssue, GitHubPullRequest, GitHubRepoDetails, GitHubUserProfile, GojoDoctorCheck,
+    GojoDoctorReport, GojoStudioInfo, KanbanBoard, KanbanCard, KanbanRequest, LearningEvent,
+    LimitWindow, MarketItem, MarketKind, MemoryRequest, MemoryView, NewInfo, PluginCatalogView,
+    PluginInstalled, PluginPreview, ProfileMemoryOp, ProfileMemorySnapshot, ProfileMemoryTarget,
+    Provider, ProviderAccountStatus, ProviderAuthOverview, ProviderInfo, ProviderQuota,
+    QueueMessage, QueueRequest, QueueSnapshot, RemoteInvitation, RemoteStatus, Request, Routine,
+    RoutineDelivery, RoutineRun, RoutinesSnapshot, RunOptions, SelfImproveConfig,
+    SelfImproveSnapshot, SelfImproveStats, SkillCatalogView, SkillGitHubRepo, SkillInstalled,
+    SkillLocalDraft, SkillPreview, Snapshot, SubqKeyStatus, Summary, TeamMessage, TeamRequest,
+    TeamView, ToolBridgePermissions, UiHandler, UsbDevice, WebhookAction, WebhookRoute,
+    WorkspaceAccess,
 };
 
 pub use velum_code_lib::headless::{
@@ -815,6 +816,48 @@ pub fn profile_memory_apply(
 
 pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String> {
     headless::test_gateway(app, id, text)
+}
+
+pub fn email_authorize_url(cfg: &EmailConfig) -> Result<String, String> {
+    headless::email_authorize_url(cfg)
+}
+
+pub fn connect_email(
+    app: &AppHandle,
+    gw: GatewayConfig,
+    code: &str,
+) -> Result<GatewayConfig, String> {
+    headless::connect_email(app, gw, code)
+}
+
+#[allow(dead_code)]
+pub fn list_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<EmailMessage>, String> {
+    headless::list_email(app, gateway_id, query, limit)
+}
+
+#[allow(dead_code)]
+pub fn read_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    message_id: &str,
+) -> Result<EmailMessage, String> {
+    headless::read_email(app, gateway_id, message_id)
+}
+
+#[allow(dead_code)]
+pub fn send_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<String, String> {
+    headless::send_email(app, gateway_id, to, subject, body)
 }
 
 pub fn routines_snapshot(app: &AppHandle) -> RoutinesSnapshot {

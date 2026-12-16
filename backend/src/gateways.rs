@@ -21,6 +21,7 @@ pub enum GatewayKind {
     Telegram,
     Discord,
     Slack,
+    Email,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +41,9 @@ pub struct GatewayConfig {
     pub allowed_chats: Vec<String>,
     /// Forward Team Room posts to this gateway automatically.
     pub mirror_team_room: bool,
+    /// OAuth email settings, only for `GatewayKind::Email` gateways.
+    #[serde(default)]
+    pub email: Option<crate::email::EmailConfig>,
 }
 
 impl Default for GatewayConfig {
@@ -54,6 +58,7 @@ impl Default for GatewayConfig {
             secret: String::new(),
             allowed_chats: Vec::new(),
             mirror_team_room: false,
+            email: None,
         }
     }
 }
@@ -178,7 +183,14 @@ impl GatewayState {
         if gw.name.trim().is_empty() {
             return Err("Give the gateway a name.".into());
         }
-        if gw.secret.trim().is_empty() {
+        if gw.kind == GatewayKind::Email {
+            let email = gw
+                .email
+                .as_ref()
+                .ok_or("Add the email OAuth settings (provider, client_id, client_secret).")?;
+            email.validate_connected()?;
+            gw.secret = String::new();
+        } else if gw.secret.trim().is_empty() {
             return Err("Provide a bot token or webhook URL.".into());
         }
         if gw.id.trim().is_empty() {
@@ -197,7 +209,104 @@ impl GatewayState {
         if gw.enabled && gw.kind == GatewayKind::Telegram {
             self.start_telegram_poller(gw.clone());
         }
+        if gw.enabled && gw.kind == GatewayKind::Email {
+            self.start_email_poller(gw.clone());
+        }
         Ok(gw)
+    }
+
+    fn email_gateway(
+        &self,
+        gateway_id: &str,
+    ) -> Result<(GatewayConfig, crate::email::EmailConfig), String> {
+        let gw = self
+            .snapshot()
+            .gateways
+            .into_iter()
+            .find(|g| g.id == gateway_id && g.kind == GatewayKind::Email)
+            .ok_or_else(|| format!("Email gateway '{gateway_id}' not found."))?;
+        let email = gw
+            .email
+            .clone()
+            .ok_or("Email gateway has no OAuth settings configured.")?;
+        email.validate_connected()?;
+        Ok((gw, email))
+    }
+
+    /// Connect an email gateway: exchange the pasted OAuth code, fill the
+    /// refresh token + account address from the provider, then save & poll.
+    pub fn connect_email(
+        &self,
+        mut gw: GatewayConfig,
+        code: &str,
+    ) -> Result<GatewayConfig, String> {
+        if gw.kind != GatewayKind::Email {
+            return Err("Connect is only for email gateways.".into());
+        }
+        let mut email = gw
+            .email
+            .clone()
+            .ok_or("Add the email OAuth settings (provider, client_id, client_secret).")?;
+        email.validate_connect()?;
+        let tokens = crate::email::exchange_code(&email, code)?;
+        email.refresh_token = tokens.refresh_token.ok_or(
+            "The provider returned no refresh token. Revoke the app in your account, then connect again (consent must grant offline access).",
+        )?;
+        let access = crate::email::refresh_access_token(&email)?;
+        email.account_email = crate::email::fetch_account_email(&email, &access)?;
+        gw.email = Some(email);
+        self.save_gateway(gw)
+    }
+
+    pub fn list_email(
+        &self,
+        gateway_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::email::EmailMessage>, String> {
+        let (_, email) = self.email_gateway(gateway_id)?;
+        crate::email::list_messages(&email, query, limit)
+    }
+
+    pub fn read_email(
+        &self,
+        gateway_id: &str,
+        message_id: &str,
+    ) -> Result<crate::email::EmailMessage, String> {
+        let (_, email) = self.email_gateway(gateway_id)?;
+        crate::email::get_message(&email, message_id)
+    }
+
+    pub fn send_email(
+        &self,
+        gateway_id: &str,
+        to: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        let (_, email) = self.email_gateway(gateway_id)?;
+        crate::email::send_message(&email, to, subject, body)
+    }
+
+    fn record_email_seen(&self, gateway_id: &str, new_ids: &[String]) {
+        if new_ids.is_empty() {
+            return;
+        }
+        let mut snap = self.config.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gw) = snap.gateways.iter_mut().find(|g| g.id == gateway_id) {
+            if let Some(email) = gw.email.as_mut() {
+                for id in new_ids {
+                    if !email.seen_message_ids.contains(id) {
+                        email.seen_message_ids.push(id.clone());
+                    }
+                }
+                let excess = email.seen_message_ids.len().saturating_sub(300);
+                if excess > 0 {
+                    email.seen_message_ids.drain(..excess);
+                }
+                let _ = self.save_locked(&snap);
+            }
+        }
     }
 
     pub fn delete_gateway(&self, id: &str) -> Result<(), String> {
@@ -378,7 +487,10 @@ impl GatewayState {
     pub fn start_enabled(&self) {
         for gw in self.snapshot().gateways {
             if gw.enabled && gw.kind == GatewayKind::Telegram {
-                self.start_telegram_poller(gw);
+                self.start_telegram_poller(gw.clone());
+            }
+            if gw.enabled && gw.kind == GatewayKind::Email {
+                self.start_email_poller(gw);
             }
         }
     }
@@ -498,6 +610,121 @@ impl GatewayState {
             }
         });
     }
+
+    fn start_email_poller(&self, gw: GatewayConfig) {
+        let Some(email_cfg) = gw.email.clone() else {
+            return;
+        };
+        if email_cfg.validate_connected().is_err() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let last_event = Arc::new(Mutex::new(None::<String>));
+        let last_error = Arc::new(Mutex::new(None::<String>));
+        {
+            let mut rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(old) = rt.insert(
+                gw.id.clone(),
+                RuntimeSlot {
+                    stop: Arc::clone(&stop),
+                    last_event: Arc::clone(&last_event),
+                    last_error: Arc::clone(&last_error),
+                },
+            ) {
+                old.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        let app = self.app.clone();
+        // GatewayState lives in AppHandle state; the poller re-reads config
+        // through a weak file snapshot each cycle instead of holding `self`.
+        let gateway_id = gw.id.clone();
+        let workspace = if gw.workspace.trim().is_empty() {
+            crate::pty::home_dir().display().to_string()
+        } else {
+            gw.workspace.clone()
+        };
+        let bot_id = gw.bot_id.clone();
+        let gw_name = gw.name.clone();
+        std::thread::spawn(move || {
+            let mut seen: Vec<String> = email_cfg.seen_message_ids.clone();
+            let mut first = true;
+            while !stop.load(Ordering::Relaxed) {
+                match crate::email::list_messages(&email_cfg, "in:inbox is:unread", 10) {
+                    Ok(messages) => {
+                        let mut fresh_ids = Vec::new();
+                        for msg in messages.iter().rev() {
+                            if seen.contains(&msg.id) {
+                                continue;
+                            }
+                            seen.push(msg.id.clone());
+                            fresh_ids.push(msg.id.clone());
+                            // First poll only seeds the seen set so connecting
+                            // a gateway never floods the room with old mail.
+                            if first {
+                                continue;
+                            }
+                            if let Ok(mut ev) = last_event.lock() {
+                                *ev = Some(format!(
+                                    "{}: {}",
+                                    msg.from,
+                                    msg.subject.chars().take(60).collect::<String>()
+                                ));
+                            }
+                            let text = format!(
+                                "New email from {} \u{2014} {}\n\n{}",
+                                msg.from,
+                                msg.subject,
+                                msg.body_text.chars().take(4000).collect::<String>()
+                            );
+                            crate::team::record(
+                                &app,
+                                &workspace,
+                                "say",
+                                &format!("email:{gateway_id}"),
+                                &format!("Email \u{b7} {gw_name}"),
+                                &text,
+                                None,
+                                None,
+                                None,
+                                bot_id.clone().into_iter().collect(),
+                            );
+                            if let Some(bot_id) = bot_id.as_deref() {
+                                if let Ok(bot) = app.state::<crate::bots::Store>().get(bot_id) {
+                                    let _ = crate::team::wake(
+                                        &app,
+                                        &workspace,
+                                        &bot,
+                                        &format!("email:{gateway_id}"),
+                                        &format!("Email \u{b7} {gw_name}"),
+                                        &text,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                        if !fresh_ids.is_empty() {
+                            if let Some(state) = app.try_state::<GatewayState>() {
+                                state.record_email_seen(&gateway_id, &fresh_ids);
+                            }
+                        }
+                        first = false;
+                    }
+                    Err(e) => {
+                        if let Ok(mut err) = last_error.lock() {
+                            *err = Some(e);
+                        }
+                    }
+                }
+                // Sleep in 1s slices so stop_gateway stays responsive.
+                for _ in 0..45 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+    }
 }
 
 pub fn dispatch_outbound(gw: &GatewayConfig, text: &str) -> Result<(), String> {
@@ -549,6 +776,24 @@ pub fn dispatch_outbound(gw: &GatewayConfig, text: &str) -> Result<(), String> {
             if !resp.status().is_success() {
                 return Err(format!("Telegram API HTTP {}", resp.status()));
             }
+            Ok(())
+        }
+        GatewayKind::Email => {
+            // Plain-text gateway sends (Test / Team Room mirror) email the
+            // connected account itself; addressed mail goes through
+            // `send_email` / the `email_send` tool instead.
+            let email = gw
+                .email
+                .as_ref()
+                .ok_or("Email gateway has no OAuth settings configured.")?;
+            let to = if email.account_email.trim().is_empty() {
+                return Err(
+                    "Connect the email gateway first so its account address is known.".into(),
+                );
+            } else {
+                email.account_email.trim()
+            };
+            crate::email::send_message(email, to, "Velum notification", &trimmed_text)?;
             Ok(())
         }
     }
@@ -642,5 +887,16 @@ mod tests {
             Some("sha256=deadbeef"),
             body
         ));
+    }
+
+    #[test]
+    fn legacy_gateway_json_without_email_field_still_loads() {
+        let legacy = r#"{"id":"gw_1","name":"Team","kind":"discord","enabled":true,"workspace":"","bot_id":null,"secret":"https://example.invalid/hook","allowed_chats":[],"mirror_team_room":false}"#;
+        let gw: GatewayConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(gw.kind, GatewayKind::Discord);
+        assert!(gw.email.is_none());
+        let email_kind: GatewayConfig =
+            serde_json::from_str(r#"{"name":"Mail","kind":"email"}"#).unwrap();
+        assert_eq!(email_kind.kind, GatewayKind::Email);
     }
 }
