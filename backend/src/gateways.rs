@@ -235,25 +235,32 @@ impl GatewayState {
 
     /// Connect an email gateway: exchange the pasted OAuth code, fill the
     /// refresh token + account address from the provider, then save & poll.
-    pub fn connect_email(
-        &self,
-        mut gw: GatewayConfig,
-        code: &str,
-    ) -> Result<GatewayConfig, String> {
+    pub fn connect_email(&self, gw: GatewayConfig, code: &str) -> Result<GatewayConfig, String> {
         if gw.kind != GatewayKind::Email {
             return Err("Connect is only for email gateways.".into());
         }
-        let mut email = gw
+        let email = gw
             .email
             .clone()
             .ok_or("Add the email OAuth settings (provider, client_id, client_secret).")?;
         email.validate_connect()?;
         let tokens = crate::email::exchange_code(&email, code)?;
+        self.finish_email_connection(gw, tokens)
+    }
+
+    pub fn finish_email_connection(
+        &self,
+        mut gw: GatewayConfig,
+        tokens: crate::email::TokenSet,
+    ) -> Result<GatewayConfig, String> {
+        if gw.kind != GatewayKind::Email {
+            return Err("Connect is only for email gateways.".into());
+        }
+        let mut email = gw.email.clone().ok_or("Missing email settings.")?;
         email.refresh_token = tokens.refresh_token.ok_or(
             "The provider returned no refresh token. Revoke the app in your account, then connect again (consent must grant offline access).",
         )?;
-        let access = crate::email::refresh_access_token(&email)?;
-        email.account_email = crate::email::fetch_account_email(&email, &access)?;
+        email.account_email = crate::email::fetch_account_email(&email, &tokens.access_token)?;
         gw.email = Some(email);
         self.save_gateway(gw)
     }

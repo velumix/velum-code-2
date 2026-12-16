@@ -1,14 +1,19 @@
 //! Email gateway providers: Gmail (Google API) and Outlook (Microsoft Graph)
 //! over OAuth2. The user supplies their own OAuth client (`client_id` /
 //! `client_secret` from Google Cloud Console or Azure App Registrations);
-//! Velum ships no bundled client credentials. Flow: `authorize_url` is opened
-//! in the browser, the provider redirects to `redirect_uri` with `?code=`,
-//! the user pastes that code back, `exchange_code` trades it for a refresh
-//! token which is stored on the gateway config (same at-rest pattern as the
-//! other gateway secrets in `gateways.json`).
+//! Velum ships no bundled client credentials. Browser sign-in uses a local
+//! callback listener with per-attempt state and PKCE, then stores the refresh
+//! token on the gateway config in gateways.json.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:8400/oauth/email";
 pub const GMAIL_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -79,19 +84,13 @@ impl EmailConfig {
                 self.provider.label()
             ));
         }
-        if self.client_secret.trim().is_empty() {
-            return Err(format!(
-                "Add the {} OAuth client_secret.",
-                self.provider.label()
-            ));
-        }
         Ok(())
     }
     pub fn validate_connected(&self) -> Result<(), String> {
         self.validate_connect()?;
         if self.refresh_token.trim().is_empty() {
             return Err(format!(
-                "This {} gateway is not connected yet. Open the auth URL, then paste the code to connect.",
+                "This {} gateway is not connected yet. Click Sign in and finish connecting in your browser.",
                 self.provider.label()
             ));
         }
@@ -142,6 +141,155 @@ pub fn authorize_url(cfg: &EmailConfig, state: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// Owns the listener before the browser opens; dropping it releases the port.
+pub struct EmailSignIn {
+    listener: TcpListener,
+    pub url: String,
+    cfg: EmailConfig,
+    state: String,
+    verifier: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl EmailSignIn {
+    pub fn start(cfg: &EmailConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        cfg.validate_connect()?;
+        let redirect = url::Url::parse(cfg.redirect_uri_or_default()).map_err(|e| e.to_string())?;
+        if redirect.scheme() != "http"
+            || redirect.host_str() != Some("127.0.0.1")
+            || !redirect.username().is_empty()
+            || redirect.password().is_some()
+            || redirect.query().is_some()
+            || redirect.fragment().is_some()
+        {
+            return Err("Email sign-in requires an http://127.0.0.1 loopback redirect URI.".into());
+        }
+        let listener = TcpListener::bind(("127.0.0.1", redirect.port_or_known_default().unwrap_or(8400)))
+            .map_err(|e| format!("Cannot start email sign-in callback: {e}. Close another sign-in attempt and retry."))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let state = random_secret()?;
+        let verifier = random_secret()?;
+        let mut url = url::Url::parse(&authorize_url(cfg, &state)?).map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair(
+                "code_challenge",
+                &base64_url_encode(&Sha256::digest(verifier.as_bytes())),
+            )
+            .append_pair("code_challenge_method", "S256");
+        Ok(Self {
+            listener,
+            url: url.to_string(),
+            cfg: cfg.clone(),
+            state,
+            verifier,
+            cancel,
+        })
+    }
+
+    pub fn wait(self) -> Result<TokenSet, String> {
+        let code = self.wait_code(Duration::from_secs(300))?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("Email sign-in cancelled.".into());
+        }
+        exchange_code_pkce(&self.cfg, &code, Some(&self.verifier))
+    }
+
+    fn wait_code(&self, timeout: Duration) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        let path = url::Url::parse(self.cfg.redirect_uri_or_default())
+            .unwrap()
+            .path()
+            .to_string();
+        while Instant::now() < deadline {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("Email sign-in cancelled.".into());
+            }
+            let (mut stream, _) = match self.listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(format!("Email callback failed: {e}")),
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let mut request = Vec::new();
+            let request_deadline = Instant::now() + Duration::from_secs(2);
+            while request.len() < 16384
+                && !request.ends_with(b"\r\n\r\n")
+                && Instant::now() < request_deadline
+                && !self.cancel.load(Ordering::Relaxed)
+            {
+                let mut byte = [0u8; 1];
+                match stream.read(&mut byte) {
+                    Ok(1) => request.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let mut parts = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            if parts.next() != Some("GET") {
+                respond(&mut stream, "400 Bad Request", "Invalid callback.");
+                continue;
+            }
+            let target = parts.next().unwrap_or_default();
+            let Ok(url) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                continue;
+            };
+            let pairs: Vec<_> = url.query_pairs().collect();
+            let states: Vec<_> = pairs.iter().filter(|(k, _)| k == "state").collect();
+            if url.path() != path || states.len() != 1 || states[0].1 != self.state {
+                respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "This callback does not match the active sign-in. Return to your sign-in tab.",
+                );
+                continue;
+            }
+            if pairs.iter().any(|(k, _)| k == "error") {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "Sign-in was declined. You can close this tab and retry in Velum.",
+                );
+                return Err(
+                    "Email sign-in was declined or cancelled by the provider. Please retry.".into(),
+                );
+            }
+            let codes: Vec<_> = pairs.iter().filter(|(k, _)| k == "code").collect();
+            if codes.len() != 1 || codes[0].1.is_empty() {
+                respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Missing authorization code.",
+                );
+                continue;
+            }
+            respond(&mut stream, "200 OK", "Authorization received. You can close this tab. Velum is finishing your email connection.");
+            return Ok(codes[0].1.to_string());
+        }
+        Err("Email sign-in timed out. Click Sign in to try again.".into())
+    }
+}
+
+fn random_secret() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "Could not generate OAuth security values.".to_string())?;
+    Ok(base64_url_encode(&bytes))
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+}
+
 fn http_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
@@ -187,6 +335,14 @@ fn token_request(cfg: &EmailConfig, params: &[(&str, &str)]) -> Result<TokenSet,
 /// Trade the pasted `?code=` value for tokens. Google/Microsoft may only
 /// return a refresh token on first consent, hence `prompt=consent` above.
 pub fn exchange_code(cfg: &EmailConfig, code: &str) -> Result<TokenSet, String> {
+    exchange_code_pkce(cfg, code, None)
+}
+
+fn exchange_code_pkce(
+    cfg: &EmailConfig,
+    code: &str,
+    verifier: Option<&str>,
+) -> Result<TokenSet, String> {
     cfg.validate_connect()?;
     let code = extract_code(code);
     if code.is_empty() {
@@ -206,6 +362,10 @@ pub fn exchange_code(cfg: &EmailConfig, code: &str) -> Result<TokenSet, String> 
     if cfg.provider == EmailProvider::Outlook {
         params.push(("scope", &scopes));
     }
+    if let Some(verifier) = verifier {
+        params.push(("code_verifier", verifier));
+    }
+    params.retain(|(key, value)| *key != "client_secret" || !value.is_empty());
     token_request(cfg, &params)
 }
 
@@ -221,6 +381,7 @@ pub fn refresh_access_token(cfg: &EmailConfig) -> Result<String, String> {
     if cfg.provider == EmailProvider::Outlook {
         params.push(("scope", &scopes));
     }
+    params.retain(|(key, value)| *key != "client_secret" || !value.is_empty());
     Ok(token_request(cfg, &params)?.access_token)
 }
 
@@ -603,6 +764,85 @@ mod tests {
             client_secret: "sec".into(),
             ..Default::default()
         }
+    }
+
+    fn test_sign_in() -> EmailSignIn {
+        let mut config = cfg(EmailProvider::Gmail);
+        config.redirect_uri = "http://127.0.0.1:0/oauth/email".into();
+        EmailSignIn::start(&config, Arc::new(AtomicBool::new(false))).unwrap()
+    }
+
+    fn callback(addr: std::net::SocketAddr, target: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn browser_callback_rejects_wrong_state_then_accepts_matching_code() {
+        let session = test_sign_in();
+        let addr = session.listener.local_addr().unwrap();
+        let state = session.state.clone();
+        let url = url::Url::parse(&session.url).unwrap();
+        let challenge = base64_url_encode(&Sha256::digest(session.verifier.as_bytes()));
+        assert!(url
+            .query_pairs()
+            .any(|(k, v)| k == "code_challenge" && v == challenge));
+        assert_eq!(session.verifier.len(), 43);
+        let worker = std::thread::spawn(move || session.wait_code(Duration::from_secs(3)));
+        assert!(callback(addr, "/oauth/email?state=wrong&code=bad").starts_with("HTTP/1.1 400"));
+        assert!(callback(
+            addr,
+            &format!("/oauth/email?state={state}&code=hello%2Bworld")
+        )
+        .contains("Authorization received"));
+        assert_eq!(worker.join().unwrap().unwrap(), "hello+world");
+        assert!(TcpListener::bind(addr).is_ok());
+    }
+
+    #[test]
+    fn browser_callback_handles_denial_cancel_timeout_and_port_conflicts() {
+        let session = test_sign_in();
+        let addr = session.listener.local_addr().unwrap();
+        let mut config = session.cfg.clone();
+        config.redirect_uri = format!("http://127.0.0.1:{}/oauth/email", addr.port());
+        assert!(EmailSignIn::start(&config, Arc::new(AtomicBool::new(false))).is_err());
+        let state = session.state.clone();
+        let worker = std::thread::spawn(move || session.wait_code(Duration::from_secs(3)));
+        callback(
+            addr,
+            &format!("/oauth/email?state={state}&error=access_denied"),
+        );
+        assert!(worker.join().unwrap().unwrap_err().contains("declined"));
+        let session = test_sign_in();
+        session.cancel.store(true, Ordering::Relaxed);
+        assert!(session
+            .wait_code(Duration::from_secs(1))
+            .unwrap_err()
+            .contains("cancelled"));
+        let session = test_sign_in();
+        assert!(session
+            .wait_code(Duration::ZERO)
+            .unwrap_err()
+            .contains("timed out"));
+    }
+
+    #[test]
+    fn browser_sign_in_requires_loopback_and_generates_unique_state() {
+        let first = test_sign_in();
+        let second = test_sign_in();
+        assert_ne!(first.state, second.state);
+        assert_ne!(first.verifier, second.verifier);
+        let mut config = cfg(EmailProvider::Outlook);
+        config.client_secret.clear();
+        assert!(config.validate_connect().is_ok());
+        config.redirect_uri = "http://example.com/oauth/email".into();
+        assert!(EmailSignIn::start(&config, Arc::new(AtomicBool::new(false))).is_err());
     }
 
     #[test]

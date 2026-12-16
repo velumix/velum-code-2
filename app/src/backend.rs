@@ -818,16 +818,15 @@ pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String>
     headless::test_gateway(app, id, text)
 }
 
-pub fn email_authorize_url(cfg: &EmailConfig) -> Result<String, String> {
-    headless::email_authorize_url(cfg)
-}
+pub use headless::EmailSignIn;
 
-pub fn connect_email(
+pub fn finish_email_sign_in(
     app: &AppHandle,
     gw: GatewayConfig,
-    code: &str,
+    sign_in: EmailSignIn,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<GatewayConfig, String> {
-    headless::connect_email(app, gw, code)
+    headless::finish_email_sign_in(app, gw, sign_in, cancel)
 }
 
 #[allow(dead_code)]

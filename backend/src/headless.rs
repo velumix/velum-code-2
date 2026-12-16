@@ -1130,6 +1130,22 @@ pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String>
         .send_outbound(id, text)
 }
 
+pub use crate::email::EmailSignIn;
+
+pub fn finish_email_sign_in(
+    app: &AppHandle,
+    gw: GatewayConfig,
+    sign_in: EmailSignIn,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<GatewayConfig, String> {
+    let tokens = sign_in.wait()?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Email sign-in cancelled.".into());
+    }
+    app.state::<crate::gateways::GatewayState>()
+        .finish_email_connection(gw, tokens)
+}
+
 pub fn email_authorize_url(cfg: &EmailConfig) -> Result<String, String> {
     crate::email::authorize_url(cfg, "velum-email")
 }

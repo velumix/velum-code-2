@@ -956,67 +956,67 @@ impl Workspace {
                                     div()
                                         .text_caption()
                                         .text_color(c::text_muted())
-                                        .child("Register redirect URI http://127.0.0.1:8400/oauth/email in your OAuth app, then:"),
+                                        .child("Use a desktop OAuth app with redirect http://127.0.0.1:8400/oauth/email. Sign-in finishes automatically."),
                                 ),
                         )
                         .child(email_input(&self.gw_email_client_id_input))
                         .child(email_input(&self.gw_email_client_secret_input))
-                        .child(email_input(&self.gw_email_code_input))
                         .child(
                             h_flex()
                                 .gap_1p5()
                                 .child(
-                                    Button::new("gw-em-auth")
+                                    Button::new("gw-em-sign-in")
+                                        .primary()
                                         .xsmall()
-                                        .label("1. Open auth page")
+                                        .label(if self.gw_email_sign_in.is_some() { "Cancel sign-in" } else { "Sign in with email provider" })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let cfg = backend::EmailConfig {
+                                            if let Some(cancel) = &this.gw_email_sign_in {
+                                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                this.tools_notice = Some(("Cancelling email sign-in?".into(), false));
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let Some(app) = this.app_handle() else { return; };
+                                            let email = backend::EmailConfig {
                                                 provider: this.gw_email_provider,
                                                 client_id: this.gw_email_client_id_input.read(cx).value().trim().to_string(),
                                                 client_secret: this.gw_email_client_secret_input.read(cx).value().trim().to_string(),
                                                 ..Default::default()
                                             };
-                                            match backend::email_authorize_url(&cfg) {
-                                                Ok(url) => {
-                                                    cx.open_url(&url);
-                                                    this.tools_notice = Some(("Auth page opened. Approve, copy the ?code= from the redirect URL, paste it above, then Connect.".into(), false));
-                                                }
-                                                Err(e) => this.tools_notice = Some((e, true)),
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("gw-em-connect")
-                                        .primary()
-                                        .xsmall()
-                                        .label("2. Connect with code")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let Some(app) = this.app_handle() else {
-                                                return;
+                                            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                            let sign_in = match backend::EmailSignIn::start(&email, cancel.clone()) {
+                                                Ok(sign_in) => sign_in,
+                                                Err(e) => { this.tools_notice = Some((e, true)); cx.notify(); return; }
                                             };
                                             let cfg = backend::GatewayConfig {
                                                 name: this.gw_name_input.read(cx).value().trim().to_string(),
                                                 kind: backend::GatewayKind::Email,
                                                 enabled: true,
                                                 workspace: this.workspace_path(),
-                                                email: Some(backend::EmailConfig {
-                                                    provider: this.gw_email_provider,
-                                                    client_id: this.gw_email_client_id_input.read(cx).value().trim().to_string(),
-                                                    client_secret: this.gw_email_client_secret_input.read(cx).value().trim().to_string(),
-                                                    ..Default::default()
-                                                }),
+                                                email: Some(email),
                                                 ..Default::default()
                                             };
-                                            let code = this.gw_email_code_input.read(cx).value().trim().to_string();
-                                            match backend::connect_email(&app, cfg, &code) {
-                                                Ok(saved) => {
-                                                    this.gw_email_code_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                    let account = saved.email.as_ref().map(|e| e.account_email.clone()).unwrap_or_default();
-                                                    this.tools_notice = Some((format!("Connected {} as {account} (id: {}). Inbox polling started.", saved.name, saved.id), false));
-                                                }
-                                                Err(e) => this.tools_notice = Some((e, true)),
-                                            }
+                                            cx.open_url(&sign_in.url);
+                                            this.gw_email_sign_in = Some(cancel.clone());
+                                            this.tools_notice = Some(("Finish signing in in your browser. Velum will connect automatically.".into(), false));
+                                            let (tx, rx) = futures::channel::oneshot::channel();
+                                            std::thread::spawn(move || {
+                                                let _ = tx.send(backend::finish_email_sign_in(&app, cfg, sign_in, &cancel));
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let result = rx.await.unwrap_or_else(|_| Err("Email sign-in stopped. Please retry.".into()));
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.gw_email_sign_in = None;
+                                                    this.tools_notice = Some(match result {
+                                                        Ok(saved) => {
+                                                            let account = saved.email.as_ref().map(|e| e.account_email.as_str()).unwrap_or_default();
+                                                            (format!("Connected {account}. Inbox polling started."), false)
+                                                        }
+                                                        Err(e) => (e, true),
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            }).detach();
                                             cx.notify();
                                         })),
                                 ),
