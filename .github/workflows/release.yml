@@ -9,6 +9,9 @@ on:
       - "rust-toolchain.toml"
       - "app/**"
       - "backend/**"
+      - "crates/**"
+      - "xtask/**"
+      - ".cargo/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
@@ -80,7 +83,9 @@ jobs:
       - name: Cache Cargo dependencies and target
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "v1-release"
+          prefix-key: "v2-release"
+          # Include local libraries and patched GPUI crates, not just registry deps.
+          cache-all-crates: true
 
       - name: Compute next semver version
         id: version
@@ -291,7 +296,7 @@ jobs:
       - name: Run workspace release tests
         if: steps.version.outputs.should_release == 'true'
         shell: pwsh
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --timings
 
       - name: Build release binary & Windows installer
         if: steps.version.outputs.should_release == 'true'
@@ -302,12 +307,24 @@ jobs:
           IS_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release -p velum-code-2
+          # Match the workspace + dev-dependency feature graph used by the tests.
+          # Building only the app here recompiles shared libraries with fewer features.
+          cargo build --release --workspace --all-targets --timings
+          if ($LASTEXITCODE -ne 0) { throw "Release build failed with exit code $LASTEXITCODE" }
           if ($env:IS_SIGNED -eq 'true') {
             .\app\installer\build-installer.ps1 -RequireSigning
           } else {
             .\app\installer\build-installer.ps1
           }
+
+      - name: Upload Cargo build timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cargo-timings
+          path: target/cargo-timings/*.html
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Remove temporary signing certificate
         if: always()
