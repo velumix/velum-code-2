@@ -2431,8 +2431,15 @@ impl Workspace {
                         c::green(),
                     )
                 }
-                crate::updater::UpdateState::Downloading { version, received, total } => (
-                    format!("VelumCode v{version} · {}", crate::updater::download_label(*received, *total)),
+                crate::updater::UpdateState::Downloading {
+                    version,
+                    received,
+                    total,
+                } => (
+                    format!(
+                        "VelumCode v{version} · {}",
+                        crate::updater::download_label(*received, *total)
+                    ),
                     c::accent(),
                 ),
                 crate::updater::UpdateState::Ready { info, .. } => (

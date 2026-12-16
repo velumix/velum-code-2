@@ -1,12 +1,15 @@
 //! Provider counters are separate from Velum's approximate memory-token count.
 //! Never use cumulative billable tokens as the current context occupancy.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{mpsc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 const MAX_COUNTER: u64 = 9_007_199_254_740_991;
@@ -410,4 +413,617 @@ pub fn codex_usage(path: &Path, since_ms: i64) -> Option<CodexUsage> {
         }
     }
     latest
+}
+
+/// Account-level remaining quota & rate-limit windows for a signed-in provider.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderQuota {
+    pub provider: crate::providers::Provider,
+    /// Account/subscription plan label when reported (e.g. "Pro Lite", "Pro", "Plus").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Overall status ("ok", "warning", "limited", "passive", "unsupported", "error").
+    #[serde(default)]
+    pub status: String,
+    /// Usage/quota windows with utilization (`0.0..=1.0`, so `1.0 - utilization` is remaining).
+    #[serde(default)]
+    pub windows: Vec<crate::events::LimitWindow>,
+    /// Optional credit balance summary (e.g. "Unlimited credits", "$12.50 credits").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<String>,
+    /// Optional human-readable note when quota isn't directly queryable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Unix epoch milliseconds when this snapshot was measured.
+    #[serde(default)]
+    pub fetched_at_ms: i64,
+}
+
+static QUOTAS: LazyLock<Mutex<HashMap<crate::providers::Provider, (Instant, ProviderQuota)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn format_window_name(window_mins: Option<u64>, fallback: &str) -> String {
+    match window_mins {
+        Some(m) if (240..=360).contains(&m) => "5h".into(),
+        Some(m) if (1_300..=1_560).contains(&m) => "Daily".into(),
+        Some(m) if (9_000..=11_000).contains(&m) => "Weekly".into(),
+        Some(m) if m >= 1_440 && m % 1_440 == 0 => format!("{}d", m / 1_440),
+        Some(m) if m >= 60 && m % 60 == 0 => format!("{}h", m / 60),
+        Some(m) if m > 0 => format!("{m}m"),
+        _ => fallback.into(),
+    }
+}
+
+fn format_plan_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match trimmed.to_ascii_lowercase().as_str() {
+        "prolite" | "pro_lite" | "pro-lite" => "Pro Lite".into(),
+        "plus" => "Plus".into(),
+        "pro" => "Pro".into(),
+        "team" => "Team".into(),
+        "enterprise" => "Enterprise".into(),
+        "free" => "Free".into(),
+        _ => trimmed.to_owned(),
+    })
+}
+
+fn parse_codex_window(
+    window: &Value,
+    fallback_name: &str,
+    group: Option<String>,
+) -> Option<crate::events::LimitWindow> {
+    if !window.is_object() {
+        return None;
+    }
+    let used_pct = window["usedPercent"]
+        .as_f64()
+        .or_else(|| window["used_percent"].as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let window_minutes = window["windowDurationMins"]
+        .as_u64()
+        .or_else(|| window["window_duration_mins"].as_u64())
+        .filter(|v| *v > 0);
+    let resets_at = window["resetsAt"]
+        .as_i64()
+        .or_else(|| window["resets_at"].as_i64())
+        .filter(|v| *v > 0);
+    Some(crate::events::LimitWindow {
+        name: format_window_name(window_minutes, fallback_name),
+        utilization: Some((used_pct / 100.0).clamp(0.0, 1.0)),
+        resets_at,
+        group,
+        window_minutes,
+    })
+}
+
+/// Parses Codex `account/rateLimits/read` results and `account/rateLimits/updated`
+/// notification payloads into normalized `LimitWindow`s + plan/credits metadata.
+pub fn parse_codex_rate_limits(
+    value: &Value,
+) -> (
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<crate::events::LimitWindow>,
+) {
+    let root = if value["rateLimits"].is_object() {
+        &value["rateLimits"]
+    } else if value["rate_limits"].is_object() {
+        &value["rate_limits"]
+    } else {
+        value
+    };
+    let mut windows = Vec::new();
+    let default_group = root["limitName"]
+        .as_str()
+        .or_else(|| root["normalModelSlug"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(w) = parse_codex_window(&root["primary"], "Primary", default_group.clone()) {
+        windows.push(w);
+    }
+    if let Some(w) = parse_codex_window(&root["secondary"], "Secondary", default_group) {
+        windows.push(w);
+    }
+    // Include any additional model-specific buckets from `rateLimitsByLimitId`.
+    if let Some(by_id) = value["rateLimitsByLimitId"].as_object() {
+        let primary_id = root["limitId"].as_str().unwrap_or("codex");
+        for (limit_id, entry) in by_id.iter().take(8) {
+            if limit_id == primary_id {
+                continue;
+            }
+            let group = entry["limitName"]
+                .as_str()
+                .or_else(|| entry["normalModelSlug"].as_str())
+                .unwrap_or(limit_id)
+                .trim()
+                .to_owned();
+            let group = (!group.is_empty()).then_some(group);
+            if let Some(w) = parse_codex_window(&entry["primary"], "Primary", group.clone()) {
+                windows.push(w);
+            }
+            if let Some(w) = parse_codex_window(&entry["secondary"], "Secondary", group) {
+                windows.push(w);
+            }
+        }
+    }
+    let plan = root["planType"]
+        .as_str()
+        .or_else(|| root["plan_type"].as_str())
+        .and_then(format_plan_label);
+    let credits = if root["credits"].is_object() {
+        let c = &root["credits"];
+        if c["unlimited"].as_bool() == Some(true) {
+            Some("Unlimited credits".into())
+        } else if c["hasCredits"].as_bool() == Some(true) {
+            c["balance"]
+                .as_str()
+                .map(str::trim)
+                .filter(|b| !b.is_empty() && *b != "0")
+                .map(|b| format!("Credits: {b}"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let limited = root["spendControlReached"].as_bool() == Some(true)
+        || !root["rateLimitReachedType"].is_null()
+        || value["ordinaryUsageAllowed"].as_bool() == Some(false)
+        || windows
+            .iter()
+            .filter_map(|w| w.utilization)
+            .any(|u| u >= 0.995);
+    let warning = !limited
+        && windows
+            .iter()
+            .filter_map(|w| w.utilization)
+            .any(|u| u >= 0.75);
+    let status = if limited {
+        "limited"
+    } else if warning {
+        "warning"
+    } else if !windows.is_empty() {
+        "ok"
+    } else {
+        "unavailable"
+    }
+    .to_owned();
+    (status, plan, credits, windows)
+}
+
+/// Parses `agy usage --json` into a normalized `ProviderQuota`.
+pub fn parse_agy_usage_json(output: &str) -> Result<ProviderQuota, String> {
+    let value: Value =
+        serde_json::from_str(output).map_err(|_| "Antigravity returned invalid usage JSON.")?;
+    let groups = value["command"]["data"]["groups"]
+        .as_array()
+        .ok_or("Antigravity usage response had no quota groups.")?;
+    let mut windows = Vec::new();
+    for group in groups.iter().take(8) {
+        let group_name = group["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        for bucket in group["buckets"].as_array().into_iter().flatten().take(8) {
+            let Some(remaining) = bucket["remaining_fraction"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+            else {
+                continue;
+            };
+            let utilization = (1.0 - remaining).clamp(0.0, 1.0);
+            let raw_window = bucket["window"].as_str().unwrap_or_default();
+            let (name, window_minutes) = match raw_window.to_ascii_lowercase().as_str() {
+                "5h" | "five_hour" => ("5h".to_owned(), Some(300)),
+                "weekly" | "7d" | "seven_day" => ("Weekly".to_owned(), Some(10_080)),
+                "daily" | "24h" => ("Daily".to_owned(), Some(1_440)),
+                _ => {
+                    let fallback = bucket["name"]
+                        .as_str()
+                        .unwrap_or("Usage")
+                        .trim()
+                        .to_owned();
+                    (fallback, None)
+                }
+            };
+            let resets_at = bucket["reset_time"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp());
+            windows.push(crate::events::LimitWindow {
+                name,
+                utilization: Some(utilization),
+                resets_at,
+                group: group_name.clone(),
+                window_minutes,
+            });
+        }
+    }
+    let status = if windows
+        .iter()
+        .filter_map(|w| w.utilization)
+        .any(|u| u >= 0.995)
+    {
+        "limited"
+    } else if windows
+        .iter()
+        .filter_map(|w| w.utilization)
+        .any(|u| u >= 0.75)
+    {
+        "warning"
+    } else if !windows.is_empty() {
+        "ok"
+    } else {
+        "unavailable"
+    }
+    .to_owned();
+    Ok(ProviderQuota {
+        provider: crate::providers::Provider::Antigravity,
+        plan: None,
+        status,
+        windows,
+        credits: None,
+        note: None,
+        fetched_at_ms: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+/// Parses `muse usage --json` into a normalized `ProviderQuota`.
+pub fn parse_muse_usage_json(output: &str) -> Result<ProviderQuota, String> {
+    let value: Value =
+        serde_json::from_str(output).map_err(|_| "Muse returned invalid usage JSON.")?;
+    let mut windows = Vec::new();
+    let allowance = &value["allowance"];
+    if let Some(arr) = allowance.as_array().or_else(|| allowance["windows"].as_array()) {
+        for item in arr.iter().take(8) {
+            let name = item["name"]
+                .as_str()
+                .or_else(|| item["window"].as_str())
+                .unwrap_or("Allowance")
+                .to_owned();
+            let util = item["utilization"]
+                .as_f64()
+                .or_else(|| item["usedFraction"].as_f64())
+                .or_else(|| item["usedPercent"].as_f64().map(|p| p / 100.0))
+                .or_else(|| item["remainingFraction"].as_f64().map(|r| 1.0 - r))
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0));
+            let resets_at = item["resetsAt"]
+                .as_i64()
+                .or_else(|| item["resets_at"].as_i64())
+                .or_else(|| {
+                    item["resetTime"]
+                        .as_str()
+                        .or_else(|| item["reset_time"].as_str())
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.timestamp())
+                });
+            if util.is_some() {
+                windows.push(crate::events::LimitWindow {
+                    name,
+                    utilization: util,
+                    resets_at,
+                    group: None,
+                    window_minutes: None,
+                });
+            }
+        }
+    }
+    let note = if windows.is_empty() {
+        value["hint"]
+            .as_str()
+            .or_else(|| value["reason"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let status = if !windows.is_empty() {
+        "ok"
+    } else {
+        "passive"
+    }
+    .to_owned();
+    Ok(ProviderQuota {
+        provider: crate::providers::Provider::Muse,
+        plan: None,
+        status,
+        windows,
+        credits: None,
+        note,
+        fetched_at_ms: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+fn spawn_cli_command(path: &Path) -> Command {
+    let mut cmd = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(path);
+        c
+    } else {
+        Command::new(path)
+    };
+    cmd.current_dir(crate::pty::home_dir())
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+fn run_cli_stdout(path: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut cmd = spawn_cli_command(path);
+    cmd.args(args);
+    let mut child = crate::child_process::Child::spawn(&mut cmd)
+        .map_err(|_| "Could not launch provider CLI for usage check.")?;
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or("Provider usage output unavailable.")?
+        .take(512 * 1024);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut data = String::new();
+        let _ = out.read_to_string(&mut data);
+        let _ = tx.send(data);
+    });
+    let deadline = Instant::now() + timeout;
+    let output = rx
+        .recv_timeout(timeout)
+        .map_err(|_| "Provider usage check timed out.")?;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| "Provider usage check failed.")?
+        {
+            if !status.success() && output.trim().is_empty() {
+                return Err("Provider usage check exited with an error.".into());
+            }
+            return Ok(output);
+        }
+        if Instant::now() >= deadline {
+            return Err("Provider usage check timed out.".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn fetch_codex_quota(path: &Path) -> Result<ProviderQuota, String> {
+    let mut cmd = spawn_cli_command(path);
+    cmd.args(["app-server", "--stdio"]).stdin(Stdio::piped());
+    let mut child = crate::child_process::Child::spawn(&mut cmd)
+        .map_err(|_| "Could not start Codex for rate-limit check.")?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or("Codex usage input unavailable.")?;
+    let out = child
+        .stdout
+        .take()
+        .ok_or("Codex usage output unavailable.")?;
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out.take(1024 * 1024))
+            .lines()
+            .take(500)
+            .map_while(Result::ok)
+        {
+            if line.len() > 512 * 1024 {
+                break;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut send = |v: Value| -> Result<(), String> {
+        writeln!(input, "{v}")
+            .and_then(|_| input.flush())
+            .map_err(|_| "Codex usage request closed unexpectedly.".to_owned())
+    };
+    let recv_id = |id: u64| -> Result<Value, String> {
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("Codex usage request timed out.".into());
+            }
+            let msg = rx
+                .recv_timeout(rem)
+                .map_err(|_| "Codex usage request timed out.".to_owned())?;
+            if msg["id"].as_u64() == Some(id) {
+                if msg.get("error").is_some() {
+                    return Err("Codex account rate limits are unavailable.".into());
+                }
+                return Ok(msg["result"].clone());
+            }
+        }
+    };
+    send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"velum_code","title":"Velum Code","version":env!("CARGO_PKG_VERSION")}}}))?;
+    let _ = recv_id(0)?;
+    send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))?;
+    send(json!({"jsonrpc":"2.0","id":1,"method":"account/rateLimits/read","params":{}}))?;
+    let result = recv_id(1)?;
+    drop(input);
+    let _ = child.kill();
+    let (status, plan, credits, windows) = parse_codex_rate_limits(&result);
+    Ok(ProviderQuota {
+        provider: crate::providers::Provider::Codex,
+        plan,
+        status,
+        windows,
+        credits,
+        note: None,
+        fetched_at_ms: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+/// Fetches account-level remaining usage / quota windows for `provider`,
+/// caching successful snapshots for 60 seconds unless `refresh` is true.
+pub fn provider_quota(provider: crate::providers::Provider, refresh: bool) -> ProviderQuota {
+    use crate::providers::Provider;
+    if !refresh {
+        if let Some((at, cached)) = QUOTAS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&provider)
+        {
+            if at.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let result = match provider {
+        Provider::Codex => match provider.resolve() {
+            Some(path) => fetch_codex_quota(&path),
+            None => Err("Codex CLI is not installed.".into()),
+        },
+        Provider::Antigravity => match provider.resolve() {
+            Some(path) => run_cli_stdout(&path, &["usage", "--json"], Duration::from_secs(12))
+                .and_then(|out| parse_agy_usage_json(&out)),
+            None => Err("Antigravity CLI is not installed.".into()),
+        },
+        Provider::Muse => match provider.resolve() {
+            Some(path) => run_cli_stdout(&path, &["usage", "--json"], Duration::from_secs(10))
+                .and_then(|out| parse_muse_usage_json(&out)),
+            None => Err("Muse CLI is not installed.".into()),
+        },
+        Provider::Claude => Ok(ProviderQuota {
+            provider,
+            plan: None,
+            status: "passive".into(),
+            windows: Vec::new(),
+            credits: None,
+            note: Some("Claude reports 5h & weekly usage automatically during turns.".into()),
+            fetched_at_ms: now_ms,
+        }),
+        Provider::Bonsai | Provider::SillyTavern => Ok(ProviderQuota {
+            provider,
+            plan: None,
+            status: "unsupported".into(),
+            windows: Vec::new(),
+            credits: None,
+            note: Some("Local runtime — no cloud subscription quota.".into()),
+            fetched_at_ms: now_ms,
+        }),
+        Provider::Hermes | Provider::OpenCode | Provider::SubQ | Provider::MiMo => {
+            Ok(ProviderQuota {
+                provider,
+                plan: None,
+                status: "unsupported".into(),
+                windows: Vec::new(),
+                credits: None,
+                note: Some("Context and turn token usage are tracked per conversation.".into()),
+                fetched_at_ms: now_ms,
+            })
+        }
+    };
+    match result {
+        Ok(quota) => {
+            QUOTAS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(provider, (Instant::now(), quota.clone()));
+            quota
+        }
+        Err(msg) => ProviderQuota {
+            provider,
+            plan: None,
+            status: "error".into(),
+            windows: Vec::new(),
+            credits: None,
+            note: Some(msg),
+            fetched_at_ms: now_ms,
+        },
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn parses_codex_rate_limits_payload() {
+        let payload = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "limitId": "codex",
+                "limitName": null,
+                "primary": {
+                    "usedPercent": 5,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 1797993427
+                },
+                "secondary": {
+                    "usedPercent": 22,
+                    "windowDurationMins": 300,
+                    "resetsAt": 1797440000
+                },
+                "credits": {
+                    "hasCredits": true,
+                    "unlimited": false,
+                    "balance": "$14.50"
+                },
+                "planType": "prolite",
+                "spendControlReached": false,
+                "rateLimitReachedType": null
+            }
+        });
+        let (status, plan, credits, windows) = parse_codex_rate_limits(&payload);
+        assert_eq!(status, "ok");
+        assert_eq!(plan.as_deref(), Some("Pro Lite"));
+        assert_eq!(credits.as_deref(), Some("Credits: $14.50"));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].name, "Weekly");
+        assert!((windows[0].utilization.unwrap() - 0.05).abs() < 1e-6);
+        assert_eq!(windows[0].resets_at, Some(1797993427));
+        assert_eq!(windows[1].name, "5h");
+        assert!((windows[1].utilization.unwrap() - 0.22).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_agy_usage_json_payload() {
+        let raw = r#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.72,"reset_time":"2026-12-19T21:51:26Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.99,"reset_time":"2026-12-16T16:48:29Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1.0}]}]}}}"#;
+        let quota = parse_agy_usage_json(raw).unwrap();
+        assert_eq!(quota.status, "ok");
+        assert_eq!(quota.windows.len(), 3);
+        assert_eq!(quota.windows[0].group.as_deref(), Some("Gemini Models"));
+        assert_eq!(quota.windows[0].name, "Weekly");
+        assert!((quota.windows[0].utilization.unwrap() - 0.28).abs() < 1e-6);
+        assert!(quota.windows[0].resets_at.is_some());
+        assert_eq!(quota.windows[1].name, "5h");
+        assert!((quota.windows[1].utilization.unwrap() - 0.01).abs() < 1e-6);
+        assert_eq!(
+            quota.windows[2].group.as_deref(),
+            Some("Claude and GPT models")
+        );
+        assert!((quota.windows[2].utilization.unwrap() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_muse_empty_allowance_gracefully() {
+        let raw = r#"{"schemaVersion":1,"allowance":null,"reason":"server_sent_no_usage","hint":"no usage yet"}"#;
+        let quota = parse_muse_usage_json(raw).unwrap();
+        assert_eq!(quota.status, "passive");
+        assert!(quota.windows.is_empty());
+        assert_eq!(quota.note.as_deref(), Some("no usage yet"));
+    }
 }

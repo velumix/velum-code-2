@@ -9,7 +9,6 @@ mod editor;
 mod explorer;
 mod ext_host;
 mod extensions;
-mod forge;
 mod gpu_viewport;
 mod hud;
 mod jupyter;
@@ -29,6 +28,8 @@ mod toolchains;
 mod transcript;
 mod tray;
 mod ui;
+#[cfg(feature = "unified-agent-runtime")]
+mod unified_runtime;
 mod updater;
 mod watcher;
 mod workspace;
@@ -46,7 +47,6 @@ use backend::{
 use diff_view::{DiffPanel, DiffPanelEvent};
 use editor::{EditorEvent, EditorPane};
 use explorer::{ExplorerEvent, FileExplorer, IndexedFile};
-use forge::{ForgeEvent, ForgePane};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     h_flex,
@@ -157,7 +157,6 @@ enum ViewKind {
     Editor,
     Notebook,
     Colab,
-    Forge,
     Gojo,
     Beads,
     GitHub,
@@ -362,8 +361,6 @@ struct Workspace {
     preview_open: bool,
     /// Active extension webview panel hosted in the preview pane, if any.
     ext_webview_panel: Option<String>,
-    /// Built-in Velum Forge Studio (live AI 3D CAD / PBR Mission Control + GitHub auto-sync).
-    forge: Entity<ForgePane>,
     /// Built-in Live Gojo Roblox Studio Mission Control dashboard state.
     gojo_hub: workspace::GojoHubState,
     _gojo_poll_pump: Task<()>,
@@ -445,14 +442,12 @@ struct Workspace {
     gojo_menu_open: bool,
     gojo_busy: bool,
     gojo_notice: Option<(String, bool)>,
-    /// Built-in standalone Velum Forge 3D Asset Studio state.
-    forge_menu_open: bool,
-    forge_busy: bool,
-    forge_notice: Option<(String, bool)>,
+    /// Lightweight Velum Forge doctor telemetry for Dashboard (UI lives in the `velumix.velum-forge` extension).
     forge_report: Option<backend::ForgeDoctorReport>,
-    forge_name_input: Entity<TextareaState>,
-    forge_kind: &'static str,
-    forge_tier: &'static str,
+    /// Grouped top-bar Workspace & Layout menu popover.
+    title_tools_menu_open: bool,
+    /// Grouped Activity Bar "More Tools" studio popover.
+    activity_more_menu_open: bool,
     /// Cached open tab paths persisted per workspace in `settings.gpui`.
     saved_primary_tabs: Vec<String>,
     saved_split_tabs: Vec<String>,
@@ -614,9 +609,14 @@ struct Workspace {
     catalogs: HashMap<Provider, Catalog>,
     catalog_stale: HashSet<Provider>,
     catalog_loading: HashSet<Provider>,
+    /// Account-level remaining quota & rate-limit windows per provider.
+    provider_quotas: HashMap<Provider, backend::ProviderQuota>,
+    provider_quota_loading: HashSet<Provider>,
     /// Every provider with its CLI presence, once the scan lands.
     provider_list: Option<Vec<ProviderInfo>>,
     model_menu: bool,
+    model_preview: Option<Provider>,
+    usage_menu: bool,
     skills_menu: bool,
     thread_picker_open: bool,
     /// Keyboard selection inside the `/command` and `@file` composer popups.
@@ -1294,12 +1294,6 @@ impl Workspace {
                 this.handle_notebook_event(event, window, cx);
             },
         );
-        let forge_ws = PathBuf::from(&initial_workspace);
-        let forge = cx.new(|cx| ForgePane::new(forge_ws, cx));
-        let forge_events =
-            cx.subscribe_in(&forge, window, |this, _, event: &ForgeEvent, window, cx| {
-                this.handle_forge_event(event, window, cx);
-            });
         let gojo_hub = workspace::GojoHubState::new(window, cx);
         let beads_hub = workspace::BeadsHubState::new(window, cx);
         let gojo_filter_obs =
@@ -1666,7 +1660,6 @@ impl Workspace {
                         match ev {
                             CoalescedEvent::Agent(session, update) => {
                                 this.apply_agent_update(session, update, cx);
-                                this.sync_forge_agent_telemetry(false, cx);
                             }
                             CoalescedEvent::Interactions(payload) => {
                                 this.interactions_event(&payload, cx);
@@ -1760,7 +1753,6 @@ impl Workspace {
             preview,
             preview_open: false,
             ext_webview_panel: None,
-            forge,
             gojo_hub,
             _gojo_poll_pump: gojo_poll_pump,
             beads_hub,
@@ -1823,13 +1815,9 @@ impl Workspace {
             gojo_menu_open: false,
             gojo_busy: false,
             gojo_notice: None,
-            forge_menu_open: false,
-            forge_busy: false,
-            forge_notice: None,
             forge_report: None,
-            forge_name_input: input("New 3D asset name (e.g. cyber_truck)", 1, window, cx),
-            forge_kind: "prop",
-            forge_tier: "standard",
+            title_tools_menu_open: false,
+            activity_more_menu_open: false,
             saved_primary_tabs: Vec::new(),
             saved_split_tabs: Vec::new(),
             saved_drafts: HashMap::new(),
@@ -1953,8 +1941,12 @@ impl Workspace {
             catalogs: cached_catalogs,
             catalog_stale,
             catalog_loading: HashSet::new(),
+            provider_quotas: HashMap::new(),
+            provider_quota_loading: HashSet::new(),
             provider_list: None,
             model_menu: false,
+            model_preview: None,
+            usage_menu: false,
             skills_menu: false,
             thread_picker_open: false,
             suggestion_ix: 0,
@@ -2048,7 +2040,6 @@ impl Workspace {
                 colab_url_events,
                 editor_split_events,
                 preview_events,
-                forge_events,
                 gojo_filter_obs,
                 diff_events,
                 search_events,
@@ -2090,9 +2081,6 @@ impl Render for Workspace {
             !self.preview_open || self.view != ViewKind::Editor || self.has_any_overlay_open();
         self.preview
             .update(cx, |p, cx| p.set_obscured(preview_obscured, cx));
-        let forge_obscured = self.view != ViewKind::Forge || self.has_any_overlay_open();
-        self.forge
-            .update(cx, |f, cx| f.set_obscured(forge_obscured, cx));
 
         let center: AnyElement = match self.view {
             ViewKind::Dashboard => v_flex()
@@ -2143,10 +2131,6 @@ impl Render for Workspace {
                 .size_full()
                 .child(self.colab_panel(cx))
                 .into_any_element(),
-            ViewKind::Forge => div()
-                .size_full()
-                .child(self.forge.clone())
-                .into_any_element(),
             ViewKind::Gojo => v_flex()
                 .size_full()
                 .child(self.gojo_panel(cx))
@@ -2193,7 +2177,7 @@ impl Render for Workspace {
                 .child(self.settings_panel(cx))
                 .into_any_element(),
         };
-        let center: AnyElement = if matches!(self.view, ViewKind::Editor | ViewKind::Forge) {
+        let center: AnyElement = if matches!(self.view, ViewKind::Editor) {
             center
         } else {
             motion::view_enter(
@@ -2513,7 +2497,8 @@ impl Render for Workspace {
             .child(self.symbol_picker_panel(cx))
             .child(self.branch_menu_panel(cx))
             .child(self.gojo_menu_panel(cx))
-            .child(self.forge_menu_panel(cx))
+            .child(self.title_tools_menu_panel(cx))
+            .child(self.activity_more_menu_panel(cx))
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))
@@ -2597,7 +2582,7 @@ impl Workspace {
                     }
                     "dashboard" => self.show_view(ViewKind::Dashboard, cx),
                     "beads" => self.show_view(ViewKind::Beads, cx),
-                    "forge" => self.show_view(ViewKind::Forge, cx),
+                    "forge" => self.open_forge_extension(cx),
                     "kanban" => self.show_view(ViewKind::Kanban, cx),
                     "bots" => self.show_view(ViewKind::Bots, cx),
                     "team" => self.show_view(ViewKind::Team, cx),
@@ -4111,6 +4096,8 @@ fn main() {
         cx.activate(true);
     });
     colab_mcp::shutdown_active_on_exit();
+    #[cfg(feature = "unified-agent-runtime")]
+    unified_runtime::shutdown_global();
     backend::shutdown_active();
 }
 

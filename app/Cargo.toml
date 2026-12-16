@@ -8,6 +8,15 @@ license = "Apache-2.0"
 [features]
 default = []
 devtools = ["wry/devtools"]
+unified-agent-runtime = [
+    "dep:agent-core",
+    "dep:agent-provider-codex",
+    "dep:agent-provider-antigravity",
+    "dep:agent-provider-muse",
+    "dep:agent-ui-gpui",
+    "dep:agent-bridge-discord",
+    "dep:tokio",
+]
 
 # GPUI shell prototype for Velum's desktop UI (Zed-style).
 [dependencies]
@@ -29,6 +38,14 @@ futures = "0.3"
 chrono = "0.4"
 # The agent backend (runner, providers, tools, memory, bots), run headless.
 velum-code = { path = "../backend" }
+# Feature-flagged unified AgentProvider runtime + GPUI view + Discord bridge.
+agent-core = { path = "../crates/agent-core", optional = true }
+agent-provider-codex = { path = "../crates/agent-provider-codex", optional = true }
+agent-provider-antigravity = { path = "../crates/agent-provider-antigravity", optional = true }
+agent-provider-muse = { path = "../crates/agent-provider-muse", optional = true }
+agent-ui-gpui = { path = "../crates/agent-ui-gpui", optional = true }
+agent-bridge-discord = { path = "../crates/agent-bridge-discord", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
 # Embedded terminal: the same VT parser and grid Zed builds on, fed by a
 # ConPTY session from portable-pty (as the backend's own terminals use).
 alacritty_terminal = "0.26.0"
@@ -65,3 +82,6 @@ windows = { version = "0.61", features = [
 
 [build-dependencies]
 embed-resource = "=3.0.11"
+
+[dev-dependencies]
+velum-testkit = { path = "../crates/testkit" }

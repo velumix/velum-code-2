@@ -15,13 +15,28 @@ use crate::motion;
 use crate::ui::UiStyled as _;
 use crate::{palette as c, ViewKind, Workspace};
 
+#[derive(Clone, Copy)]
+enum DashTarget {
+    View(ViewKind),
+    ForgeExtension,
+}
+
+impl DashTarget {
+    fn open(self, ws: &mut Workspace, cx: &mut Context<Workspace>) {
+        match self {
+            Self::View(kind) => ws.open_view(kind, cx),
+            Self::ForgeExtension => ws.open_forge_extension(cx),
+        }
+    }
+}
+
 fn launch_button(
     id: &'static str,
     label: &'static str,
     icon: IconName,
     accent: Hsla,
     meta: Option<String>,
-    kind: ViewKind,
+    target: DashTarget,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let mut btn = HudButton::new(id, label)
@@ -29,7 +44,7 @@ fn launch_button(
         .accent(accent)
         .compact()
         .fill_width()
-        .on_click(cx.listener(move |this, _, _, cx| this.open_view(kind, cx)));
+        .on_click(cx.listener(move |this, _, _, cx| target.open(this, cx)));
     if let Some(tag) = meta {
         btn = btn.meta(tag);
     }
@@ -47,14 +62,14 @@ struct MiniRingSpec {
     ring_value: String,
     ratio: f32,
     accent: Hsla,
-    kind: ViewKind,
+    target: DashTarget,
     gen: u64,
 }
 
 fn mini_ring_stat(spec: MiniRingSpec, cx: &mut Context<Workspace>) -> AnyElement {
     let surf = c::surface();
     let accent = spec.accent;
-    let kind = spec.kind;
+    let target = spec.target;
     let anim_id = (spec.id, spec.gen);
     h_flex()
         .id(spec.id)
@@ -73,7 +88,7 @@ fn mini_ring_stat(spec: MiniRingSpec, cx: &mut Context<Workspace>) -> AnyElement
             s.border_color(accent.opacity(0.75))
                 .bg(HudMaterial::tile(surf, accent, 0.75, 0.0))
         })
-        .on_click(cx.listener(move |this, _, _, cx| this.open_view(kind, cx)))
+        .on_click(cx.listener(move |this, _, _, cx| target.open(this, cx)))
         .child(hud_ring_dial_animated(
             anim_id,
             px(40.),
@@ -112,7 +127,7 @@ fn compact_counter(
     value: String,
     icon: IconName,
     accent: Hsla,
-    kind: ViewKind,
+    target: DashTarget,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let surf = c::surface();
@@ -134,7 +149,7 @@ fn compact_counter(
             s.border_color(accent.opacity(0.70))
                 .bg(HudMaterial::tile(surf, accent, 0.70, 0.0))
         })
-        .on_click(cx.listener(move |this, _, _, cx| this.open_view(kind, cx)))
+        .on_click(cx.listener(move |this, _, _, cx| target.open(this, cx)))
         .child(
             h_flex()
                 .items_center()
@@ -390,7 +405,7 @@ impl Workspace {
                             },
                             ratio: forge_qa_ratio,
                             accent: primary,
-                            kind: ViewKind::Forge,
+                            target: DashTarget::ForgeExtension,
                             gen,
                         },
                         cx,
@@ -403,7 +418,7 @@ impl Workspace {
                             ring_value: format!("{beads_pct}%"),
                             ratio: beads_ratio,
                             accent: primary,
-                            kind: ViewKind::Beads,
+                            target: DashTarget::View(ViewKind::Beads),
                             gen,
                         },
                         cx,
@@ -420,7 +435,7 @@ impl Workspace {
                             ring_value: format!("{diag_pct}%"),
                             ratio: diag_health_ratio,
                             accent: diag_accent,
-                            kind: ViewKind::Editor,
+                            target: DashTarget::View(ViewKind::Editor),
                             gen,
                         },
                         cx,
@@ -440,7 +455,7 @@ impl Workspace {
                         },
                         IconName::Cpu,
                         primary,
-                        ViewKind::Forge,
+                        DashTarget::ForgeExtension,
                         cx,
                     ))
                     .child(compact_counter(
@@ -449,7 +464,7 @@ impl Workspace {
                         self.threads.len().to_string(),
                         IconName::Bot,
                         primary,
-                        ViewKind::Chat,
+                        DashTarget::View(ViewKind::Chat),
                         cx,
                     ))
                     .child(compact_counter(
@@ -458,7 +473,7 @@ impl Workspace {
                         self.installed_extensions.len().to_string(),
                         IconName::Frame,
                         primary,
-                        ViewKind::Extensions,
+                        DashTarget::View(ViewKind::Extensions),
                         cx,
                     ))
                     .child(compact_counter(
@@ -467,7 +482,7 @@ impl Workspace {
                         beads_memories.to_string(),
                         IconName::BookOpen,
                         primary,
-                        ViewKind::Memory,
+                        DashTarget::View(ViewKind::Memory),
                         cx,
                     )),
             );
@@ -551,11 +566,11 @@ impl Workspace {
                 primary,
             )))
             .footer_action(
-                HudButton::new("dash-open-forge", "Open Forge")
+                HudButton::new("dash-open-forge", "Open Forge Extension")
                     .icon(IconName::ArrowRight)
                     .accent(primary)
                     .compact()
-                    .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Forge, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_forge_extension(cx)))
                     .build(),
             )
             .build();
@@ -755,7 +770,7 @@ impl Workspace {
                         IconName::Cpu,
                         primary,
                         forge_known.then(|| forge_assets_count.to_string()),
-                        ViewKind::Forge,
+                        DashTarget::ForgeExtension,
                         cx,
                     ))
                     .child(launch_button(
@@ -764,7 +779,7 @@ impl Workspace {
                         IconName::LayoutDashboard,
                         primary,
                         beads_initialized.then(|| format!("{beads_ready}")),
-                        ViewKind::Beads,
+                        DashTarget::View(ViewKind::Beads),
                         cx,
                     ))
                     .child(launch_button(
@@ -773,7 +788,7 @@ impl Workspace {
                         IconName::Globe,
                         primary,
                         None,
-                        ViewKind::Gojo,
+                        DashTarget::View(ViewKind::Gojo),
                         cx,
                     )),
             )
@@ -787,7 +802,7 @@ impl Workspace {
                         IconName::Inbox,
                         primary,
                         None,
-                        ViewKind::Kanban,
+                        DashTarget::View(ViewKind::Kanban),
                         cx,
                     ))
                     .child(launch_button(
@@ -796,7 +811,7 @@ impl Workspace {
                         IconName::Bot,
                         primary,
                         None,
-                        ViewKind::Bots,
+                        DashTarget::View(ViewKind::Bots),
                         cx,
                     ))
                     .child(launch_button(
@@ -805,7 +820,7 @@ impl Workspace {
                         IconName::User,
                         primary,
                         None,
-                        ViewKind::Team,
+                        DashTarget::View(ViewKind::Team),
                         cx,
                     )),
             )
@@ -819,7 +834,7 @@ impl Workspace {
                         IconName::BookOpen,
                         primary,
                         Some(beads_memories.to_string()),
-                        ViewKind::Memory,
+                        DashTarget::View(ViewKind::Memory),
                         cx,
                     ))
                     .child(launch_button(
@@ -828,7 +843,7 @@ impl Workspace {
                         IconName::Frame,
                         primary,
                         Some(self.installed_extensions.len().to_string()),
-                        ViewKind::Extensions,
+                        DashTarget::View(ViewKind::Extensions),
                         cx,
                     ))
                     .child(launch_button(
@@ -837,7 +852,7 @@ impl Workspace {
                         IconName::Settings,
                         primary,
                         None,
-                        ViewKind::Settings,
+                        DashTarget::View(ViewKind::Settings),
                         cx,
                     )),
             );

@@ -15,6 +15,7 @@ use gpui_component::{
 use serde_json::Value;
 
 use crate::backend;
+mod routing;
 use crate::hud::{
     hud_badge, hud_gauge_bar, hud_gauge_bar_animated, HudButton, HudChamfer as _, HudMaterial,
 };
@@ -85,6 +86,8 @@ pub(crate) struct BeadsHubState {
     pub convoy_run: Option<backend::ConvoyRunView>,
     pub dag_waves: Vec<backend::DagWaveView>,
     pub convoy_provider: &'static str,
+    pub convoy_options: backend::RunOptions,
+    pub convoy_preview: Option<backend::Provider>,
     pub convoy_parallel: usize,
     pub convoy_isolate_worktrees: bool,
 }
@@ -137,6 +140,8 @@ impl BeadsHubState {
             convoy_run: None,
             dag_waves: Vec::new(),
             convoy_provider: "claude",
+            convoy_options: backend::RunOptions::default(),
+            convoy_preview: None,
             convoy_parallel: 2,
             convoy_isolate_worktrees: true,
         }
@@ -193,6 +198,7 @@ impl Workspace {
             workspace: ws,
             convoy_id,
             provider: self.beads_hub.convoy_provider.to_owned(),
+            options: self.beads_hub.convoy_options.clone(),
             max_parallel: self.beads_hub.convoy_parallel,
             isolate_worktrees: self.beads_hub.convoy_isolate_worktrees,
             auto_close: true,
@@ -512,16 +518,9 @@ impl Workspace {
     }
 
     pub(crate) fn beads_pin_to_chat(&mut self, id: String, claim: bool, cx: &mut Context<Self>) {
-        let ws = self.workspace_path();
-        let agent = self.active_beads_agent();
-        if claim {
-            let _ = backend::beads_claim(&ws, &id, &agent);
-        }
-        let _ = backend::beads_pin_hook(&ws, &agent, &id, Some("polecat"), None);
-        if let Some(t) = self.threads.get_mut(self.active) {
-            t.active_bead_id = Some(id.clone());
-        }
-        self.refresh_beads_hub(cx);
+        let Some(agent) = self.pin_chat_task(&id, claim, cx) else {
+            return;
+        };
         self.toast(
             format!("Pinned bead `{id}` to `{agent}`."),
             super::ToastKind::Info,
@@ -533,7 +532,10 @@ impl Workspace {
     pub(crate) fn beads_unpin_from_chat(&mut self, cx: &mut Context<Self>) {
         let ws = self.workspace_path();
         let agent = self.active_beads_agent();
-        let _ = backend::beads_clear_hook(&ws, &agent);
+        if let Err(err) = backend::beads_clear_hook(&ws, &agent) {
+            self.toast(err, super::ToastKind::Error, cx);
+            return;
+        }
         if let Some(t) = self.threads.get_mut(self.active) {
             t.active_bead_id = None;
         }
@@ -548,14 +550,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ws = self.workspace_path();
-        let agent = self.active_beads_agent();
-        let _ = backend::beads_claim(&ws, &id, &agent);
-        let _ = backend::beads_pin_hook(&ws, &agent, &id, Some("polecat"), None);
-        if let Some(t) = self.threads.get_mut(self.active) {
-            t.active_bead_id = Some(id.clone());
-        }
-        self.refresh_beads_hub(cx);
+        let Some(agent) = self.pin_chat_task(&id, true, cx) else {
+            return;
+        };
         self.beads_hub.chat_drawer_open = false;
         if self.view != ViewKind::Chat {
             self.agent_dock_open = true;
@@ -639,13 +636,8 @@ impl Workspace {
         match backend::beads_create(&ws, &title, "task", 1, "") {
             Ok(created) => {
                 let id = created["id"].as_str().unwrap_or("bead").to_string();
-                if pin {
-                    let agent = self.active_beads_agent();
-                    let _ = backend::beads_claim(&ws, &id, &agent);
-                    let _ = backend::beads_pin_hook(&ws, &agent, &id, Some("polecat"), None);
-                    if let Some(t) = self.threads.get_mut(self.active) {
-                        t.active_bead_id = Some(id.clone());
-                    }
+                if pin && self.pin_chat_task(&id, true, cx).is_none() {
+                    return;
                 }
                 self.refresh_beads_hub(cx);
                 self.toast(
@@ -815,14 +807,30 @@ impl Workspace {
                     )),
                 ))
                 .child(
-                    div()
+                    h_flex()
+                        .id("active-bead-model")
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .gap_1()
+                        .cursor_pointer()
                         .text_caption()
                         .font_medium()
                         .text_color(c::text())
-                        .child(title),
+                        .hover(|s| s.text_color(c::accent()))
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(
+                                "Change this bead’s provider or model",
+                            )
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_model_picker(cx)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{} · {title}", self.active_provider().label())),
+                        )
+                        .child(Icon::new(IconName::ChevronDown).xsmall()),
                 )
                 .when_some(convoy, |row, (done, total)| {
                     let ratio = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
@@ -1753,6 +1761,7 @@ impl Workspace {
                     .bg(HudMaterial::modal(c::elevated(), primary, 0.42, 0.78))
                     .shadow_md()
                     .child(header)
+                    .child(self.bead_route_bar("drawer-route", cx))
                     .child(body),
             ))
             .into_any_element()
@@ -2184,7 +2193,6 @@ impl Workspace {
             .as_ref()
             .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused" | "stopping"));
         let convoy_paused = convoy_run.as_ref().is_some_and(|r| r.status == "paused");
-        let sel_prov = self.beads_hub.convoy_provider;
         let sel_par = self.beads_hub.convoy_parallel;
         let sel_wt = self.beads_hub.convoy_isolate_worktrees;
 
@@ -2236,26 +2244,7 @@ impl Workspace {
                 h_flex()
                     .flex_wrap()
                     .gap_1()
-                    .children(
-                        ["claude", "codex", "antigravity", "bonsai"]
-                            .into_iter()
-                            .map(|prov| {
-                                Button::new(SharedString::from(format!("convoy-prov-{prov}")))
-                                    .xsmall()
-                                    .map(|b| {
-                                        if sel_prov == prov {
-                                            b.primary()
-                                        } else {
-                                            b.ghost()
-                                        }
-                                    })
-                                    .label(prov)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.beads_hub.convoy_provider = prov;
-                                        cx.notify();
-                                    }))
-                            }),
-                    )
+                    .child(self.convoy_provider_controls(cx))
                     .child(
                         Button::new("convoy-par-cycle")
                             .ghost()
@@ -2653,6 +2642,7 @@ impl Workspace {
             .size_full()
             .bg(c::bg())
             .child(header)
+            .child(self.bead_route_bar("board-route", cx))
             .child(h_flex().flex_1().min_h_0().child(left_col).child(right_col))
             .into_any_element()
     }

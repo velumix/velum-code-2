@@ -35,6 +35,8 @@ pub struct ConvoyStartRequest {
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
+    pub options: RunOptions,
+    #[serde(default)]
     pub max_parallel: usize,
     #[serde(default)]
     pub isolate_worktrees: bool,
@@ -85,6 +87,8 @@ pub struct ConvoyRunView {
     pub workspace: String,
     pub convoy_id: Option<String>,
     pub provider: String,
+    #[serde(default)]
+    pub options: RunOptions,
     pub max_parallel: usize,
     pub isolate_worktrees: bool,
     pub auto_close: bool,
@@ -338,6 +342,47 @@ fn parse_provider(id: &str) -> Result<Provider, String> {
     }
 }
 
+impl ConvoyRunView {
+    fn switch_model(
+        &mut self,
+        run_id: &str,
+        provider_id: &str,
+        options: RunOptions,
+    ) -> Result<(), String> {
+        if self.run_id != run_id || !matches!(self.status.as_str(), "running" | "paused") {
+            return Err("This convoy is no longer active. Refresh Beads.".into());
+        }
+        options.validate(parse_provider(provider_id)?)?;
+        self.provider = provider_id.to_owned();
+        self.options = options;
+        Ok(())
+    }
+}
+
+/// Change only future dispatches, including when the scheduler is paused.
+pub fn set_worker_model(
+    app: &AppHandle,
+    workspace: &str,
+    run_id: &str,
+    provider_id: &str,
+    options: RunOptions,
+) -> Result<ConvoyRunView, String> {
+    let provider = parse_provider(provider_id)?;
+    if provider.resolve().is_none() {
+        return Err(provider.missing());
+    }
+    let state = app.state::<ConvoyRunnerState>();
+    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+    let rt = map
+        .get_mut(&ws_key(workspace))
+        .ok_or("This convoy is no longer active. Refresh Beads.")?;
+    rt.view.switch_model(run_id, provider_id, options)?;
+    let view = rt.view.clone();
+    drop(map);
+    emit_convoy_update(app, &view);
+    Ok(view)
+}
+
 pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, String> {
     let ws = PathBuf::from(req.workspace.trim());
     if !ws.is_dir() {
@@ -349,6 +394,7 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
         req.provider.trim().to_ascii_lowercase()
     };
     let provider = parse_provider(&provider_id)?;
+    req.options.validate(provider)?;
     if provider.resolve().is_none() {
         return Err(provider.missing());
     }
@@ -374,7 +420,8 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
         run_id: run_id.clone(),
         workspace: req.workspace.clone(),
         convoy_id: req.convoy_id.clone().filter(|s| !s.trim().is_empty()),
-        provider: provider_id.clone(),
+        provider: provider_id,
+        options: req.options,
         max_parallel,
         isolate_worktrees: req.isolate_worktrees,
         auto_close: req.auto_close,
@@ -418,8 +465,6 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
             key,
             ws,
             convoy_id,
-            provider,
-            provider_id,
             max_parallel,
             isolate_worktrees,
             auto_close,
@@ -438,8 +483,6 @@ fn run_scheduler_loop(
     key: String,
     root_ws: PathBuf,
     convoy_id: Option<String>,
-    provider: Provider,
-    provider_id: String,
     max_parallel: usize,
     isolate_worktrees: bool,
     auto_close: bool,
@@ -529,6 +572,17 @@ fn run_scheduler_loop(
                 if active_beads.len() >= max_parallel || stop.load(Ordering::Relaxed) {
                     break;
                 }
+                // Snapshot the route once per dispatch. Running workers keep
+                // their own provider and options even if the user switches.
+                let Some((provider_id, options)) = runs.lock().ok().and_then(|map| {
+                    map.get(&key)
+                        .map(|rt| (rt.view.provider.clone(), rt.view.options.clone()))
+                }) else {
+                    break;
+                };
+                let Ok(provider) = parse_provider(&provider_id) else {
+                    break;
+                };
                 slot_seq += 1;
                 let agent_id = format!("polecat-{slot_seq}");
                 if beads::claim_bead(&root_ws, &bead.id, &agent_id).is_err() {
@@ -603,7 +657,7 @@ fn run_scheduler_loop(
                 let done_tx_w = done_tx.clone();
                 std::thread::spawn(move || {
                     run_convoy_worker(
-                        app_w, runs_w, key_w, root_w, exec_ws, bead, agent_id, provider,
+                        app_w, runs_w, key_w, root_w, exec_ws, bead, agent_id, provider, options,
                         auto_close, cancel, done_tx_w,
                     );
                 });
@@ -645,6 +699,7 @@ fn run_convoy_worker(
     bead: Bead,
     agent_id: String,
     provider: Provider,
+    options: RunOptions,
     auto_close: bool,
     cancel: Arc<AtomicBool>,
     done_tx: std::sync::mpsc::Sender<(String, bool, Option<String>)>,
@@ -709,7 +764,7 @@ Complete this task cleanly, verify with tests/checks where appropriate, and prov
         &exec_ws,
         &prompt_file,
         true,
-        &RunOptions::default(),
+        &options,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -944,6 +999,46 @@ fn complete_worker(
 mod tests {
     use super::*;
     use crate::beads::Dependency;
+
+    #[test]
+    fn worker_changes_only_affect_future_dispatches() {
+        let mut view = ConvoyRunView {
+            run_id: "a".into(),
+            workspace: "ws".into(),
+            convoy_id: None,
+            provider: "claude".into(),
+            options: RunOptions::default(),
+            max_parallel: 2,
+            isolate_worktrees: false,
+            auto_close: false,
+            status: "paused".into(),
+            started_at: String::new(),
+            finished_at: None,
+            completed_count: 0,
+            failed_count: 0,
+            active_count: 0,
+            workers: vec![],
+            waves: vec![],
+        };
+        let old = (view.provider.clone(), view.options.clone());
+        let options = RunOptions {
+            model: "test-model".into(),
+            reasoning: String::new(),
+        };
+        assert!(view
+            .switch_model("stale", "codex", options.clone())
+            .is_err());
+        assert!(view.switch_model("a", "unknown", options.clone()).is_err());
+        assert_eq!(view.provider, "claude");
+        view.switch_model("a", "codex", options.clone()).unwrap();
+        assert_eq!(view.options, options);
+        assert_eq!(view.provider, "codex");
+        assert_eq!(old, ("claude".to_string(), RunOptions::default()));
+        view.status = "stopping".into();
+        assert!(view
+            .switch_model("a", "claude", RunOptions::default())
+            .is_err());
+    }
 
     fn sample_bead(id: &str, kind: BeadKind, parent: Option<&str>, blocks: &[&str]) -> Bead {
         Bead {

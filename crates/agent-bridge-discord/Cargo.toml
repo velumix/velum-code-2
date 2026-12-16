@@ -1,0 +1,20 @@
+[package]
+name = "agent-bridge-discord"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Bidirectional Discord Bridge Layer (Webhook egress + Bot REST/Gateway ingress) for agent-core with 1.2s debounced edits, code-fence-safe 2k chunking, interactive approval buttons, allowlist auth, and secret redaction."
+
+[dependencies]
+agent-core = { path = "../agent-core" }
+async-trait = "0.1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

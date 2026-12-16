@@ -271,6 +271,14 @@ impl Client {
                     })
                     .unwrap_or_default());
             }
+            if method == "account/rateLimits/updated" {
+                let (status, _, _, windows) =
+                    crate::provider_usage::parse_codex_rate_limits(params);
+                if !windows.is_empty() {
+                    return Ok(vec![AgentEvent::RateLimit { status, windows }]);
+                }
+                return Ok(vec![]);
+            }
             if params["threadId"].as_str() != self.session_id.as_deref()
                 || self.session_id.is_none()
             {
@@ -788,6 +796,38 @@ mod tests {
             client.observe_line(&json!({"method":"serverRequest/resolved","params":{"threadId":THREAD,"requestId":id}}).to_string()).unwrap();
             assert!(!client.broker.waiting());
             assert_eq!(client.broker.snapshot().requests[0].status, "resolved");
+        }
+    }
+    #[test]
+    fn account_rate_limits_updated_emits_rate_limit_event() {
+        let (mut client, _output) = peer();
+        let events = client
+            .observe_line(
+                &json!({
+                    "method": "account/rateLimits/updated",
+                    "params": {
+                        "rateLimits": {
+                            "limitId": "codex",
+                            "primary": {
+                                "usedPercent": 12,
+                                "windowDurationMins": 10080,
+                                "resetsAt": 1797993427
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::RateLimit { status, windows } => {
+                assert_eq!(status, "ok");
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].name, "Weekly");
+                assert!((windows[0].utilization.unwrap() - 0.12).abs() < 1e-6);
+            }
+            other => panic!("expected RateLimit, got {other:?}"),
         }
     }
 }

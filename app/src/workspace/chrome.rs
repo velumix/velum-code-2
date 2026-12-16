@@ -5,8 +5,7 @@ mod chats;
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex,
-    v_flex, Icon, IconName, Sizable as _, StyledExt as _,
+    h_flex, v_flex, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
 use crate::hud::HudMaterial;
@@ -16,17 +15,16 @@ use crate::tray;
 use crate::ui::UiStyled as _;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
 use crate::workspace::{
-    activity_item, chip, chip_button, dot, icon_button, pulse_dot,
-    ACTIVITY_BAR_WIDTH,
+    activity_item, chip, chip_button, dot, icon_button, pulse_dot, ACTIVITY_BAR_WIDTH,
 };
 use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
     pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = if self.view == ViewKind::Colab {
+        let title: SharedString = if self.view == ViewKind::Dashboard {
+            "Dashboard".into()
+        } else if self.view == ViewKind::Colab {
             "Google Colab".into()
-        } else if self.view == ViewKind::Forge {
-            "Velum Forge".into()
         } else if self.view == ViewKind::Gojo {
             "Gojo Studio".into()
         } else if self.view == ViewKind::Beads {
@@ -121,14 +119,6 @@ impl Workspace {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_workspace_menu(cx))),
                     )
-                    .child(
-                        icon_button(
-                            "open-folder-os",
-                            IconName::ExternalLink,
-                            "Reveal project folder in Explorer",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_workspace_folder(cx))),
-                    )
                     .when(!self.branch.is_empty(), |d| {
                         d.child(
                             chip(
@@ -141,91 +131,13 @@ impl Workspace {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.gojo_menu_open = false;
+                                    this.title_tools_menu_open = false;
+                                    this.activity_more_menu_open = false;
                                     this.toggle_branch_menu(window, cx);
                                 },
                             )),
                         )
                     })
-                    .child(
-                        chip(
-                            "dashboard-chip",
-                            IconName::LayoutDashboard,
-                            "Dashboard".into(),
-                            c::accent(),
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.gojo_menu_open = false;
-                            this.forge_menu_open = false;
-                            this.branch_menu_open = false;
-                            this.palette_open = false;
-                            this.quick_open_open = false;
-                            this.symbol_picker_open = false;
-                            this.open_view(ViewKind::Dashboard, cx);
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "gojo-chip",
-                            IconName::RefreshCw,
-                            if self.gojo_busy {
-                                "Gojo…".into()
-                            } else {
-                                "Gojo".into()
-                            },
-                            c::accent(),
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.gojo_menu_open = false;
-                            this.forge_menu_open = false;
-                            this.branch_menu_open = false;
-                            this.palette_open = false;
-                            this.quick_open_open = false;
-                            this.symbol_picker_open = false;
-                            this.open_view(ViewKind::Gojo, cx);
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "forge-chip",
-                            IconName::LayoutDashboard,
-                            if self.forge_busy {
-                                "Forge…".into()
-                            } else {
-                                "Forge".into()
-                            },
-                            c::purple(),
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.forge_menu_open = false;
-                            this.gojo_menu_open = false;
-                            this.branch_menu_open = false;
-                            this.palette_open = false;
-                            this.quick_open_open = false;
-                            this.symbol_picker_open = false;
-                            this.open_view(ViewKind::Forge, cx);
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "beads-chip",
-                            IconName::CircleCheck,
-                            "Beads".into(),
-                            c::green(),
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.forge_menu_open = false;
-                            this.gojo_menu_open = false;
-                            this.branch_menu_open = false;
-                            this.palette_open = false;
-                            this.quick_open_open = false;
-                            this.symbol_picker_open = false;
-                            this.open_view(ViewKind::Beads, cx);
-                        })),
-                    )
                     .children(self.update_chip(cx)),
             )
             // Dedicated OS drag & double-click-to-maximize region between left chips and right tools.
@@ -258,17 +170,7 @@ impl Workspace {
                         cx.stop_propagation();
                     })
                     .child(
-                        icon_button(
-                            "quick-open-btn",
-                            IconName::FileText,
-                            "Quick Open File (Ctrl+P)",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_quick_file(window, cx);
-                        })),
-                    )
-                    .child(
-                        icon_button("search", IconName::Search, "Command palette (Ctrl+Shift+P)")
+                        icon_button("search", IconName::Search, "Command Palette (Ctrl+Shift+P)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let opening = !this.palette_open;
                                 this.close_all_overlays(window, cx);
@@ -280,78 +182,27 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
-                    .child(group_divider())
-                    .child(
-                        div()
-                            .radius_control()
-                            .when(self.editor_split_open, |d| d.bg(c::element_selected()))
-                            .child(
-                                icon_button(
-                                    "toggle-split-editor-btn",
-                                    IconName::Frame,
-                                    "Toggle Split Editor Pane (Ctrl+\\)",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_split_editor(window, cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .radius_control()
-                            .when(self.preview_open, |d| d.bg(c::element_selected()))
-                            .child(
-                                icon_button(
-                                    "toggle-preview-btn",
-                                    IconName::Globe,
-                                    "Toggle Split Preview — Web / Image / Markdown (Ctrl+Shift+V)",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_preview(window, cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .radius_control()
-                            .when(self.agent_dock_open, |d| d.bg(c::element_selected()))
-                            .child(
-                                icon_button(
-                                    "toggle-agent-dock",
-                                    IconName::PanelRight,
-                                    "Toggle Agent Panel (Ctrl+Shift+A)",
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
-                            ),
-                    )
-                    .child(group_divider())
                     .child(
                         div()
                             .relative()
+                            .radius_control()
+                            .when(self.title_tools_menu_open, |d| d.bg(c::element_selected()))
                             .child(
                                 icon_button(
-                                    "bell",
-                                    IconName::Bell,
-                                    if errors > 0 {
-                                        "Notifications — errors waiting"
-                                    } else {
-                                        "Notifications"
-                                    },
+                                    "title-tools-menu",
+                                    IconName::LayoutDashboard,
+                                    "Workspace, Layout & Tools",
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        let opening = !this.notifications_open;
+                                        let opening = !this.title_tools_menu_open;
                                         this.close_all_overlays(window, cx);
-                                        this.notifications_open = opening;
+                                        this.title_tools_menu_open = opening;
                                         cx.notify();
                                     },
                                 )),
                             )
-                            .when(errors > 0 || !self.notifications.is_empty(), |d| {
+                            .when(errors > 0, |d| {
                                 d.child(
                                     div()
                                         .absolute()
@@ -359,33 +210,9 @@ impl Workspace {
                                         .right(px(2.))
                                         .size(px(6.))
                                         .rounded_full()
-                                        .bg(if errors > 0 { c::red() } else { c::accent() }),
+                                        .bg(c::red()),
                                 )
                             }),
-                    )
-                    .child(
-                        div()
-                            .id("avatar")
-                            .size(px(22.))
-                            .rounded_full()
-                            .bg(c::purple())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_meta()
-                            .font_semibold()
-                            .text_color(c::bg())
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_view(ViewKind::Settings, cx)
-                                }),
-                            )
-                            .child("C"),
                     ),
             );
 
@@ -481,6 +308,22 @@ impl Workspace {
         let mode = self.sidebar_mode;
         let sidebar_on =
             |m: SidebarMode| !self.view.is_studio_panel() && self.sidebar_open && mode == m;
+        let more_studio_active = self.activity_more_menu_open
+            || matches!(
+                self.view,
+                ViewKind::Kanban
+                    | ViewKind::Automations
+                    | ViewKind::Bots
+                    | ViewKind::Team
+                    | ViewKind::Memory
+            );
+        let more_badge = self
+            .board_badge()
+            .or_else(|| self.automations_badge())
+            .or_else(|| self.bots_badge())
+            .or_else(|| self.team_badge())
+            .or_else(|| self.memory_badge())
+            .map(|_| "•".to_owned());
         v_flex()
             .w(ACTIVITY_BAR_WIDTH)
             .h_full()
@@ -489,6 +332,16 @@ impl Workspace {
             .bg(c::activity_bar())
             .border_r_1()
             .border_color(c::border())
+            .child(
+                activity_item(
+                    "activity-dashboard",
+                    IconName::LayoutDashboard,
+                    "Dashboard",
+                    self.view == ViewKind::Dashboard,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Dashboard, cx))),
+            )
             .child(
                 activity_item(
                     "activity-explorer",
@@ -558,7 +411,37 @@ impl Workspace {
                     cx.notify();
                 })),
             )
+            .child(
+                activity_item(
+                    "activity-git",
+                    IconName::Replace,
+                    "Source Control (Ctrl+Shift+G)",
+                    self.view == ViewKind::Diff,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Diff, cx))),
+            )
             .child(div().mx_2p5().my_1().h(px(1.)).bg(c::border()))
+            .child(
+                activity_item(
+                    "activity-beads",
+                    IconName::CircleCheck,
+                    "Velum Beads",
+                    self.view == ViewKind::Beads,
+                    self.beads_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx))),
+            )
+            .child(
+                activity_item(
+                    "activity-gojo",
+                    IconName::Frame,
+                    "Gojo (Roblox Studio)",
+                    self.view == ViewKind::Gojo,
+                    self.gojo_badge(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Gojo, cx))),
+            )
             .child(
                 activity_item(
                     "activity-colab",
@@ -568,36 +451,6 @@ impl Workspace {
                     self.colab_badge(cx),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Colab, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-forge",
-                    IconName::Inspector,
-                    "Velum Forge (Live 3D Studio)",
-                    self.view == ViewKind::Forge,
-                    self.forge_badge(cx),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Forge, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-gojo",
-                    IconName::Frame,
-                    "Gojo (Live Roblox Studio)",
-                    self.view == ViewKind::Gojo,
-                    self.gojo_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Gojo, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-beads",
-                    IconName::CircleCheck,
-                    "Velum Beads (Rust Gas Town)",
-                    self.view == ViewKind::Beads,
-                    self.beads_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx))),
             )
             .child(
                 activity_item(
@@ -611,75 +464,30 @@ impl Workspace {
             )
             .child(
                 activity_item(
-                    "activity-git",
-                    IconName::Replace,
-                    "Source Control (Ctrl+Shift+G)",
-                    self.view == ViewKind::Diff,
-                    None,
+                    "activity-more",
+                    IconName::Ellipsis,
+                    "More Studios (Kanban, Automations, Bots, Team, Memory, Forge)",
+                    more_studio_active,
+                    more_badge,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Diff, cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let opening = !this.activity_more_menu_open;
+                    this.close_all_overlays(window, cx);
+                    this.activity_more_menu_open = opening;
+                    cx.notify();
+                })),
             )
-            .child(
-                activity_item(
-                    "activity-kanban",
-                    IconName::LayoutDashboard,
-                    "Kanban Board",
-                    self.view == ViewKind::Kanban,
-                    self.board_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Kanban, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-automations",
-                    IconName::Settings2,
-                    "Routines & Automations",
-                    self.view == ViewKind::Automations,
-                    self.automations_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Automations, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-bots",
-                    IconName::Bot,
-                    "Bots",
-                    self.view == ViewKind::Bots,
-                    self.bots_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Bots, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-team",
-                    IconName::User,
-                    "Team Room",
-                    self.view == ViewKind::Team,
-                    self.team_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Team, cx))),
-            )
-            .child(
-                activity_item(
-                    "activity-memory",
-                    IconName::BookOpen,
-                    "Memory",
-                    self.view == ViewKind::Memory,
-                    self.memory_badge(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Memory, cx))),
-            )
+            .child(div().flex_1())
             .child(
                 activity_item(
                     "activity-extensions",
                     IconName::Globe,
-                    "Velum Market & Extensions (Ctrl+Shift+X)",
+                    "Extensions (Ctrl+Shift+X)",
                     self.view == ViewKind::Extensions,
                     self.extensions_badge(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Extensions, cx))),
             )
-            .child(div().flex_1())
             .child(
                 activity_item(
                     "activity-settings",
@@ -1071,20 +879,42 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_agent_dock(cx))),
             )
-            .child(
-                icon_button("status-bell", IconName::Bell, "Notifications").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.notifications_open = !this.notifications_open;
-                        this.palette_open = false;
-                        this.quick_open_open = false;
-                        cx.notify();
-                    },
-                )),
-            )
+            .child({
+                let bell_errors = self.notifications.iter().filter(|n| n.error).count();
+                div()
+                    .relative()
+                    .child(
+                        icon_button(
+                            "status-bell",
+                            IconName::Bell,
+                            if bell_errors > 0 {
+                                "Notifications — errors waiting"
+                            } else {
+                                "Notifications"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let opening = !this.notifications_open;
+                            this.close_all_overlays(window, cx);
+                            this.notifications_open = opening;
+                            cx.notify();
+                        })),
+                    )
+                    .when(bell_errors > 0 || !self.notifications.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(2.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if bell_errors > 0 {
+                                    c::red()
+                                } else {
+                                    c::accent()
+                                }),
+                        )
+                    })
+            })
     }
-}
-
-/// A thin vertical rule between groups of title-bar buttons.
-fn group_divider() -> Div {
-    div().w(px(1.)).h(px(16.)).mx_1().bg(c::border())
 }

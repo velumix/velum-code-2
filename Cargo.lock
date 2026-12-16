@@ -78,6 +78,90 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-bridge-discord"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "async-trait",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "agent-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "agent-provider-antigravity"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "agent-provider-codex"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "agent-provider-muse"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "async-trait",
+ "bytes",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "agent-ui-gpui"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "futures",
+ "gpui-component",
+ "gpui-pre",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6174,6 +6258,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -6185,12 +6270,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots",
 ]
@@ -8448,6 +8535,7 @@ dependencies = [
  "tower",
  "url",
  "uuid",
+ "velum-testkit",
  "vt100",
  "windows 0.61.3",
 ]
@@ -8456,6 +8544,12 @@ dependencies = [
 name = "velum-code-2"
 version = "2.53.0"
 dependencies = [
+ "agent-bridge-discord",
+ "agent-core",
+ "agent-provider-antigravity",
+ "agent-provider-codex",
+ "agent-provider-muse",
+ "agent-ui-gpui",
  "alacritty_terminal",
  "anyhow",
  "bytemuck",
@@ -8481,12 +8575,24 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tobj",
+ "tokio",
  "tray-icon",
  "velum-code",
+ "velum-testkit",
  "wgpu",
  "windows 0.61.3",
  "wry",
  "zip",
+]
+
+[[package]]
+name = "velum-testkit"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -9797,6 +9903,15 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "xxhash-rust"

@@ -7,8 +7,11 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - ".cargo/**"
       - "app/**"
       - "backend/**"
+      - "crates/**"
+      - "xtask/**"
       - ".github/workflows/ci.yml"
   pull_request:
     branches: ["main"]
@@ -16,8 +19,11 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - ".cargo/**"
       - "app/**"
       - "backend/**"
+      - "crates/**"
+      - "xtask/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
@@ -67,6 +73,14 @@ jobs:
         shell: pwsh
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit tests (workspace)
+      - name: Run tiered test system (unit, contracts, smoke)
         shell: pwsh
-        run: cargo test --workspace
+        run: cargo test-sys --tier all
+
+      - name: Publish test system summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path "target/test-reports/latest.md") {
+            Get-Content "target/test-reports/latest.md" >> $env:GITHUB_STEP_SUMMARY
+          }

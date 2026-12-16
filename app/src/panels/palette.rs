@@ -69,7 +69,7 @@ enum PaletteItem {
     SelectKernel,
     NewColabNotebook,
     OpenColabWeb,
-    PullForgeUpdate,
+    OpenForgeExtension,
     ReplayOpeningAnimation,
     ExtCommand(String),
 }
@@ -446,14 +446,9 @@ impl Workspace {
             PaletteItem::Show(ViewKind::Colab),
         );
         push(
-            "Velum Forge: Open Live 3D AI Mission Control Studio".into(),
+            "Velum Forge: Open 3D Studio (Extension)".into(),
             "Forge",
-            PaletteItem::Show(ViewKind::Forge),
-        );
-        push(
-            "Velum Forge: Pull Latest Update from GitHub (velumix/velum-forge)".into(),
-            "Forge",
-            PaletteItem::PullForgeUpdate,
+            PaletteItem::OpenForgeExtension,
         );
         push(
             "Gojo: Open Live Roblox Studio Dashboard".into(),
@@ -618,10 +613,7 @@ impl Workspace {
             PaletteItem::SelectKernel => self.open_kernel_picker(window, cx),
             PaletteItem::NewColabNotebook => self.create_new_colab_notebook(window, cx),
             PaletteItem::OpenColabWeb => self.open_colab_in_split_preview(window, cx),
-            PaletteItem::PullForgeUpdate => {
-                self.show_view(ViewKind::Forge, cx);
-                self.forge.update(cx, |f, cx| f.pull_github_update(cx));
-            }
+            PaletteItem::OpenForgeExtension => self.open_forge_extension(cx),
             PaletteItem::ReplayOpeningAnimation => self.replay_opening_animation(cx),
             PaletteItem::ExtCommand(cmd) => self.ext_host.execute_command(cmd),
         }

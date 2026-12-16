@@ -11,7 +11,15 @@ use std::{
 };
 
 const EFFORTS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 #[derive(Clone, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]

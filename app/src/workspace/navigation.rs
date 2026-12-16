@@ -338,6 +338,8 @@ impl Workspace {
         if self.workspace_menu_open {
             self.branch_menu_open = false;
             self.gojo_menu_open = false;
+            self.title_tools_menu_open = false;
+            self.activity_more_menu_open = false;
             self.palette_open = false;
             self.quick_open_open = false;
             self.symbol_picker_open = false;
@@ -439,13 +441,15 @@ impl Workspace {
             || self.problems_open
             || self.branch_menu_open
             || self.gojo_menu_open
-            || self.forge_menu_open
+            || self.title_tools_menu_open
+            || self.activity_more_menu_open
             || self.workspace_menu_open
             || self.notifications_open
             || self.more_menu
             || self.thread_picker_open
             || self.chat_title_editing
             || self.model_menu
+            || self.usage_menu
             || self.skills_menu
             || self.kernel_picker_open
             || self.ext_quick_pick.is_some()
@@ -467,7 +471,8 @@ impl Workspace {
         self.problems_open = false;
         self.branch_menu_open = false;
         self.gojo_menu_open = false;
-        self.forge_menu_open = false;
+        self.title_tools_menu_open = false;
+        self.activity_more_menu_open = false;
         self.workspace_menu_open = false;
         self.notifications_open = false;
         self.more_menu = false;
@@ -475,6 +480,7 @@ impl Workspace {
         self.chat_title_editing = false;
         self.cancel_ext_host_modals(window, cx);
         self.model_menu = false;
+        self.usage_menu = false;
         self.skills_menu = false;
         self.modal_selected_index = 0;
         self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
@@ -504,10 +510,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.bootstrap.is_active() {
-            if matches!(
-                event.keystroke.key.as_str(),
-                "escape" | "space" | "enter"
-            ) {
+            if matches!(event.keystroke.key.as_str(), "escape" | "space" | "enter") {
                 self.skip_bootstrap(cx);
             }
             cx.stop_propagation();

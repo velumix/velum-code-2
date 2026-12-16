@@ -10,7 +10,6 @@ mod chrome;
 mod colab;
 mod editor_ops;
 mod extensions;
-mod forge;
 mod github;
 mod gojo;
 mod navigation;
@@ -559,6 +558,7 @@ pub(crate) fn spinner(id: impl Into<ElementId>, color: Hsla) -> AnimationElement
 }
 
 const CATALOG_CACHE_TTL_SECS: u64 = 6 * 3600;
+const CATALOG_CACHE_VERSION: u32 = 2;
 static CATALOG_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static CATALOG_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -617,7 +617,9 @@ pub(crate) fn load_catalog_cache_from(
             let mut catalogs = HashMap::with_capacity(file.entries.len());
             let mut stale = HashSet::new();
             for (provider, entry) in file.entries {
-                if now_unix.saturating_sub(entry.saved_at_unix) >= CATALOG_CACHE_TTL_SECS {
+                if file.version < CATALOG_CACHE_VERSION
+                    || now_unix.saturating_sub(entry.saved_at_unix) >= CATALOG_CACHE_TTL_SECS
+                {
                     stale.insert(provider);
                 }
                 catalogs.insert(provider, entry.catalog);
@@ -681,9 +683,10 @@ pub(crate) fn save_catalog_entry_at(
                 })
         })
         .unwrap_or_else(|| CatalogCacheFile {
-            version: 1,
+            version: CATALOG_CACHE_VERSION,
             entries: HashMap::new(),
         });
+    cache.version = CATALOG_CACHE_VERSION;
     cache.entries.insert(
         provider,
         CachedCatalogEntry {
@@ -714,6 +717,7 @@ pub(crate) fn reasoning_label(effort: &str) -> SharedString {
         "xhigh" => "Extra High".into(),
         "max" => "Max".into(),
         "ultra" => "Ultra".into(),
+        "persistent" => "Persistent".into(),
         "" => "Default".into(),
         other => other.to_owned().into(),
     }
@@ -728,7 +732,79 @@ pub(crate) fn reasoning_description(effort: &str) -> &'static str {
         "high" => "Deep multi-step reasoning for complex refactors and debugging.",
         "xhigh" => "Extended reasoning budget for tough architecture & edge cases.",
         "max" | "ultra" => "Maximum reasoning depth before answering.",
+        "persistent" => "Keep working autonomously on long-running tasks.",
         _ => "Provider-defined reasoning effort level.",
+    }
+}
+
+pub(crate) fn remaining_percent(utilization: f64) -> u64 {
+    ((1.0 - utilization).clamp(0.0, 1.0) * 100.0).round() as u64
+}
+
+pub(crate) fn format_reset_countdown(resets_at_secs: i64, now_secs: i64) -> Option<String> {
+    if resets_at_secs <= 0 {
+        return None;
+    }
+    let delta = resets_at_secs.saturating_sub(now_secs);
+    if delta <= 60 {
+        return Some("soon".into());
+    }
+    let mins = delta / 60;
+    let hours = mins / 60;
+    let days = hours / 24;
+    if days > 0 {
+        let rem_h = hours % 24;
+        if rem_h > 0 {
+            Some(format!("in {days}d {rem_h}h"))
+        } else {
+            Some(format!("in {days}d"))
+        }
+    } else if hours > 0 {
+        let rem_m = mins % 60;
+        if rem_m > 0 {
+            Some(format!("in {hours}h {rem_m}m"))
+        } else {
+            Some(format!("in {hours}h"))
+        }
+    } else {
+        Some(format!("in {mins}m"))
+    }
+}
+
+pub(crate) fn window_matches_model(
+    window: &crate::backend::LimitWindow,
+    provider: Provider,
+    model_id: &str,
+) -> bool {
+    let Some(group) = window.group.as_deref() else {
+        return true;
+    };
+    if provider != Provider::Antigravity || model_id.is_empty() {
+        return true;
+    }
+    let g = group.to_ascii_lowercase();
+    let m = model_id.to_ascii_lowercase();
+    if m.starts_with("gemini") || m.contains("orchestrator") {
+        g.contains("gemini")
+    } else if m.starts_with("claude") || m.starts_with("gpt") {
+        g.contains("claude") || g.contains("gpt")
+    } else {
+        true
+    }
+}
+
+pub(crate) fn short_window_label(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("five") || lower == "5h" || lower.contains("5-hour") {
+        "5h".into()
+    } else if lower.contains("seven") || lower.contains("week") || lower == "7d" {
+        "7d".into()
+    } else if lower.contains("daily") || lower == "24h" || lower == "1d" {
+        "24h".into()
+    } else if name.trim().is_empty() {
+        "Quota".into()
+    } else {
+        name.trim().to_owned()
     }
 }
 
@@ -797,7 +873,8 @@ pub(crate) fn same_workspace(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::same_workspace;
+    use super::{format_reset_countdown, remaining_percent, same_workspace, window_matches_model};
+    use crate::backend::Provider;
 
     #[test]
     fn workspace_spellings_compare_equal() {
@@ -805,5 +882,64 @@ mod tests {
         assert!(same_workspace("\\\\?\\C:\\Work\\Repo", "C:\\Work\\Repo"));
         assert!(!same_workspace("C:\\Work\\Repo", "C:\\Work\\Other"));
         assert!(!same_workspace("", "C:\\Work\\Repo"));
+    }
+
+    #[test]
+    fn formats_remaining_percent_and_reset_countdown() {
+        assert_eq!(remaining_percent(0.05), 95);
+        assert_eq!(remaining_percent(0.282), 72);
+        assert_eq!(remaining_percent(1.2), 0);
+        assert_eq!(remaining_percent(-0.1), 100);
+        assert_eq!(format_reset_countdown(1000, 960).as_deref(), Some("soon"));
+        assert_eq!(
+            format_reset_countdown(1000 + 45 * 60, 1000).as_deref(),
+            Some("in 45m")
+        );
+        assert_eq!(
+            format_reset_countdown(1000 + 4 * 3600 + 55 * 60, 1000).as_deref(),
+            Some("in 4h 55m")
+        );
+        assert_eq!(
+            format_reset_countdown(1000 + 3 * 86400 + 9 * 3600, 1000).as_deref(),
+            Some("in 3d 9h")
+        );
+    }
+
+    #[test]
+    fn matches_antigravity_quota_group_to_model() {
+        let gemini = crate::backend::LimitWindow {
+            name: "Weekly".into(),
+            utilization: Some(0.28),
+            resets_at: None,
+            group: Some("Gemini Models".into()),
+            window_minutes: Some(10_080),
+        };
+        let third_party = crate::backend::LimitWindow {
+            name: "Weekly".into(),
+            utilization: Some(0.0),
+            resets_at: None,
+            group: Some("Claude and GPT models".into()),
+            window_minutes: Some(10_080),
+        };
+        assert!(window_matches_model(
+            &gemini,
+            Provider::Antigravity,
+            "gemini-4-neon-high"
+        ));
+        assert!(!window_matches_model(
+            &third_party,
+            Provider::Antigravity,
+            "gemini-4-neon-high"
+        ));
+        assert!(window_matches_model(
+            &third_party,
+            Provider::Antigravity,
+            "claude-opus-5-5-high"
+        ));
+        assert!(window_matches_model(
+            &gemini,
+            Provider::Codex,
+            "gpt-6.3-astra"
+        ));
     }
 }

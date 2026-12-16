@@ -1,6 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["backend", "app"]
+members = [
+    "backend",
+    "app",
+    "crates/agent-core",
+    "crates/agent-provider-codex",
+    "crates/agent-provider-antigravity",
+    "crates/agent-provider-muse",
+    "crates/agent-ui-gpui",
+    "crates/agent-bridge-discord",
+    "crates/testkit",
+    "xtask",
+]
 default-members = ["app"]
 
 [profile.release]

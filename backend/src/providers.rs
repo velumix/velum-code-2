@@ -1,8 +1,11 @@
 //! Provider identities are fixed; shell commands never come from the web client.
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{LazyLock, Mutex},
+    time::UNIX_EPOCH,
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Hash, Debug)]
@@ -85,6 +88,49 @@ impl Provider {
         paths.push(crate::pty::home_dir().join(".local/bin"));
         // MiMo Code's installer drops `mimo.exe` here without touching PATH.
         paths.push(crate::pty::home_dir().join(".mimocode/bin"));
+        if self == Self::Codex {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            let mut push_unique = |candidate: PathBuf| {
+                if !candidate.is_file() {
+                    return;
+                }
+                let duplicate = candidates.iter().any(|existing| {
+                    if cfg!(windows) {
+                        existing
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&candidate.to_string_lossy())
+                    } else {
+                        existing == &candidate
+                    }
+                });
+                if !duplicate {
+                    candidates.push(candidate);
+                }
+            };
+            if let Some(explicit) = std::env::var_os("CODEX_CLI_PATH") {
+                push_unique(PathBuf::from(explicit));
+            }
+            #[cfg(windows)]
+            if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("OpenAI.Codex_") {
+                        push_unique(entry.path().join("app/resources/codex.exe"));
+                    }
+                }
+            }
+            let extensions = if cfg!(windows) {
+                vec![".exe", ".cmd", ".bat", ".com", ".ps1", ""]
+            } else {
+                vec![""]
+            };
+            for dir in paths {
+                for extension in &extensions {
+                    push_unique(dir.join(format!("{}{extension}", self.command())));
+                }
+            }
+            return select_best_codex_binary(candidates);
+        }
         if self == Self::Hermes {
             if let Some(local) = std::env::var_os("LOCALAPPDATA") {
                 paths.push(PathBuf::from(&local).join("Microsoft/WindowsApps"));
@@ -520,9 +566,128 @@ fn resolve_native_muse_binary(shim: &Path) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CodexVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    /// Stable releases rank ahead of prereleases of the same major.minor.patch.
+    stable: bool,
+    prerelease: u64,
+}
+
+fn parse_codex_version(output: &str) -> Option<CodexVersion> {
+    let token = output
+        .split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let (core, pre) = match token.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (token, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let prerelease = pre
+        .and_then(|p| p.rsplit('.').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(CodexVersion {
+        major,
+        minor,
+        patch,
+        stable: pre.is_none(),
+        prerelease,
+    })
+}
+
+static CODEX_VERSION_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64), Option<CodexVersion>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn probe_codex_version(path: &Path) -> Option<CodexVersion> {
+    let modified = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), modified);
+    if let Some(cached) = CODEX_VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return cached;
+    }
+    let mut cmd = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(path);
+        c
+    } else {
+        Command::new(path)
+    };
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let parsed = cmd
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| parse_codex_version(&text));
+    CODEX_VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, parsed);
+    parsed
+}
+
+/// Prefer the newest installed Codex binary when both a standalone CLI and the
+/// Microsoft Store Codex Desktop package (`WindowsApps\OpenAI.Codex_*`) exist.
+fn select_best_codex_binary(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    let mut best_ix = 0usize;
+    let mut best_ver = probe_codex_version(&candidates[0]);
+    for (ix, candidate) in candidates.iter().enumerate().skip(1) {
+        let ver = probe_codex_version(candidate);
+        if ver > best_ver {
+            best_ver = ver;
+            best_ix = ix;
+        }
+    }
+    candidates.into_iter().nth(best_ix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parses_and_orders_codex_versions() {
+        let old = parse_codex_version("codex-cli 0.157.0").unwrap();
+        let alpha = parse_codex_version("codex-cli 0.178.0-alpha.5").unwrap();
+        let alpha6 = parse_codex_version("codex-cli 0.178.0-alpha.6").unwrap();
+        let stable = parse_codex_version("codex-cli 0.178.0").unwrap();
+        assert!(alpha > old);
+        assert!(alpha6 > alpha);
+        assert!(stable > alpha6);
+        assert!(parse_codex_version("not a version").is_none());
+    }
     #[test]
     fn resolves_native_muse_binary_beside_cmd_shim() {
         let dir = std::env::temp_dir().join(format!("velum-muse-shim-{}", uuid::Uuid::new_v4()));

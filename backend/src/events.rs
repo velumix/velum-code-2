@@ -30,7 +30,8 @@ pub struct TodoItem {
 }
 
 /// One subscription usage window reported by a signed-in provider account,
-/// such as Claude's five-hour and seven-day limits.
+/// such as Claude's five-hour and seven-day limits, Codex's primary/secondary
+/// windows, or Antigravity's model-group quota buckets.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LimitWindow {
     pub name: String,
@@ -40,6 +41,12 @@ pub struct LimitWindow {
     /// Unix seconds when the window resets, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<i64>,
+    /// Optional model group this limit applies to (e.g. "Gemini Models").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional window duration in minutes (e.g. 300 for 5h, 10080 for 7d).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

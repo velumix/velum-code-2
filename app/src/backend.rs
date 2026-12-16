@@ -18,7 +18,7 @@ pub use velum_code_lib::headless::{
     KanbanRequest, LearningEvent, LimitWindow, MarketItem, MarketKind, MemoryRequest, MemoryView,
     NewInfo, PluginCatalogView, PluginInstalled, PluginPreview, ProfileMemoryOp,
     ProfileMemorySnapshot, ProfileMemoryTarget, Provider, ProviderAccountStatus,
-    ProviderAuthOverview, ProviderInfo, QueueMessage, QueueRequest, QueueSnapshot,
+    ProviderAuthOverview, ProviderInfo, ProviderQuota, QueueMessage, QueueRequest, QueueSnapshot,
     RemoteInvitation, RemoteStatus, Request, Routine, RoutineDelivery, RoutineRun,
     RoutinesSnapshot, RunOptions, SelfImproveConfig, SelfImproveSnapshot, SelfImproveStats,
     SkillCatalogView, SkillGitHubRepo, SkillInstalled, SkillLocalDraft, SkillPreview, Snapshot,
@@ -161,6 +161,16 @@ pub fn stop(app: &AppHandle, id: &str) -> Result<(), String> {
 /// Model catalog discovery; blocking, so call it from a worker thread.
 pub fn models(provider: Provider) -> Catalog {
     headless::models(provider)
+}
+
+/// Forces fresh model catalog discovery; blocking, so call it from a worker thread.
+pub fn models_refresh(provider: Provider) -> Catalog {
+    headless::models_refresh(provider)
+}
+
+/// Account-level remaining quota/rate-limit windows; blocking, so call it from a worker thread.
+pub fn provider_quota(provider: Provider, refresh: bool) -> ProviderQuota {
+    headless::provider_quota(provider, refresh)
 }
 
 /// Pre-warms a provider CLI and fills its model catalog cache; call from a worker thread.
@@ -949,27 +959,6 @@ pub fn gojo_plugin_installed() -> bool {
 
 pub fn forge_doctor(workspace: &str) -> ForgeDoctorReport {
     headless::forge_doctor(workspace)
-}
-
-pub fn forge_new_asset(
-    workspace: &str,
-    kind: &str,
-    name: &str,
-    detail_tier: &str,
-) -> Result<Value, String> {
-    headless::forge_new_asset(workspace, kind, name, detail_tier)
-}
-
-pub fn forge_run_qa(workspace: &str, asset_script: &str) -> Result<Value, String> {
-    headless::forge_run_qa(workspace, asset_script)
-}
-
-pub fn forge_run_bake(workspace: &str, bake_script: &str) -> Result<Value, String> {
-    headless::forge_run_bake(workspace, bake_script)
-}
-
-pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<Value, String> {
-    headless::forge_sync_skills(app, workspace)
 }
 
 pub fn beads_snapshot(workspace: &str) -> Result<Value, String> {

@@ -1348,6 +1348,68 @@ pub fn show_bead(workspace: &Path, bead_id: &str) -> Result<Value, String> {
     }))
 }
 
+/// Transfer only the pin that the caller saw, without stealing a different
+/// task from the destination agent. A pin without a claim stays unclaimed.
+pub fn handoff_chat_bead(workspace: &Path, id: &str, from: &str, to: &str) -> Result<(), String> {
+    if from.trim().is_empty() || to.trim().is_empty() {
+        return Err("Missing agent identity.".into());
+    }
+    let _guard = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let mut hooks = read_hooks_unlocked(workspace)?;
+    let mut hook = hooks
+        .get(from)
+        .filter(|h| h.bead_id == id)
+        .cloned()
+        .ok_or_else(|| format!("The pin for {from} changed. Refresh Beads first."))?;
+    if let Some(other) = hooks.get(to).filter(|h| h.bead_id != id) {
+        return Err(format!(
+            "{to} is already pinned to {}. Unpin it before switching.",
+            other.bead_id
+        ));
+    }
+    let mut beads = read_beads_unlocked(workspace)?;
+    let bead = beads
+        .iter_mut()
+        .find(|b| b.id == id)
+        .ok_or_else(|| format!("Missing bead {id}."))?;
+    if bead.status == BeadStatus::Closed {
+        return Err(format!("{id} is closed."));
+    }
+    if let Some(owner) = bead.assignee.as_deref() {
+        if owner != from && owner != to {
+            return Err(format!("{id} belongs to {owner}."));
+        }
+    }
+    if from == to {
+        return Ok(());
+    }
+    let original = hooks.clone();
+    hook.agent = to.to_owned();
+    hook.pinned_at = now_iso();
+    hooks.remove(from);
+    hooks.insert(to.to_owned(), hook.clone());
+    write_hooks_unlocked(workspace, &hooks)?;
+    if bead.assignee.as_deref() == Some(from) {
+        bead.assignee = Some(to.to_owned());
+        bead.updated_at = now_iso();
+        if let Err(err) = write_beads_unlocked(workspace, &mut beads) {
+            write_hooks_unlocked(workspace, &original)
+                .map_err(|rollback| format!("{err}. Hook rollback failed: {rollback}"))?;
+            return Err(err);
+        }
+    }
+    touch_agent_unlocked(workspace, from, None, "idle", Some(None), false);
+    touch_agent_unlocked(
+        workspace,
+        to,
+        Some(&hook.role),
+        "working",
+        Some(Some(id.to_owned())),
+        false,
+    );
+    Ok(())
+}
+
 /// Gas Town GUPP Hook: pin a bead + optional branch/worktree/handoff note to an agent identity.
 pub fn pin_hook(
     workspace: &Path,
@@ -2634,6 +2696,55 @@ mod tests {
             .contains("## Velum Beads"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn chat_handoff_preserves_hook_and_rejects_conflicts() {
+        let ws = temp_workspace("handoff");
+        init(&ws, Some("vb")).unwrap();
+        let create = |title: &str| {
+            create_bead(
+                &ws,
+                CreateBeadInput {
+                    title: title.into(),
+                    description: String::new(),
+                    kind: BeadKind::Task,
+                    priority: 1,
+                    parent_id: None,
+                    labels: vec![],
+                    blocked_by: vec![],
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let id = create("First");
+        let other = create("Other");
+        claim_bead(&ws, &id, "claude").unwrap();
+        pin_hook(
+            &ws,
+            "claude",
+            &id,
+            None,
+            Some("feat/test"),
+            None,
+            Some("Continue"),
+        )
+        .unwrap();
+        pin_hook(&ws, "codex", &other, None, None, None, None).unwrap();
+        assert!(handoff_chat_bead(&ws, &id, "claude", "codex").is_err());
+        assert_eq!(check_hook(&ws, "codex").unwrap()["hook"]["bead_id"], other);
+        clear_hook(&ws, "codex").unwrap();
+        handoff_chat_bead(&ws, &id, "claude", "codex").unwrap();
+        assert_eq!(check_hook(&ws, "claude").unwrap()["has_work"], false);
+        let snap = check_hook(&ws, "codex").unwrap();
+        assert_eq!(snap["bead"]["assignee"], "codex");
+        assert_eq!(snap["hook"]["handoff_note"], "Continue");
+        assert_eq!(snap["hook"]["branch"], "feat/test");
+        assert!(handoff_chat_bead(&ws, &id, "claude", "muse").is_err());
+        pin_hook(&ws, "claude", &other, None, None, None, None).unwrap();
+        handoff_chat_bead(&ws, &other, "claude", "muse").unwrap();
+        assert!(check_hook(&ws, "muse").unwrap()["bead"]["assignee"].is_null());
     }
 
     #[test]

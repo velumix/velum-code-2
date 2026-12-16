@@ -559,44 +559,35 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn run_forge_op(
-        &mut self,
-        label: &'static str,
-        work: Box<dyn FnOnce() -> Result<String, String> + Send>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.forge_busy {
-            return;
-        }
-        self.forge_busy = true;
-        self.forge_notice = Some((format!("Running {label}…"), false));
-        cx.notify();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(work());
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
+    /// Launches Velum Forge via the installed `velumix.velum-forge` VSX extension
+    /// rather than a conflicting built-in panel/server. Falls back to opening
+    /// Extensions if the extension is not installed or enabled yet.
+    pub(crate) fn open_forge_extension(&mut self, cx: &mut Context<Self>) {
+        let has_cmd = self
+            .ext_commands
+            .iter()
+            .any(|c| c == "velumForge.openDashboard");
+        let ext_enabled = self
+            .installed_extensions
+            .iter()
+            .find(|e| {
+                e.id.eq_ignore_ascii_case("velumix.velum-forge")
+                    || e.id.eq_ignore_ascii_case("velum-forge")
+            })
+            .map(|e| e.enabled);
+        if has_cmd || ext_enabled == Some(true) {
+            self.ext_host
+                .execute_command("velumForge.openDashboard".into());
+        } else {
+            self.open_view(crate::ViewKind::Extensions, cx);
+            let msg = if ext_enabled.is_some() {
+                "Velum Forge extension is installed but disabled — enable it in Extensions."
+            } else {
+                "Install the Velum Forge extension in Extensions to open 3D Studio."
             };
-            let _ = this.update(cx, |this, cx| {
-                this.forge_busy = false;
-                match result {
-                    Ok(msg) => {
-                        this.forge_notice = Some((msg.clone(), false));
-                        this.toast(msg, crate::workspace::ToastKind::Success, cx);
-                        this.refresh_forge_status(cx);
-                        this.load_velum_skills(cx);
-                    }
-                    Err(err) => {
-                        this.forge_notice = Some((err.clone(), true));
-                        this.toast(err, crate::workspace::ToastKind::Error, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+            self.toast(msg, crate::workspace::ToastKind::Info, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_theme(&mut self, theme: palette::AppTheme, cx: &mut Context<Self>) {

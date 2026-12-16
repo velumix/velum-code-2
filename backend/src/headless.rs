@@ -30,6 +30,7 @@ pub use crate::provider_auth::{
     ClaudeAuthStatus, CodexAuthStatus, ProviderAccountStatus, Snapshot as AuthSnapshot,
 };
 pub use crate::provider_models::{Catalog, Model, RunOptions};
+pub use crate::provider_usage::ProviderQuota;
 pub use crate::providers::Provider;
 pub use crate::remote::{Invitation as RemoteInvitation, Status as RemoteStatus};
 pub use crate::runner::NewInfo;
@@ -168,6 +169,16 @@ pub fn models(provider: Provider) -> Catalog {
     crate::provider_models::catalog(provider, false)
 }
 
+/// Forces a fresh model catalog discovery, bypassing the in-memory cache. Blocking: call from a worker.
+pub fn models_refresh(provider: Provider) -> Catalog {
+    crate::provider_models::catalog(provider, true)
+}
+
+/// Account-level remaining usage & rate-limit windows for a provider. Blocking: call from a worker.
+pub fn provider_quota(provider: Provider, refresh: bool) -> ProviderQuota {
+    crate::provider_usage::provider_quota(provider, refresh)
+}
+
 /// Pre-warms a provider CLI and populates the model catalog cache. Blocking: call from a worker.
 pub fn warmup(provider: Provider) -> Catalog {
     let _ = crate::provider_models::warmup(provider);
@@ -227,6 +238,11 @@ pub fn send(app: &AppHandle, id: &str, prompt: &str, yolo: bool) -> Result<(), S
 
 pub fn stop(app: &AppHandle, id: &str) -> Result<(), String> {
     crate::runner::agent_stop(app.clone(), app.state(), id.to_owned())
+}
+
+/// Drop an unused session when a provider handoff fails before its first turn.
+pub fn discard_new_session(app: &AppHandle, id: &str) -> Result<(), String> {
+    crate::runner::agent_destroy(app.clone(), app.state(), id.to_owned())
 }
 
 /// Runs backend teardown (flushes history, stops remote tunnels, cleans up

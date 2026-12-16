@@ -26,6 +26,8 @@ impl Workspace {
         };
         self.view_gen = self.view_gen.wrapping_add(1);
         self.panel_error = None;
+        self.title_tools_menu_open = false;
+        self.activity_more_menu_open = false;
         match self.view {
             ViewKind::Dashboard => {
                 self.refresh_forge_status(cx);
@@ -33,7 +35,6 @@ impl Workspace {
                 self.load_velum_skills(cx);
             }
             ViewKind::Colab => self.refresh_colab_hub(cx),
-            ViewKind::Forge => self.open_forge_view(cx),
             ViewKind::Gojo => self.open_gojo_view(cx),
             ViewKind::Beads => self.open_beads_view(cx),
             ViewKind::GitHub => self.load_github_hub(cx),
@@ -136,7 +137,114 @@ impl Workspace {
                 });
             })
             .detach();
+            if matches!(
+                provider,
+                Provider::Codex | Provider::Antigravity | Provider::Muse
+            ) {
+                self.ensure_provider_quota(provider, false, cx);
+            }
         }
+    }
+
+    /// Fetches account-level remaining usage & quota windows for `provider` off
+    /// the UI thread. When `force` is false, reuses snapshots fetched within 60s.
+    pub(crate) fn ensure_provider_quota(
+        &mut self,
+        provider: Provider,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force {
+            if let Some(existing) = self.provider_quotas.get(&provider) {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if now_ms.saturating_sub(existing.fetched_at_ms) < 60_000
+                    && existing.status != "error"
+                {
+                    return;
+                }
+            }
+        }
+        if !self.provider_quota_loading.insert(provider) {
+            return;
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend::provider_quota(provider, force));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(quota) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.provider_quota_loading.remove(&provider);
+                // Preserve live mid-turn rate-limit windows (e.g. Claude) when
+                // passive quota probing returns an empty window list.
+                let keep_live = quota.windows.is_empty()
+                    && this
+                        .provider_quotas
+                        .get(&provider)
+                        .is_some_and(|prev| !prev.windows.is_empty());
+                if !keep_live {
+                    this.provider_quotas.insert(provider, quota);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Forces a fresh model catalog and remaining-usage fetch for `provider`.
+    pub(crate) fn refresh_catalog_and_quota(
+        &mut self,
+        provider: Provider,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog_stale.insert(provider);
+        if self.catalog_loading.insert(provider) {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(backend::models_refresh(provider));
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(catalog) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.catalog_loading.remove(&provider);
+                    if !catalog.models.is_empty() {
+                        this.catalog_stale.remove(&provider);
+                        this.catalogs.insert(provider, catalog.clone());
+                        std::thread::spawn(move || save_catalog_entry(provider, catalog));
+                    } else {
+                        this.catalogs.insert(provider, catalog);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.ensure_provider_quota(provider, true, cx);
+        cx.notify();
+    }
+
+    /// Effective quota windows for `provider`, combining live thread rate-limit
+    /// updates with the latest provider-level account quota snapshot.
+    pub(crate) fn effective_quota_windows(
+        &self,
+        provider: Provider,
+    ) -> Vec<backend::LimitWindow> {
+        if let Some(thread) = self.threads.get(self.active) {
+            if thread.provider == provider && !thread.rate_limits.is_empty() {
+                return thread.rate_limits.clone();
+            }
+        }
+        self.provider_quotas
+            .get(&provider)
+            .map(|q| q.windows.clone())
+            .unwrap_or_default()
     }
 
     /// Starts model discovery for a provider if its catalog is missing or stale.
@@ -548,7 +656,7 @@ impl Workspace {
                 true
             }
             "/forge" if rest.is_empty() => {
-                self.show_view(ViewKind::Forge, cx);
+                self.open_forge_extension(cx);
                 true
             }
             "/gojo" if rest.is_empty() => {
@@ -1371,7 +1479,35 @@ impl Workspace {
                 cx.notify();
             }
             Update::RateLimit { windows } => {
-                self.threads[ix].rate_limits = windows;
+                let provider = self.threads[ix].provider;
+                self.threads[ix].rate_limits = windows.clone();
+                if !windows.is_empty() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let entry = self
+                        .provider_quotas
+                        .entry(provider)
+                        .or_insert_with(|| backend::ProviderQuota {
+                            provider,
+                            ..Default::default()
+                        });
+                    let max_util = windows
+                        .iter()
+                        .filter_map(|w| w.utilization)
+                        .fold(0.0_f64, f64::max);
+                    entry.status = if max_util >= 0.995 {
+                        "limited".into()
+                    } else if max_util >= 0.75 {
+                        "warning".into()
+                    } else {
+                        "ok".into()
+                    };
+                    entry.windows = windows;
+                    entry.note = None;
+                    entry.fetched_at_ms = now_ms;
+                }
                 cx.notify();
             }
             Update::Todos(items) => {
@@ -1422,6 +1558,13 @@ impl Workspace {
                 }
                 // Pull any files the agent edited on disk into unmodified tabs & Explorer,
                 // and refresh the live Beads graph so claims/closes/memories appear in Chat.
+                let finished_provider = self.threads[ix].provider;
+                if matches!(
+                    finished_provider,
+                    Provider::Codex | Provider::Antigravity | Provider::Muse
+                ) {
+                    self.ensure_provider_quota(finished_provider, true, cx);
+                }
                 self.sync_disk_changes(None, cx);
                 self.refresh_beads_hub(cx);
                 if let Some(target_ref) = self.inline_edit_pending_ref.take() {
@@ -1681,7 +1824,12 @@ impl Workspace {
             }
         }
         // Future conversations inherit the choice only on their own provider.
-        if provider == self.provider {
+        if provider == self.provider
+            && self
+                .threads
+                .get(self.active)
+                .is_none_or(|t| t.active_bead_id.is_none())
+        {
             self.options = options.clone();
             self.save_shell_preferences();
         }
@@ -1724,7 +1872,12 @@ impl Workspace {
                 return;
             }
         }
-        if provider == self.provider {
+        if provider == self.provider
+            && self
+                .threads
+                .get(self.active)
+                .is_none_or(|t| t.active_bead_id.is_none())
+        {
             self.options = options.clone();
             self.save_shell_preferences();
         }
@@ -1734,27 +1887,134 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Switches provider for new conversations. A conversation's provider is
-    /// fixed (as in the WebView app), so picking a different one starts a
-    /// fresh thread on it; the unified selector stays open so its models load live.
     pub(crate) fn choose_provider(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        self.provider = provider;
-        if self
-            .threads
-            .get(self.active)
-            .is_some_and(|t| t.provider == provider)
-        {
-            self.save_shell_preferences();
+        if provider == self.active_provider() {
             self.ensure_catalog(provider, cx);
-            cx.notify();
             return;
         }
-        // Model choices don't carry across providers.
-        self.options = RunOptions::default();
-        self.save_shell_preferences();
-        self.new_thread(cx);
-        self.ensure_catalog(provider, cx);
-        cx.notify();
+        self.switch_chat_provider(provider, RunOptions::default(), cx);
+    }
+
+    /// Provider sessions cannot resume one another's transcripts. Open the
+    /// destination first, leaving the source usable if the handoff fails.
+    pub(crate) fn switch_chat_provider(
+        &mut self,
+        provider: Provider,
+        options: RunOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .provider_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|p| p.id == provider && !p.installed))
+        {
+            self.toast(
+                format!("Install {} before switching providers.", provider.label()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        let workspace = self.workspace_path();
+        let from = self.active_beads_agent();
+        let to = backend::beads_canonical_agent_id(provider, None);
+        let source = self.threads.get(self.active);
+        let bead = source.and_then(|t| t.active_bead_id.clone());
+        if self.queue_edit.is_some()
+            || (bead.is_some() && source.is_some_and(|t| t.running || !t.queue.items.is_empty()))
+        {
+            self.toast(
+                "Finish the turn and queued messages before moving this task.",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        if bead.is_some() && source.is_some_and(|t| !same_workspace(&workspace, &t.workspace)) {
+            self.toast(
+                "Open the bead’s workspace before switching providers.",
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        let Backend::Ready { app, sessions } = &mut self.backend else {
+            self.toast(
+                "Wait for the agent backend to connect.",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        };
+        *sessions += 1;
+        let id = format!("gpui-{}-{}", std::process::id(), sessions);
+        let session = match backend::new_session(
+            app,
+            &id,
+            Some(workspace.clone()),
+            provider,
+            options.clone(),
+            None,
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                self.toast(err, ToastKind::Error, cx);
+                return;
+            }
+        };
+        let mut next = sample::live_thread(session.id, id, provider, options.clone());
+        next.workspace = session.workspace;
+        if let Some(task) = bead {
+            if let Err(err) = velum_code_lib::beads::handoff_chat_bead(
+                std::path::Path::new(&workspace),
+                &task,
+                &from,
+                &to,
+            ) {
+                if let Some(id) = &next.session {
+                    let _ = velum_code_lib::headless::discard_new_session(app, id);
+                }
+                self.toast(err, ToastKind::Error, cx);
+                return;
+            }
+            for thread in &mut self.threads {
+                if thread.active_bead_id.as_deref() == Some(&task)
+                    && same_workspace(&thread.workspace, &workspace)
+                {
+                    thread.active_bead_id = None;
+                }
+            }
+            next.title = format!("{} · {}", task, provider.label()).into();
+            next.active_bead_id = Some(task.clone());
+            self.toast(
+                format!(
+                    "Moved {task} to {}. Previous messages stay in the original chat.",
+                    provider.label()
+                ),
+                ToastKind::Success,
+                cx,
+            );
+        } else {
+            self.provider = provider;
+            self.options = options;
+            self.save_shell_preferences();
+        }
+        // Copy the draft to the new chat without forwarding past messages.
+        self.persist_active_draft(cx);
+        if let Some(previous) = self.threads.get(self.active) {
+            next.pending_context = previous.pending_context.clone();
+            next.draft = previous.draft.clone();
+        }
+        self.threads.insert(0, next);
+        self.active += 1;
+        self.model_menu = false;
+        let on_board = self.view == ViewKind::Beads;
+        self.select(0, cx);
+        if on_board {
+            self.view = ViewKind::Beads;
+            self.agent_dock_open = true;
+        }
+        self.refresh_beads_hub(cx);
     }
 
     /// Settings-panel provider choice: changes the default for new
@@ -1852,6 +2112,33 @@ impl Workspace {
         String::new()
     }
 
+    /// The effective model ID of the active conversation, resolving the catalog's
+    /// configured or default model when no explicit override was set.
+    pub(crate) fn active_model_id(&self) -> String {
+        let options = self
+            .threads
+            .get(self.active)
+            .map(|t| &t.options)
+            .unwrap_or(&self.options);
+        if !options.model.is_empty() {
+            return options.model.clone();
+        }
+        if let Some(catalog) = self.catalogs.get(&self.active_provider()) {
+            if !catalog.defaults.model.is_empty() {
+                return catalog.defaults.model.clone();
+            }
+            if let Some(model) = catalog
+                .models
+                .iter()
+                .find(|m| m.is_default)
+                .or_else(|| catalog.models.first())
+            {
+                return model.id.clone();
+            }
+        }
+        String::new()
+    }
+
     /// The label of the active conversation's model, from the catalog.
     pub(crate) fn model_label(&self) -> String {
         let options = self
@@ -1859,17 +2146,33 @@ impl Workspace {
             .get(self.active)
             .map(|t| &t.options)
             .unwrap_or(&self.options);
-        if options.model.is_empty() {
+        let catalog = self.catalogs.get(&self.active_provider());
+        let resolved_id = if !options.model.is_empty() {
+            options.model.as_str()
+        } else if let Some(cat) = catalog {
+            if !cat.defaults.model.is_empty() {
+                cat.defaults.model.as_str()
+            } else if let Some(def) = cat
+                .models
+                .iter()
+                .find(|m| m.is_default)
+                .or_else(|| cat.models.first())
+            {
+                return def.label.clone();
+            } else {
+                return "Default model".into();
+            }
+        } else {
             return "Default model".into();
-        }
-        match self.catalogs.get(&self.active_provider()) {
+        };
+        match catalog {
             Some(catalog) => catalog
                 .models
                 .iter()
-                .find(|model| model.id == options.model)
+                .find(|model| model.id == resolved_id)
                 .map(|model| model.label.clone())
-                .unwrap_or_else(|| options.model.clone()),
-            None => options.model.clone(),
+                .unwrap_or_else(|| resolved_id.to_owned()),
+            None => resolved_id.to_owned(),
         }
     }
 
@@ -2005,6 +2308,7 @@ impl Workspace {
             self.persist_active_draft(cx);
         }
         self.active = ix;
+        self.model_preview = None;
         self.todos_expanded = false;
         self.chat_title_editing = false;
         if self.view == ViewKind::Editor {
@@ -2019,6 +2323,7 @@ impl Workspace {
         self.restore_active_draft(cx);
         let provider = self.active_provider();
         self.ensure_catalog(provider, cx);
+        self.ensure_provider_quota(provider, false, cx);
         if self.workspace_path() != self.synced_workspace {
             self.sync_workspace_views(cx);
         }

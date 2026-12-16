@@ -930,6 +930,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_codex_0178_astra_63_with_persistent_and_audio() {
+        let page = json!({"data": [
+            {
+                "id": "gpt-6.3-astra",
+                "model": "gpt-6.3-astra",
+                "displayName": "GPT-6.3-Astra",
+                "description": "Our most capable and intuitive model.",
+                "hidden": false,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"},
+                    {"reasoningEffort": "medium", "description": "Balanced"},
+                    {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"},
+                    {"reasoningEffort": "persistent", "description": "Keep working on long-running tasks"}
+                ],
+                "defaultReasoningEffort": "medium",
+                "inputModalities": ["text", "image", "audio"],
+                "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                "isDefault": true
+            }
+        ], "nextCursor": null});
+        let models = parse_rpc_models(Provider::Codex, &page);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-6.3-astra");
+        assert_eq!(models[0].label, "GPT-6.3-Astra");
+        assert_eq!(
+            models[0].efforts,
+            vec!["low", "medium", "ultra", "persistent"]
+        );
+        assert_eq!(models[0].input_modalities, vec!["text", "image", "audio"]);
+    }
+
+    #[test]
     fn configured_model_kept_when_catalog_empty() {
         let defaults = resolve_defaults(
             &[],

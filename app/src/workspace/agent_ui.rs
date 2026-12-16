@@ -1,6 +1,7 @@
 //! Docked Velum Agent UI: thread toolbar, Provider/Model/Reasoning popovers,
 //! tool approval cards, composer, and agent panel assembly.
 mod composer;
+mod model_picker;
 mod welcome;
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -22,8 +23,9 @@ use crate::status_monitor::{format_duration_compact, format_elapsed_live, ModelP
 use crate::ui::UiStyled as _;
 use crate::workspace::bots::bot_initials;
 use crate::workspace::{
-    dot, format_tokens, icon_button, menu_note, pulse_dot, reasoning_description, reasoning_label,
-    relative_time, request_button, spinner,
+    dot, format_reset_countdown, format_tokens, icon_button, menu_note, pulse_dot,
+    reasoning_description, reasoning_label, relative_time, remaining_percent, request_button,
+    short_window_label, spinner, window_matches_model,
 };
 use crate::{ExtensionsTab, SidebarMode, ViewKind, Workspace, CONTENT_WIDTH, MONO};
 
@@ -145,33 +147,136 @@ impl Workspace {
             Some((t.bot_id.clone(), t.bot.to_string(), color))
         });
 
-        // Only surface an alert chip in the header when actionable (high context or rate limit).
-        let alert_badge: Option<(String, Hsla)> = thread.and_then(|t| {
-            if let Some((w, u)) = t
-                .rate_limits
+        // Always-visible provider remaining-usage / context pill in the Chat toolbar.
+        let active_provider = self.active_provider();
+        let active_model_id = self.active_model_id();
+        let quota_loading = self.provider_quota_loading.contains(&active_provider);
+        let quota_windows = self.effective_quota_windows(active_provider);
+        let relevant_windows: Vec<_> = {
+            let matched: Vec<_> = quota_windows
                 .iter()
-                .filter_map(|w| w.utilization.map(|u| (w, u)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .filter(|(_, u)| *u >= 0.80)
-            {
-                let pct = (u * 100.0).round() as u64;
-                let color = if u >= 0.95 { c::red() } else { c::yellow() };
-                let name = if w.name.is_empty() {
-                    "Limit"
-                } else {
-                    w.name.as_str()
-                };
-                return Some((format!("{name} {pct}%"), color));
+                .filter(|w| {
+                    w.utilization.is_some()
+                        && window_matches_model(w, active_provider, &active_model_id)
+                })
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                matched
+            } else {
+                quota_windows
+                    .iter()
+                    .filter(|w| w.utilization.is_some())
+                    .cloned()
+                    .collect()
             }
-            let used = t.context_used?;
-            let win = t.context_window.filter(|w| *w > 0)?;
-            let pct = (used as f64 / win as f64) * 100.0;
-            if pct >= 75.0 {
-                let color = if pct >= 90.0 { c::red() } else { c::yellow() };
-                return Some((format!("{}%", pct.round() as u64), color));
+        };
+        let usage_pill: Option<(String, Option<u64>, Hsla, String)> = if !relevant_windows.is_empty()
+        {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let min_rem = relevant_windows
+                .iter()
+                .filter_map(|w| w.utilization.map(remaining_percent))
+                .min()
+                .unwrap_or(100);
+            let color = if min_rem <= 15 {
+                c::red()
+            } else if min_rem <= 35 {
+                c::yellow()
+            } else {
+                c::green()
+            };
+            let compact = if relevant_windows.len() == 1 {
+                let w = &relevant_windows[0];
+                let rem = remaining_percent(w.utilization.unwrap_or(0.0));
+                format!("{} {}% left", short_window_label(&w.name), rem)
+            } else {
+                relevant_windows
+                    .iter()
+                    .take(2)
+                    .map(|w| {
+                        let rem = remaining_percent(w.utilization.unwrap_or(0.0));
+                        format!("{} {}%", short_window_label(&w.name), rem)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let mut tip_parts: Vec<String> = vec![format!("{} remaining usage", active_provider.label())];
+            for w in &relevant_windows {
+                let rem = remaining_percent(w.utilization.unwrap_or(0.0));
+                let reset = w
+                    .resets_at
+                    .and_then(|at| format_reset_countdown(at, now_secs))
+                    .map(|r| format!(" (resets {r})"))
+                    .unwrap_or_default();
+                let prefix = w
+                    .group
+                    .as_deref()
+                    .map(|g| format!("{g} · "))
+                    .unwrap_or_default();
+                tip_parts.push(format!("{prefix}{}: {rem}% left{reset}", w.name));
             }
-            None
-        });
+            tip_parts.push("Click to view details & refresh".into());
+            Some((compact, Some(min_rem), color, tip_parts.join("\n")))
+        } else if quota_loading {
+            Some((
+                "Usage…".into(),
+                None,
+                c::text_subtle(),
+                format!("Checking {} remaining usage…", active_provider.label()),
+            ))
+        } else if let Some((used, win_opt, estimated)) =
+            thread.and_then(|t| t.context_used.map(|u| (u, t.context_window, t.context_estimated)))
+        {
+            match win_opt.filter(|w| *w > 0) {
+                Some(win) => {
+                    let util = (used as f64 / win as f64).clamp(0.0, 1.0);
+                    let rem = remaining_percent(util);
+                    let color = if rem <= 10 {
+                        c::red()
+                    } else if rem <= 25 {
+                        c::yellow()
+                    } else {
+                        c::text_muted()
+                    };
+                    Some((
+                        format!("Ctx {rem}% free"),
+                        Some(rem),
+                        color,
+                        format!(
+                            "Context: {} / {} tokens ({rem}% free) — click for provider usage & model details",
+                            format_tokens(used),
+                            format_tokens(win)
+                        ),
+                    ))
+                }
+                None => {
+                    let prefix = if estimated { "~" } else { "" };
+                    Some((
+                        format!("{prefix}{} tok", format_tokens(used)),
+                        None,
+                        c::text_muted(),
+                        format!(
+                            "Context: {prefix}{} tokens — click for provider usage & model details",
+                            format_tokens(used)
+                        ),
+                    ))
+                }
+            }
+        } else {
+            Some((
+                "Usage".into(),
+                None,
+                c::text_subtle(),
+                format!(
+                    "View {} usage limits & active model details",
+                    active_provider.label()
+                ),
+            ))
+        };
 
         let chats_sidebar_open = self.sidebar_open && self.sidebar_mode == SidebarMode::Threads;
         let is_full_chat = self.view == ViewKind::Chat;
@@ -312,6 +417,7 @@ impl Workspace {
                         this.thread_picker_open = opening;
                         this.more_menu = false;
                         this.model_menu = false;
+                        this.usage_menu = false;
                         this.skills_menu = false;
                         this.beads_hub.chat_drawer_open = false;
                         if opening {
@@ -399,19 +505,81 @@ impl Workspace {
                         ),
                 )
             })
-            .when_some(alert_badge, |d, (label, color)| {
+            .when_some(usage_pill, |d, (label, rem_pct, color, tip)| {
+                let open = self.usage_menu;
                 d.child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
+                    h_flex()
+                        .id("toolbar-usage-pill")
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
                         .rounded_full()
-                        .bg(c::surface())
+                        .bg(if open {
+                            c::element_selected()
+                        } else {
+                            c::surface()
+                        })
                         .border_1()
-                        .border_color(color.opacity(0.45))
-                        .font_family(MONO)
-                        .text_caption()
-                        .text_color(color)
-                        .child(label),
+                        .border_color(if open {
+                            c::accent().opacity(0.65)
+                        } else if rem_pct.is_some_and(|r| r <= 35) {
+                            color.opacity(0.55)
+                        } else {
+                            c::border()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let opening = !this.usage_menu;
+                            this.usage_menu = opening;
+                            this.thread_picker_open = false;
+                            this.more_menu = false;
+                            this.model_menu = false;
+                            this.skills_menu = false;
+                            this.beads_hub.chat_drawer_open = false;
+                            if opening {
+                                let p = this.active_provider();
+                                this.ensure_provider_quota(p, false, cx);
+                                this.ensure_catalog(p, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .when_some(rem_pct, |row, pct| {
+                            row.child(
+                                div()
+                                    .w(px(22.))
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(c::element())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative((pct as f32 / 100.0).clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(color),
+                                    ),
+                            )
+                        })
+                        .when(rem_pct.is_none(), |row| {
+                            row.child(div().size(px(6.)).rounded_full().bg(color))
+                        })
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_caption()
+                                .font_medium()
+                                .text_color(if rem_pct.is_some_and(|r| r <= 35) {
+                                    color
+                                } else {
+                                    c::text_muted()
+                                })
+                                .child(label),
+                        ),
                 )
             })
             .when(queued > 0, |d| {
@@ -521,11 +689,470 @@ impl Workspace {
                             this.more_menu = !this.more_menu;
                             this.thread_picker_open = false;
                             this.model_menu = false;
+                            this.usage_menu = false;
                             this.skills_menu = false;
                             cx.notify();
                         })),
                     ),
             )
+    }
+
+    /// Provider remaining-usage, rate-limit, context, and active model detail popover.
+    pub(crate) fn usage_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.usage_menu {
+            return div().into_any_element();
+        }
+        let provider = self.active_provider();
+        let active_model_id = self.active_model_id();
+        let active_model = self.active_model_entry().cloned();
+        let model_label = self.model_label();
+        let active_effort = self.active_reasoning();
+        let quota = self.provider_quotas.get(&provider);
+        let loading = self.provider_quota_loading.contains(&provider);
+        let windows = self.effective_quota_windows(provider);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let thread = self.threads.get(self.active);
+
+        let mut window_rows: Vec<AnyElement> = Vec::new();
+        for (ix, w) in windows.iter().enumerate() {
+            let Some(util) = w.utilization else {
+                continue;
+            };
+            let rem = remaining_percent(util);
+            let bar_color = if rem <= 15 {
+                c::red()
+            } else if rem <= 35 {
+                c::yellow()
+            } else {
+                c::green()
+            };
+            let matches_active = window_matches_model(w, provider, &active_model_id);
+            let title = match w.group.as_deref() {
+                Some(group) if !group.is_empty() => format!("{group} · {}", w.name),
+                _ => w.name.clone(),
+            };
+            let reset_str = w
+                .resets_at
+                .and_then(|at| format_reset_countdown(at, now_secs))
+                .map(|r| format!("Resets {r}"));
+            window_rows.push(
+                v_flex()
+                    .id(("usage-window-row", ix))
+                    .px_2()
+                    .py_1p5()
+                    .gap_1()
+                    .radius_control()
+                    .bg(if matches_active {
+                        c::surface()
+                    } else {
+                        c::bg()
+                    })
+                    .border_1()
+                    .border_color(if matches_active {
+                        c::border()
+                    } else {
+                        c::border().opacity(0.5)
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_meta()
+                                    .when(matches_active, |d| d.font_medium())
+                                    .text_color(if matches_active {
+                                        c::text()
+                                    } else {
+                                        c::text_muted()
+                                    })
+                                    .child(title),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .when_some(reset_str, |row, reset| {
+                                        row.child(
+                                            div()
+                                                .text_caption()
+                                                .text_color(c::text_subtle())
+                                                .child(reset),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_meta()
+                                            .font_semibold()
+                                            .text_color(bar_color)
+                                            .child(format!("{rem}% left")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(5.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(c::element())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative((rem as f32 / 100.0).clamp(0.0, 1.0)))
+                                    .rounded_full()
+                                    .bg(bar_color),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let plan_label = quota.and_then(|q| q.plan.clone());
+        let credits_label = quota.and_then(|q| q.credits.clone());
+        let quota_note = quota.and_then(|q| q.note.clone());
+
+        let context_block: Option<AnyElement> = thread.and_then(|t| {
+            let used = t.context_used?;
+            let prefix = if t.context_estimated { "~" } else { "" };
+            let (summary, rem_frac, bar_color) = match t.context_window.filter(|w| *w > 0) {
+                Some(win) => {
+                    let util = (used as f64 / win as f64).clamp(0.0, 1.0);
+                    let rem = remaining_percent(util);
+                    let col = if rem <= 10 {
+                        c::red()
+                    } else if rem <= 25 {
+                        c::yellow()
+                    } else {
+                        c::accent()
+                    };
+                    (
+                        format!(
+                            "{prefix}{} / {} tokens · {rem}% free",
+                            format_tokens(used),
+                            format_tokens(win)
+                        ),
+                        Some((rem as f32 / 100.0).clamp(0.0, 1.0)),
+                        col,
+                    )
+                }
+                None => (
+                    format!("{prefix}{} tokens in context", format_tokens(used)),
+                    None,
+                    c::accent(),
+                ),
+            };
+            let mut turn_bits: Vec<String> = Vec::new();
+            if let Some(out) = t.monitor.output_tokens.filter(|n| *n > 0) {
+                turn_bits.push(format!("Last output {} tok", format_tokens(out)));
+            }
+            if let Some(reason) = t.monitor.reasoning_tokens.filter(|n| *n > 0) {
+                turn_bits.push(format!("Reasoning {} tok", format_tokens(reason)));
+            }
+            if let Some(cached) = t.monitor.cached_input_tokens.filter(|n| *n > 0) {
+                turn_bits.push(format!("Cached {} tok", format_tokens(cached)));
+            }
+            Some(
+                v_flex()
+                    .gap_1()
+                    .px_2p5()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(c::border())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::text_subtle())
+                                    .child("CONVERSATION CONTEXT"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_caption()
+                                    .text_color(c::text_muted())
+                                    .child(summary),
+                            ),
+                    )
+                    .when_some(rem_frac, |col, frac| {
+                        col.child(
+                            div()
+                                .h(px(4.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(c::element())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac))
+                                        .rounded_full()
+                                        .bg(bar_color),
+                                ),
+                        )
+                    })
+                    .when(!turn_bits.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .font_family(MONO)
+                                .text_caption()
+                                .text_color(c::text_subtle())
+                                .child(turn_bits.join(" · ")),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        });
+
+        let model_meta_bits: Vec<String> = active_model
+            .as_ref()
+            .map(|m| {
+                let mut bits = Vec::new();
+                if !m.input_modalities.is_empty() {
+                    bits.push(
+                        m.input_modalities
+                            .iter()
+                            .map(|mod_name| match mod_name.as_str() {
+                                "image" => "Vision",
+                                "audio" => "Audio",
+                                "text" => "Text",
+                                other => other,
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    );
+                }
+                if !m.service_tiers.is_empty() {
+                    let tiers: Vec<String> = m
+                        .service_tiers
+                        .iter()
+                        .map(|t| {
+                            if t.description.is_empty() {
+                                t.label.clone()
+                            } else {
+                                format!("{} ({})", t.label, t.description)
+                            }
+                        })
+                        .collect();
+                    bits.push(tiers.join(" · "));
+                }
+                bits
+            })
+            .unwrap_or_default();
+
+        let has_windows = !window_rows.is_empty();
+        div()
+            .flex_none()
+            .bg(c::bg())
+            .px_3()
+            .pt_1p5()
+            .pb_1()
+            .flex()
+            .justify_center()
+            .child(motion::dropdown_drop(
+                "usage-popover-drop",
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .radius_surface()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::elevated())
+                    .shadow_lg()
+                    .overflow_hidden()
+                    // Header
+                    .child(
+                        h_flex()
+                            .px_2p5()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .bg(c::panel())
+                            .border_b_1()
+                            .border_color(c::border())
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::text_subtle())
+                                    .child(format!("{} USAGE & MODEL", provider.label().to_uppercase())),
+                            )
+                            .when_some(plan_label, |row, plan| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(c::accent().opacity(0.14))
+                                        .border_1()
+                                        .border_color(c::accent().opacity(0.35))
+                                        .text_caption()
+                                        .font_medium()
+                                        .text_color(c::accent())
+                                        .child(plan),
+                                )
+                            })
+                            .when_some(credits_label, |row, creds| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(c::element())
+                                        .font_family(MONO)
+                                        .text_caption()
+                                        .text_color(c::text_muted())
+                                        .child(creds),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("usage-popover-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(KitIcon::RotateCcw)
+                                    .label(if loading { "Refreshing…" } else { "Refresh" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_catalog_and_quota(provider, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("usage-popover-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.usage_menu = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Quota windows
+                    .child(
+                        v_flex()
+                            .p_2()
+                            .gap_1p5()
+                            .when(has_windows, |col| col.children(window_rows))
+                            .when(!has_windows && loading, |col| {
+                                col.child(
+                                    h_flex()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_meta()
+                                        .text_color(c::text_subtle())
+                                        .child(spinner("usage-loading-spin", c::accent()))
+                                        .child(format!(
+                                            "Checking {} remaining usage…",
+                                            provider.label()
+                                        )),
+                                )
+                            })
+                            .when(!has_windows && !loading, |col| {
+                                col.child(menu_note(quota_note.unwrap_or_else(|| {
+                                    format!(
+                                        "{} does not report account-level remaining quota before a turn.",
+                                        provider.label()
+                                    )
+                                })))
+                            }),
+                    )
+                    // Context section when available
+                    .when_some(context_block, |card, block| card.child(block))
+                    // Active model details footer
+                    .child(
+                        v_flex()
+                            .px_2p5()
+                            .py_2()
+                            .gap_1()
+                            .bg(c::panel())
+                            .border_t_1()
+                            .border_color(c::border())
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        Icon::new(IconName::Cpu)
+                                            .xsmall()
+                                            .text_color(c::accent()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .child(model_label),
+                                    )
+                                    .when(!active_model_id.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(c::element())
+                                                .font_family(MONO)
+                                                .text_caption()
+                                                .text_color(c::text_muted())
+                                                .child(active_model_id),
+                                        )
+                                    })
+                                    .when(!active_effort.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(c::element())
+                                                .text_caption()
+                                                .text_color(c::text_muted())
+                                                .child(format!(
+                                                    "Effort: {}",
+                                                    reasoning_label(&active_effort)
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .when_some(
+                                active_model
+                                    .as_ref()
+                                    .map(|m| m.description.as_str())
+                                    .filter(|d| !d.is_empty())
+                                    .map(str::to_owned),
+                                |col, desc| {
+                                    col.child(
+                                        div()
+                                            .text_caption()
+                                            .text_color(c::text_muted())
+                                            .child(desc),
+                                    )
+                                },
+                            )
+                            .when(!model_meta_bits.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::text_subtle())
+                                        .child(model_meta_bits.join(" · ")),
+                                )
+                            }),
+                    ),
+            ))
+            .into_any_element()
     }
 
     /// Minimalist inline thread & history picker popover anchored beneath the agent header.
@@ -1087,268 +1714,6 @@ impl Workspace {
                     .shadow_lg()
                     .children(rows),
             ))
-            .into_any_element()
-    }
-
-    /// Unified Provider + Model + Reasoning Effort popover, shown above the composer while open.
-    pub(crate) fn model_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.model_menu {
-            return div().into_any_element();
-        }
-        let active_provider = self.active_provider();
-        let current_model = self
-            .threads
-            .get(self.active)
-            .map(|t| t.options.model.clone())
-            .unwrap_or_default();
-        let efforts = self.active_reasoning_efforts();
-        let active_effort = self.active_reasoning();
-
-        // 1. Compact Provider pill strip
-        let provider_pills: Vec<AnyElement> = match &self.provider_list {
-            None => vec![menu_note("Detecting providers…".into())],
-            Some(list) => list
-                .iter()
-                .enumerate()
-                .map(|(ix, info)| {
-                    let provider = info.id;
-                    let selected = provider == active_provider;
-                    h_flex()
-                        .id(("provider-pill", ix))
-                        .px_2()
-                        .py_1()
-                        .gap_1p5()
-                        .items_center()
-                        .radius_control()
-                        .border_1()
-                        .border_color(if selected { c::accent() } else { c::border() })
-                        .bg(if selected {
-                            c::element_selected()
-                        } else {
-                            c::bg()
-                        })
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(if selected {
-                                c::element_selected()
-                            } else {
-                                c::element_hover()
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_provider(provider, cx);
-                        }))
-                        .child(div().size(px(6.)).rounded_full().bg(if info.installed {
-                            if selected {
-                                c::accent()
-                            } else {
-                                c::green()
-                            }
-                        } else {
-                            c::border_strong()
-                        }))
-                        .child(
-                            div()
-                                .text_meta()
-                                .when(selected, |d| d.font_medium())
-                                .text_color(if selected {
-                                    c::text()
-                                } else if info.installed {
-                                    c::text_muted()
-                                } else {
-                                    c::text_subtle()
-                                })
-                                .child(provider.label()),
-                        )
-                        .into_any_element()
-                })
-                .collect(),
-        };
-
-        // 2. Model catalog rows for the active provider
-        let model_rows: Vec<AnyElement> = match self.catalogs.get(&active_provider) {
-            None => vec![menu_note("Loading models…".into())],
-            Some(catalog) if catalog.models.is_empty() => {
-                vec![menu_note(catalog.notice.clone().unwrap_or_else(|| {
-                    "The provider reported no models.".into()
-                }))]
-            }
-            Some(catalog) => catalog
-                .models
-                .iter()
-                .enumerate()
-                .map(|(ix, model)| {
-                    let selected =
-                        model.id == current_model || (current_model.is_empty() && model.is_default);
-                    let description = if model.description.is_empty() {
-                        model.efforts.join(" · ")
-                    } else {
-                        model.description.clone()
-                    };
-                    h_flex()
-                        .id(("model-choice", ix))
-                        .gap_2()
-                        .px_2p5()
-                        .py_1p5()
-                        .items_center()
-                        .radius_control()
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(c::element_selected()))
-                        .when(!selected, |d| d.hover(|s| s.bg(c::element_hover())))
-                        .child(
-                            Icon::new(if selected {
-                                IconName::Check
-                            } else {
-                                IconName::Cpu
-                            })
-                            .xsmall()
-                            .text_color(if selected {
-                                c::accent()
-                            } else {
-                                c::text_subtle()
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_label()
-                                        .when(selected, |d| d.font_medium())
-                                        .text_color(c::text())
-                                        .child(model.label.clone()),
-                                )
-                                .when(!description.is_empty(), |col| {
-                                    col.child(
-                                        div()
-                                            .truncate()
-                                            .text_caption()
-                                            .text_color(c::text_subtle())
-                                            .child(description),
-                                    )
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.choose_model(ix, cx)))
-                        .into_any_element()
-                })
-                .collect(),
-        };
-
-        let mut card = v_flex()
-            .w_full()
-            .max_w(px(CONTENT_WIDTH))
-            .radius_surface()
-            .border_1()
-            .border_color(c::border_strong())
-            .bg(c::elevated())
-            .shadow_lg()
-            .overflow_hidden()
-            // Provider switcher section
-            .child(
-                v_flex()
-                    .px_2p5()
-                    .py_2()
-                    .gap_1p5()
-                    .bg(c::panel())
-                    .border_b_1()
-                    .border_color(c::border())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_caption()
-                                    .font_semibold()
-                                    .text_color(c::text_subtle())
-                                    .child("PROVIDER"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_caption()
-                                    .text_color(c::text_subtle())
-                                    .child("· switching starts a new thread"),
-                            )
-                            .child(
-                                Button::new("model-menu-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.model_menu = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(h_flex().flex_wrap().gap_1().children(provider_pills)),
-            )
-            // Scrollable model list
-            .child(
-                v_flex()
-                    .id("model-menu-scroll")
-                    .max_h(px(210.))
-                    .overflow_y_scroll()
-                    .p_1p5()
-                    .gap_0p5()
-                    .children(model_rows),
-            );
-
-        // 3. Inline segmented Reasoning Effort bar when the model supports it
-        if !efforts.is_empty() {
-            card = card.child(
-                h_flex()
-                    .px_2p5()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .bg(c::panel())
-                    .border_t_1()
-                    .border_color(c::border())
-                    .child(
-                        div()
-                            .text_caption()
-                            .font_semibold()
-                            .text_color(c::text_subtle())
-                            .child("REASONING"),
-                    )
-                    .child(
-                        h_flex()
-                            .p_0p5()
-                            .gap_0p5()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border())
-                            .bg(c::bg())
-                            .children(efforts.into_iter().enumerate().map(|(ix, effort)| {
-                                let selected = effort == active_effort;
-                                let choice = effort.clone();
-                                let btn = Button::new(("reasoning-seg", ix))
-                                    .xsmall()
-                                    .label(reasoning_label(&effort))
-                                    .tooltip(reasoning_description(&effort));
-                                let btn = if selected { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_reasoning(choice.clone(), cx);
-                                }))
-                            })),
-                    ),
-            );
-        }
-
-        div()
-            .flex_none()
-            .bg(c::bg())
-            .px_3()
-            .pb_2()
-            .flex()
-            .justify_center()
-            .child(motion::drawer_rise("model-menu-rise", card))
             .into_any_element()
     }
 
@@ -2416,6 +2781,7 @@ impl Workspace {
             .size_full()
             .bg(c::bg())
             .child(self.agent_toolbar(cx))
+            .child(self.usage_popover(cx))
             .child(self.beads_chat_strip(cx))
             .child(self.thread_picker_menu(cx))
             .child(self.more_menu_panel(cx))

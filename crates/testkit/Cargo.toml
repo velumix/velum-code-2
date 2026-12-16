@@ -1,0 +1,13 @@
+[package]
+name = "velum-testkit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Shared test harness, isolated sandboxes, scenario runner, and contract assertions for VelumCode 2.0"
+
+[dependencies]
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

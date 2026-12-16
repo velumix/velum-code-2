@@ -204,11 +204,10 @@ impl Workspace {
         composer_empty: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Occupancy chip for the footer; silent until the provider reports it.
+        // Occupancy chip for the footer; shows window occupancy or estimated tokens.
         let context_meter = self.threads.get(self.active).and_then(|t| {
             let used = t.context_used?;
-            let window = t.context_window.filter(|w| *w > 0)?;
-            Some((used, window))
+            Some((used, t.context_window.filter(|w| *w > 0), t.context_estimated))
         });
         let yolo = self.active_yolo();
         let skill_count = self
@@ -258,6 +257,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.skills_menu = !this.skills_menu;
                         this.model_menu = false;
+                        this.usage_menu = false;
                         this.thread_picker_open = false;
                         this.more_menu = false;
                         this.beads_hub.chat_drawer_open = false;
@@ -332,14 +332,38 @@ impl Workspace {
                             })),
                     ),
             )
-            .when_some(context_meter, |row, (used, window)| {
-                let pct = (used as f64 / window as f64) * 100.0;
-                let color = if pct >= 90.0 {
-                    c::red()
-                } else if pct >= 75.0 {
-                    c::yellow()
-                } else {
-                    c::text_subtle()
+            .when_some(context_meter, |row, (used, window_opt, estimated)| {
+                let prefix = if estimated { "~" } else { "" };
+                let (label, color, tip) = match window_opt {
+                    Some(window) => {
+                        let util = (used as f64 / window as f64).clamp(0.0, 1.0);
+                        let rem = remaining_percent(util);
+                        let color = if rem <= 10 {
+                            c::red()
+                        } else if rem <= 25 {
+                            c::yellow()
+                        } else {
+                            c::text_subtle()
+                        };
+                        (
+                            format!(
+                                "{prefix}{} / {}",
+                                format_tokens(used),
+                                format_tokens(window)
+                            ),
+                            color,
+                            format!(
+                                "Context window: {prefix}{} / {} tokens ({rem}% remaining)",
+                                format_tokens(used),
+                                format_tokens(window)
+                            ),
+                        )
+                    }
+                    None => (
+                        format!("{prefix}{} tok", format_tokens(used)),
+                        c::text_subtle(),
+                        format!("Estimated context: {prefix}{} tokens", format_tokens(used)),
+                    ),
                 };
                 row.child(
                     div()
@@ -350,11 +374,10 @@ impl Workspace {
                         .font_family(MONO)
                         .text_caption()
                         .text_color(color)
-                        .child(format!(
-                            "{} / {}",
-                            format_tokens(used),
-                            format_tokens(window)
-                        )),
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(label),
                 )
             })
             .child(div().flex_1().min_w_0())
@@ -405,15 +428,18 @@ impl Workspace {
         let shown_model = if model_label == "Default model" {
             provider_label.to_owned()
         } else {
-            model_label
+            format!("{provider_label} · {model_label}")
         };
-        let model_tip = format!(
-            "{provider_label} · {shown_model} — click to change provider, model, or effort"
-        );
+        let model_id = self.active_model_id();
+        let model_tip = if !model_id.is_empty() && !model_id.eq_ignore_ascii_case(&model_label) {
+            format!("{shown_model} ({model_id}) — change provider, model, or effort")
+        } else {
+            format!("{shown_model} — change provider, model, or effort")
+        };
         h_flex()
             .id("model-selector")
             .min_w_0()
-            .max_w(px(250.))
+            .max_w(px(290.))
             .h(px(28.))
             .px_2()
             .gap_1p5()
@@ -426,12 +452,7 @@ impl Workspace {
                 gpui_component::tooltip::Tooltip::new(model_tip.clone()).build(window, cx)
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.model_menu = !this.model_menu;
-                this.skills_menu = false;
-                this.thread_picker_open = false;
-                this.more_menu = false;
-                this.beads_hub.chat_drawer_open = false;
-                cx.notify();
+                this.toggle_model_picker(cx);
             }))
             .child(
                 div()

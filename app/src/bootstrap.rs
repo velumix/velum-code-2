@@ -291,7 +291,10 @@ impl BootstrapState {
     ) {
         let entry = &mut self.stages[stage.index()];
         let detail = detail.into();
-        if matches!(entry.status, StageStatus::Running | StageStatus::Deferred(_)) {
+        if matches!(
+            entry.status,
+            StageStatus::Running | StageStatus::Deferred(_)
+        ) {
             entry.settled_ms =
                 Some(now.saturating_duration_since(self.created_at).as_millis() as u64);
         }
@@ -342,7 +345,10 @@ impl BootstrapState {
 
     /// True once the user can skip straight into the workspace.
     pub(crate) fn can_skip_at(&self, now: Instant) -> bool {
-        if !matches!(self.phase, BootPhase::Booting | BootPhase::Completing { .. }) {
+        if !matches!(
+            self.phase,
+            BootPhase::Booting | BootPhase::Completing { .. }
+        ) {
             return false;
         }
         let backend_settled = self.stages[BootStage::Backend.index()].status.is_settled();
@@ -657,11 +663,7 @@ impl Workspace {
 
     /// Renders the full-window DX12 Satin Obsidian opening animation & bootstrap
     /// loading screen while `bootstrap.is_active()`.
-    pub(crate) fn bootstrap_overlay(
-        &self,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn bootstrap_overlay(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.bootstrap.is_active() {
             return div().into_any_element();
         }
@@ -877,12 +879,7 @@ impl Workspace {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(accent),
-                            )
+                            .child(div().size(px(6.)).rounded_full().bg(accent))
                             .child(
                                 div()
                                     .font_family(MONO)
@@ -912,34 +909,38 @@ impl Workspace {
                                     .text_color(c::text_muted())
                                     .child(format!("v{version}")),
                             )
-                            .when(can_skip && !matches!(self.bootstrap.phase(), BootPhase::Exiting { .. }), |row| {
-                                row.child(
-                                    div()
-                                        .id("velum-boot-skip")
-                                        .px_2p5()
-                                        .py(px(3.))
-                                        .chamfer_badge()
-                                        .border_1()
-                                        .border_color(c::border_strong().opacity(0.75))
-                                        .bg(c::element().opacity(0.7))
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.border_color(c::accent().opacity(0.8))
-                                                .bg(c::element_hover())
-                                                .text_color(c::text())
-                                        })
-                                        .text_caption()
-                                        .font_medium()
-                                        .text_color(c::text_muted())
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.skip_bootstrap(cx);
-                                        }))
-                                        .child("Skip  Esc"),
-                                )
-                            }),
+                            .when(
+                                can_skip
+                                    && !matches!(self.bootstrap.phase(), BootPhase::Exiting { .. }),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .id("velum-boot-skip")
+                                            .px_2p5()
+                                            .py(px(3.))
+                                            .chamfer_badge()
+                                            .border_1()
+                                            .border_color(c::border_strong().opacity(0.75))
+                                            .bg(c::element().opacity(0.7))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.border_color(c::accent().opacity(0.8))
+                                                    .bg(c::element_hover())
+                                                    .text_color(c::text())
+                                            })
+                                            .text_caption()
+                                            .font_medium()
+                                            .text_color(c::text_muted())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.skip_bootstrap(cx);
+                                            }))
+                                            .child("Skip  Esc"),
+                                    )
+                                },
+                            ),
                     ),
             )
             // ── Centered hero emblem + telemetry card ────────────────────────
@@ -1014,7 +1015,11 @@ impl Workspace {
                                             .font_family(MONO)
                                             .text_caption()
                                             .font_semibold()
-                                            .text_color(if c::is_dark() { c::text() } else { accent })
+                                            .text_color(if c::is_dark() {
+                                                c::text()
+                                            } else {
+                                                accent
+                                            })
                                             .child("2.0"),
                                     ),
                             )
@@ -1024,7 +1029,11 @@ impl Workspace {
                                     .gap_2()
                                     .text_meta()
                                     .text_color(c::text_muted())
-                                    .child(Icon::new(IconName::Folder).size(px(12.)).text_color(accent))
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .size(px(12.))
+                                            .text_color(accent),
+                                    )
                                     .child(workspace_name)
                                     .child(div().text_color(c::text_subtle()).child("·"))
                                     .child(
@@ -1238,7 +1247,10 @@ mod tests {
         boot.tick(t_frame2 + Duration::from_millis(600));
         assert_eq!(boot.phase(), BootPhase::Booting);
         // Only the first stage beat (480ms) has visually revealed at 600ms.
-        assert_eq!(boot.settled_count_at(t_frame2 + Duration::from_millis(600)), 1);
+        assert_eq!(
+            boot.settled_count_at(t_frame2 + Duration::from_millis(600)),
+            1
+        );
 
         // Once MIN_INTRO_MS elapses *after* t_frame2, transitions cleanly to Completing.
         let t_ready = t_frame2 + Duration::from_millis(MIN_INTRO_MS + 20);
@@ -1294,7 +1306,11 @@ mod tests {
         boot.mark_frame_rendered_at(t0);
         boot.mark_frame_rendered_at(t0);
         boot.complete_stage_at(BootStage::Shell, "DX12", t0);
-        boot.complete_stage_at(BootStage::Backend, "One Dark", t0 + Duration::from_millis(120));
+        boot.complete_stage_at(
+            BootStage::Backend,
+            "One Dark",
+            t0 + Duration::from_millis(120),
+        );
 
         // Past MIN_INTRO_MS, before SOFT_WAIT_CAP_MS -> still waits for soft stages.
         boot.tick(t0 + Duration::from_millis(MIN_INTRO_MS + 100));

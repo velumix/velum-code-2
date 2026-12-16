@@ -269,12 +269,24 @@ pub(crate) fn bounded_input(value: &Value) -> Value {
 /// Claude subscription windows (five-hour, weekly) from `rate_limit_event`.
 fn claude_rate_limit(info: &Value) -> Option<Event> {
     let status = info["status"].as_str()?.to_owned();
-    let window = |name: &str, value: &Value| crate::events::LimitWindow {
-        name: name.into(),
-        utilization: value["utilization"]
-            .as_f64()
-            .filter(|used| used.is_finite() && *used >= 0.0),
-        resets_at: value["resetsAt"].as_i64().filter(|at| *at > 0),
+    let window = |name: &str, value: &Value| {
+        let lower = name.to_ascii_lowercase();
+        let window_minutes = if lower.contains("five") || lower.contains("5h") {
+            Some(300)
+        } else if lower.contains("seven") || lower.contains("week") || lower.contains("7d") {
+            Some(10_080)
+        } else {
+            None
+        };
+        crate::events::LimitWindow {
+            name: name.into(),
+            utilization: value["utilization"]
+                .as_f64()
+                .filter(|used| used.is_finite() && *used >= 0.0),
+            resets_at: value["resetsAt"].as_i64().filter(|at| *at > 0),
+            group: None,
+            window_minutes,
+        }
     };
     let mut windows: Vec<_> = info["unifiedWindows"]
         .as_object()
