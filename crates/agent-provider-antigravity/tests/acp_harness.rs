@@ -34,7 +34,10 @@ impl AntigravityTransportFactory for FakeAcpDaemon {
         Ok(())
     }
 
-    async fn connect(&self, _config: &SessionConfig) -> Result<AntigravityTransport, ProviderError> {
+    async fn connect(
+        &self,
+        _config: &SessionConfig,
+    ) -> Result<AntigravityTransport, ProviderError> {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (client_read, client_write) = tokio::io::split(client_io);
         let (server_read, mut server_write) = tokio::io::split(server_io);
@@ -199,9 +202,14 @@ async fn antigravity_adapter_passes_lifecycle_artifacts_and_resume() {
     assert!(events
         .iter()
         .any(|e| matches!(e, AgentEvent::ArtifactUpdated { path, .. } if path == &PathBuf::from("docs/plan.md"))));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AgentEvent::UsageUpdated { input_tokens: 120, output_tokens: 45, .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::UsageUpdated {
+            input_tokens: 120,
+            output_tokens: 45,
+            ..
+        }
+    )));
 
     conformance::assert_session_resume(&provider, PathBuf::from(".")).await;
 }

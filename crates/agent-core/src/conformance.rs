@@ -55,20 +55,29 @@ pub async fn assert_turn_lifecycle_ordering(
             turn_id: end_id,
             stop_reason,
         } => {
-            assert_eq!(end_id, &turn_id, "TurnCompleted turn_id must match TurnStarted");
+            assert_eq!(
+                end_id, &turn_id,
+                "TurnCompleted turn_id must match TurnStarted"
+            );
             assert_eq!(*stop_reason, StopReason::EndTurn);
         }
         other => panic!("last event must be TurnCompleted, got {other:?}"),
     }
     for event in &events {
         if let Some(ev_turn) = event.turn_id() {
-            assert_eq!(ev_turn, &turn_id, "every turn-scoped event must share turn_id");
+            assert_eq!(
+                ev_turn, &turn_id,
+                "every turn-scoped event must share turn_id"
+            );
         }
     }
 
     session.close().await.expect("close should succeed");
     assert!(
-        session.send_turn(UserPrompt::text("after close")).await.is_err(),
+        session
+            .send_turn(UserPrompt::text("after close"))
+            .await
+            .is_err(),
         "sending a turn on a closed session must return Err"
     );
     events
@@ -183,7 +192,10 @@ pub async fn assert_cancellation_responsiveness(
         }
     }
     let elapsed = cancel_started.elapsed();
-    assert!(saw_cancelled, "cancelled turn must emit StopReason::Cancelled");
+    assert!(
+        saw_cancelled,
+        "cancelled turn must emit StopReason::Cancelled"
+    );
     assert!(
         elapsed <= max_latency,
         "cancellation took {elapsed:?}, exceeding budget {max_latency:?}"

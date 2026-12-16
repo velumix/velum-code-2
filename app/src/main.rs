@@ -2012,7 +2012,12 @@ impl Workspace {
                 window,
                 cx,
             ),
-            gw_email_client_secret_input: input("OAuth client secret (if required by your app registration)", 1, window, cx),
+            gw_email_client_secret_input: input(
+                "OAuth client secret (if required by your app registration)",
+                1,
+                window,
+                cx,
+            ),
             gw_email_sign_in: None,
             gw_notice: None,
             wh_name_input: input("Webhook route name (e.g. GitHub CI Alert)", 1, window, cx),

@@ -26,9 +26,9 @@ async fn mock_provider_passes_full_contract_conformance_suite() {
         UserPrompt::text("hello world"),
     )
     .await;
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AgentEvent::MessageDelta { text, .. } if text.contains("hello world"))));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::MessageDelta { text, .. } if text.contains("hello world"))
+    ));
 
     // 2. Approval round-trip (ApproveOnce -> success = true)
     provider.enqueue_turn(MockTurnScript::new(vec![
@@ -175,19 +175,29 @@ async fn registry_lists_capabilities_and_runs_concurrent_health_checks() {
     assert_eq!(list[0].kind, ProviderKind::Muse);
     assert_eq!(list[1].kind, ProviderKind::Antigravity);
     assert_eq!(list[2].kind, ProviderKind::CodexCli);
-    assert!(registry
-        .capabilities(ProviderKind::Muse)
-        .unwrap()
-        .supports_streaming_deltas);
+    assert!(
+        registry
+            .capabilities(ProviderKind::Muse)
+            .unwrap()
+            .supports_streaming_deltas
+    );
 
     let checks = registry.health_check_all().await;
     assert_eq!(checks.len(), 3);
-    assert!(checks.iter().find(|h| h.kind == ProviderKind::Muse).unwrap().healthy);
-    assert!(checks
-        .iter()
-        .find(|h| h.kind == ProviderKind::Antigravity)
-        .unwrap()
-        .healthy);
+    assert!(
+        checks
+            .iter()
+            .find(|h| h.kind == ProviderKind::Muse)
+            .unwrap()
+            .healthy
+    );
+    assert!(
+        checks
+            .iter()
+            .find(|h| h.kind == ProviderKind::Antigravity)
+            .unwrap()
+            .healthy
+    );
     let codex_health = checks
         .iter()
         .find(|h| h.kind == ProviderKind::CodexCli)
@@ -256,7 +266,10 @@ async fn session_multiplexer_fans_out_events_and_approvals_to_gpui_and_discord()
                     .await
                     .unwrap();
             }
-            let done = matches!(item, MultiplexedItem::Event(AgentEvent::TurnCompleted { .. }));
+            let done = matches!(
+                item,
+                MultiplexedItem::Event(AgentEvent::TurnCompleted { .. })
+            );
             seen.push(item);
             if done {
                 break;
@@ -267,7 +280,10 @@ async fn session_multiplexer_fans_out_events_and_approvals_to_gpui_and_discord()
 
     let mut gpui_seen = Vec::new();
     while let Ok(item) = gpui_rx.recv().await {
-        let done = matches!(item, MultiplexedItem::Event(AgentEvent::TurnCompleted { .. }));
+        let done = matches!(
+            item,
+            MultiplexedItem::Event(AgentEvent::TurnCompleted { .. })
+        );
         gpui_seen.push(item);
         if done {
             break;
@@ -296,12 +312,11 @@ async fn session_multiplexer_fans_out_events_and_approvals_to_gpui_and_discord()
 
 #[tokio::test]
 async fn recoverable_vs_fatal_errors_and_disabled_resume() {
-    let provider = MockAgentProvider::new(ProviderKind::Muse).with_capabilities(
-        ProviderCapabilities {
+    let provider =
+        MockAgentProvider::new(ProviderKind::Muse).with_capabilities(ProviderCapabilities {
             supports_session_resume: false,
             ..ProviderCapabilities::full()
-        },
-    );
+        });
     assert!(provider
         .open_session(SessionConfig::new("."), Some("old-id".into()))
         .await

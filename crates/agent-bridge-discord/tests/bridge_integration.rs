@@ -234,14 +234,18 @@ async fn bidirectional_discord_approval_allowlist_and_gpui_sync() {
     let mut gpui_rx = mux.subscribe();
 
     let api = Arc::new(MockDiscordApi::default());
-    let cfg = DiscordBridgeConfig::new("chan-1", ".", [42_u64]).with_debounce(Duration::from_millis(20));
+    let cfg =
+        DiscordBridgeConfig::new("chan-1", ".", [42_u64]).with_debounce(Duration::from_millis(20));
     // Verify Debug redacts secrets.
     let mut cfg_with_secrets = cfg.clone();
     cfg_with_secrets.bot_token = Some("super-secret-bot-token".into());
     assert!(!format!("{cfg_with_secrets:?}").contains("super-secret-bot-token"));
 
     let bridge = DiscordBridgeService::new(cfg, api.clone(), registry);
-    let thread_id = bridge.attach_session(mux.clone(), "VelumCode").await.unwrap();
+    let thread_id = bridge
+        .attach_session(mux.clone(), "VelumCode")
+        .await
+        .unwrap();
 
     // 1. Unauthorized Discord user reply is silently ignored.
     let unauth_msg = parse_gateway_dispatch(&json!({
@@ -286,8 +290,14 @@ async fn bidirectional_discord_approval_allowlist_and_gpui_sync() {
         found.expect("Discord approval card must be posted")
     };
     let card_json = card_payload.to_string();
-    assert!(!card_json.contains("sk-proj-secret"), "tool arg secret must be redacted");
-    assert!(!card_json.contains("ghp_123456"), "diff secret must be redacted");
+    assert!(
+        !card_json.contains("sk-proj-secret"),
+        "tool arg secret must be redacted"
+    );
+    assert!(
+        !card_json.contains("ghp_123456"),
+        "diff secret must be redacted"
+    );
 
     // 3. Unauthorized user clicking Approve button is silently ignored.
     let custom_id = encode_approval_custom_id(
@@ -349,7 +359,10 @@ async fn bidirectional_discord_approval_allowlist_and_gpui_sync() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!api.bot_edits.lock().unwrap().is_empty());
     let edited_card = &api.bot_edits.lock().unwrap()[0].2;
-    assert_eq!(edited_card["components"][0]["components"][0]["disabled"], true);
+    assert_eq!(
+        edited_card["components"][0]["components"][0]["disabled"],
+        true
+    );
     let all_webhook_text: String = api
         .webhook_posts
         .lock()
@@ -402,9 +415,13 @@ async fn gpui_approval_first_marks_discord_card_resolved_in_gpui() {
     let mux = Arc::new(SessionMultiplexer::new(session));
 
     let api = Arc::new(MockDiscordApi::default());
-    let cfg = DiscordBridgeConfig::new("chan-1", ".", [42_u64]).with_debounce(Duration::from_millis(20));
+    let cfg =
+        DiscordBridgeConfig::new("chan-1", ".", [42_u64]).with_debounce(Duration::from_millis(20));
     let bridge = DiscordBridgeService::new(cfg, api.clone(), registry);
-    let _thread = bridge.attach_session(mux.clone(), "VelumCode").await.unwrap();
+    let _thread = bridge
+        .attach_session(mux.clone(), "VelumCode")
+        .await
+        .unwrap();
 
     let pump = mux
         .submit_turn("gpui", UserPrompt::text("run tests"))
@@ -431,8 +448,13 @@ async fn gpui_approval_first_marks_discord_card_resolved_in_gpui() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let edits = api.bot_edits.lock().unwrap();
-    assert!(!edits.is_empty(), "Discord card must be edited when GPUI resolves first");
-    let desc = edits[0].2["embeds"][0]["description"].as_str().unwrap_or("");
+    assert!(
+        !edits.is_empty(),
+        "Discord card must be edited when GPUI resolves first"
+    );
+    let desc = edits[0].2["embeds"][0]["description"]
+        .as_str()
+        .unwrap_or("");
     assert!(desc.contains("Resolved in gpui"), "got description: {desc}");
     bridge.shutdown();
 }

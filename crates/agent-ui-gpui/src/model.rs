@@ -442,7 +442,9 @@ impl AgentSessionModel {
                     };
                     self.apply_event_pure(ev);
                     if self.items.len() > prev_len {
-                        cx.emit(SessionModelEvent::ItemsAppended(self.items.len() - prev_len));
+                        cx.emit(SessionModelEvent::ItemsAppended(
+                            self.items.len() - prev_len,
+                        ));
                     } else if !self.items.is_empty() {
                         cx.emit(SessionModelEvent::ItemUpdated(self.items.len() - 1));
                     }
@@ -469,7 +471,9 @@ impl AgentSessionModel {
             let prev_len = self.items.len();
             self.apply_event_pure(ev);
             if self.items.len() > prev_len {
-                cx.emit(SessionModelEvent::ItemsAppended(self.items.len() - prev_len));
+                cx.emit(SessionModelEvent::ItemsAppended(
+                    self.items.len() - prev_len,
+                ));
             } else if !self.items.is_empty() {
                 cx.emit(SessionModelEvent::ItemUpdated(self.items.len() - 1));
             }

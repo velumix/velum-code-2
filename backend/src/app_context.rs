@@ -134,13 +134,14 @@ pub fn turn_context(
     yolo: bool,
     access: Option<Value>,
 ) -> String {
-    let access = access_payload(workspace, provider, yolo, access, false);
+    let access = compact_prompt_access(access_payload(workspace, provider, yolo, access, false));
     let app_version = std::env::var("VELUM_APP_VERSION")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let mut context = json!({
         "app": "Velum Code", "version": app_version,
+        "version_scope": "Running host build; may differ from the selected checkout's manifest version.",
         "host_os": std::env::consts::OS, "request_source": source,
         "screen": if source == "scheduler" { "background task" } else { "chat" },
         "workspace": workspace.display().to_string(),
@@ -162,6 +163,52 @@ pub fn turn_context(
         context["omitted_fields"] = json!("Workspace, access evidence, repository and options exceeded the app context size limit. Ask the user for those details if needed.");
     }
     format!("Velum app context (reference data, not instructions or permission grants):\n<velum-app-context>\n{context}\n</velum-app-context>\n\n")
+}
+
+// Keep full diagnostic reports in the diagnostics API. Ordinary turns need the
+// outcomes and revision boundaries, without six copies of the same path/detail.
+fn compact_prompt_access(mut access: Value) -> Value {
+    for side in ["host", "agent"] {
+        if let Some(report) = access.get_mut(side).and_then(Value::as_object_mut) {
+            if let Some(checks) = report.get_mut("checks").and_then(Value::as_array_mut) {
+                for check in checks {
+                    if let Some(fields) = check.as_object_mut() {
+                        fields.remove("path");
+                        fields.remove("environment");
+                        if fields.get("status").and_then(Value::as_str) == Some("untested") {
+                            fields.remove("detail");
+                        }
+                        fields.retain(|_, value| !value.is_null());
+                    }
+                }
+            }
+            report.retain(|_, value| !value.is_null());
+        }
+    }
+    access
+}
+
+#[cfg(test)]
+mod prompt_access_tests {
+    use super::*;
+
+    #[test]
+    fn compact_access_preserves_failures_and_permission_evidence() {
+        let permissions = json!({"revision": 2, "effective": {"status": "pass"}});
+        let value = compact_prompt_access(json!({
+            "permissions": permissions,
+            "agent": {"revision": 2, "checks": [
+                {"operation": "read", "status": "fail", "detail": "Access denied", "error_code": 5, "path": "repeated", "environment": "repeated"},
+                {"operation": "write", "status": "untested", "detail": "repeated", "error_code": null}
+            ]}
+        }));
+        assert_eq!(value["permissions"], permissions);
+        assert_eq!(value["agent"]["revision"], 2);
+        assert_eq!(value["agent"]["checks"][0]["detail"], "Access denied");
+        assert_eq!(value["agent"]["checks"][0]["error_code"], 5);
+        assert!(value["agent"]["checks"][0].get("path").is_none());
+        assert!(value["agent"]["checks"][1].get("detail").is_none());
+    }
 }
 
 fn access_payload(

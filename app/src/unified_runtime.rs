@@ -79,7 +79,8 @@ impl UnifiedAgentRuntime {
         bind_default_keys(cx);
         let registry = self.registry.clone();
         let handle = self.handle();
-        let model = cx.new(move |_cx| AgentSessionModel::new(registry, initial_provider, Some(handle)));
+        let model =
+            cx.new(move |_cx| AgentSessionModel::new(registry, initial_provider, Some(handle)));
         cx.new(move |cx| AgentSessionView::new(model, workspace_root, cx))
     }
 
@@ -91,7 +92,11 @@ impl UnifiedAgentRuntime {
         webhook_url: String,
     ) -> Result<Arc<DiscordBridgeService>, String> {
         let api = Arc::new(HttpDiscordApi::new(bot_token, webhook_url)?);
-        let bridge = Arc::new(DiscordBridgeService::new(config, api, self.registry.clone()));
+        let bridge = Arc::new(DiscordBridgeService::new(
+            config,
+            api,
+            self.registry.clone(),
+        ));
         *self.discord.lock().unwrap_or_else(|p| p.into_inner()) = Some(bridge.clone());
         Ok(bridge)
     }

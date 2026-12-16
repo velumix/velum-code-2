@@ -3,9 +3,7 @@
 
 use std::path::PathBuf;
 
-use agent_core::{
-    AgentEvent, ProviderErrorCode, StopReason, ToolCallId, TurnId, UnifiedDiff,
-};
+use agent_core::{AgentEvent, ProviderErrorCode, StopReason, ToolCallId, TurnId, UnifiedDiff};
 use serde_json::Value;
 
 /// One decoded Server-Sent Event frame (`event:` + `data:`).

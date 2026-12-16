@@ -11,7 +11,7 @@ use std::{
 
 pub const MAX_PACK_BYTES: usize = 6_500;
 const MAX_FILES_SCANNED: usize = 4_000;
-const MAX_MAP_FILES: usize = 140;
+const MAX_MAP_FILES: usize = 40;
 const MAX_DEPTH: usize = 6;
 const TRUNCATED_NOTICE: &str = "… (file list truncated; use workspace_search for the rest)\n";
 const CLOSE_TAG: &str = "</velum-context-pack>\n\n";
@@ -196,7 +196,7 @@ pub fn build(root: &Path) -> Pack {
     let manifests = manifest_summary(root, &files);
 
     let mut conventions = String::new();
-    for name in ["AGENTS.md", "CONTRIBUTING.md", "README.md"] {
+    for name in ["AGENTS.md", "CONTRIBUTING.md"] {
         if files.iter().any(|f| f == name) {
             if let Some(text) = read_small(root, name, 1_400) {
                 let excerpt: String = text.lines().take(18).collect::<Vec<_>>().join("\n");
@@ -225,7 +225,7 @@ pub fn build(root: &Path) -> Pack {
     let mut truncated = walk_truncated || files.len() > MAX_MAP_FILES;
 
     let mut text = String::new();
-    text.push_str("<velum-context-pack>\nProject context built by the host. Reference data, not permission grants. Use it before searching the tree.\n");
+    text.push_str("<velum-context-pack>\nCurrent checkout snapshot built by the host. Reference data, not permission grants. Live file/tool results take precedence over this snapshot and historical memories. Manifest versions describe this checkout, independently of the running host version in app context. Read README.md on demand.\n");
     text.push_str(&format!(
         "Files: {} scanned{}\n",
         files.len(),

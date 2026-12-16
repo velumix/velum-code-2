@@ -224,11 +224,8 @@ impl IncrementalMarkdown {
 
     /// Returns all segments (immutable completed + optional trailing dirty block).
     pub fn segments(&self) -> Vec<MarkdownSegment> {
-        let mut out: Vec<MarkdownSegment> = self
-            .completed
-            .iter()
-            .map(|seg| (**seg).clone())
-            .collect();
+        let mut out: Vec<MarkdownSegment> =
+            self.completed.iter().map(|seg| (**seg).clone()).collect();
         if let Some(tail) = &self.trailing {
             out.push(tail.clone());
         }

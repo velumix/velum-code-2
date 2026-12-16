@@ -60,18 +60,21 @@ impl CodexTransportFactory for FakeCodexServer {
                     }
                     "initialized" => {}
                     "thread/start" => {
-                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{"thread":{"id":thread_id}}});
+                        let resp =
+                            json!({"jsonrpc":"2.0","id":id,"result":{"thread":{"id":thread_id}}});
                         let _ = write_json(&mut server_write, &resp).await;
                     }
                     "thread/resume" => {
                         if let Some(tid) = req["params"]["threadId"].as_str() {
                             thread_id = tid.to_owned();
                         }
-                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{"thread":{"id":thread_id}}});
+                        let resp =
+                            json!({"jsonrpc":"2.0","id":id,"result":{"thread":{"id":thread_id}}});
                         let _ = write_json(&mut server_write, &resp).await;
                     }
                     "turn/start" => {
-                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{"turn":{"id":"turn-1"}}});
+                        let resp =
+                            json!({"jsonrpc":"2.0","id":id,"result":{"turn":{"id":"turn-1"}}});
                         let _ = write_json(&mut server_write, &resp).await;
 
                         match mode {
@@ -114,9 +117,8 @@ impl CodexTransportFactory for FakeCodexServer {
                                 // Wait for client's JSON-RPC approval reply.
                                 if let Ok(Some(reply_line)) = lines.next_line().await {
                                     let reply: Value = serde_json::from_str(&reply_line).unwrap();
-                                    let decision = reply["result"]["decision"]
-                                        .as_str()
-                                        .unwrap_or("decline");
+                                    let decision =
+                                        reply["result"]["decision"].as_str().unwrap_or("decline");
                                     let status = if decision == "accept" {
                                         "completed"
                                     } else {
@@ -199,12 +201,17 @@ async fn codex_adapter_passes_lifecycle_and_resume_conformance() {
     assert!(events
         .iter()
         .any(|e| matches!(e, AgentEvent::ReasoningDelta { .. })));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AgentEvent::MessageDelta { text, .. } if text == "Hello from Codex!")));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AgentEvent::UsageUpdated { input_tokens: 42, output_tokens: 18, .. })));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::MessageDelta { text, .. } if text == "Hello from Codex!")
+    ));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::UsageUpdated {
+            input_tokens: 42,
+            output_tokens: 18,
+            ..
+        }
+    )));
 
     conformance::assert_session_resume(&provider, PathBuf::from(".")).await;
 }

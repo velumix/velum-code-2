@@ -189,7 +189,10 @@ fn synthetic_500_tokens_per_sec_and_large_diff_stay_under_8_3ms_frame_budget() {
     assert_eq!(assistant_raw, Some(expected_text.as_str()));
     assert!(!model.is_busy());
     assert!(matches!(
-        model.items().iter().find(|it| matches!(it, ConversationItem::Tool { .. })),
+        model
+            .items()
+            .iter()
+            .find(|it| matches!(it, ConversationItem::Tool { .. })),
         Some(ConversationItem::Tool {
             status: ToolCardStatus::Completed { success: true },
             ..

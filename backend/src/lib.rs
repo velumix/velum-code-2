@@ -11,6 +11,8 @@ mod codex_control;
 mod context_pack;
 pub mod convoy_runner;
 mod desktop;
+#[cfg(windows)]
+mod desktop_agent;
 mod email;
 mod events;
 mod gateways;
@@ -61,8 +63,6 @@ mod team;
 mod terminal_links;
 mod tool_bridge;
 mod tool_control;
-#[cfg(windows)]
-mod desktop_agent;
 mod tunnel;
 pub mod ui_bridge;
 pub mod updates;

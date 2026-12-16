@@ -27,30 +27,17 @@ impl Workspace {
             .justify_center()
             .child({
                 let focus_accent = live_color.unwrap_or_else(c::accent);
-                let focus_energy = if live_color.is_some() {
-                    0.70
-                } else if composer_focused {
-                    0.60
-                } else {
-                    0.10
-                };
-                let card = v_flex()
+                v_flex()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
-                    .rounded(px(16.))
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(if composer_focused || live_color.is_some() {
-                        focus_accent.opacity(0.85)
+                        focus_accent.opacity(0.55)
                     } else {
-                        c::border_strong()
+                        c::border()
                     })
-                    .bg(HudMaterial::modal(
-                        c::elevated(),
-                        focus_accent,
-                        focus_energy,
-                        0.72,
-                    ))
-                    .shadow_md()
+                    .bg(c::elevated())
                     .child(self.message_input(cx))
                     .when_some(self.queue_edit.clone(), |d, _| {
                         d.child(
@@ -96,8 +83,11 @@ impl Workspace {
                                     .next()
                                     .unwrap_or_default()
                                     .to_owned();
+                                let full_path = path.clone();
                                 h_flex()
                                     .id(("context-chip", ix))
+                                    .min_w_0()
+                                    .max_w(px(240.))
                                     .gap_1()
                                     .px_1p5()
                                     .row_compact()
@@ -107,8 +97,14 @@ impl Workspace {
                                     .text_color(c::text_muted())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c::element_hover()))
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(format!(
+                                            "{full_path} — click to remove"
+                                        ))
+                                        .build(window, cx)
+                                    })
                                     .child(Icon::new(IconName::FileText).xsmall())
-                                    .child(name)
+                                    .child(div().min_w_0().truncate().child(name))
                                     .child(Icon::new(KitIcon::X).xsmall())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(t) = this.threads.get_mut(this.active) {
@@ -121,16 +117,7 @@ impl Workspace {
                             }),
                         ))
                     })
-                    .child(self.composer_footer(running, composer_empty, cx));
-                match live_color {
-                    // A running turn makes the composer border breathe in the
-                    // phase color, so the message box itself shows that work is on.
-                    Some(color) => motion::breathe("composer-live", card, color, |el, col| {
-                        el.border_color(col)
-                    })
-                    .into_any_element(),
-                    None => card.into_any_element(),
-                }
+                    .child(self.composer_footer(running, composer_empty, cx))
             })
     }
 
@@ -138,7 +125,8 @@ impl Workspace {
         let paste_target = cx.entity().clone();
         div()
             .px_3p5()
-            .pt_2p5()
+            .pt_3()
+            .pb_2()
             // The popups own Up/Down, Enter/Tab and Esc while
             // they are open, before the textarea sees them.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -207,18 +195,21 @@ impl Workspace {
         // Occupancy chip for the footer; shows window occupancy or estimated tokens.
         let context_meter = self.threads.get(self.active).and_then(|t| {
             let used = t.context_used?;
-            Some((used, t.context_window.filter(|w| *w > 0), t.context_estimated))
+            Some((
+                used,
+                t.context_window.filter(|w| *w > 0),
+                t.context_estimated,
+            ))
         });
         let yolo = self.active_yolo();
         let skill_count = self
             .threads
             .get(self.active)
             .map_or(0, |t| t.skill_ids.len());
-        h_flex()
+        let tools = h_flex()
             .flex_wrap()
-            .px_2p5()
-            .pb_2()
-            .pt_1()
+            .min_w_0()
+            .w_full()
             .gap_1()
             .items_center()
             // Left icon cluster: attach, paste image, skills, approval policy
@@ -275,8 +266,8 @@ impl Workspace {
                 let ready_count = self.beads_ready_count();
                 let drawer_open = self.beads_hub.chat_drawer_open;
                 let highlighted = drawer_open || active_bead_id.is_some();
-                let label = if let Some(id) = active_bead_id.as_ref() {
-                    Some(id.clone())
+                let label = if active_bead_id.is_some() {
+                    Some("Beads".to_owned())
                 } else if ready_count > 0 {
                     Some(ready_count.to_string())
                 } else {
@@ -332,6 +323,7 @@ impl Workspace {
                             })),
                     ),
             )
+            .child(div().flex_1().min_w_0())
             .when_some(context_meter, |row, (used, window_opt, estimated)| {
                 let prefix = if estimated { "~" } else { "" };
                 let (label, color, tip) = match window_opt {
@@ -346,11 +338,7 @@ impl Workspace {
                             c::text_subtle()
                         };
                         (
-                            format!(
-                                "{prefix}{} / {}",
-                                format_tokens(used),
-                                format_tokens(window)
-                            ),
+                            format!("Context {prefix}{rem}% left"),
                             color,
                             format!(
                                 "Context window: {prefix}{} / {} tokens ({rem}% remaining)",
@@ -370,8 +358,6 @@ impl Workspace {
                         .id("context-meter")
                         .px_1p5()
                         .rounded_sm()
-                        .bg(c::element())
-                        .font_family(MONO)
                         .text_caption()
                         .text_color(color)
                         .tooltip(move |window, cx| {
@@ -379,9 +365,14 @@ impl Workspace {
                         })
                         .child(label),
                 )
-            })
-            .child(div().flex_1().min_w_0())
+            });
+        let actions = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .items_center()
             .child(self.composer_model_selector(cx))
+            .child(div().flex_1().min_w_0())
             .when(
                 running && !composer_empty && self.queue_edit.is_none(),
                 |el| {
@@ -414,7 +405,14 @@ impl Workspace {
                     )
                 },
             )
-            .child(self.composer_action(running, composer_empty, cx))
+            .child(self.composer_action(running, composer_empty, cx));
+        v_flex()
+            .px_2p5()
+            .pb_2p5()
+            .gap_2()
+            .child(tools)
+            .child(div().h(px(1.)).w_full().bg(c::border().opacity(0.5)))
+            .child(actions)
     }
 
     fn composer_model_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -428,17 +426,20 @@ impl Workspace {
         let shown_model = if model_label == "Default model" {
             provider_label.to_owned()
         } else {
-            format!("{provider_label} · {model_label}")
+            model_label.clone()
         };
         let model_id = self.active_model_id();
         let model_tip = if !model_id.is_empty() && !model_id.eq_ignore_ascii_case(&model_label) {
-            format!("{shown_model} ({model_id}) — change provider, model, or effort")
+            format!(
+                "{provider_label} · {shown_model} ({model_id}) — change provider, model, or effort"
+            )
         } else {
-            format!("{shown_model} — change provider, model, or effort")
+            format!("{provider_label} · {shown_model} — change provider, model, or effort")
         };
         h_flex()
             .id("model-selector")
             .min_w_0()
+            .flex_1()
             .max_w(px(290.))
             .h(px(28.))
             .px_2()
@@ -460,7 +461,7 @@ impl Workspace {
                     .truncate()
                     .text_meta()
                     .font_semibold()
-                    .text_color(c::text())
+                    .text_color(c::text_muted())
                     .child(shown_model),
             )
             .when_some(effort_label, |r, eff| {

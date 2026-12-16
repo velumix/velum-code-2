@@ -10,9 +10,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 
 use crate::batcher::{DiffLineKind, MarkdownSegment, StyledDiffLine};
-use crate::model::{
-    AgentSessionModel, ConversationItem, SessionModelEvent, ToolCardStatus,
-};
+use crate::model::{AgentSessionModel, ConversationItem, SessionModelEvent, ToolCardStatus};
 
 actions!(
     agent_session_view,
@@ -140,43 +138,42 @@ impl AgentSessionView {
             .bg(rgb(0x14171f))
             .border_b_1()
             .border_color(rgb(0x262c3a))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .children(providers.into_iter().enumerate().map(|(ix, desc)| {
-                        let is_active = desc.kind == active;
-                        let kind = desc.kind;
-                        let ws = workspace.clone();
-                        div()
-                            .id(("agent-provider-tab", ix))
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .cursor_pointer()
-                            .bg(if is_active { rgb(0x283552) } else { rgb(0x1b202b) })
-                            .border_1()
-                            .border_color(if is_active {
-                                rgb(0x5b8cff)
-                            } else {
-                                rgb(0x2a3142)
-                            })
-                            .text_color(if is_active {
-                                rgb(0xf4f7ff)
-                            } else {
-                                rgb(0xa3aec2)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.model.update(cx, |m, cx| {
-                                    m.open_provider(kind, SessionConfig::new(ws.clone()), None, cx);
-                                });
-                            }))
-                            .child(desc.display_name)
-                    })),
-            )
+            .child(div().flex().flex_row().items_center().gap_1p5().children(
+                providers.into_iter().enumerate().map(|(ix, desc)| {
+                    let is_active = desc.kind == active;
+                    let kind = desc.kind;
+                    let ws = workspace.clone();
+                    div()
+                        .id(("agent-provider-tab", ix))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            rgb(0x283552)
+                        } else {
+                            rgb(0x1b202b)
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            rgb(0x5b8cff)
+                        } else {
+                            rgb(0x2a3142)
+                        })
+                        .text_color(if is_active {
+                            rgb(0xf4f7ff)
+                        } else {
+                            rgb(0xa3aec2)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model.update(cx, |m, cx| {
+                                m.open_provider(kind, SessionConfig::new(ws.clone()), None, cx);
+                            });
+                        }))
+                        .child(desc.display_name)
+                }),
+            ))
             .child(
                 div()
                     .flex()
@@ -184,15 +181,10 @@ impl AgentSessionView {
                     .items_center()
                     .gap_2()
                     .when(usage.input_tokens > 0 || usage.output_tokens > 0, |row| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x8e9bb3))
-                                .child(format!(
-                                    "in {} · out {}",
-                                    usage.input_tokens, usage.output_tokens
-                                )),
-                        )
+                        row.child(div().text_xs().text_color(rgb(0x8e9bb3)).child(format!(
+                            "in {} · out {}",
+                            usage.input_tokens, usage.output_tokens
+                        )))
                     })
                     .when(busy, |row| {
                         row.child(
@@ -239,7 +231,12 @@ impl AgentSessionView {
                         .text_color(rgb(0x82a7ff))
                         .child(format!("You ({source})")),
                 )
-                .child(div().text_sm().text_color(rgb(0xf2f5fc)).child(text.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xf2f5fc))
+                        .child(text.clone()),
+                )
                 .into_any_element(),
 
             ConversationItem::Reasoning {
@@ -295,28 +292,30 @@ impl AgentSessionView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(segments.into_iter().map(|seg| match seg {
-                        MarkdownSegment::Prose(p) => div()
-                            .text_sm()
-                            .text_color(rgb(0xe8edf7))
-                            .child(p)
-                            .into_any_element(),
-                        MarkdownSegment::CodeFence { language, code, .. } => div()
-                            .rounded_md()
-                            .bg(rgb(0x0c0e14))
-                            .border_1()
-                            .border_color(rgb(0x242a38))
-                            .p_2()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .when(!language.is_empty(), |box_el| {
-                                box_el.child(
-                                    div().text_xs().text_color(rgb(0x7c8aa6)).child(language),
-                                )
-                            })
-                            .child(div().text_xs().text_color(rgb(0xd7e3ff)).child(code))
-                            .into_any_element(),
+                    .children(segments.into_iter().map(|seg| {
+                        match seg {
+                            MarkdownSegment::Prose(p) => div()
+                                .text_sm()
+                                .text_color(rgb(0xe8edf7))
+                                .child(p)
+                                .into_any_element(),
+                            MarkdownSegment::CodeFence { language, code, .. } => div()
+                                .rounded_md()
+                                .bg(rgb(0x0c0e14))
+                                .border_1()
+                                .border_color(rgb(0x242a38))
+                                .p_2()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when(!language.is_empty(), |box_el| {
+                                    box_el.child(
+                                        div().text_xs().text_color(rgb(0x7c8aa6)).child(language),
+                                    )
+                                })
+                                .child(div().text_xs().text_color(rgb(0xd7e3ff)).child(code))
+                                .into_any_element(),
+                        }
                     }))
                     .when(*streaming, |col| {
                         col.child(
@@ -392,9 +391,7 @@ impl AgentSessionView {
                                 .p_1p5()
                                 .text_xs()
                                 .text_color(rgb(0x9cb0d4))
-                                .child(
-                                    serde_json::to_string_pretty(arguments).unwrap_or_default(),
-                                ),
+                                .child(serde_json::to_string_pretty(arguments).unwrap_or_default()),
                         )
                     })
                     .when_some(preview_diff.as_ref(), |card, diff| {
@@ -524,7 +521,12 @@ fn render_diff_block(path: &str, lines: &[StyledDiffLine]) -> AnyElement {
         .flex()
         .flex_col()
         .gap_0p5()
-        .child(div().text_xs().text_color(rgb(0x8e9bb3)).child(path.to_owned()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x8e9bb3))
+                .child(path.to_owned()),
+        )
         .children(lines.iter().take(60).map(|line| {
             let color = match line.kind {
                 DiffLineKind::Added => rgb(0x7be0a2),

@@ -243,7 +243,10 @@ impl SessionSupervisor {
             .map(|(_, mux)| mux)
             .collect();
         let count = all.len();
-        tracing::info!(session_count = count, "shutting down supervised agent sessions");
+        tracing::info!(
+            session_count = count,
+            "shutting down supervised agent sessions"
+        );
         join_all(all.into_iter().map(|mux| async move {
             let sid = mux.id().clone();
             let kind = mux.provider_kind();

@@ -587,10 +587,7 @@ fn parse_codex_version(output: &str) -> Option<CodexVersion> {
     let mut nums = core.split('.');
     let major = nums.next()?.parse::<u64>().ok()?;
     let minor = nums.next()?.parse::<u64>().ok()?;
-    let patch = nums
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let patch = nums.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let prerelease = pre
         .and_then(|p| p.rsplit('.').next())
         .and_then(|n| n.parse::<u64>().ok())

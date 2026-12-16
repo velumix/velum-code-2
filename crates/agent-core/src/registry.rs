@@ -49,10 +49,7 @@ impl ProviderRegistry {
     }
 
     /// Registers a pre-wrapped `Arc<dyn AgentProvider>`.
-    pub fn register_arc(
-        &self,
-        provider: Arc<dyn AgentProvider>,
-    ) -> Option<Arc<dyn AgentProvider>> {
+    pub fn register_arc(&self, provider: Arc<dyn AgentProvider>) -> Option<Arc<dyn AgentProvider>> {
         let kind = provider.kind();
         self.providers
             .write()

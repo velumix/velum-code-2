@@ -247,10 +247,10 @@ impl AgentSession for MockAgentSession {
 
     async fn send_turn(&self, prompt: UserPrompt) -> Result<AgentEventStream, ProviderError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(ProviderError::process_exited(
-                "Cannot submit a turn on a closed session.",
-            )
-            .with_provider(self.provider.kind));
+            return Err(
+                ProviderError::process_exited("Cannot submit a turn on a closed session.")
+                    .with_provider(self.provider.kind),
+            );
         }
         let seq = self.provider.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = TurnId(format!("mock-turn-{seq}"));

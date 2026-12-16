@@ -59,10 +59,7 @@ impl AcpProtocolParser {
     pub fn parse_permission_request(&self, value: &Value) -> Option<PendingAcpPermission> {
         let rpc_id = value.get("id")?.clone();
         let method = value["method"].as_str()?;
-        if !matches!(
-            method,
-            "session/request_permission" | "permission/request"
-        ) {
+        if !matches!(method, "session/request_permission" | "permission/request") {
             return None;
         }
         let params = &value["params"];
@@ -200,9 +197,7 @@ impl AcpProtocolParser {
                 events
             }
             "artifact_updated" | "task_boundary" => {
-                let path = update["path"]
-                    .as_str()
-                    .unwrap_or("artifact.md");
+                let path = update["path"].as_str().unwrap_or("artifact.md");
                 let summary = update["summary"]
                     .as_str()
                     .or_else(|| update["taskStatus"].as_str())

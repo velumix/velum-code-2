@@ -197,11 +197,7 @@ impl Workspace {
     }
 
     /// Forces a fresh model catalog and remaining-usage fetch for `provider`.
-    pub(crate) fn refresh_catalog_and_quota(
-        &mut self,
-        provider: Provider,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn refresh_catalog_and_quota(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.catalog_stale.insert(provider);
         if self.catalog_loading.insert(provider) {
             let (tx, rx) = futures::channel::oneshot::channel();
@@ -232,10 +228,7 @@ impl Workspace {
 
     /// Effective quota windows for `provider`, combining live thread rate-limit
     /// updates with the latest provider-level account quota snapshot.
-    pub(crate) fn effective_quota_windows(
-        &self,
-        provider: Provider,
-    ) -> Vec<backend::LimitWindow> {
+    pub(crate) fn effective_quota_windows(&self, provider: Provider) -> Vec<backend::LimitWindow> {
         if let Some(thread) = self.threads.get(self.active) {
             if thread.provider == provider && !thread.rate_limits.is_empty() {
                 return thread.rate_limits.clone();
@@ -1486,13 +1479,12 @@ impl Workspace {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
-                    let entry = self
-                        .provider_quotas
-                        .entry(provider)
-                        .or_insert_with(|| backend::ProviderQuota {
+                    let entry = self.provider_quotas.entry(provider).or_insert_with(|| {
+                        backend::ProviderQuota {
                             provider,
                             ..Default::default()
-                        });
+                        }
+                    });
                     let max_util = windows
                         .iter()
                         .filter_map(|w| w.utilization)

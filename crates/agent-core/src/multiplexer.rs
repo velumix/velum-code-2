@@ -21,10 +21,7 @@ pub const DEFAULT_BROADCAST_CAPACITY: usize = 512;
 #[derive(Debug, Clone, PartialEq)]
 pub enum MultiplexedItem {
     /// A prompt submitted by any attached client (GPUI, Discord, CLI).
-    PromptSubmitted {
-        source: String,
-        prompt: UserPrompt,
-    },
+    PromptSubmitted { source: String, prompt: UserPrompt },
     /// A canonical event emitted by the underlying [`AgentSession`].
     Event(AgentEvent),
     /// A stream-level transport/protocol error emitted by the turn stream.
@@ -92,10 +89,9 @@ impl SessionMultiplexer {
     ) -> Result<tokio::task::JoinHandle<()>, ProviderError> {
         let source = source.into();
         let mut stream = self.session.send_turn(prompt.clone()).await?;
-        let _ = self.tx.send(MultiplexedItem::PromptSubmitted {
-            source,
-            prompt,
-        });
+        let _ = self
+            .tx
+            .send(MultiplexedItem::PromptSubmitted { source, prompt });
         let tx = self.tx.clone();
         let last_telemetry = self.last_telemetry.clone();
         let mut tracker = TurnTelemetryTracker::new(self.provider_kind(), self.id().clone());

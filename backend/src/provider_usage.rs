@@ -624,11 +624,7 @@ pub fn parse_agy_usage_json(output: &str) -> Result<ProviderQuota, String> {
                 "weekly" | "7d" | "seven_day" => ("Weekly".to_owned(), Some(10_080)),
                 "daily" | "24h" => ("Daily".to_owned(), Some(1_440)),
                 _ => {
-                    let fallback = bucket["name"]
-                        .as_str()
-                        .unwrap_or("Usage")
-                        .trim()
-                        .to_owned();
+                    let fallback = bucket["name"].as_str().unwrap_or("Usage").trim().to_owned();
                     (fallback, None)
                 }
             };
@@ -680,7 +676,10 @@ pub fn parse_muse_usage_json(output: &str) -> Result<ProviderQuota, String> {
         serde_json::from_str(output).map_err(|_| "Muse returned invalid usage JSON.")?;
     let mut windows = Vec::new();
     let allowance = &value["allowance"];
-    if let Some(arr) = allowance.as_array().or_else(|| allowance["windows"].as_array()) {
+    if let Some(arr) = allowance
+        .as_array()
+        .or_else(|| allowance["windows"].as_array())
+    {
         for item in arr.iter().take(8) {
             let name = item["name"]
                 .as_str()
@@ -723,12 +722,7 @@ pub fn parse_muse_usage_json(output: &str) -> Result<ProviderQuota, String> {
     } else {
         None
     };
-    let status = if !windows.is_empty() {
-        "ok"
-    } else {
-        "passive"
-    }
-    .to_owned();
+    let status = if !windows.is_empty() { "ok" } else { "passive" }.to_owned();
     Ok(ProviderQuota {
         provider: crate::providers::Provider::Muse,
         plan: None,
@@ -808,10 +802,7 @@ fn fetch_codex_quota(path: &Path) -> Result<ProviderQuota, String> {
     cmd.args(["app-server", "--stdio"]).stdin(Stdio::piped());
     let mut child = crate::child_process::Child::spawn(&mut cmd)
         .map_err(|_| "Could not start Codex for rate-limit check.")?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or("Codex usage input unavailable.")?;
+    let mut input = child.stdin.take().ok_or("Codex usage input unavailable.")?;
     let out = child
         .stdout
         .take()
@@ -856,7 +847,9 @@ fn fetch_codex_quota(path: &Path) -> Result<ProviderQuota, String> {
             }
         }
     };
-    send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"velum_code","title":"Velum Code","version":env!("CARGO_PKG_VERSION")}}}))?;
+    send(
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"velum_code","title":"Velum Code","version":env!("CARGO_PKG_VERSION")}}}),
+    )?;
     let _ = recv_id(0)?;
     send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))?;
     send(json!({"jsonrpc":"2.0","id":1,"method":"account/rateLimits/read","params":{}}))?;

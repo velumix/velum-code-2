@@ -114,8 +114,10 @@ impl ProcessTransportFactory {
 impl CodexTransportFactory for ProcessTransportFactory {
     async fn health_check(&self) -> Result<(), ProviderError> {
         let bin = self.resolve_binary().ok_or_else(|| {
-            ProviderError::process_exited("Codex CLI (`codex`) was not found on PATH or WindowsApps.")
-                .with_provider(ProviderKind::CodexCli)
+            ProviderError::process_exited(
+                "Codex CLI (`codex`) was not found on PATH or WindowsApps.",
+            )
+            .with_provider(ProviderKind::CodexCli)
         })?;
         let mut cmd = Command::new(&bin);
         cmd.arg("--version")
@@ -236,7 +238,8 @@ impl AgentProvider for CodexCliProvider {
         resume_id: Option<SessionId>,
     ) -> Result<Box<dyn AgentSession>, ProviderError> {
         let transport = self.factory.spawn(&config).await?;
-        let session = CodexSession::connect(transport, config, resume_id, self.handshake_timeout).await?;
+        let session =
+            CodexSession::connect(transport, config, resume_id, self.handshake_timeout).await?;
         Ok(Box::new(session))
     }
 }
@@ -593,41 +596,38 @@ impl AgentSession for CodexSession {
         // Race incoming turn events against cooperative cancellation for <100ms response.
         let turn_id_for_cancel = turn_id.clone();
         let active_turn = self.active_turn.clone();
-        let stream = futures::stream::unfold(
-            (rx, false),
-            move |(mut rx, finished)| {
-                let mut cancel_rx = cancel_rx.clone();
-                let turn_id_for_cancel = turn_id_for_cancel.clone();
-                let active_turn = active_turn.clone();
-                async move {
-                    if finished {
-                        return None;
+        let stream = futures::stream::unfold((rx, false), move |(mut rx, finished)| {
+            let mut cancel_rx = cancel_rx.clone();
+            let turn_id_for_cancel = turn_id_for_cancel.clone();
+            let active_turn = active_turn.clone();
+            async move {
+                if finished {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow() {
+                            *active_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            return Some((
+                                Ok(AgentEvent::TurnCompleted {
+                                    turn_id: turn_id_for_cancel,
+                                    stop_reason: StopReason::Cancelled,
+                                }),
+                                (rx, true),
+                            ));
+                        }
+                        rx.recv().await.map(|item| (item, (rx, false)))
                     }
-                    tokio::select! {
-                        biased;
-                        changed = cancel_rx.changed() => {
-                            if changed.is_ok() && *cancel_rx.borrow() {
-                                *active_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                                return Some((
-                                    Ok(AgentEvent::TurnCompleted {
-                                        turn_id: turn_id_for_cancel,
-                                        stop_reason: StopReason::Cancelled,
-                                    }),
-                                    (rx, true),
-                                ));
-                            }
-                            rx.recv().await.map(|item| (item, (rx, false)))
-                        }
-                        item = rx.recv() => {
-                            item.map(|ev| {
-                                let done = matches!(ev, Ok(AgentEvent::TurnCompleted { .. }));
-                                (ev, (rx, done))
-                            })
-                        }
+                    item = rx.recv() => {
+                        item.map(|ev| {
+                            let done = matches!(ev, Ok(AgentEvent::TurnCompleted { .. }));
+                            (ev, (rx, done))
+                        })
                     }
                 }
-            },
-        )
+            }
+        })
         .boxed();
 
         Ok(stream)

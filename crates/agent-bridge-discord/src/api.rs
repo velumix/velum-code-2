@@ -121,7 +121,10 @@ impl fmt::Debug for HttpDiscordApi {
 }
 
 impl HttpDiscordApi {
-    pub fn new(bot_token: impl Into<String>, webhook_url: impl Into<String>) -> Result<Self, String> {
+    pub fn new(
+        bot_token: impl Into<String>,
+        webhook_url: impl Into<String>,
+    ) -> Result<Self, String> {
         let client = Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -166,7 +169,10 @@ impl DiscordApi for HttpDiscordApi {
             .await
             .map_err(|e| format!("Discord create_thread failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Discord create_thread returned HTTP {}", resp.status()));
+            return Err(format!(
+                "Discord create_thread returned HTTP {}",
+                resp.status()
+            ));
         }
         let body: Value = resp
             .json()
@@ -200,7 +206,10 @@ impl DiscordApi for HttpDiscordApi {
         }
         .map_err(|e| format!("Discord webhook_send failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Discord webhook_send returned HTTP {}", resp.status()));
+            return Err(format!(
+                "Discord webhook_send returned HTTP {}",
+                resp.status()
+            ));
         }
         let body: Value = resp
             .json()
@@ -231,7 +240,10 @@ impl DiscordApi for HttpDiscordApi {
             .await
             .map_err(|e| format!("Discord webhook_edit failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Discord webhook_edit returned HTTP {}", resp.status()));
+            return Err(format!(
+                "Discord webhook_edit returned HTTP {}",
+                resp.status()
+            ));
         }
         Ok(())
     }

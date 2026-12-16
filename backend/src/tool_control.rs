@@ -382,7 +382,8 @@ pub fn native(name: &str, args: &Value) -> Result<Value, String> {
         return Err("Native window controls are available on Windows only.".into());
     }
     if matches!(name, "native_snapshot" | "native_agent_action") {
-        let executable = std::env::current_exe().map_err(|_| "Cannot locate the desktop helper.")?;
+        let executable =
+            std::env::current_exe().map_err(|_| "Cannot locate the desktop helper.")?;
         let mut command = Command::new(executable);
         command.arg("--velum-desktop-agent");
         return helper(command, &json!({"tool":name,"args":args}));

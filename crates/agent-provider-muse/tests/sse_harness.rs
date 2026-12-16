@@ -170,9 +170,9 @@ async fn muse_adapter_passes_lifecycle_and_resume_conformance() {
         UserPrompt::text("hello muse"),
     )
     .await;
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AgentEvent::ReasoningDelta { text, .. } if text.contains("Delegating"))));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::ReasoningDelta { text, .. } if text.contains("Delegating"))
+    ));
     let text: String = events
         .iter()
         .filter_map(|e| match e {
@@ -181,9 +181,14 @@ async fn muse_adapter_passes_lifecycle_and_resume_conformance() {
         })
         .collect();
     assert_eq!(text, "Hello from Muse!");
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AgentEvent::UsageUpdated { input_tokens: 55, output_tokens: 21, .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::UsageUpdated {
+            input_tokens: 55,
+            output_tokens: 21,
+            ..
+        }
+    )));
 
     conformance::assert_session_resume(&provider, PathBuf::from(".")).await;
 }

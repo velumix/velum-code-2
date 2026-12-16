@@ -111,8 +111,21 @@ pub struct Measurement {
     pub mcp_initialized: bool,
     pub tool_calls: u64,
     pub tool_errors: u64,
+    #[serde(default)]
+    pub successful_tools: std::collections::BTreeSet<String>,
 }
 impl Measurement {
+    fn observe_tool_result(&mut self, name: &str, result: &Result<Value, String>) {
+        if result
+            .as_ref()
+            .is_ok_and(|value| value.get("isError").and_then(Value::as_bool) != Some(true))
+        {
+            self.successful_tools.insert(name.to_string());
+        } else {
+            self.tool_errors += 1;
+        }
+    }
+
     pub fn new(provider: crate::providers::Provider, started_at_ms: i64) -> Self {
         Self {run_id:uuid::Uuid::new_v4().to_string(),provider,started_at_ms,counter_source:"not reported".into(),host_clock:"Rust Instant; elapsed from provider launch through process exit".into(),tokenizer:"No host tokenizer. Counts come from the provider; text length is never substituted.".into(),..Default::default()}
     }
@@ -139,6 +152,12 @@ impl Measurement {
             .map(|n| json!(n as f64 * 1000.0 / self.elapsed_ms as f64))
             .unwrap_or(Value::Null);
         v["rate_basis"] = json!("Whole-turn average; includes startup, reasoning, tools and process shutdown. Not a pure decoder speed.");
+        v["tool_connection"] = json!({
+            "scope": "this run only",
+            "initialized": self.mcp_initialized,
+            "successful_tools": self.successful_tools,
+            "note": "Successful calls prove those tools responded in this run; catalog registration alone does not. The current diagnostics call is recorded after its response is built."
+        });
         Ok(v)
     }
 }
@@ -562,7 +581,14 @@ fn is_deferred_tool(name: &str) -> bool {
         || name.starts_with("forge_")
         || matches!(
             name,
-            "list_swarm_providers" | "delegate_task" | "run_swarm" | "swarm_board" | "gateway_send" | "email_list" | "email_read" | "email_send"
+            "list_swarm_providers"
+                | "delegate_task"
+                | "run_swarm"
+                | "swarm_board"
+                | "gateway_send"
+                | "email_list"
+                | "email_read"
+                | "email_send"
         )
 }
 
@@ -791,13 +817,11 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .tool_calls += 1;
             let result = call(inner, scope, &current, name, &args);
-            if result.is_err() {
-                scope
-                    .measurement
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .tool_errors += 1;
-            }
+            scope
+                .measurement
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe_tool_result(name, &result);
             let steer_suffix = drain_steer_banner(scope);
             Ok(match result {
                 Ok(value) if value.get("image_base64").is_some() => {
@@ -2064,6 +2088,12 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
         "transport": "Velum per-turn MCP stdio adapter; successful initialize/tool calls appear in diagnostics",
         "scope": "Selected project and current bot, under Velum host permissions. These are separate from the provider shell sandbox.",
         "tools": tools,
+        "tools_scope": "Advertised host catalog, filtered by settings; not proof of provider discovery or connection.",
+        "connection": {
+            "status": "not yet observed for this turn at prompt assembly",
+            "evidence_tool": "turn_diagnostics",
+            "evidence_fields": ["run_id", "tool_connection.initialized", "tool_connection.successful_tools"]
+        },
         "delete_file": current.enabled && current.file_delete && !profile_root,
         "vault_search": current.enabled && current.vault_search,
         "swarm": current.enabled && current.swarm && std::env::var("VELUM_SWARM_DEPTH").unwrap_or_default() != "1",
@@ -2224,3 +2254,35 @@ mod providers;
 mod tools;
 use providers::*;
 use tools::*;
+
+#[cfg(test)]
+mod connection_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn connection_evidence_only_records_successes_in_this_run() {
+        let mut measurement = Measurement::default();
+        measurement.mcp_initialized = true;
+        measurement.observe_tool_result("inspect_file", &Ok(json!({"text": "hello"})));
+        measurement.observe_tool_result("inspect_file", &Ok(json!({})));
+        measurement.observe_tool_result("git_status", &Err("failed".into()));
+        measurement.observe_tool_result("tool_call", &Ok(json!({"isError": true})));
+        let value = measurement.value().unwrap();
+        assert_eq!(
+            value["tool_connection"]["successful_tools"],
+            json!(["inspect_file"])
+        );
+        assert_eq!(value["tool_errors"], 2);
+        assert_eq!(value["tool_connection"]["initialized"], true);
+        assert_eq!(
+            Measurement::default().value().unwrap()["tool_connection"]["successful_tools"],
+            json!([])
+        );
+        let mut legacy = serde_json::to_value(&measurement).unwrap();
+        legacy.as_object_mut().unwrap().remove("successful_tools");
+        assert!(serde_json::from_value::<Measurement>(legacy)
+            .unwrap()
+            .successful_tools
+            .is_empty());
+    }
+}

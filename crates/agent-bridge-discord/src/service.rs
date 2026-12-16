@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_core::{
-    AgentEvent, Attachment, MultiplexedItem, ProviderRegistry, SessionConfig,
-    SessionId, SessionMultiplexer, ToolCallId, TurnId, UnifiedDiff, UserPrompt,
+    AgentEvent, Attachment, MultiplexedItem, ProviderRegistry, SessionConfig, SessionId,
+    SessionMultiplexer, ToolCallId, TurnId, UnifiedDiff, UserPrompt,
 };
 use serde_json::Value;
 
@@ -248,7 +248,12 @@ impl DiscordBridgeService {
         let workspace_name = workspace_name.into();
         let session_id = mux.id().clone();
         let short_id: String = session_id.as_str().chars().take(8).collect();
-        let thread_title = format!("[{}] {} ({})", mux.provider_kind(), workspace_name, short_id);
+        let thread_title = format!(
+            "[{}] {} ({})",
+            mux.provider_kind(),
+            workspace_name,
+            short_id
+        );
         let thread_id = self
             .api
             .create_thread(&self.config.parent_channel_id, &thread_title)
@@ -405,7 +410,10 @@ impl DiscordBridgeService {
 
                 let banner = format!("{decision:?} by @{user_name} in Discord");
                 let updated = {
-                    let mut map = self.approval_cards.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut map = self
+                        .approval_cards
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
                     if let Some(card) = map.get_mut(&(session_id.clone(), call_id.clone())) {
                         card.resolved = true;
                         Some(build_approval_message_payload(
@@ -522,7 +530,12 @@ impl DiscordBridgeService {
     }
 
     pub fn shutdown(&self) {
-        for handle in self.tasks.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        for handle in self
+            .tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+        {
             handle.abort();
         }
     }
@@ -540,9 +553,7 @@ async fn handle_outbound_item(
         MultiplexedItem::PromptSubmitted { source, prompt } => {
             if source != "discord" {
                 let text = format!("**[{source}]** {}", redact_secrets(&prompt.text));
-                let _ = api
-                    .webhook_send(&bridged.thread_id, &text, &[], None)
-                    .await;
+                let _ = api.webhook_send(&bridged.thread_id, &text, &[], None).await;
             }
         }
         MultiplexedItem::ApprovalResolved {
@@ -568,9 +579,7 @@ async fn handle_outbound_item(
                 err.code,
                 redact_secrets(&err.message)
             );
-            let _ = api
-                .webhook_send(&bridged.thread_id, &text, &[], None)
-                .await;
+            let _ = api.webhook_send(&bridged.thread_id, &text, &[], None).await;
         }
         MultiplexedItem::Event(event) => match event {
             AgentEvent::TurnStarted { turn_id } => {
@@ -642,8 +651,8 @@ async fn handle_outbound_item(
                 acc.flush(api, None).await;
                 let embed = build_artifact_embed(&path, &summary);
                 let scrubbed_summary = redact_secrets(&summary);
-                let attachment = (scrubbed_summary.len() > MAX_INLINE_DIFF_CHARS).then(|| {
-                    DiscordFileUpload {
+                let attachment =
+                    (scrubbed_summary.len() > MAX_INLINE_DIFF_CHARS).then(|| DiscordFileUpload {
                         filename: format!(
                             "{}.diff",
                             path.file_name()
@@ -651,8 +660,7 @@ async fn handle_outbound_item(
                                 .unwrap_or("artifact")
                         ),
                         bytes: scrubbed_summary.into_bytes(),
-                    }
-                });
+                    });
                 let _ = api
                     .webhook_send(&bridged.thread_id, "", &[embed], attachment)
                     .await;
@@ -692,9 +700,7 @@ async fn handle_outbound_item(
                     if recoverable { " (retrying)" } else { "" },
                     redact_secrets(&message)
                 );
-                let _ = api
-                    .webhook_send(&bridged.thread_id, &note, &[], None)
-                    .await;
+                let _ = api.webhook_send(&bridged.thread_id, &note, &[], None).await;
             }
         },
     }

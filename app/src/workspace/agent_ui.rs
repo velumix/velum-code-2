@@ -171,7 +171,8 @@ impl Workspace {
                     .collect()
             }
         };
-        let usage_pill: Option<(String, Option<u64>, Hsla, String)> = if !relevant_windows.is_empty()
+        let usage_pill: Option<(String, Option<u64>, Hsla, String)> = if !relevant_windows
+            .is_empty()
         {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -204,7 +205,8 @@ impl Workspace {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
-            let mut tip_parts: Vec<String> = vec![format!("{} remaining usage", active_provider.label())];
+            let mut tip_parts: Vec<String> =
+                vec![format!("{} remaining usage", active_provider.label())];
             for w in &relevant_windows {
                 let rem = remaining_percent(w.utilization.unwrap_or(0.0));
                 let reset = w
@@ -228,9 +230,10 @@ impl Workspace {
                 c::text_subtle(),
                 format!("Checking {} remaining usage…", active_provider.label()),
             ))
-        } else if let Some((used, win_opt, estimated)) =
-            thread.and_then(|t| t.context_used.map(|u| (u, t.context_window, t.context_estimated)))
-        {
+        } else if let Some((used, win_opt, estimated)) = thread.and_then(|t| {
+            t.context_used
+                .map(|u| (u, t.context_window, t.context_estimated))
+        }) {
             match win_opt.filter(|w| *w > 0) {
                 Some(win) => {
                     let util = (used as f64 / win as f64).clamp(0.0, 1.0);

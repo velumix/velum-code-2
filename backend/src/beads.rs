@@ -2398,7 +2398,7 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
     if !beads_dir(workspace).is_dir() {
         return String::new();
     }
-    let Ok(summary) = prime(workspace, agent) else {
+    let Ok(mut summary) = prime(workspace, agent) else {
         return String::new();
     };
     let total = summary["counts"]["total"].as_u64().unwrap_or(0);
@@ -2408,6 +2408,20 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
     if total == 0 && memories == 0 && hooks == 0 && unread_mail == 0 {
         return String::new();
     }
+    // Historical facts are retrieved deliberately, never presented as live state.
+    let Ok(mut entries) = recall_filtered(workspace, None, None) else {
+        return String::new();
+    };
+    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.key.cmp(&b.key)));
+    let index: Vec<Value> = entries.iter().take(24).map(|m| json!({
+        "key": m.key,
+        "updated_at": m.updated_at,
+        "status": if m.tags.iter().any(|t| t == "superseded") { "superseded" } else { "historical; verify before use" },
+    })).collect();
+    summary.as_object_mut().unwrap().remove("memories");
+    summary["memory_index"] = json!(index);
+    summary["memory_index_omitted"] = json!(entries.len().saturating_sub(24));
+    summary["memory_guidance"] = json!("Recall relevant facts with beads_memory(action=recall, key=...) or query. An empty query lists all memories. Updated timestamps record storage, not verification. Current tool results and repository state take precedence over historical facts. Tag replaced memories superseded; do not infer supersession from age alone.");
     let raw = serde_json::to_string(&summary).unwrap_or_default();
     if raw.is_empty() {
         return String::new();
@@ -2432,6 +2446,48 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_indexes_history_without_injecting_facts() {
+        let ws = temp_workspace("memory_index");
+        init(&ws, Some("vb")).unwrap();
+        for i in 0..26 {
+            remember(
+                &ws,
+                &format!("fact-{i:02}"),
+                "Historical body should only appear on recall",
+                vec![],
+            )
+            .unwrap();
+        }
+        remember(
+            &ws,
+            "old-architecture",
+            "Superseded implementation details",
+            vec!["superseded".into()],
+        )
+        .unwrap();
+        let block = prompt_block(&ws, Some("codex"));
+        assert!(!block.contains("Historical body should only appear on recall"));
+        assert!(!block.contains("Superseded implementation details"));
+        let raw = block
+            .split_once("<velum-beads>\n")
+            .unwrap()
+            .1
+            .split_once("\n</velum-beads>")
+            .unwrap()
+            .0;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(value["memory_index"].as_array().unwrap().len(), 24);
+        assert_eq!(value["memory_index_omitted"], 3);
+        assert_eq!(value["memory_index"][0]["key"], "old-architecture");
+        assert_eq!(value["memory_index"][0]["status"], "superseded");
+        assert_eq!(
+            recall_filtered(&ws, Some("fact-00"), None).unwrap()[0].fact,
+            "Historical body should only appear on recall"
+        );
+        let _ = fs::remove_dir_all(ws);
+    }
 
     fn temp_workspace(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

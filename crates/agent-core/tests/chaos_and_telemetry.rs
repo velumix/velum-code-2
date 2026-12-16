@@ -56,13 +56,19 @@ async fn supervisor_closes_all_live_sessions_cleanly_on_shutdown() {
     let p3 = MockAgentProvider::new(ProviderKind::Muse);
 
     let m1 = Arc::new(SessionMultiplexer::new(
-        p1.open_session(SessionConfig::new("."), None).await.unwrap(),
+        p1.open_session(SessionConfig::new("."), None)
+            .await
+            .unwrap(),
     ));
     let m2 = Arc::new(SessionMultiplexer::new(
-        p2.open_session(SessionConfig::new("."), None).await.unwrap(),
+        p2.open_session(SessionConfig::new("."), None)
+            .await
+            .unwrap(),
     ));
     let m3 = Arc::new(SessionMultiplexer::new(
-        p3.open_session(SessionConfig::new("."), None).await.unwrap(),
+        p3.open_session(SessionConfig::new("."), None)
+            .await
+            .unwrap(),
     ));
 
     supervisor.track(m1.clone());
@@ -75,9 +81,18 @@ async fn supervisor_closes_all_live_sessions_cleanly_on_shutdown() {
     assert_eq!(supervisor.active_count(), 0);
 
     // Every closed session must reject further turns cleanly.
-    assert!(m1.submit_turn("gpui", UserPrompt::text("after")).await.is_err());
-    assert!(m2.submit_turn("gpui", UserPrompt::text("after")).await.is_err());
-    assert!(m3.submit_turn("gpui", UserPrompt::text("after")).await.is_err());
+    assert!(m1
+        .submit_turn("gpui", UserPrompt::text("after"))
+        .await
+        .is_err());
+    assert!(m2
+        .submit_turn("gpui", UserPrompt::text("after"))
+        .await
+        .is_err());
+    assert!(m3
+        .submit_turn("gpui", UserPrompt::text("after"))
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -118,8 +133,8 @@ async fn chaos_abrupt_stream_disconnect_classifies_error_and_fallback_message() 
     assert!(msg.contains("Muse"));
     assert!(msg.contains("Retry"));
 
-    let missing_cli =
-        ProviderError::process_exited("codex binary not found").with_provider(ProviderKind::CodexCli);
+    let missing_cli = ProviderError::process_exited("codex binary not found")
+        .with_provider(ProviderKind::CodexCli);
     let cli_msg = user_facing_fallback(&missing_cli);
     assert!(cli_msg.contains("Codex CLI"));
     assert!(cli_msg.contains("switch providers"));

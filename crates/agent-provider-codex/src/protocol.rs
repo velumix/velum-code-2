@@ -166,8 +166,8 @@ impl CodexProtocolParser {
                         let call_id = ToolCallId::from(item["id"].as_str().unwrap_or("tool"));
                         let status = item["status"].as_str().unwrap_or("completed");
                         let exit_nonzero = item["exitCode"].as_i64().is_some_and(|c| c != 0);
-                        let success = !matches!(status, "failed" | "declined" | "error")
-                            && !exit_nonzero;
+                        let success =
+                            !matches!(status, "failed" | "declined" | "error") && !exit_nonzero;
                         let mut events = vec![AgentEvent::ToolCallCompleted {
                             turn_id: turn_id.clone(),
                             call_id,
@@ -276,7 +276,10 @@ impl CodexProtocolParser {
                         }]
                     }
                 } else if kind == "item.completed"
-                    && matches!(item_type, "command_execution" | "file_change" | "mcp_tool_call")
+                    && matches!(
+                        item_type,
+                        "command_execution" | "file_change" | "mcp_tool_call"
+                    )
                 {
                     let status = item["status"].as_str().unwrap_or("completed");
                     let success = status != "failed"
@@ -354,9 +357,7 @@ fn extract_preview_diff(params: &Value, items: &HashMap<String, Value>) -> Optio
 
 fn extract_diff_from_item(item: &Value) -> Option<UnifiedDiff> {
     if let Some(patch) = item["patch"].as_str().filter(|s| !s.is_empty()) {
-        let path = item["path"]
-            .as_str()
-            .unwrap_or("workspace.patch");
+        let path = item["path"].as_str().unwrap_or("workspace.patch");
         return Some(UnifiedDiff {
             path: PathBuf::from(path),
             patch: patch.to_owned(),

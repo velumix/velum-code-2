@@ -11,6 +11,36 @@ use super::*;
 
 pub(super) const PROMPT_REUSE_WINDOW: u64 = 8;
 
+fn app_context_fingerprint(block: &str) -> String {
+    fn strip_observation_times(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.remove("checked_at");
+                for value in fields.values_mut() {
+                    strip_observation_times(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    strip_observation_times(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let payload = block
+        .split_once("<velum-app-context>")
+        .and_then(|(_, rest)| rest.split_once("</velum-app-context>"))
+        .map(|(json, _)| json.trim());
+    let normalized = payload
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .map(|mut value| {
+            strip_observation_times(&mut value);
+            value.to_string()
+        });
+    crate::memory::hash(normalized.as_deref().unwrap_or(block))[..16].to_string()
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PromptReuse {
     turn: u64,
@@ -65,7 +95,9 @@ impl PromptReuse {
     }
 
     pub(super) fn prepare_app_context(&mut self, full_block: &str, can_reuse: bool) -> String {
-        let hash = crate::memory::hash(full_block)[..16].to_string();
+        // A new probe time alone does not change permissions or access outcomes.
+        // Revisions, statuses, error details and session transitions still do.
+        let hash = app_context_fingerprint(full_block);
         if can_reuse
             && self.app_context_hash == hash
             && self.within_window(self.app_context_sent_turn)
@@ -182,6 +214,37 @@ impl PromptReuse {
         self.kanban_bot_id = bot_id.to_string();
         self.kanban_revision = Some(revision);
         self.kanban_sent_turn = self.turn;
+    }
+}
+
+#[cfg(test)]
+mod context_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_do_not_resend_context_but_evidence_changes_do() {
+        let block = |time, status| {
+            format!("<velum-app-context>{{\"workspace_access\":{{\"host\":{{\"checked_at\":{time},\"checks\":[{{\"checked_at\":{time},\"status\":\"{status}\"}}]}}}}}}</velum-app-context>")
+        };
+        let mut reuse = PromptReuse::default();
+        reuse.begin_turn(false);
+        assert_eq!(
+            reuse.prepare_app_context(&block(1, "pass"), false),
+            block(1, "pass")
+        );
+        reuse.begin_turn(true);
+        assert!(reuse
+            .prepare_app_context(&block(2, "pass"), true)
+            .contains("unchanged"));
+        assert_eq!(
+            reuse.prepare_app_context(&block(3, "fail"), true),
+            block(3, "fail")
+        );
+        reuse.begin_turn(false);
+        assert_eq!(
+            reuse.prepare_app_context(&block(4, "fail"), false),
+            block(4, "fail")
+        );
     }
 }
 

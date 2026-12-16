@@ -75,8 +75,11 @@ impl MuseProvider {
             .connect_timeout(config.request_timeout)
             .build()
             .map_err(|e| {
-                ProviderError::transport(format!("Could not construct Muse HTTP client: {e}"), false)
-                    .with_provider(ProviderKind::Muse)
+                ProviderError::transport(
+                    format!("Could not construct Muse HTTP client: {e}"),
+                    false,
+                )
+                .with_provider(ProviderKind::Muse)
             })?;
         Ok(Self { config, client })
     }
