@@ -852,6 +852,7 @@ impl Workspace {
                         "Telegram",
                         backend::GatewayKind::Telegram,
                     ))
+                    .child(kind_btn("gw-k-email", "Email", backend::GatewayKind::Email))
                     .child(
                         div()
                             .w(px(170.))
@@ -913,6 +914,115 @@ impl Workspace {
                             })),
                     ),
             );
+
+            if active_kind == backend::GatewayKind::Email {
+                let provider_btn = |id: &'static str,
+                                    label: &'static str,
+                                    provider: backend::EmailProvider,
+                                    this: &Self| {
+                    let on = this.gw_email_provider == provider;
+                    let btn = Button::new(id).xsmall().label(label);
+                    let btn = if on { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.gw_email_provider = provider;
+                        cx.notify();
+                    }))
+                };
+                let email_input = |input: &Entity<gpui_component::input::TextareaState>| {
+                    div()
+                        .flex_1()
+                        .radius_control()
+                        .border_1()
+                        .border_color(c::border_strong())
+                        .bg(c::bg())
+                        .px_1p5()
+                        .child(Textarea::new(input).appearance(false))
+                };
+                inner = inner.child(
+                    v_flex()
+                        .gap_2()
+                        .p_2p5()
+                        .radius_control()
+                        .bg(c::bg())
+                        .border_1()
+                        .border_color(c::border())
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(provider_btn("gw-em-gmail", "Gmail", backend::EmailProvider::Gmail, self))
+                                .child(provider_btn("gw-em-outlook", "Outlook", backend::EmailProvider::Outlook, self))
+                                .child(
+                                    div()
+                                        .text_caption()
+                                        .text_color(c::text_muted())
+                                        .child("Register redirect URI http://127.0.0.1:8400/oauth/email in your OAuth app, then:"),
+                                ),
+                        )
+                        .child(email_input(&self.gw_email_client_id_input))
+                        .child(email_input(&self.gw_email_client_secret_input))
+                        .child(email_input(&self.gw_email_code_input))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("gw-em-auth")
+                                        .xsmall()
+                                        .label("1. Open auth page")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let cfg = backend::EmailConfig {
+                                                provider: this.gw_email_provider,
+                                                client_id: this.gw_email_client_id_input.read(cx).value().trim().to_string(),
+                                                client_secret: this.gw_email_client_secret_input.read(cx).value().trim().to_string(),
+                                                ..Default::default()
+                                            };
+                                            match backend::email_authorize_url(&cfg) {
+                                                Ok(url) => {
+                                                    cx.open_url(&url);
+                                                    this.tools_notice = Some(("Auth page opened. Approve, copy the ?code= from the redirect URL, paste it above, then Connect.".into(), false));
+                                                }
+                                                Err(e) => this.tools_notice = Some((e, true)),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gw-em-connect")
+                                        .primary()
+                                        .xsmall()
+                                        .label("2. Connect with code")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let Some(app) = this.app_handle() else {
+                                                return;
+                                            };
+                                            let cfg = backend::GatewayConfig {
+                                                name: this.gw_name_input.read(cx).value().trim().to_string(),
+                                                kind: backend::GatewayKind::Email,
+                                                enabled: true,
+                                                workspace: this.workspace_path(),
+                                                email: Some(backend::EmailConfig {
+                                                    provider: this.gw_email_provider,
+                                                    client_id: this.gw_email_client_id_input.read(cx).value().trim().to_string(),
+                                                    client_secret: this.gw_email_client_secret_input.read(cx).value().trim().to_string(),
+                                                    ..Default::default()
+                                                }),
+                                                ..Default::default()
+                                            };
+                                            let code = this.gw_email_code_input.read(cx).value().trim().to_string();
+                                            match backend::connect_email(&app, cfg, &code) {
+                                                Ok(saved) => {
+                                                    this.gw_email_code_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                    let account = saved.email.as_ref().map(|e| e.account_email.clone()).unwrap_or_default();
+                                                    this.tools_notice = Some((format!("Connected {} as {account} (id: {}). Inbox polling started.", saved.name, saved.id), false));
+                                                }
+                                                Err(e) => this.tools_notice = Some((e, true)),
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            }
 
             for (gi, gw) in gw_snap.gateways.iter().enumerate() {
                 let id_test = gw.id.clone();

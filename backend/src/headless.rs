@@ -1070,6 +1070,7 @@ pub fn steer_session(app: &AppHandle, session_id: &str, text: String) -> Result<
     crate::runner::steer_session(app, session_id, text)
 }
 
+pub use crate::email::{EmailConfig, EmailMessage, EmailProvider};
 pub use crate::gateways::{
     GatewayConfig, GatewayKind, GatewaySnapshot, GatewayStatus, WebhookAction, WebhookRoute,
 };
@@ -1129,6 +1130,48 @@ pub fn test_gateway(app: &AppHandle, id: &str, text: &str) -> Result<(), String>
         .send_outbound(id, text)
 }
 
+pub fn email_authorize_url(cfg: &EmailConfig) -> Result<String, String> {
+    crate::email::authorize_url(cfg, "velum-email")
+}
+
+pub fn connect_email(
+    app: &AppHandle,
+    gw: GatewayConfig,
+    code: &str,
+) -> Result<GatewayConfig, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .connect_email(gw, code)
+}
+
+pub fn list_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<EmailMessage>, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .list_email(gateway_id, query, limit)
+}
+
+pub fn read_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    message_id: &str,
+) -> Result<EmailMessage, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .read_email(gateway_id, message_id)
+}
+
+pub fn send_email(
+    app: &AppHandle,
+    gateway_id: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<String, String> {
+    app.state::<crate::gateways::GatewayState>()
+        .send_email(gateway_id, to, subject, body)
+}
 pub fn save_webhook(app: &AppHandle, route: WebhookRoute) -> Result<WebhookRoute, String> {
     app.state::<crate::gateways::GatewayState>()
         .save_webhook(route)
