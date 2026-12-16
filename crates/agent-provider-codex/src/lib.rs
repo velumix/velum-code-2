@@ -250,12 +250,14 @@ struct ActiveTurn {
     cancel_tx: watch::Sender<bool>,
 }
 
+type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
+
 struct CodexSession {
     session_id: SessionId,
     config: SessionConfig,
     writer: Arc<AsyncMutex<Box<dyn AsyncWrite + Unpin + Send + 'static>>>,
     next_rpc_id: AtomicU64,
-    pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>,
+    pending_rpc: PendingRpcMap,
     pending_approvals: Arc<Mutex<HashMap<ToolCallId, PendingCodexApproval>>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     stderr_ring: Arc<Mutex<VecDeque<String>>>,
@@ -272,8 +274,7 @@ impl CodexSession {
         timeout: Duration,
     ) -> Result<Self, ProviderError> {
         let writer = Arc::new(AsyncMutex::new(transport.writer));
-        let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_approvals: Arc<Mutex<HashMap<ToolCallId, PendingCodexApproval>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn: Arc<Mutex<Option<ActiveTurn>>> = Arc::new(Mutex::new(None));
@@ -464,7 +465,7 @@ impl CodexSession {
         let workspace_str = normalize_workspace(&config.workspace_root);
         let mut open_params = json!({
             "cwd": workspace_str,
-            "approvalPolicy": if config.auto_approve_read_only { "on-request" } else { "on-request" },
+            "approvalPolicy": "on-request",
             "sandbox": "workspace-write"
         });
         if let Some(model) = config.model.as_deref().filter(|m| !m.is_empty()) {

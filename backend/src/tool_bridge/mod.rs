@@ -2261,8 +2261,10 @@ mod connection_evidence_tests {
 
     #[test]
     fn connection_evidence_only_records_successes_in_this_run() {
-        let mut measurement = Measurement::default();
-        measurement.mcp_initialized = true;
+        let mut measurement = Measurement {
+            mcp_initialized: true,
+            ..Default::default()
+        };
         measurement.observe_tool_result("inspect_file", &Ok(json!({"text": "hello"})));
         measurement.observe_tool_result("inspect_file", &Ok(json!({})));
         measurement.observe_tool_result("git_status", &Err("failed".into()));

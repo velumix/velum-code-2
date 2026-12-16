@@ -71,11 +71,9 @@ pub fn chunk_discord_message(text: &str, max_chars: usize) -> Vec<String> {
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        let fence_toggle = if let Some(rest) = trimmed.strip_prefix("```") {
-            Some(rest.trim().to_owned())
-        } else {
-            None
-        };
+        let fence_toggle = trimmed
+            .strip_prefix("```")
+            .map(|rest| rest.trim().to_owned());
 
         let close_overhead = if active_fence_lang.is_some() { 5 } else { 0 }; // "\n```"
         let line_chars = line.chars().count();

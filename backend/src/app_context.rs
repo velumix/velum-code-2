@@ -188,29 +188,6 @@ fn compact_prompt_access(mut access: Value) -> Value {
     access
 }
 
-#[cfg(test)]
-mod prompt_access_tests {
-    use super::*;
-
-    #[test]
-    fn compact_access_preserves_failures_and_permission_evidence() {
-        let permissions = json!({"revision": 2, "effective": {"status": "pass"}});
-        let value = compact_prompt_access(json!({
-            "permissions": permissions,
-            "agent": {"revision": 2, "checks": [
-                {"operation": "read", "status": "fail", "detail": "Access denied", "error_code": 5, "path": "repeated", "environment": "repeated"},
-                {"operation": "write", "status": "untested", "detail": "repeated", "error_code": null}
-            ]}
-        }));
-        assert_eq!(value["permissions"], permissions);
-        assert_eq!(value["agent"]["revision"], 2);
-        assert_eq!(value["agent"]["checks"][0]["detail"], "Access denied");
-        assert_eq!(value["agent"]["checks"][0]["error_code"], 5);
-        assert!(value["agent"]["checks"][0].get("path").is_none());
-        assert!(value["agent"]["checks"][1].get("detail").is_none());
-    }
-}
-
 fn access_payload(
     path: &Path,
     provider: crate::providers::Provider,
@@ -322,4 +299,27 @@ pub fn diagnostics(app: &crate::AppHandle, workspace: &str, id: Option<&str>) ->
         "permissions":"Windows folder access and provider command permissions are separate. On the desktop, open Terminal in an Antigravity tab and enter /permissions; allow only the command needed under permissions.allow in ~/.gemini/antigravity-cli/settings.json, then retry. Scheduled permission failures pause for review.",
         "excluded":"Absolute paths, account identities, chat text, drafts, credential values, environment variables, raw logs, repository remotes, memory contents and custom permission rules. Provider token counts and timing are included."
     })
+}
+
+#[cfg(test)]
+mod prompt_access_tests {
+    use super::*;
+
+    #[test]
+    fn compact_access_preserves_failures_and_permission_evidence() {
+        let permissions = json!({"revision": 2, "effective": {"status": "pass"}});
+        let value = compact_prompt_access(json!({
+            "permissions": permissions,
+            "agent": {"revision": 2, "checks": [
+                {"operation": "read", "status": "fail", "detail": "Access denied", "error_code": 5, "path": "repeated", "environment": "repeated"},
+                {"operation": "write", "status": "untested", "detail": "repeated", "error_code": null}
+            ]}
+        }));
+        assert_eq!(value["permissions"], permissions);
+        assert_eq!(value["agent"]["revision"], 2);
+        assert_eq!(value["agent"]["checks"][0]["detail"], "Access denied");
+        assert_eq!(value["agent"]["checks"][0]["error_code"], 5);
+        assert!(value["agent"]["checks"][0].get("path").is_none());
+        assert!(value["agent"]["checks"][1].get("detail").is_none());
+    }
 }

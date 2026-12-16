@@ -601,7 +601,9 @@ fn parse_codex_version(output: &str) -> Option<CodexVersion> {
     })
 }
 
-static CODEX_VERSION_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64), Option<CodexVersion>>>> =
+type CodexVersionCache = Mutex<HashMap<(PathBuf, u64), Option<CodexVersion>>>;
+
+static CODEX_VERSION_CACHE: LazyLock<CodexVersionCache> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn probe_codex_version(path: &Path) -> Option<CodexVersion> {

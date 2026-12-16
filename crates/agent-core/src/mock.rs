@@ -21,6 +21,7 @@ use crate::types::{
 
 /// One scripted step emitted during a deterministic mock turn.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum MockStep {
     ReasoningDelta(String),
     MessageDelta(String),

@@ -233,73 +233,62 @@ impl IncrementalMarkdown {
     }
 
     fn reparse_tail(&mut self) {
-        // Scan only from `finalized_offset` forward!
-        let tail = &self.raw[self.finalized_offset..];
-        let mut pos = 0usize;
-        let bytes = tail.as_bytes();
-
         // Advance `finalized_offset` across every complete newline-terminated block boundary.
-        while pos < tail.len() {
+        loop {
+            let tail = &self.raw[self.finalized_offset..];
+            if tail.is_empty() {
+                self.trailing = None;
+                return;
+            }
             if let Some(lang) = self.in_fence_lang.clone() {
                 // Inside an open code fence: look for a closing ``` line.
-                let rest = &tail[pos..];
-                if let Some(close_idx) = find_closing_fence_line(rest) {
-                    let code_end = pos + close_idx.code_end;
-                    let code = tail[pos..code_end].to_owned();
+                if let Some(close_idx) = find_closing_fence_line(tail) {
+                    let code = tail[..close_idx.code_end].to_owned();
                     self.completed.push(Arc::new(MarkdownSegment::CodeFence {
                         language: lang,
                         code,
                         closed: true,
                     }));
-                    pos += close_idx.next_offset;
-                    self.finalized_offset += pos;
+                    self.finalized_offset += close_idx.next_offset;
                     self.in_fence_lang = None;
                     self.trailing = None;
-                    // Re-slice from new finalized_offset on next loop.
-                    return self.reparse_tail();
+                    continue;
                 } else {
                     self.trailing = Some(MarkdownSegment::CodeFence {
                         language: lang,
-                        code: rest.to_owned(),
+                        code: tail.to_owned(),
                         closed: false,
                     });
                     return;
                 }
             } else {
                 // In prose mode: check if a fenced code block begins on a line boundary.
-                let rest = &tail[pos..];
-                if let Some(open) = find_opening_fence_line(rest) {
-                    let before = rest[..open.line_start].trim_end_matches('\n');
+                if let Some(open) = find_opening_fence_line(tail) {
+                    let before = tail[..open.line_start].trim_end_matches('\n');
                     if !before.trim().is_empty() {
                         self.completed
                             .push(Arc::new(MarkdownSegment::Prose(before.to_owned())));
                     }
-                    self.finalized_offset += pos + open.after_header;
+                    self.finalized_offset += open.after_header;
                     self.in_fence_lang = Some(open.language);
                     self.trailing = None;
-                    return self.reparse_tail();
+                    continue;
                 }
                 // Check for a double-newline paragraph break so long prose freezes completed paragraphs.
-                if let Some(split_at) = rest.find("\n\n") {
-                    let para = rest[..split_at].trim_end();
+                if let Some(split_at) = tail.find("\n\n") {
+                    let para = tail[..split_at].trim_end();
                     if !para.is_empty() {
                         self.completed
                             .push(Arc::new(MarkdownSegment::Prose(para.to_owned())));
                     }
-                    self.finalized_offset += pos + split_at + 2;
+                    self.finalized_offset += split_at + 2;
                     self.trailing = None;
-                    return self.reparse_tail();
+                    continue;
                 }
-                if !rest.is_empty() {
-                    self.trailing = Some(MarkdownSegment::Prose(rest.to_owned()));
-                } else {
-                    self.trailing = None;
-                }
-                let _ = bytes;
+                self.trailing = Some(MarkdownSegment::Prose(tail.to_owned()));
                 return;
             }
         }
-        self.trailing = None;
     }
 }
 

@@ -225,11 +225,13 @@ struct ActiveAcpTurn {
     cancel_tx: watch::Sender<bool>,
 }
 
+type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
+
 struct AntigravitySession {
     session_id: SessionId,
     writer: Arc<AsyncMutex<Box<dyn AsyncWrite + Unpin + Send + 'static>>>,
     next_rpc_id: AtomicU64,
-    pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>,
+    pending_rpc: PendingRpcMap,
     pending_permissions: Arc<Mutex<HashMap<ToolCallId, PendingAcpPermission>>>,
     active_turn: Arc<Mutex<Option<ActiveAcpTurn>>>,
     closed: Arc<AtomicBool>,
@@ -245,8 +247,7 @@ impl AntigravitySession {
         timeout: Duration,
     ) -> Result<Self, ProviderError> {
         let writer = Arc::new(AsyncMutex::new(transport.writer));
-        let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_permissions: Arc<Mutex<HashMap<ToolCallId, PendingAcpPermission>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn: Arc<Mutex<Option<ActiveAcpTurn>>> = Arc::new(Mutex::new(None));

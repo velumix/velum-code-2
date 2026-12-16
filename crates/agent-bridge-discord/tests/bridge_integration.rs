@@ -24,12 +24,14 @@ use agent_core::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+type WebhookCall = (DiscordId, DiscordId, String, Vec<Value>);
+
 #[derive(Default)]
 struct MockDiscordApi {
     seq: AtomicU64,
     threads: Mutex<Vec<(DiscordId, String)>>,
-    webhook_posts: Mutex<Vec<(DiscordId, DiscordId, String, Vec<Value>)>>,
-    webhook_edits: Mutex<Vec<(DiscordId, DiscordId, String, Vec<Value>)>>,
+    webhook_posts: Mutex<Vec<WebhookCall>>,
+    webhook_edits: Mutex<Vec<WebhookCall>>,
     bot_posts: Mutex<Vec<(DiscordId, DiscordId, Value)>>,
     bot_edits: Mutex<Vec<(DiscordId, DiscordId, Value)>>,
     acks: Mutex<Vec<(String, Option<String>)>>,

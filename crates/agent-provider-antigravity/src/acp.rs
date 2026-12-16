@@ -43,11 +43,7 @@ impl AcpProtocolParser {
             ApprovalDecision::ApproveForSession => &pending.allow_always_option_id,
             ApprovalDecision::Deny => &pending.reject_option_id,
         };
-        let outcome = if decision == ApprovalDecision::Deny {
-            json!({ "outcome": "selected", "optionId": option_id })
-        } else {
-            json!({ "outcome": "selected", "optionId": option_id })
-        };
+        let outcome = json!({ "outcome": "selected", "optionId": option_id });
         json!({
             "jsonrpc": "2.0",
             "id": pending.rpc_id,

@@ -233,11 +233,11 @@ async fn antigravity_adapter_passes_permission_roundtrips() {
         AgentEvent::ToolCallRequested {
             preview_diff: Some(diff),
             ..
-        } if diff.path == PathBuf::from("src/app.rs")
+        } if diff.path == std::path::Path::new("src/app.rs")
     )));
     assert!(events
         .iter()
-        .any(|e| matches!(e, AgentEvent::ArtifactUpdated { path, .. } if path == &PathBuf::from("src/app.rs"))));
+        .any(|e| matches!(e, AgentEvent::ArtifactUpdated { path, .. } if path == std::path::Path::new("src/app.rs"))));
 
     conformance::assert_approval_roundtrip(
         &provider,

@@ -217,37 +217,6 @@ impl PromptReuse {
     }
 }
 
-#[cfg(test)]
-mod context_reuse_tests {
-    use super::*;
-
-    #[test]
-    fn timestamps_do_not_resend_context_but_evidence_changes_do() {
-        let block = |time, status| {
-            format!("<velum-app-context>{{\"workspace_access\":{{\"host\":{{\"checked_at\":{time},\"checks\":[{{\"checked_at\":{time},\"status\":\"{status}\"}}]}}}}}}</velum-app-context>")
-        };
-        let mut reuse = PromptReuse::default();
-        reuse.begin_turn(false);
-        assert_eq!(
-            reuse.prepare_app_context(&block(1, "pass"), false),
-            block(1, "pass")
-        );
-        reuse.begin_turn(true);
-        assert!(reuse
-            .prepare_app_context(&block(2, "pass"), true)
-            .contains("unchanged"));
-        assert_eq!(
-            reuse.prepare_app_context(&block(3, "fail"), true),
-            block(3, "fail")
-        );
-        reuse.begin_turn(false);
-        assert_eq!(
-            reuse.prepare_app_context(&block(4, "fail"), false),
-            block(4, "fail")
-        );
-    }
-}
-
 pub(super) struct PreparedPrompt {
     pub(super) text: String,
     pub(super) memory_usage: crate::memory::Usage,
@@ -523,4 +492,35 @@ pub(super) fn prepare_turn_prompt(
         next_pack,
         next_reuse,
     })
+}
+
+#[cfg(test)]
+mod context_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_do_not_resend_context_but_evidence_changes_do() {
+        let block = |time, status| {
+            format!("<velum-app-context>{{\"workspace_access\":{{\"host\":{{\"checked_at\":{time},\"checks\":[{{\"checked_at\":{time},\"status\":\"{status}\"}}]}}}}}}</velum-app-context>")
+        };
+        let mut reuse = PromptReuse::default();
+        reuse.begin_turn(false);
+        assert_eq!(
+            reuse.prepare_app_context(&block(1, "pass"), false),
+            block(1, "pass")
+        );
+        reuse.begin_turn(true);
+        assert!(reuse
+            .prepare_app_context(&block(2, "pass"), true)
+            .contains("unchanged"));
+        assert_eq!(
+            reuse.prepare_app_context(&block(3, "fail"), true),
+            block(3, "fail")
+        );
+        reuse.begin_turn(false);
+        assert_eq!(
+            reuse.prepare_app_context(&block(4, "fail"), false),
+            block(4, "fail")
+        );
+    }
 }
