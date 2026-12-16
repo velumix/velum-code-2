@@ -64,6 +64,8 @@ raw-window-handle = "0.6"
 gltf = { version = "1", default-features = false, features = ["import", "utils", "names"] }
 tobj = "4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# Native audio preview playback (WASAPI via cpal + symphonia decoders).
+rodio = { version = "0.21", features = ["symphonia-aac", "symphonia-isomp4", "symphonia-mp3", "symphonia-vorbis", "symphonia-wav", "symphonia-flac"] }
 
 # The tray icon lives beside the window; its Win32 message loop needs the
 # pinned tray-icon/muda versions for the Win32 tray loop.

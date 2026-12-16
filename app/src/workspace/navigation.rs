@@ -64,6 +64,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if preview::is_audio_path(&path) {
+            self.preview_open = true;
+            self.preview.update(cx, |p, cx| {
+                p.set_obscured(false, cx);
+                p.open_audio(path, cx);
+            });
+            cx.notify();
+            return;
+        }
         if crate::gpu_viewport::is_model_path(&path) {
             self.preview_open = true;
             self.preview.update(cx, |p, cx| {
@@ -200,6 +209,8 @@ impl Workspace {
             p.set_obscured(false, cx);
             if preview::is_image_path(&path) {
                 p.open_image(path, cx);
+            } else if preview::is_audio_path(&path) {
+                p.open_audio(path, cx);
             } else if crate::gpu_viewport::is_model_path(&path) {
                 p.open_model(path, cx);
             } else if crate::gpu_viewport::is_wgsl_path(&path) {
@@ -219,13 +230,17 @@ impl Workspace {
     pub(crate) fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview_open && self.view == ViewKind::Editor {
             self.preview_open = false;
-            self.preview.update(cx, |p, cx| p.set_obscured(true, cx));
+            self.preview.update(cx, |p, cx| {
+                p.stop_audio(cx);
+                p.set_obscured(true, cx);
+            });
             cx.notify();
             return;
         }
         if let Some((path, content)) = self.active_editor().read(cx).active_file_snapshot(cx) {
             if preview::is_markdown_path(&path)
                 || preview::is_html_path(&path)
+                || preview::is_audio_path(&path)
                 || crate::gpu_viewport::is_wgsl_path(&path)
             {
                 self.open_file_preview(path, content, window, cx);

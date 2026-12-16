@@ -1,6 +1,8 @@
 //! Antigravity-style Split Preview Pane supporting:
 //! - Native Image & SVG viewing (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.ico`, `.svg`)
 //!   with zoom and dark/light backdrop toggle
+//! - Native Audio playback (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`, `.aac`, `.opus`)
+//!   via rodio with play/pause, restart, ±10 s seek and a live progress bar
 //! - Live side-by-side Markdown preview (with 36-language Tree-sitter code blocks)
 //! - Embedded live Web Page / localhost preview via native child WebView2 (`wry`)
 //!   with URL bar, responsive viewport presets (Full / Tablet / Mobile), and DevTools.
@@ -43,6 +45,31 @@ pub fn is_image_path(path: &Path) -> bool {
                 .iter()
                 .any(|cand| cand.eq_ignore_ascii_case(ext))
         })
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "m4a", "aac", "opus"];
+
+/// Returns `true` when `path` is an audio file that should open in the
+/// native audio player rather than as raw text in the editor.
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|cand| cand.eq_ignore_ascii_case(ext))
+        })
+}
+
+/// Formats a playback position/duration as `m:ss`, or `h:mm:ss` past an hour.
+pub fn format_audio_timestamp(d: Duration) -> String {
+    let total = d.as_secs();
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 pub fn is_markdown_path(path: &Path) -> bool {
@@ -122,6 +149,15 @@ pub enum PreviewContent {
         title: SharedString,
         source: SharedString,
     },
+    Audio {
+        path: PathBuf,
+        title: SharedString,
+        file_size: u64,
+        duration: Option<Duration>,
+        position: Duration,
+        playing: bool,
+        error: Option<String>,
+    },
     Web {
         url: String,
         viewport: ViewportPreset,
@@ -163,6 +199,37 @@ pub enum PreviewEvent {
 
 impl EventEmitter<PreviewEvent> for PreviewPane {}
 
+/// Live rodio playback for the audio preview. The output stream must stay
+/// alive for the sink to make sound; both live on the UI thread (`!Send`,
+/// same pattern as `WebViewHost`).
+struct AudioPlayer {
+    _stream: rodio::OutputStream,
+    sink: rodio::Sink,
+}
+
+impl AudioPlayer {
+    fn start(path: &Path) -> Result<Self, String> {
+        let _stream = rodio::OutputStreamBuilder::open_default_stream()
+            .map_err(|e| format!("No audio output device: {e}"))?;
+        let sink = rodio::Sink::connect_new(_stream.mixer());
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        let source = rodio::Decoder::new(std::io::BufReader::new(file))
+            .map_err(|e| format!("Could not decode {}: {e}", path.display()))?;
+        sink.append(source);
+        sink.play();
+        Ok(Self { _stream, sink })
+    }
+}
+
+fn probe_audio_duration(path: &Path) -> Option<Duration> {
+    use rodio::Source as _;
+    let file = std::fs::File::open(path).ok()?;
+    rodio::Decoder::new(std::io::BufReader::new(file))
+        .ok()?
+        .total_duration()
+}
+
 /// Holds the native child WebView2 instance and its last applied logical rect.
 struct WebViewHost {
     _context: WebContext,
@@ -179,6 +246,8 @@ pub struct PreviewPane {
     gpu: Rc<RefCell<Option<GpuViewportHost>>>,
     gpu_error: Rc<RefCell<Option<String>>>,
     gpu_poll_task: Option<Task<()>>,
+    audio: Rc<RefCell<Option<AudioPlayer>>>,
+    audio_poll_task: Option<Task<()>>,
     last_snapshot_seq: u64,
     snapshot_for_critic: bool,
     /// Set by `Workspace` whenever GPUI overlays or another view covers the preview.
@@ -216,6 +285,8 @@ impl PreviewPane {
             gpu: Rc::new(RefCell::new(None)),
             gpu_error: Rc::new(RefCell::new(None)),
             gpu_poll_task: None,
+            audio: Rc::new(RefCell::new(None)),
+            audio_poll_task: None,
             last_snapshot_seq: 0,
             snapshot_for_critic: false,
             obscured: true,
@@ -317,6 +388,7 @@ impl PreviewPane {
         self.sync_webview_visibility(false);
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.teardown_audio();
         let title: SharedString = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -334,10 +406,199 @@ impl PreviewPane {
         cx.notify();
     }
 
+    /// Opens an audio file in the native player and starts playback.
+    pub fn open_audio(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.sync_webview_visibility(false);
+        self.sync_gpu_visibility(false);
+        self.gpu_poll_task = None;
+        self.teardown_audio();
+        let title: SharedString = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Audio")
+            .to_owned()
+            .into();
+        let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let duration = probe_audio_duration(&path);
+        let (playing, error) = match AudioPlayer::start(&path) {
+            Ok(player) => {
+                *self.audio.borrow_mut() = Some(player);
+                (true, None)
+            }
+            Err(err) => (false, Some(err)),
+        };
+        self.content = PreviewContent::Audio {
+            path,
+            title,
+            file_size,
+            duration,
+            position: Duration::ZERO,
+            playing,
+            error,
+        };
+        self.sync_audio_poll_loop(cx);
+        cx.notify();
+    }
+
+    /// Drops the live player (stops sound) and its position poll loop.
+    fn teardown_audio(&mut self) {
+        *self.audio.borrow_mut() = None;
+        self.audio_poll_task = None;
+    }
+
+    fn sync_audio_poll_loop(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.content, PreviewContent::Audio { .. }) {
+            self.audio_poll_task = None;
+            return;
+        }
+        if self.audio_poll_task.is_some() {
+            return;
+        }
+        self.audio_poll_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let still_audio = matches!(this.content, PreviewContent::Audio { .. });
+                    if still_audio {
+                        this.refresh_audio_position();
+                        cx.notify();
+                    }
+                    still_audio
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        }));
+    }
+
+    fn refresh_audio_position(&mut self) {
+        let (pos, finished) = match self.audio.borrow().as_ref() {
+            Some(player) => (player.sink.get_pos(), player.sink.empty()),
+            None => (Duration::ZERO, true),
+        };
+        if let PreviewContent::Audio {
+            position,
+            playing,
+            duration,
+            ..
+        } = &mut self.content
+        {
+            *position = if finished {
+                duration.unwrap_or(pos)
+            } else {
+                pos
+            };
+            if finished {
+                *playing = false;
+            }
+        }
+    }
+
+    fn toggle_audio(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = (match &self.content {
+            PreviewContent::Audio { path, .. } => Some(path.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let needs_restart = self.audio.borrow().as_ref().is_none_or(|p| p.sink.empty());
+        if needs_restart {
+            // Finished (or never started): replay from the top.
+            match AudioPlayer::start(&path) {
+                Ok(player) => {
+                    *self.audio.borrow_mut() = Some(player);
+                    if let PreviewContent::Audio {
+                        playing,
+                        position,
+                        error,
+                        ..
+                    } = &mut self.content
+                    {
+                        *playing = true;
+                        *position = Duration::ZERO;
+                        *error = None;
+                    }
+                }
+                Err(err) => {
+                    if let PreviewContent::Audio { error, playing, .. } = &mut self.content {
+                        *error = Some(err);
+                        *playing = false;
+                    }
+                }
+            }
+        } else if let Some(player) = self.audio.borrow().as_ref() {
+            if player.sink.is_paused() {
+                player.sink.play();
+            } else {
+                player.sink.pause();
+            }
+            if let PreviewContent::Audio { playing, .. } = &mut self.content {
+                *playing = !player.sink.is_paused();
+            }
+        }
+        self.sync_audio_poll_loop(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_audio(&mut self, cx: &mut Context<Self>) {
+        self.teardown_audio();
+        if let PreviewContent::Audio {
+            playing, position, ..
+        } = &mut self.content
+        {
+            *playing = false;
+            *position = Duration::ZERO;
+        }
+        cx.notify();
+    }
+
+    fn seek_audio(&mut self, delta_secs: i64, cx: &mut Context<Self>) {
+        let target = match &self.content {
+            PreviewContent::Audio {
+                position, duration, ..
+            } => {
+                let cur = position.as_secs_f64();
+                let next = (cur + delta_secs as f64).max(0.);
+                let next = match duration {
+                    Some(d) => next.min(d.as_secs_f64()),
+                    None => next,
+                };
+                Duration::from_secs_f64(next)
+            }
+            _ => return,
+        };
+        if let Some(player) = self.audio.borrow().as_ref() {
+            let _ = player.sink.try_seek(target);
+        }
+        if let PreviewContent::Audio { position, .. } = &mut self.content {
+            *position = target;
+        }
+        cx.notify();
+    }
+
+    fn restart_audio(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = self.audio.borrow().as_ref() {
+            let _ = player.sink.try_seek(Duration::ZERO);
+            player.sink.play();
+        }
+        if let PreviewContent::Audio {
+            position, playing, ..
+        } = &mut self.content
+        {
+            *position = Duration::ZERO;
+            *playing = true;
+        }
+        cx.notify();
+    }
+
     pub fn open_markdown(&mut self, path: PathBuf, source: String, cx: &mut Context<Self>) {
         self.sync_webview_visibility(false);
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.teardown_audio();
         let title: SharedString = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -374,6 +635,7 @@ impl PreviewPane {
     /// Compute mode for `@compute` kernels or live Shader mode for `@fragment`).
     pub fn open_wgsl(&mut self, path: PathBuf, source: String, cx: &mut Context<Self>) {
         self.sync_webview_visibility(false);
+        self.teardown_audio();
         let title: SharedString = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -466,6 +728,7 @@ impl PreviewPane {
     /// Opens a `.glb`, `.gltf`, or `.obj` 3D mesh natively in the `wgpu` viewport.
     pub fn open_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.sync_webview_visibility(false);
+        self.teardown_audio();
         let title: SharedString = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -522,6 +785,7 @@ impl PreviewPane {
     /// Launches the built-in native WebGPU playground (WGSL Shader / 3D Model / Compute).
     pub fn open_gpu_playground(&mut self, cx: &mut Context<Self>) {
         self.sync_webview_visibility(false);
+        self.teardown_audio();
         if let Some(host) = self.gpu.borrow_mut().as_mut() {
             host.set_mode(GpuMode::Shader);
             host.set_shader_source(DEFAULT_DEMO_SHADER.to_owned());
@@ -791,6 +1055,7 @@ impl PreviewPane {
     pub fn open_web(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.teardown_audio();
         let url = normalize_url(&url);
         let viewport = match &self.content {
             PreviewContent::Web { viewport, .. } => *viewport,
@@ -832,6 +1097,7 @@ impl PreviewPane {
         }
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.teardown_audio();
         let mut encoded = String::with_capacity(html.len() * 2);
         for byte in html.bytes() {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1082,6 +1348,70 @@ impl PreviewPane {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Close))),
                 )
                 .into_any_element(),
+            PreviewContent::Audio {
+                path,
+                title,
+                file_size,
+                playing,
+                ..
+            } => {
+                let open_path = path.clone();
+                let is_playing = *playing;
+                h_flex()
+                    .row_tall()
+                    .flex_none()
+                    .px_2p5()
+                    .gap_1p5()
+                    .bg(c::surface())
+                    .border_b_1()
+                    .border_color(c::border())
+                    .text_meta()
+                    .child(
+                        Icon::new(if is_playing {
+                            IconName::Pause
+                        } else {
+                            IconName::Play
+                        })
+                        .xsmall()
+                        .text_color(c::accent()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_medium()
+                            .text_color(c::text())
+                            .child(title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(c::text_subtle())
+                            .child(format_bytes(*file_size)),
+                    )
+                    .child(
+                        Button::new("audio-open-ext")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ExternalLink)
+                            .tooltip("Open in default player")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(PreviewEvent::OpenLocalFile(open_path.clone()));
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-close-audio")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Close split preview")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_audio(cx);
+                                cx.emit(PreviewEvent::Close);
+                            })),
+                    )
+                    .into_any_element()
+            }
             PreviewContent::Web { url, viewport } => {
                 let ext_url = url.clone();
                 let vp_btn = |id: &'static str, preset: ViewportPreset, active: bool| {
@@ -1860,6 +2190,154 @@ impl Render for PreviewPane {
                     )
                     .into_any_element()
             }
+            PreviewContent::Audio {
+                title,
+                duration,
+                position,
+                playing,
+                error,
+                ..
+            } => {
+                let is_playing = *playing;
+                let pos_label = format_audio_timestamp(*position);
+                let dur_label = duration
+                    .map(format_audio_timestamp)
+                    .unwrap_or_else(|| "--:--".into());
+                let frac = match duration {
+                    Some(d) if d.as_secs_f64() > 0. => {
+                        (position.as_secs_f64() / d.as_secs_f64()).clamp(0., 1.) as f32
+                    }
+                    _ => 0.,
+                };
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(c::bg())
+                    .p_6()
+                    .gap_4()
+                    .child(
+                        Icon::new(if is_playing {
+                            IconName::Pause
+                        } else {
+                            IconName::Play
+                        })
+                        .large()
+                        .text_color(c::accent()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(520.))
+                            .truncate()
+                            .font_medium()
+                            .text_color(c::text())
+                            .child(title.clone()),
+                    )
+                    .when_some(error.clone(), |col, msg| {
+                        col.child(
+                            div()
+                                .max_w(px(520.))
+                                .text_meta()
+                                .text_color(c::red())
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(520.))
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(c::element())
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .h_full()
+                                            .w(relative(frac))
+                                            .rounded_full()
+                                            .bg(c::accent()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .text_meta()
+                                    .text_color(c::text_subtle())
+                                    .child(pos_label)
+                                    .child(div().flex_1())
+                                    .child(dur_label),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("audio-restart")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RotateCw)
+                                    .tooltip("Restart")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_audio(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("audio-back10")
+                                    .ghost()
+                                    .small()
+                                    .label("-10s")
+                                    .tooltip("Back 10 seconds")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.seek_audio(-10, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("audio-play-pause")
+                                    .primary()
+                                    .small()
+                                    .icon(if is_playing {
+                                        IconName::Pause
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .label(if is_playing { "Pause" } else { "Play" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_audio(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("audio-fwd10")
+                                    .ghost()
+                                    .small()
+                                    .label("+10s")
+                                    .tooltip("Forward 10 seconds")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.seek_audio(10, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("audio-stop")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Square)
+                                    .tooltip("Stop")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_audio(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
             PreviewContent::Web { url, viewport } => {
                 let webview_slot = self.webview.clone();
                 let error_slot = self.webview_error.clone();
@@ -2230,5 +2708,76 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: `use super::*` would pull in the `gpui::*` glob and
+    // let `gpui::test` shadow the built-in `#[test]` attribute.
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::{format_audio_timestamp, is_audio_path, probe_audio_duration};
+
+    #[test]
+    fn audio_paths_are_previewable_audio() {
+        for name in [
+            "clip.wav",
+            "CLIP.WAV",
+            "song.mp3",
+            "take.flac",
+            "note.ogg",
+            "voice.m4a",
+            "memo.aac",
+            "call.opus",
+        ] {
+            assert!(is_audio_path(Path::new(name)), "{name} should be audio");
+        }
+        for name in ["img.png", "doc.md", "main.rs", "archive.zip", "noext"] {
+            assert!(
+                !is_audio_path(Path::new(name)),
+                "{name} should not be audio"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_reads_wav_duration() {
+        // Minimal 16-bit mono WAV: 1 second of silence at 8 kHz.
+        let sr: u32 = 8000;
+        let samples = sr as usize;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + samples as u32 * 2).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&sr.to_le_bytes());
+        bytes.extend_from_slice(&(sr * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples as u32 * 2).to_le_bytes());
+        bytes.resize(bytes.len() + samples * 2, 0);
+        let path = std::env::temp_dir().join("velum-preview-probe-test.wav");
+        std::fs::write(&path, bytes).expect("write probe wav");
+        let dur = probe_audio_duration(&path);
+        let _ = std::fs::remove_file(&path);
+        let dur = dur.expect("wav duration should probe");
+        assert!(
+            (dur.as_secs_f64() - 1.0).abs() < 0.05,
+            "expected ~1.0s, got {dur:?}"
+        );
+    }
+
+    #[test]
+    fn audio_timestamps_format_as_clock() {
+        assert_eq!(format_audio_timestamp(Duration::from_secs(0)), "0:00");
+        assert_eq!(format_audio_timestamp(Duration::from_secs(9)), "0:09");
+        assert_eq!(format_audio_timestamp(Duration::from_secs(65)), "1:05");
+        assert_eq!(format_audio_timestamp(Duration::from_secs(600)), "10:00");
+        assert_eq!(format_audio_timestamp(Duration::from_secs(3661)), "1:01:01");
     }
 }
