@@ -86,6 +86,8 @@ jobs:
           prefix-key: "v2-release"
           # Include local libraries and patched GPUI crates, not just registry deps.
           cache-all-crates: true
+          # A publishing/network failure must not discard a successful compilation.
+          cache-on-failure: true
 
       - name: Compute next semver version
         id: version
@@ -382,6 +384,15 @@ jobs:
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "app/dist/latest.json" -Encoding UTF8
           Get-Content "app/dist/latest.json"
 
+      - name: Preserve signed release assets for publishing recovery
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ steps.version.outputs.tag }}
+          path: app/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Commit bumped version back to main
         id: commit_bump
         if: steps.version.outputs.should_release == 'true' && steps.version.outputs.bumped == 'true'
@@ -423,6 +434,22 @@ jobs:
           REL_TARGET: ${{ steps.commit_bump.outputs.release_target || steps.version.outputs.checkout_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # Push an explicit Git tag, then let the Releases API use that existing
+          # tag. Implicit tag creation via --target can fail with HTTP 403 when
+          # main acquired workflow changes while this commit was building.
+          $remoteTag = @(git ls-remote --tags origin "refs/tags/$env:REL_TAG")
+          if ($LASTEXITCODE -ne 0) { throw "Could not inspect release tag" }
+          if ($remoteTag.Count -eq 0) {
+            git tag $env:REL_TAG $env:REL_TARGET
+            if ($LASTEXITCODE -ne 0) { throw "Could not create release tag" }
+            git push origin "refs/tags/$env:REL_TAG"
+            if ($LASTEXITCODE -ne 0) { throw "Could not push release tag" }
+          } else {
+            git fetch origin "refs/tags/$($env:REL_TAG):refs/tags/$($env:REL_TAG)"
+            if ($LASTEXITCODE -ne 0) { throw "Could not fetch release tag" }
+            $tagTarget = (git rev-parse "$($env:REL_TAG)^{commit}").Trim()
+            if ($tagTarget -ne $env:REL_TARGET) { throw "Release tag points at a different commit; refusing to replace its assets" }
+          }
           $assets = @(
             "app/dist/VelumCodeGPUI-Setup.exe",
             "app/dist/VelumCodeGPUI-Setup.exe.sha256",
@@ -438,11 +465,14 @@ jobs:
 
           if ($exists) {
             gh release upload $env:REL_TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Release asset upload failed" }
             gh release edit $env:REL_TAG --notes-file "app/dist/release-notes.md" --latest
+            if ($LASTEXITCODE -ne 0) { throw "Release metadata update failed" }
           } else {
             gh release create $env:REL_TAG @assets `
-              --target $env:REL_TARGET `
+              --verify-tag `
               --title "VelumCode $env:REL_TAG (GPUI)" `
               --notes-file "app/dist/release-notes.md" `
               --latest
+            if ($LASTEXITCODE -ne 0) { throw "Release publication failed; signed assets are available in the workflow artifacts" }
           }
