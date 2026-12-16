@@ -1390,7 +1390,10 @@ impl Workspace {
             |this, _, event: &PreviewEvent, window, cx| match event {
                 PreviewEvent::Close => {
                     this.preview_open = false;
-                    this.preview.update(cx, |p, cx| p.set_obscured(true, cx));
+                    this.preview.update(cx, |p, cx| {
+                        p.stop_audio(cx);
+                        p.set_obscured(true, cx);
+                    });
                     cx.notify();
                 }
                 PreviewEvent::OpenExternalUrl(target) => {
@@ -2545,6 +2548,8 @@ impl Workspace {
             };
             if preview::is_image_path(&path) {
                 self.preview.update(cx, |p, cx| p.open_image(path, cx));
+            } else if preview::is_audio_path(&path) {
+                self.preview.update(cx, |p, cx| p.open_audio(path, cx));
             } else if preview::is_markdown_path(&path) {
                 let src = std::fs::read_to_string(&path).unwrap_or_default();
                 self.preview
