@@ -22,6 +22,7 @@ fn category_icon(cat: SettingsCategory) -> IconName {
         SettingsCategory::Shortcuts => IconName::LayoutDashboard,
         SettingsCategory::ProvidersAuth => IconName::Bot,
         SettingsCategory::ToolsMcp => IconName::Settings2,
+        SettingsCategory::Gateways => IconName::Inbox,
         SettingsCategory::RemoteAccess => IconName::Globe,
         SettingsCategory::Toolchains => IconName::Cpu,
         SettingsCategory::WorkspaceUpdates => IconName::Folder,
@@ -201,6 +202,13 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s["ready"].as_bool())
             .unwrap_or(false);
+        let gateways_count = match &self.backend {
+            crate::Backend::Ready { app, .. } => {
+                let snap = crate::backend::gateways_snapshot(app);
+                snap.gateways.len() + snap.webhooks.len()
+            }
+            _ => 0,
+        };
 
         let (backend_line, backend_ok) = match &self.backend {
             crate::Backend::Starting => ("Agent backend starting…".into(), false),
@@ -224,7 +232,7 @@ impl Workspace {
             active_cat,
             SettingsCategory::ProvidersAuth,
             &query,
-            "provider providers auth authentication login sign in oauth api key account claude codex antigravity subq muse opencode mimo bonsai sillytavern default model",
+            "provider providers auth authentication login sign in oauth api key account claude codex hermes portal antigravity subq muse opencode mimo bonsai sillytavern default model",
         );
         let show_integrations = settings_section_visible(
             active_cat,
@@ -242,13 +250,19 @@ impl Workspace {
             active_cat,
             SettingsCategory::ToolsMcp,
             &query,
-            "mcp agent tools bridge browser screenshot native control swarm permissions diagnostics workspace access probe",
+            "mcp agent tools bridge browser screenshot native desktop control swarm permissions diagnostics workspace access probe gojo roblox forge blender cad colab vault delete deferred",
+        );
+        let show_gateways = settings_section_visible(
+            active_cat,
+            SettingsCategory::Gateways,
+            &query,
+            "gateway gateways omnichannel messaging email gmail outlook inbox discord slack telegram webhook webhooks inbound curl bearer",
         );
         let show_remote = settings_section_visible(
             active_cat,
             SettingsCategory::RemoteAccess,
             &query,
-            "remote mobile companion lan wifi tailscale tunnel cloudflare usb adb pair device qr",
+            "remote mobile phone tablet companion lan wifi tailscale tunnel cloudflare usb adb pair device qr",
         );
         let show_theme = settings_section_visible(
             active_cat,
@@ -272,7 +286,7 @@ impl Workspace {
             active_cat,
             SettingsCategory::EditorLsp,
             &query,
-            "editor lsp format on save soft wrap font size zoom tab size auto save indent split",
+            "editor lsp format on save soft wrap font size zoom tab size auto save indent",
         );
         let show_layout = settings_section_visible(
             active_cat,
@@ -299,39 +313,66 @@ impl Workspace {
             "backend runner appearance json storage runtime",
         );
 
-        let shortcut_groups: [(&'static str, &[(&'static str, &'static str)]); 3] = [
+        let shortcut_groups: [(&'static str, &[(&'static str, &'static str)]); 4] = [
             (
                 "Navigation & Search",
                 &[
                     ("Quick Open File", "Ctrl+P"),
                     ("Command Palette", "Ctrl+Shift+P"),
                     ("Search Workspace", "Ctrl+Shift+F"),
+                    ("Replace in Workspace", "Ctrl+Shift+H"),
                     ("Go to Line", "Ctrl+G"),
+                    ("Go to Definition", "F12"),
+                    ("Find All References", "Shift+F12"),
                     ("File Symbols", "Ctrl+Shift+O"),
                     ("Workspace Symbols", "Ctrl+T"),
-                    ("Find All References", "Shift+F12"),
+                    ("Next / Previous Problem", "F8 / Shift+F8"),
+                    ("Next / Previous Git Hunk", "Alt+F5 / Shift+Alt+F5"),
                 ],
             ),
             (
                 "Editor & Code",
                 &[
-                    ("Split Editor", "Ctrl+\\"),
-                    ("Split Preview / GPU Viewport", "Ctrl+Shift+V"),
+                    ("Save File", "Ctrl+S"),
+                    ("Save All Files", "Ctrl+Shift+S"),
+                    ("Format Document", "Shift+Alt+F"),
+                    ("Rename Symbol", "F2"),
                     ("Quick Fix / Code Action", "Ctrl+."),
                     ("Signature Help", "Ctrl+Shift+Space"),
-                    ("Reopen Closed Tab", "Ctrl+Shift+T"),
+                    ("Toggle Line Comment", "Ctrl+/"),
+                    ("Toggle Soft Wrap", "Alt+Z"),
+                    ("Move Line Up / Down", "Alt+Up / Alt+Down"),
+                    ("Duplicate Line", "Shift+Alt+Down"),
+                    ("Delete Line", "Ctrl+Shift+K"),
+                    ("Select Next Occurrence", "Ctrl+D"),
                     ("Run Notebook Cell", "Shift+Enter"),
+                ],
+            ),
+            (
+                "Tabs, Layout & Zoom",
+                &[
+                    ("Split Editor", "Ctrl+\\"),
+                    ("Split Preview / GPU Viewport", "Ctrl+Shift+V"),
+                    ("Next / Previous Editor Tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
+                    ("Close Editor Tab", "Ctrl+W"),
+                    ("Reopen Closed Tab", "Ctrl+Shift+T"),
+                    ("Toggle Sidebar", "Ctrl+B"),
+                    ("Toggle Agent Dock", "Ctrl+Shift+A"),
+                    ("Zoom In / Out / Reset", "Ctrl+= / Ctrl+- / Ctrl+0"),
+                    ("Switch Workspace", "Ctrl+Alt+O"),
                 ],
             ),
             (
                 "Panels & AI",
                 &[
+                    ("New Agent Chat", "Ctrl+N"),
                     ("Inline AI Edit", "Ctrl+K"),
                     ("Attach Selection to Agent", "Ctrl+L"),
+                    ("Toggle Terminal", "Ctrl+`"),
+                    ("New Terminal Tab", "Ctrl+Shift+`"),
                     ("Problems Panel", "Ctrl+Shift+M"),
                     ("Git Diff & Commit", "Ctrl+Shift+G"),
                     ("Extensions Marketplace", "Ctrl+Shift+X"),
-                    ("Toggle Terminal", "Ctrl+`"),
                     ("Open Settings", "Ctrl+,"),
                 ],
             ),
@@ -370,6 +411,7 @@ impl Workspace {
             || show_integrations
             || show_approvals
             || show_tools_mcp
+            || show_gateways
             || show_remote
             || show_theme
             || show_icons
@@ -422,6 +464,18 @@ impl Workspace {
                             .size(px(6.))
                             .rounded_full()
                             .bg(c::green())
+                            .into_any_element(),
+                    ),
+                    SettingsCategory::Gateways if gateways_count > 0 => Some(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(if active { c::bg() } else { c::element() })
+                            .font_family(MONO)
+                            .text_caption()
+                            .text_color(c::text_subtle())
+                            .child(format!("{gateways_count}"))
                             .into_any_element(),
                     ),
                     SettingsCategory::RemoteAccess if remote_active => Some(
@@ -492,6 +546,8 @@ impl Workspace {
                                 this.refresh_provider_auth(cx);
                             } else if cat == SettingsCategory::ToolsMcp {
                                 this.refresh_agent_tools(cx);
+                            } else if cat == SettingsCategory::Gateways {
+                                this.sync_remote_snapshot(cx);
                             } else if cat == SettingsCategory::RemoteAccess {
                                 this.refresh_remote_status(cx);
                             }
@@ -1000,7 +1056,6 @@ impl Workspace {
         // ── 2. EDITOR & LAYOUT ──────────────────────────────────────────────
         if show_editor {
             let font_px = self.editor_font_size.round() as i32;
-            let tab_2 = self.tab_size == 2;
             let tab_segmented = h_flex()
                 .p_0p5()
                 .gap_0p5()
@@ -1008,28 +1063,20 @@ impl Workspace {
                 .border_1()
                 .border_color(c::border_strong())
                 .bg(c::bg())
-                .child({
-                    let btn = Button::new("settings-tab-2").xsmall().label("2 spaces");
-                    let btn = if tab_2 { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.tab_size = 2;
-                        this.editor.update(cx, |e, _| e.set_tab_size(2));
-                        this.editor_split.update(cx, |e, _| e.set_tab_size(2));
+                .children([2u32, 4u32, 8u32].into_iter().map(|size| {
+                    let active = self.tab_size == size;
+                    let btn = Button::new(("settings-tab-size", size as usize))
+                        .xsmall()
+                        .label(format!("{size} spaces"));
+                    let btn = if active { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.tab_size = size;
+                        this.editor.update(cx, |e, _| e.set_tab_size(size));
+                        this.editor_split.update(cx, |e, _| e.set_tab_size(size));
                         this.save_shell_preferences();
                         cx.notify();
                     }))
-                })
-                .child({
-                    let btn = Button::new("settings-tab-4").xsmall().label("4 spaces");
-                    let btn = if !tab_2 { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.tab_size = 4;
-                        this.editor.update(cx, |e, _| e.set_tab_size(4));
-                        this.editor_split.update(cx, |e, _| e.set_tab_size(4));
-                        this.save_shell_preferences();
-                        cx.notify();
-                    }))
-                })
+                }))
                 .into_any_element();
 
             let font_control = h_flex()
@@ -1118,19 +1165,6 @@ impl Workspace {
                         ),
                     ),
                     setting_row(
-                        "Split Editor",
-                        "Display a secondary side-by-side code pane (Ctrl+\\).",
-                        toggle_pill(
-                            "settings-split-editor",
-                            self.editor_split_open,
-                            "Open",
-                            "Closed",
-                            cx.listener(|this, _, window, cx| {
-                                this.toggle_split_editor(window, cx);
-                            }),
-                        ),
-                    ),
-                    setting_row(
                         "Tab Size",
                         "Spaces inserted per indentation level.",
                         tab_segmented,
@@ -1149,15 +1183,119 @@ impl Workspace {
             let agent_w = self.agent_width.round() as i32;
             let term_h = self.terminal_height.round() as i32;
 
+            let compact_dim = |label: &'static str, stepper: AnyElement| {
+                h_flex()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .px_2p5()
+                    .py_1p5()
+                    .radius_control()
+                    .bg(c::bg())
+                    .border_1()
+                    .border_color(c::border())
+                    .child(
+                        div()
+                            .text_meta()
+                            .font_medium()
+                            .text_color(c::text_muted())
+                            .child(label),
+                    )
+                    .child(stepper)
+            };
+
+            let compact_row = h_flex()
+                .flex_wrap()
+                .px_3p5()
+                .py_2p5()
+                .gap_2()
+                .child(compact_dim(
+                    "Sidebar Width",
+                    value_stepper(
+                        format!("{sidebar_w}px"),
+                        Button::new("layout-sidebar-dec")
+                            .ghost()
+                            .xsmall()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_width = (this.sidebar_width - 20.).clamp(180., 480.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                        Button::new("layout-sidebar-inc")
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_width = (this.sidebar_width + 20.).clamp(180., 480.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                    ),
+                ))
+                .child(compact_dim(
+                    "Agent Dock",
+                    value_stepper(
+                        format!("{agent_w}px"),
+                        Button::new("layout-agent-dec")
+                            .ghost()
+                            .xsmall()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_width = (this.agent_width - 20.).clamp(280., 780.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                        Button::new("layout-agent-inc")
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_width = (this.agent_width + 20.).clamp(280., 780.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                    ),
+                ))
+                .child(compact_dim(
+                    "Terminal Height",
+                    value_stepper(
+                        format!("{term_h}px"),
+                        Button::new("layout-term-dec")
+                            .ghost()
+                            .xsmall()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_height =
+                                    (this.terminal_height - 20.).clamp(140., 760.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                        Button::new("layout-term-inc")
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_height =
+                                    (this.terminal_height + 20.).clamp(140., 760.);
+                                this.save_shell_preferences();
+                                cx.notify();
+                            })),
+                    ),
+                ))
+                .into_any_element();
+
             column = column.child(setting_card(
                 "Workspace Layout",
-                Some("Control sidebar visibility and default dock dimensions."),
+                Some("Default dock dimensions (you can also drag panel dividers directly in the IDE)."),
                 Some(
                     Button::new("layout-reset-sizes")
                         .ghost()
                         .xsmall()
                         .icon(IconName::Undo)
-                        .label("Reset Sizes")
+                        .label("Reset Panel Sizes")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sidebar_width = 250.;
                             this.agent_width = 430.;
@@ -1167,102 +1305,7 @@ impl Workspace {
                         }))
                         .into_any_element(),
                 ),
-                vec![
-                    setting_row(
-                        "Explorer Sidebar",
-                        "Toggle the left workspace file tree & panel sidebar.",
-                        toggle_pill(
-                            "settings-sidebar",
-                            self.sidebar_open,
-                            "Shown",
-                            "Hidden",
-                            cx.listener(|this, _, _, cx| {
-                                this.sidebar_open = !this.sidebar_open;
-                                this.save_shell_preferences();
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-                    setting_row(
-                        "Sidebar Width",
-                        "Width of the Explorer panel (180px – 480px).",
-                        value_stepper(
-                            format!("{sidebar_w}px"),
-                            Button::new("layout-sidebar-dec")
-                                .ghost()
-                                .xsmall()
-                                .label("−")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_width =
-                                        (this.sidebar_width - 20.).clamp(180., 480.);
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                            Button::new("layout-sidebar-inc")
-                                .ghost()
-                                .xsmall()
-                                .label("+")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_width =
-                                        (this.sidebar_width + 20.).clamp(180., 480.);
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-                    setting_row(
-                        "Agent Dock Width",
-                        "Width of the right-side AI Agent panel (280px – 780px).",
-                        value_stepper(
-                            format!("{agent_w}px"),
-                            Button::new("layout-agent-dec")
-                                .ghost()
-                                .xsmall()
-                                .label("−")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.agent_width = (this.agent_width - 20.).clamp(280., 780.);
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                            Button::new("layout-agent-inc")
-                                .ghost()
-                                .xsmall()
-                                .label("+")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.agent_width = (this.agent_width + 20.).clamp(280., 780.);
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-                    setting_row(
-                        "Terminal Height",
-                        "Height of the bottom integrated terminal drawer (140px – 760px).",
-                        value_stepper(
-                            format!("{term_h}px"),
-                            Button::new("layout-term-dec")
-                                .ghost()
-                                .xsmall()
-                                .label("−")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.terminal_height =
-                                        (this.terminal_height - 20.).clamp(140., 760.);
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                            Button::new("layout-term-inc")
-                                .ghost()
-                                .xsmall()
-                                .label("+")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.terminal_height =
-                                        (this.terminal_height + 20.).clamp(140., 760.);
-                                    this.save_shell_preferences();
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-                ],
+                vec![compact_row],
             ));
         }
 
@@ -1819,6 +1862,48 @@ impl Workspace {
                                         .child("Runs locally on your machine — no cloud OAuth sign-in required."),
                                 );
                             }
+                            Provider::Hermes if cli_installed => {
+                                drawer = drawer
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("auth-hermes-login")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .icon(IconName::SquareTerminal)
+                                                    .label("Terminal Login (`hermes login`)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.launch_provider_cli_login(
+                                                            Provider::Hermes,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("auth-hermes-logout")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Sign Out (Terminal)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.launch_provider_cli_logout(
+                                                            Provider::Hermes,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_meta()
+                                            .text_color(c::text_subtle())
+                                            .child("Uses Hermes CLI config (~/.hermes/config.yaml) or portal sign-in. Run `hermes login` in the terminal to configure or refresh credentials."),
+                                    );
+                            }
                             _ => {}
                         }
 
@@ -2214,6 +2299,11 @@ impl Workspace {
             column = column.child(self.tools_mcp_section(cx));
         }
 
+        // ── 5b. GATEWAYS & WEBHOOKS ─────────────────────────────────────────
+        if show_gateways {
+            column = column.child(self.gateways_section(cx));
+        }
+
         // ── 6. REMOTE ACCESS ────────────────────────────────────────────────
         if show_remote {
             column = column.child(self.remote_access_section(cx));
@@ -2223,16 +2313,32 @@ impl Workspace {
         if show_toolchains {
             if let Some((msg, is_err)) = self.toolchain_notice.clone() {
                 column = column.child(
-                    div()
+                    h_flex()
                         .px_3()
                         .py_2()
+                        .gap_2()
                         .radius_control()
                         .bg(c::surface())
                         .border_1()
                         .border_color(if is_err { c::red() } else { c::green() })
-                        .text_meta()
-                        .text_color(if is_err { c::red() } else { c::green() })
-                        .child(msg),
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_meta()
+                                .text_color(if is_err { c::red() } else { c::green() })
+                                .child(msg),
+                        )
+                        .child(
+                            Button::new("settings-toolchain-notice-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toolchain_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
 
@@ -2937,6 +3043,18 @@ mod tests {
             SettingsCategory::Toolchains,
             "claude",
             "languages lsp toolchains wgsl webgpu"
+        ));
+        assert!(settings_section_visible(
+            SettingsCategory::Appearance,
+            SettingsCategory::Gateways,
+            "gmail",
+            "gateway gateways omnichannel messaging email gmail outlook inbox discord slack telegram webhook webhooks inbound curl bearer"
+        ));
+        assert!(settings_section_visible(
+            SettingsCategory::Appearance,
+            SettingsCategory::ToolsMcp,
+            "gojo",
+            "mcp agent tools bridge browser screenshot native desktop control swarm permissions diagnostics workspace access probe gojo roblox forge blender cad colab vault delete deferred"
         ));
     }
 }

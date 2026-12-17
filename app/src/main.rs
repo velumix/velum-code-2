@@ -191,6 +191,7 @@ pub(crate) enum SettingsCategory {
     Shortcuts,
     ProvidersAuth,
     ToolsMcp,
+    Gateways,
     RemoteAccess,
     Toolchains,
     WorkspaceUpdates,
@@ -204,7 +205,12 @@ impl SettingsCategory {
         ),
         (
             "AI & CLOUD",
-            &[Self::ProvidersAuth, Self::ToolsMcp, Self::RemoteAccess],
+            &[
+                Self::ProvidersAuth,
+                Self::ToolsMcp,
+                Self::Gateways,
+                Self::RemoteAccess,
+            ],
         ),
         ("DEVELOPMENT", &[Self::Toolchains, Self::WorkspaceUpdates]),
     ];
@@ -216,6 +222,7 @@ impl SettingsCategory {
             Self::Shortcuts => "Shortcuts",
             Self::ProvidersAuth => "Providers & Auth",
             Self::ToolsMcp => "Tools & MCP",
+            Self::Gateways => "Gateways & Webhooks",
             Self::RemoteAccess => "Remote Access",
             Self::Toolchains => "Languages & LSP",
             Self::WorkspaceUpdates => "Workspace & Updates",
@@ -229,6 +236,7 @@ impl SettingsCategory {
             Self::Shortcuts => "Quick reference for navigation, editing, terminal, and AI agent keybindings.",
             Self::ProvidersAuth => "Manage AI provider CLIs, OAuth sessions, API keys, and cloud integrations.",
             Self::ToolsMcp => "Control agent tool approval policy, MCP bridge capabilities, and diagnostics.",
+            Self::Gateways => "Connect Gmail, Outlook, Discord, Slack, Telegram, and inbound webhooks.",
             Self::RemoteAccess => "Monitor and steer VelumCode from a phone or tablet over LAN, Tailscale, Tunnel, or USB.",
             Self::Toolchains => "Auto-detect workspace languages and manage local LSP servers (including WebGPU WGSL & Roblox Luau).",
             Self::WorkspaceUpdates => "Inspect active workspace details, Ed25519-signed updates, and runtime status.",

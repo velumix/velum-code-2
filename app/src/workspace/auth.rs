@@ -633,7 +633,7 @@ impl Workspace {
         }
         self.auth_notice = Some((
             format!(
-                "Opened `{cmd}` in the terminal below. Click Refresh Auth once sign-in finishes."
+                "Opened `{cmd}` in the terminal below. Click Refresh once sign-in finishes."
             ),
             false,
         ));
@@ -657,7 +657,7 @@ impl Workspace {
         }
         self.auth_notice = Some((
             format!(
-                "Opened `{cmd}` in the terminal below. Click Refresh Auth once sign-out finishes."
+                "Opened `{cmd}` in the terminal below. Click Refresh once sign-out finishes."
             ),
             false,
         ));
