@@ -26,7 +26,7 @@
 
         <activity
             android:name="dev.gpui.mobile.GpuiActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="unspecified"

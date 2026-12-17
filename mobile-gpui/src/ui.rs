@@ -18,6 +18,7 @@ pub const MONO: &str = "monospace";
 pub fn hud_card(accent: Hsla, active: bool) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .rounded(px(12.))
         .bg(if active { c::elevated() } else { c::surface() })
         .border_1()
@@ -272,6 +273,7 @@ pub fn empty_card(
     let subtitle: SharedString = subtitle.into();
     div()
         .w_full()
+        .flex_shrink_0()
         .p(px(16.))
         .rounded(px(12.))
         .bg(c::surface())
@@ -293,4 +295,137 @@ pub fn empty_card(
                 .text_color(c::text_muted())
                 .child(subtitle),
         )
+}
+
+/// Pure-GPUI 3-slider settings icon (avoids missing Unicode glyphs on Android).
+pub fn icon_settings(color: Hsla) -> Div {
+    let row = |dot_left: f32| {
+        div()
+            .w(px(14.))
+            .h(px(4.))
+            .flex()
+            .items_center()
+            .relative()
+            .child(div().w_full().h(px(1.5)).rounded_full().bg(color.opacity(0.75)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(dot_left))
+                    .size(px(4.))
+                    .rounded_full()
+                    .bg(color),
+            )
+    };
+    div()
+        .size(px(16.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .child(row(2.5))
+        .child(row(8.5))
+        .child(row(4.5))
+}
+
+/// Pure-GPUI 2x2 Beads node-grid icon (replaces non-Roboto diamond glyph).
+pub fn icon_beads(color: Hsla) -> Div {
+    let dot = || div().size(px(4.5)).rounded(px(1.5)).bg(color);
+    div()
+        .size(px(14.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .child(div().flex().gap(px(2.)).child(dot()).child(dot()))
+        .child(div().flex().gap(px(2.)).child(dot()).child(dot()))
+}
+
+/// Pure-GPUI compact `</>` monospace code icon.
+pub fn icon_code(color: Hsla) -> Div {
+    div()
+        .h(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(MONO)
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .child("</>")
+}
+
+/// Pure-GPUI git branch glyph (dot + fork line, zero font dependency).
+pub fn icon_branch(color: Hsla) -> Div {
+    div()
+        .w(px(12.))
+        .h(px(14.))
+        .relative()
+        .flex_none()
+        .child(
+            div()
+                .absolute()
+                .left(px(1.))
+                .top(px(1.))
+                .size(px(4.))
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(2.5))
+                .top(px(4.))
+                .w(px(1.5))
+                .h(px(7.))
+                .bg(color.opacity(0.8)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(1.))
+                .top(px(10.))
+                .size(px(4.))
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(7.))
+                .top(px(3.))
+                .size(px(4.))
+                .rounded_full()
+                .bg(color.opacity(0.9)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(3.5))
+                .top(px(6.5))
+                .w(px(5.))
+                .h(px(1.5))
+                .bg(color.opacity(0.75)),
+        )
+}
+
+/// Crisp Android-safe chevron indicator (`v` / `^` / `>`).
+pub fn icon_chevron(open: bool, color: Hsla) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .child(if open { "^" } else { "v" })
+}
+
+/// Crisp inline caret bar for focused Android text fields.
+pub fn caret_bar() -> Div {
+    div()
+        .w(px(2.))
+        .h(px(14.))
+        .rounded(px(1.))
+        .bg(c::accent())
+        .flex_none()
 }

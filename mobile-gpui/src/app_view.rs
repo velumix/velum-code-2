@@ -1672,8 +1672,6 @@ impl MobileApp {
         let focused = self.active_field == Some(target);
         let shown = if value.is_empty() {
             placeholder.to_string()
-        } else if focused {
-            format!("{value}▎")
         } else {
             value.to_string()
         };
@@ -1690,6 +1688,9 @@ impl MobileApp {
             } else {
                 c::border_strong()
             })
+            .flex()
+            .items_center()
+            .gap(px(2.))
             .text_size(px(13.))
             .text_color(if value.is_empty() {
                 c::text_subtle()
@@ -1699,7 +1700,8 @@ impl MobileApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.focus_field(target, cx);
             }))
-            .child(shown)
+            .child(div().min_w_0().child(shown))
+            .when(focused, |row| row.child(ui::caret_bar()))
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -2455,7 +2457,15 @@ impl MobileApp {
             .children(active_quests.into_iter().enumerate().map(|(ix, b)| {
                 let bid = b["id"].as_str().unwrap_or("").to_string();
                 let title = b["title"].as_str().unwrap_or(&bid).to_string();
-                let prio = b["priority"].as_u64().unwrap_or(2) as u8;
+                let prio = b["priority"]
+                    .as_u64()
+                    .map(|n| n as u8)
+                    .or_else(|| {
+                        b["priority"]
+                            .as_str()
+                            .and_then(|s| s.trim_start_matches(['p', 'P']).parse::<u8>().ok())
+                    })
+                    .unwrap_or(2);
                 let status = b["status"].as_str().unwrap_or("open");
                 let prio_col = match prio {
                     0 => c::red(),
@@ -2632,6 +2642,7 @@ impl MobileApp {
 
         let mut card = div()
             .w_full()
+            .flex_shrink_0()
             .rounded(px(10.))
             .bg(c::surface())
             .border_1()
@@ -2713,9 +2724,11 @@ impl MobileApp {
                     })
                     .child(
                         div()
+                            .font_family(MONO)
                             .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(c::text_subtle())
-                            .child(if expanded { "▾" } else { "▸" }),
+                            .child(if expanded { "v" } else { ">" }),
                     ),
             );
 
@@ -2891,8 +2904,12 @@ impl MobileApp {
                         let sid = s.id.clone();
                         let label = if s.title.is_empty() {
                             folder_name(&s.workspace)
+                        } else if s.title.chars().count() > 17 {
+                            let mut truncated: String = s.title.chars().take(16).collect();
+                            truncated.push('…');
+                            truncated
                         } else {
-                            s.title.chars().take(18).collect()
+                            s.title.clone()
                         };
                         div()
                             .id(("cs-chip", ix))
@@ -3234,7 +3251,7 @@ impl MobileApp {
                                 .border_color(c::accent())
                                 .text_size(px(13.))
                                 .text_color(c::accent())
-                                .child(format!("↳ Steered: {text}")),
+                                .child(format!("→ Steered: {text}")),
                         );
                     }
                     ChatEntry::Assistant(text) => {
@@ -3305,6 +3322,7 @@ impl MobileApp {
             feed = feed.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .rounded(px(10.))
                     .bg(c::surface())
                     .border_1()
@@ -3372,8 +3390,6 @@ impl MobileApp {
             } else {
                 "Message your VelumCode agent…".to_string()
             }
-        } else if focused {
-            format!("{}▎", self.composer_input)
         } else {
             self.composer_input.clone()
         };
@@ -3413,10 +3429,14 @@ impl MobileApp {
                             } else {
                                 c::text()
                             })
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.focus_field(ActiveField::Composer, cx);
                             }))
-                            .child(composer_shown),
+                            .child(div().min_w_0().child(composer_shown))
+                            .when(focused, |row| row.child(ui::caret_bar())),
                     )
                     .child(
                         div()
@@ -3582,32 +3602,61 @@ impl MobileApp {
 
     fn render_beads_queue(&self, cx: &Context<Self>) -> AnyElement {
         let empty = Vec::new();
-        let source = match self.beads_filter {
-            BeadsFilter::Ready => self
-                .beads
-                .as_ref()
-                .and_then(|b| b.snapshot.get("ready"))
-                .and_then(Value::as_array)
-                .unwrap_or(&empty),
-            _ => self
-                .beads
-                .as_ref()
-                .and_then(|b| b.snapshot.get("beads"))
-                .and_then(Value::as_array)
-                .unwrap_or(&empty),
+        let all_beads = self
+            .beads
+            .as_ref()
+            .and_then(|b| b.snapshot.get("beads"))
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        let explicit_ready = self
+            .beads
+            .as_ref()
+            .and_then(|b| b.snapshot.get("ready"))
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty());
+
+        let ready_count = explicit_ready
+            .map(|arr| arr.len())
+            .unwrap_or_else(|| {
+                all_beads
+                    .iter()
+                    .filter(|b| matches!(b["status"].as_str(), Some("open") | Some("ready")))
+                    .count()
+            });
+        let prog_count = all_beads
+            .iter()
+            .filter(|b| b["status"].as_str() == Some("in_progress"))
+            .count();
+        let closed_count = all_beads
+            .iter()
+            .filter(|b| b["status"].as_str() == Some("closed"))
+            .count();
+
+        let items: Vec<&Value> = match self.beads_filter {
+            BeadsFilter::Ready => {
+                if let Some(arr) = explicit_ready {
+                    arr.iter().take(40).collect()
+                } else {
+                    all_beads
+                        .iter()
+                        .filter(|b| matches!(b["status"].as_str(), Some("open") | Some("ready")))
+                        .take(40)
+                        .collect()
+                }
+            }
+            BeadsFilter::InProgress => all_beads
+                .iter()
+                .filter(|b| b["status"].as_str() == Some("in_progress"))
+                .take(40)
+                .collect(),
+            BeadsFilter::Closed => all_beads
+                .iter()
+                .filter(|b| b["status"].as_str() == Some("closed"))
+                .take(40)
+                .collect(),
         };
 
-        let items: Vec<&Value> = source
-            .iter()
-            .filter(|b| match self.beads_filter {
-                BeadsFilter::Ready => true,
-                BeadsFilter::InProgress => b["status"].as_str() == Some("in_progress"),
-                BeadsFilter::Closed => b["status"].as_str() == Some("closed"),
-            })
-            .take(40)
-            .collect();
-
-        let filter_pill = |id: &'static str, label: &'static str, f: BeadsFilter| {
+        let filter_pill = |id: &'static str, label: String, f: BeadsFilter| {
             let active = self.beads_filter == f;
             ui::pill_button(id, label, c::accent(), active)
                 .py(px(6.))
@@ -3665,9 +3714,9 @@ impl MobileApp {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(filter_pill("bf-ready", "Ready", BeadsFilter::Ready))
-                    .child(filter_pill("bf-prog", "In Progress", BeadsFilter::InProgress))
-                    .child(filter_pill("bf-closed", "Closed", BeadsFilter::Closed)),
+                    .child(filter_pill("bf-ready", format!("Ready ({ready_count})"), BeadsFilter::Ready))
+                    .child(filter_pill("bf-prog", format!("Active ({prog_count})"), BeadsFilter::InProgress))
+                    .child(filter_pill("bf-closed", format!("Done ({closed_count})"), BeadsFilter::Closed)),
             )
             // Inline Handoff Sheet
             .when_some(self.handoff_draft.clone(), |col, draft| {
@@ -3767,7 +3816,15 @@ impl MobileApp {
                 let title = b["title"].as_str().unwrap_or(&bid).to_string();
                 let status = b["status"].as_str().unwrap_or("open");
                 let kind = b["kind"].as_str().unwrap_or("task");
-                let prio = b["priority"].as_u64().unwrap_or(2) as u8;
+                let prio = b["priority"]
+                    .as_u64()
+                    .map(|n| n as u8)
+                    .or_else(|| {
+                        b["priority"]
+                            .as_str()
+                            .and_then(|s| s.trim_start_matches(['p', 'P']).parse::<u8>().ok())
+                    })
+                    .unwrap_or(2);
                 let assignee = b["assignee"].as_str().unwrap_or("").to_string();
                 let labels: Vec<String> = b["labels"]
                     .as_array()
@@ -4306,7 +4363,7 @@ impl MobileApp {
                                     .font_family(MONO)
                                     .text_size(px(11.))
                                     .text_color(c::accent())
-                                    .child(format!("⚙ tool: {tool}")),
+                                    .child(format!("• tool: {tool}")),
                             )
                         })
                         .when(!last_line.is_empty(), |card| {
@@ -4640,11 +4697,18 @@ impl MobileApp {
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .font_family(MONO)
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(c::text())
-                                        .child(format!("⎇ {}", gs.branch)),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .child(ui::icon_branch(c::accent()))
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(c::text())
+                                                .child(gs.branch.clone()),
+                                        ),
                                 )
                                 .child(ui::hud_badge(
                                     "git-st-b",
@@ -5480,9 +5544,9 @@ impl MobileApp {
                                         cx.notify();
                                     }))
                                     .child(if note_open {
-                                        "▾ Hide Persistent Notepad"
+                                        "- Hide Persistent Notepad"
                                     } else {
-                                        "▸ View Persistent Notepad"
+                                        "+ View Persistent Notepad"
                                     }),
                             )
                             .when(note_open, |card| {
@@ -6023,12 +6087,10 @@ impl Render for MobileApp {
                                     .child(active_title),
                             )
                             .when(self.connected, |row| {
-                                row.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(c::text_subtle())
-                                        .child(if self.session_sheet_open { "▴" } else { "▾" }),
-                                )
+                                row.child(ui::icon_chevron(
+                                    self.session_sheet_open,
+                                    c::text_subtle(),
+                                ))
                             }),
                     )
                     .child(ui::hud_badge(
@@ -6060,7 +6122,7 @@ impl Render for MobileApp {
                                     this.more_sub = MoreSubTab::Settings;
                                     cx.notify();
                                 }))
-                                .child("⚙"),
+                                .child(ui::icon_settings(c::text_muted())),
                         )
                     }),
             )
@@ -6080,12 +6142,40 @@ impl Render for MobileApp {
         };
 
         let nav_btn = |id: &'static str,
-                       icon: &'static str,
                        label: &'static str,
                        target: MobileTab,
                        has_alert: bool|
          -> Stateful<gpui::Div> {
             let active = self.tab == target;
+            let fg = if active { c::accent() } else { c::text_muted() };
+            let icon_el: AnyElement = match target {
+                MobileTab::Home => div()
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(fg)
+                    .child("◆")
+                    .into_any_element(),
+                MobileTab::Chat => div()
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(fg)
+                    .child("◉")
+                    .into_any_element(),
+                MobileTab::Beads => ui::icon_beads(fg).into_any_element(),
+                MobileTab::Code => ui::icon_code(fg).into_any_element(),
+                MobileTab::More => div()
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(fg)
+                    .child("⋯")
+                    .into_any_element(),
+            };
             div()
                 .id(id)
                 .flex_1()
@@ -6144,12 +6234,7 @@ impl Render for MobileApp {
                         .flex()
                         .items_center()
                         .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(if active { c::accent() } else { c::text_muted() })
-                                .child(icon),
-                        )
+                        .child(icon_el)
                         .when(has_alert, |r| {
                             r.child(div().size(px(5.)).rounded_full().bg(c::yellow()))
                         }),
@@ -6162,7 +6247,7 @@ impl Render for MobileApp {
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(if active { c::accent() } else { c::text_muted() })
+                        .text_color(fg)
                         .child(label),
                 )
         };
@@ -6243,29 +6328,26 @@ impl Render for MobileApp {
                             .border_color(c::border_strong())
                             .flex()
                             .gap(px(4.))
-                            .child(nav_btn("nav-home", "◆", "Home", MobileTab::Home, false))
+                            .child(nav_btn("nav-home", "Home", MobileTab::Home, false))
                             .child(nav_btn(
                                 "nav-chat",
-                                "◉",
                                 "Chat",
                                 MobileTab::Chat,
                                 self.replay.running,
                             ))
                             .child(nav_btn(
                                 "nav-beads",
-                                "◈",
                                 "Beads",
                                 MobileTab::Beads,
                                 beads_alert,
                             ))
                             .child(nav_btn(
                                 "nav-code",
-                                "⌥",
                                 "Code",
                                 MobileTab::Code,
                                 !self.diagnostics.is_empty(),
                             ))
-                            .child(nav_btn("nav-more", "⋯", "More", MobileTab::More, false)),
+                            .child(nav_btn("nav-more", "More", MobileTab::More, false)),
                     ),
             );
         } else {

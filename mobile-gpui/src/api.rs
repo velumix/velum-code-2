@@ -934,7 +934,7 @@ pub fn fold_replay(v: &Value) -> ReplayData {
                 .or_else(|| payload["type"].as_str())
                 .unwrap_or_default();
             match kind {
-                "user_message" | "turn_start" => {
+                "user" | "user_message" | "turn_start" => {
                     if let Some(text) = payload["prompt"]
                         .as_str()
                         .or_else(|| payload["text"].as_str())
@@ -947,7 +947,7 @@ pub fn fold_replay(v: &Value) -> ReplayData {
                         activity = Some("Thinking…".into());
                     }
                 }
-                "assistant_delta" => {
+                "assistant" | "assistant_delta" | "assistant_message" => {
                     if let Some(delta) = payload["text"].as_str() {
                         if !delta.is_empty() {
                             activity = None;

@@ -70,6 +70,16 @@ public class GpuiActivity extends GpuiInputActivity {
         }
     }
 
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (isFinishing()) {
+            // gpui-mobile pins AndroidPlatform in a process-wide OnceLock tied to
+            // android_main's ThreadId; exit cleanly on finish so relaunches start fresh.
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
+    }
+
     private static void handleIntent(Intent intent) {
         if (intent == null) return;
         Uri data = intent.getData();

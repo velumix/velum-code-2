@@ -50,6 +50,11 @@ fn android_main(app: android_activity::AndroidApp) {
         bridge::init_files_dir(files);
     }
 
+    if gpui_jni::shared_platform().is_some() {
+        log::warn!("velum-mobile: android_main re-entered with existing platform; skipping duplicate App init");
+        return;
+    }
+
     let _platform = gpui_jni::init_platform(&app);
     let shared = match gpui_jni::shared_platform() {
         Some(s) => s,

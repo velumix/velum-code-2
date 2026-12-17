@@ -370,6 +370,7 @@ pub fn render_markdown(text: &str) -> AnyElement {
                 col = col.child(
                     div()
                         .w_full()
+                        .flex_shrink_0()
                         .rounded(px(10.))
                         .bg(c::editor_dark())
                         .border_1()
