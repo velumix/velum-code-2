@@ -966,7 +966,7 @@ mod tests {
         let msg = beads::list_beads(&ws2, None, None, None)
             .unwrap()
             .into_iter()
-            .find(|b| is_chat(b))
+            .find(is_chat)
             .unwrap();
         assert!(msg.labels.iter().any(|l| l == "reply-role:specialist"));
         accept(
@@ -981,7 +981,7 @@ mod tests {
         let reply_child = beads::list_beads(&ws2, None, None, None)
             .unwrap()
             .into_iter()
-            .find(|b| is_handoff(b))
+            .find(is_handoff)
             .unwrap();
         assert!(reply_child.labels.iter().any(|l| l == "specialist"));
         assert_eq!(reply_child.assignee.as_deref(), Some("codex"));

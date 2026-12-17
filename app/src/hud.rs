@@ -546,6 +546,7 @@ impl HudButton {
         self
     }
 
+    #[allow(dead_code)]
     pub fn fill_width(mut self) -> Self {
         self.fill_width = true;
         self

@@ -464,6 +464,7 @@ pub enum GojoAction {
 }
 
 impl GojoAction {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Pull => "Pull from Studio",
