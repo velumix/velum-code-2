@@ -21,6 +21,7 @@ pub(super) fn spawn_reader(
         usage_session,
         usage_baseline,
         muse_offset,
+        user_prompt,
     } = context;
     // Both pipes are polled by the supervisor. Neither a blocked read nor a
     // stderr-thread join can prevent this turn from reaching its deadline.
@@ -954,12 +955,8 @@ pub(super) fn spawn_reader(
                 &session.workspace.display().to_string(),
                 pending_wakes,
             );
-            if status == "completed" {
-                if !is_bot_run
-                    && probe_id.is_none()
-                    && !id.starts_with("subagent-")
-                    && !id.starts_with("routine-")
-                {
+            if beads_audit_enabled {
+                if status == "completed" {
                     crate::self_improve::observe_completed_turn(
                         &app,
                         crate::self_improve::TurnObservation {
@@ -972,32 +969,34 @@ pub(super) fn spawn_reader(
                             did_skill_manage: si_did_skill_manage,
                             did_memory_manage: si_did_memory_manage,
                             skills_viewed: si_skills_viewed,
-                            user_prompt: String::new(),
+                            user_prompt: user_prompt.clone(),
                             assistant_answer: answer.clone(),
                         },
                     );
-                    let bot_name = session.bot_id.as_deref().and_then(|bid| {
-                        app.state::<crate::bots::Store>()
-                            .get(bid)
-                            .ok()
-                            .map(|b| b.name)
-                    });
-                    let agent_id =
-                        crate::beads::canonical_agent_id(session.provider, bot_name.as_deref());
-                    if let Some(notice) = crate::beads_policy::observe_completed_turn(
-                        &app,
-                        crate::beads_policy::TurnComplianceCheck {
-                            session_id: id.clone(),
-                            workspace: session.workspace.clone(),
-                            agent_id,
-                            user_prompt: String::new(),
-                            before_dirty: beads_before_dirty,
-                            beads_touched,
-                        },
-                    ) {
-                        emit(&app, &id, AgentEvent::Notice { text: notice });
-                    }
                 }
+                let bot_name = session.bot_id.as_deref().and_then(|bid| {
+                    app.state::<crate::bots::Store>()
+                        .get(bid)
+                        .ok()
+                        .map(|b| b.name)
+                });
+                let agent_id =
+                    crate::beads::canonical_agent_id(session.provider, bot_name.as_deref());
+                if let Some(notice) = crate::beads_policy::observe_completed_turn(
+                    &app,
+                    crate::beads_policy::TurnComplianceCheck {
+                        session_id: id.clone(),
+                        workspace: session.workspace.clone(),
+                        agent_id,
+                        user_prompt,
+                        before_dirty: beads_before_dirty,
+                        beads_touched,
+                    },
+                ) {
+                    emit(&app, &id, AgentEvent::Notice { text: notice });
+                }
+            }
+            if status == "completed" {
                 // If the user sent a mid-turn steer after the last tool call, promote
                 // it into the front of the queue so it runs immediately next.
                 let leftover_steers: Vec<String> = session

@@ -443,6 +443,7 @@ fn send_inner(
             emit(&app, &id, AgentEvent::BotIdentity { bot: identity });
         }
     }
+    let turn_user_prompt = prompt.clone();
     emit(
         &app,
         &id,
@@ -517,6 +518,7 @@ fn send_inner(
             usage_session,
             usage_baseline,
             muse_offset,
+            user_prompt: turn_user_prompt,
         },
     );
     Ok(TurnInfo {

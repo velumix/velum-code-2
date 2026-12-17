@@ -256,15 +256,20 @@ pub fn enqueue(
             blocked_by: previous,
         },
     )?;
-    emit_beads_changed(app, &req.workspace);
-    if let Some(rt) = active {
+    let active_view = if let Some(rt) = active {
         rt.inbox_revision += 1;
         rt.view.waves =
             dag_waves_for_workspace_with_app(app, ws, parent.as_deref()).unwrap_or_default();
-        emit_convoy_update(app, &rt.view);
+        Some(rt.view.clone())
+    } else {
+        None
+    };
+    drop(map);
+    emit_beads_changed(app, &req.workspace);
+    if let Some(view) = active_view {
+        emit_convoy_update(app, &view);
         return Ok(None);
     }
-    drop(map);
     req.convoy_id = parent;
     req.triad_routing = Some(true);
     Ok(start(app, req)
@@ -613,6 +618,8 @@ mod tests {
                     stop: Arc::new(AtomicBool::new(false)),
                     inbox_revision: 0,
                     worker_cancels: HashMap::new(),
+                    active_pids: HashMap::new(),
+                    temp_prompt_files: HashMap::new(),
                     escalated_beads: HashMap::new(),
                 },
             );

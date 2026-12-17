@@ -174,6 +174,8 @@ struct RunRuntime {
     stop: Arc<AtomicBool>,
     inbox_revision: u64,
     worker_cancels: HashMap<String, Arc<AtomicBool>>,
+    active_pids: HashMap<String, u32>,
+    temp_prompt_files: HashMap<String, PathBuf>,
     escalated_beads: HashMap<String, EscalationContext>,
 }
 
@@ -182,20 +184,53 @@ pub struct ConvoyRunnerState {
     runs: Arc<Mutex<HashMap<String, RunRuntime>>>,
 }
 
+fn terminate_worker_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        crate::runner::terminate_tree(pid);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = i32::try_from(pid) {
+            unsafe {
+                let _ = libc::kill(raw_pid, libc::SIGTERM);
+                let _ = libc::kill(raw_pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+    }
+}
+
 pub fn setup(app: &AppHandle) {
     app.manage(ConvoyRunnerState::default());
 }
 
 pub fn shutdown(app: &AppHandle) {
     let state = app.state::<ConvoyRunnerState>();
-    let Ok(mut map) = state.runs.lock() else {
-        return;
-    };
-    for rt in map.values_mut() {
-        rt.stop.store(true, Ordering::Relaxed);
-        for cancel in rt.worker_cancels.values() {
-            cancel.store(true, Ordering::Relaxed);
+    let (pids, prompt_files) = {
+        let Ok(mut map) = state.runs.lock() else {
+            return;
+        };
+        let mut pids = Vec::new();
+        let mut prompt_files = Vec::new();
+        for rt in map.values_mut() {
+            rt.stop.store(true, Ordering::Relaxed);
+            for cancel in rt.worker_cancels.values() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            pids.extend(rt.active_pids.drain().map(|(_, pid)| pid));
+            prompt_files.extend(rt.temp_prompt_files.drain().map(|(_, path)| path));
         }
+        (pids, prompt_files)
+    };
+    for pid in pids {
+        terminate_worker_pid(pid);
+    }
+    for path in prompt_files {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -405,15 +440,17 @@ pub fn status(app: &AppHandle, workspace: &str) -> Option<ConvoyRunView> {
 pub fn pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
     let state = app.state::<ConvoyRunnerState>();
     let key = ws_key(workspace);
-    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
-    let rt = map
-        .get_mut(&key)
-        .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
-    rt.paused.store(true, Ordering::Relaxed);
-    if rt.view.status == "running" {
-        rt.view.status = "paused".into();
-    }
-    let view = rt.view.clone();
+    let view = {
+        let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        let rt = map
+            .get_mut(&key)
+            .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
+        rt.paused.store(true, Ordering::Relaxed);
+        if rt.view.status == "running" {
+            rt.view.status = "paused".into();
+        }
+        rt.view.clone()
+    };
     emit_convoy_update(app, &view);
     Ok(view)
 }
@@ -421,15 +458,17 @@ pub fn pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> 
 pub fn resume(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
     let state = app.state::<ConvoyRunnerState>();
     let key = ws_key(workspace);
-    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
-    let rt = map
-        .get_mut(&key)
-        .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
-    rt.paused.store(false, Ordering::Relaxed);
-    if rt.view.status == "paused" {
-        rt.view.status = "running".into();
-    }
-    let view = rt.view.clone();
+    let view = {
+        let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        let rt = map
+            .get_mut(&key)
+            .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
+        rt.paused.store(false, Ordering::Relaxed);
+        if rt.view.status == "paused" {
+            rt.view.status = "running".into();
+        }
+        rt.view.clone()
+    };
     emit_convoy_update(app, &view);
     Ok(view)
 }
@@ -437,18 +476,20 @@ pub fn resume(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String>
 pub fn stop(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
     let state = app.state::<ConvoyRunnerState>();
     let key = ws_key(workspace);
-    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
-    let rt = map
-        .get_mut(&key)
-        .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
-    rt.stop.store(true, Ordering::Relaxed);
-    for cancel in rt.worker_cancels.values() {
-        cancel.store(true, Ordering::Relaxed);
-    }
-    if matches!(rt.view.status.as_str(), "running" | "paused") {
-        rt.view.status = "stopping".into();
-    }
-    let view = rt.view.clone();
+    let view = {
+        let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        let rt = map
+            .get_mut(&key)
+            .ok_or_else(|| "No active convoy run for this workspace.".to_owned())?;
+        rt.stop.store(true, Ordering::Relaxed);
+        for cancel in rt.worker_cancels.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if matches!(rt.view.status.as_str(), "running" | "paused") {
+            rt.view.status = "stopping".into();
+        }
+        rt.view.clone()
+    };
     emit_convoy_update(app, &view);
     Ok(view)
 }
@@ -591,6 +632,8 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
                 stop: Arc::clone(&stop),
                 inbox_revision: 0,
                 worker_cancels: HashMap::new(),
+                active_pids: HashMap::new(),
+                temp_prompt_files: HashMap::new(),
                 escalated_beads: HashMap::new(),
             },
         );
@@ -647,22 +690,25 @@ fn run_scheduler_loop(
             if !done.ok && !done.escalated {
                 attempted_failed.insert(done.bead_id.clone());
             }
-            if let Ok(mut map) = runs.lock() {
-                if let Some(rt) = map.get_mut(&key) {
-                    rt.worker_cancels.remove(&done.agent_id);
-                    rt.view.active_count = rt
-                        .view
-                        .workers
-                        .iter()
-                        .filter(|w| w.status == "running")
-                        .count();
-                    if let Ok(waves) =
-                        dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref())
-                    {
-                        rt.view.waves = waves;
-                    }
-                    emit_convoy_update(&app, &rt.view);
+            let waves = dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref()).ok();
+            let updated_view = runs.lock().ok().and_then(|mut map| {
+                let rt = map.get_mut(&key)?;
+                rt.worker_cancels.remove(&done.agent_id);
+                rt.active_pids.remove(&done.agent_id);
+                rt.temp_prompt_files.remove(&done.agent_id);
+                rt.view.active_count = rt
+                    .view
+                    .workers
+                    .iter()
+                    .filter(|w| w.status == "running")
+                    .count();
+                if let Some(waves) = waves {
+                    rt.view.waves = waves;
                 }
+                Some(rt.view.clone())
+            });
+            if let Some(view) = updated_view {
+                emit_convoy_update(&app, &view);
             }
         }
 
@@ -711,54 +757,72 @@ fn run_scheduler_loop(
                 .collect();
 
             if candidates.is_empty() && active_beads.is_empty() {
-                // Serialize the final empty check with dashboard enqueue.
-                let Ok(mut map) = runs.lock() else {
-                    return;
-                };
-                let Some(rt) = map.get_mut(&key) else {
-                    return;
-                };
-                if rt.inbox_revision != revision
-                    || stop.load(Ordering::Relaxed)
-                    || paused.load(Ordering::Relaxed)
-                {
-                    continue;
-                }
                 let unfinished = all_beads.iter().any(|b| {
                     !is_container_kind(&b.kind)
                         && scope.as_ref().is_none_or(|ids| ids.contains(&b.id))
                         && b.status != BeadStatus::Closed
                 });
-                let mut status = if !attempted_failed.is_empty() {
+                let initial_status = if !attempted_failed.is_empty() {
                     "failed"
                 } else if unfinished {
                     "blocked"
                 } else {
                     "completed"
                 };
-                if let (Some(cid), Some(ids)) = (convoy_id.as_deref(), scope.as_ref()) {
-                    if auto_close
-                        && !ids.is_empty()
-                        && all_beads
-                            .iter()
-                            .filter(|b| ids.contains(&b.id))
-                            .all(|b| b.status == BeadStatus::Closed)
-                        && beads::close_bead(
+                let should_close_convoy =
+                    convoy_id
+                        .as_deref()
+                        .zip(scope.as_ref())
+                        .is_some_and(|(_, ids)| {
+                            auto_close
+                                && !ids.is_empty()
+                                && all_beads
+                                    .iter()
+                                    .filter(|b| ids.contains(&b.id))
+                                    .all(|b| b.status == BeadStatus::Closed)
+                        });
+                // Serialize the final empty check with dashboard enqueue.
+                let mut view = {
+                    let Ok(mut map) = runs.lock() else {
+                        return;
+                    };
+                    let Some(rt) = map.get_mut(&key) else {
+                        return;
+                    };
+                    if rt.inbox_revision != revision
+                        || stop.load(Ordering::Relaxed)
+                        || paused.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+                    let now = Utc::now().to_rfc3339();
+                    rt.view.status = initial_status.into();
+                    rt.view.finished_at = Some(now.clone());
+                    rt.view.last_activity_at = now;
+                    rt.view.clone()
+                };
+                if should_close_convoy {
+                    if let Some(cid) = convoy_id.as_deref() {
+                        if beads::close_bead(
                             &root_ws,
                             cid,
                             Some("All convoy child beads completed."),
                             false,
                         )
                         .is_err()
-                    {
-                        status = "queue error";
+                        {
+                            if let Ok(mut map) = runs.lock() {
+                                if let Some(rt) = map.get_mut(&key) {
+                                    if rt.view.run_id == view.run_id {
+                                        rt.view.status = "queue error".into();
+                                        view = rt.view.clone();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                let now = Utc::now().to_rfc3339();
-                rt.view.status = status.into();
-                rt.view.finished_at = Some(now.clone());
-                rt.view.last_activity_at = now;
-                emit_convoy_update(&app, &rt.view);
+                emit_convoy_update(&app, &view);
                 return;
             }
 
@@ -957,28 +1021,30 @@ fn run_scheduler_loop(
                     handed_off_from,
                     handed_off_to: None,
                 };
-                if let Ok(mut map) = runs.lock() {
-                    if let Some(rt) = map.get_mut(&key) {
-                        if stop.load(Ordering::Relaxed) {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        rt.worker_cancels
-                            .insert(agent_id.clone(), Arc::clone(&cancel));
-                        rt.view.workers.push(worker_view);
-                        rt.view.active_count = rt
-                            .view
-                            .workers
-                            .iter()
-                            .filter(|w| w.status == "running")
-                            .count();
-                        rt.view.last_activity_at = now;
-                        if let Ok(waves) =
-                            dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref())
-                        {
-                            rt.view.waves = waves;
-                        }
-                        emit_convoy_update(&app, &rt.view);
+                let waves =
+                    dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref()).ok();
+                let updated_view = runs.lock().ok().and_then(|mut map| {
+                    let rt = map.get_mut(&key)?;
+                    if stop.load(Ordering::Relaxed) {
+                        cancel.store(true, Ordering::Relaxed);
                     }
+                    rt.worker_cancels
+                        .insert(agent_id.clone(), Arc::clone(&cancel));
+                    rt.view.workers.push(worker_view);
+                    rt.view.active_count = rt
+                        .view
+                        .workers
+                        .iter()
+                        .filter(|w| w.status == "running")
+                        .count();
+                    rt.view.last_activity_at = now;
+                    if let Some(waves) = waves {
+                        rt.view.waves = waves;
+                    }
+                    Some(rt.view.clone())
+                });
+                if let Some(view) = updated_view {
+                    emit_convoy_update(&app, &view);
                 }
 
                 if let Some(error) = setup_error {
@@ -1044,18 +1110,21 @@ fn finish_run(
     convoy_id: Option<&str>,
     status: &str,
 ) {
-    if let Ok(mut map) = runs.lock() {
-        if let Some(rt) = map.get_mut(key) {
-            let now = Utc::now().to_rfc3339();
-            rt.view.status = status.to_owned();
-            rt.view.active_count = 0;
-            rt.view.finished_at = Some(now.clone());
-            rt.view.last_activity_at = now;
-            if let Ok(waves) = dag_waves_for_workspace_with_app(app, root_ws, convoy_id) {
-                rt.view.waves = waves;
-            }
-            emit_convoy_update(app, &rt.view);
+    let waves = dag_waves_for_workspace_with_app(app, root_ws, convoy_id).ok();
+    let updated_view = runs.lock().ok().and_then(|mut map| {
+        let rt = map.get_mut(key)?;
+        let now = Utc::now().to_rfc3339();
+        rt.view.status = status.to_owned();
+        rt.view.active_count = 0;
+        rt.view.finished_at = Some(now.clone());
+        rt.view.last_activity_at = now;
+        if let Some(waves) = waves {
+            rt.view.waves = waves;
         }
+        Some(rt.view.clone())
+    });
+    if let Some(view) = updated_view {
+        emit_convoy_update(app, &view);
     }
 }
 
@@ -1209,6 +1278,46 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         return;
     }
 
+    let stopped_before_spawn = runs.lock().ok().is_some_and(|mut map| {
+        if let Some(rt) = map.get_mut(&key) {
+            if rt.stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                true
+            } else {
+                rt.temp_prompt_files
+                    .insert(agent_id.clone(), prompt_file.clone());
+                false
+            }
+        } else {
+            cancel.load(Ordering::Relaxed)
+        }
+    });
+    if stopped_before_spawn {
+        let _ = std::fs::remove_file(&prompt_file);
+        let (ok, escalated) = complete_worker(
+            &app,
+            &runs,
+            &key,
+            &root_ws,
+            &bead.id,
+            &agent_id,
+            &provider_id,
+            is_chat,
+            false,
+            None,
+            Some("Stopped by user.".into()),
+            false,
+            false,
+            None,
+        );
+        let _ = done_tx.send(WorkerDone {
+            bead_id: bead.id,
+            agent_id,
+            ok,
+            escalated,
+        });
+        return;
+    }
+
     let mut cmd = match crate::providers::exec_command(
         provider,
         &exe,
@@ -1220,6 +1329,11 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
     ) {
         Ok(c) => c,
         Err(e) => {
+            if let Ok(mut map) = runs.lock() {
+                if let Some(rt) = map.get_mut(&key) {
+                    rt.temp_prompt_files.remove(&agent_id);
+                }
+            }
             let _ = std::fs::remove_file(&prompt_file);
             let (ok, escalated) = complete_worker(
                 &app,
@@ -1252,6 +1366,11 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Ok(mut map) = runs.lock() {
+                if let Some(rt) = map.get_mut(&key) {
+                    rt.temp_prompt_files.remove(&agent_id);
+                }
+            }
             let _ = std::fs::remove_file(&prompt_file);
             let (ok, escalated) = complete_worker(
                 &app,
@@ -1279,23 +1398,49 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         }
     };
 
-    let result = supervise(
-        &mut child,
-        provider,
-        &agent_id,
-        &exec_ws,
-        &prompt_text,
-        options,
-        &cancel,
-        |update, last| update_worker_activity(&app, &runs, &key, &agent_id, update, last),
-    );
+    let child_pid = child.id();
+    let stopped_during_spawn = runs.lock().ok().is_some_and(|mut map| {
+        if let Some(rt) = map.get_mut(&key) {
+            if rt.stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                rt.temp_prompt_files.remove(&agent_id);
+                true
+            } else {
+                rt.active_pids.insert(agent_id.clone(), child_pid);
+                false
+            }
+        } else {
+            cancel.load(Ordering::Relaxed)
+        }
+    });
+
+    let result = if stopped_during_spawn {
+        terminate_worker_pid(child_pid);
+        let _ = child.kill();
+        Err("Stopped by user.".into())
+    } else {
+        supervise(
+            &mut child,
+            provider,
+            &agent_id,
+            &exec_ws,
+            &prompt_text,
+            options,
+            &cancel,
+            |update, last| update_worker_activity(&app, &runs, &key, &agent_id, update, last),
+        )
+    };
     if matches!(child.try_wait(), Ok(None)) {
-        #[cfg(windows)]
-        crate::runner::terminate_tree(child.id());
+        terminate_worker_pid(child.id());
         let _ = child.kill();
     }
     let _ = child.wait();
     let _ = std::fs::remove_file(&prompt_file);
+    if let Ok(mut map) = runs.lock() {
+        if let Some(rt) = map.get_mut(&key) {
+            rt.active_pids.remove(&agent_id);
+            rt.temp_prompt_files.remove(&agent_id);
+        }
+    }
     let result = if cancel.load(Ordering::Relaxed) {
         Err("Stopped by user.".into())
     } else {
@@ -1696,36 +1841,38 @@ fn update_worker_activity(
         return;
     }
     *last_emit = Instant::now();
-    if let Ok(mut map) = runs.lock() {
-        if let Some(rt) = map.get_mut(key) {
-            let now = Utc::now().to_rfc3339();
-            if let Some(w) = rt
-                .view
-                .workers
-                .iter_mut()
-                .rev()
-                .find(|w| w.agent_id == agent_id)
-            {
-                if let Some(phase) = update.phase {
-                    w.phase = phase.to_owned();
-                }
-                if let Some(snippet) = update.last_line {
-                    w.last_line = snippet.chars().take(120).collect();
-                }
-                if let Some(is_silent) = update.is_silent {
-                    w.is_silent = is_silent;
-                }
-                if let Some(tool_opt) = update.active_tool {
-                    w.active_tool = tool_opt.map(str::to_owned);
-                }
-                if let Some(detail_opt) = update.active_tool_detail {
-                    w.active_tool_detail = detail_opt.map(|d| d.chars().take(120).collect());
-                }
-                w.last_activity_at = now.clone();
+    let updated_view = runs.lock().ok().and_then(|mut map| {
+        let rt = map.get_mut(key)?;
+        let now = Utc::now().to_rfc3339();
+        if let Some(w) = rt
+            .view
+            .workers
+            .iter_mut()
+            .rev()
+            .find(|w| w.agent_id == agent_id)
+        {
+            if let Some(phase) = update.phase {
+                w.phase = phase.to_owned();
             }
-            rt.view.last_activity_at = now;
-            emit_convoy_update(app, &rt.view);
+            if let Some(snippet) = update.last_line {
+                w.last_line = snippet.chars().take(120).collect();
+            }
+            if let Some(is_silent) = update.is_silent {
+                w.is_silent = is_silent;
+            }
+            if let Some(tool_opt) = update.active_tool {
+                w.active_tool = tool_opt.map(str::to_owned);
+            }
+            if let Some(detail_opt) = update.active_tool_detail {
+                w.active_tool_detail = detail_opt.map(|d| d.chars().take(120).collect());
+            }
+            w.last_activity_at = now.clone();
         }
+        rt.view.last_activity_at = now;
+        Some(rt.view.clone())
+    });
+    if let Some(view) = updated_view {
+        emit_convoy_update(app, &view);
     }
 }
 
@@ -1878,84 +2025,88 @@ fn complete_worker(
 
     emit_beads_changed(app, &ws_str);
 
-    if let Ok(mut map) = runs.lock() {
-        if let Some(rt) = map.get_mut(key) {
-            let now = Utc::now().to_rfc3339();
-            let stopped = !ok && rt.stop.load(Ordering::Relaxed);
-            rt.worker_cancels.remove(agent_id);
-            if ok {
-                rt.view.completed_count += 1;
-                if let Some(out) = handoff_outcome {
-                    rt.view.handed_off_count += out.staged_count;
-                }
-            } else if escalated {
-                rt.view.escalated_count += 1;
-            } else if !stopped {
-                rt.view.failed_count += 1;
+    let updated_view = runs.lock().ok().and_then(|mut map| {
+        let rt = map.get_mut(key)?;
+        let now = Utc::now().to_rfc3339();
+        let stopped = !ok && rt.stop.load(Ordering::Relaxed);
+        rt.worker_cancels.remove(agent_id);
+        rt.active_pids.remove(agent_id);
+        rt.temp_prompt_files.remove(agent_id);
+        if ok {
+            rt.view.completed_count += 1;
+            if let Some(out) = handoff_outcome {
+                rt.view.handed_off_count += out.staged_count;
             }
-            if let Some(w) = rt
-                .view
-                .workers
-                .iter_mut()
-                .rev()
-                .find(|w| w.agent_id == agent_id)
-            {
-                w.status = if stopped {
-                    "stopped".into()
-                } else if ok {
-                    "done".into()
-                } else {
-                    "failed".into()
-                };
-                w.phase = if stopped {
-                    "stopped".into()
-                } else if escalated {
-                    "escalated".into()
-                } else if ok {
-                    if let Some(out) = handoff_outcome.filter(|o| o.staged_count > 0) {
-                        if out.waiting_peer {
-                            "waiting_peer".into()
-                        } else {
-                            "handed_off".into()
-                        }
+        } else if escalated {
+            rt.view.escalated_count += 1;
+        } else if !stopped {
+            rt.view.failed_count += 1;
+        }
+        if let Some(w) = rt
+            .view
+            .workers
+            .iter_mut()
+            .rev()
+            .find(|w| w.agent_id == agent_id)
+        {
+            w.status = if stopped {
+                "stopped".into()
+            } else if ok {
+                "done".into()
+            } else {
+                "failed".into()
+            };
+            w.phase = if stopped {
+                "stopped".into()
+            } else if escalated {
+                "escalated".into()
+            } else if ok {
+                if let Some(out) = handoff_outcome.filter(|o| o.staged_count > 0) {
+                    if out.waiting_peer {
+                        "waiting_peer".into()
                     } else {
-                        "done".into()
+                        "handed_off".into()
                     }
                 } else {
-                    "failed".into()
-                };
-                if escalated {
-                    w.handed_off_to = escalation_target.clone();
-                } else if let Some(out) = handoff_outcome.filter(|o| o.staged_count > 0) {
-                    w.handed_off_to = out.handed_off_to.clone();
+                    "done".into()
                 }
-                w.finished_at = Some(now.clone());
-                w.last_activity_at = now.clone();
-                w.is_silent = false;
-                w.active_tool = None;
-                w.active_tool_detail = None;
-                w.summary = summary;
-                w.error = error.clone();
-                w.last_line = if ok {
-                    "Completed cleanly.".into()
-                } else if escalated {
-                    format!(
-                        "Escalated to {}.",
-                        escalation_target.as_deref().unwrap_or("specialist")
-                    )
-                } else {
-                    error.unwrap_or_else(|| "Failed.".into())
-                };
+            } else {
+                "failed".into()
+            };
+            if escalated {
+                w.handed_off_to = escalation_target.clone();
+            } else if let Some(out) = handoff_outcome.filter(|o| o.staged_count > 0) {
+                w.handed_off_to = out.handed_off_to.clone();
             }
-            rt.view.active_count = rt
-                .view
-                .workers
-                .iter()
-                .filter(|w| w.status == "running")
-                .count();
-            rt.view.last_activity_at = now;
-            emit_convoy_update(app, &rt.view);
+            w.finished_at = Some(now.clone());
+            w.last_activity_at = now.clone();
+            w.is_silent = false;
+            w.active_tool = None;
+            w.active_tool_detail = None;
+            w.summary = summary;
+            w.error = error.clone();
+            w.last_line = if ok {
+                "Completed cleanly.".into()
+            } else if escalated {
+                format!(
+                    "Escalated to {}.",
+                    escalation_target.as_deref().unwrap_or("specialist")
+                )
+            } else {
+                error.unwrap_or_else(|| "Failed.".into())
+            };
         }
+        rt.view.active_count = rt
+            .view
+            .workers
+            .iter()
+            .filter(|w| w.status == "running")
+            .count();
+        rt.view.last_activity_at = now;
+        Some(rt.view.clone())
+    });
+    if let Some(view) = updated_view {
+        emit_convoy_update(app, &view);
     }
     (ok, escalated)
 }

@@ -132,7 +132,7 @@ pub struct DiffPanel {
     busy: bool,
     confirm_discard: Option<String>,
     confirm_revert_hunk: Option<(String, usize)>,
-    confirm_remove_worktree: Option<String>,
+    confirm_remove_worktree: Option<(String, bool)>,
     notice: Option<(String, bool)>,
     error: Option<String>,
     refresh_generation: u64,
@@ -782,7 +782,7 @@ impl DiffPanel {
         .detach();
     }
 
-    fn remove_worktree_now(&mut self, path: String, cx: &mut Context<Self>) {
+    fn remove_worktree_now(&mut self, path: String, force: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -792,9 +792,14 @@ impl DiffPanel {
         cx.notify();
 
         let workspace = self.workspace.clone();
+        let path_for_thread = path.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::backend::git_remove_worktree(&workspace, &path, true));
+            let _ = tx.send(crate::backend::git_remove_worktree(
+                &workspace,
+                &path_for_thread,
+                force,
+            ));
         });
         cx.spawn(async move |this, cx| {
             let Ok(res) = rx.await else {
@@ -808,7 +813,17 @@ impl DiffPanel {
                         this.refresh(cx);
                     }
                     Err(err) => {
-                        this.notice = Some((err, true));
+                        if !force && is_dirty_worktree_error(&err) {
+                            this.confirm_remove_worktree = Some((path, true));
+                            this.notice = Some((
+                                format!(
+                                    "Worktree has uncommitted changes ({err}). Click \"Force Remove?\" to discard them."
+                                ),
+                                true,
+                            ));
+                        } else {
+                            this.notice = Some((err, true));
+                        }
                         cx.notify();
                     }
                 }
@@ -1982,8 +1997,14 @@ impl Render for DiffPanel {
                                                         wt.head.chars().take(7).collect();
                                                     let open_path = PathBuf::from(&wt.path);
                                                     let rm_path = wt.path.clone();
-                                                    let rm_armed =
-                                                        armed_rm.as_deref() == Some(wt.path.as_str());
+                                                    let rm_force = armed_rm
+                                                        .as_ref()
+                                                        .is_some_and(|(p, force)| {
+                                                            p == &wt.path && *force
+                                                        });
+                                                    let rm_armed = armed_rm
+                                                        .as_ref()
+                                                        .is_some_and(|(p, _)| p == &wt.path);
                                                     v_flex()
                                                         .id(("wt-row", ix))
                                                         .px_2()
@@ -2078,7 +2099,9 @@ impl Render for DiffPanel {
                                                                         ))
                                                                         .ghost()
                                                                         .xsmall()
-                                                                        .label(if rm_armed {
+                                                                        .label(if rm_force {
+                                                                            "Force Remove?"
+                                                                        } else if rm_armed {
                                                                             "Confirm Remove?"
                                                                         } else {
                                                                             "Remove"
@@ -2086,25 +2109,29 @@ impl Render for DiffPanel {
                                                                         .disabled(self.busy)
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
-                                                                                if this
+                                                                                let armed_force = this
                                                                                     .confirm_remove_worktree
-                                                                                    .as_deref()
-                                                                                    == Some(
-                                                                                        rm_path
-                                                                                            .as_str(),
-                                                                                    )
+                                                                                    .as_ref()
+                                                                                    .and_then(|(p, force)| {
+                                                                                        (p == &rm_path)
+                                                                                            .then_some(*force)
+                                                                                    });
+                                                                                if let Some(force) =
+                                                                                    armed_force
                                                                                 {
                                                                                     this.remove_worktree_now(
                                                                                         rm_path
                                                                                             .clone(),
+                                                                                        force,
                                                                                         cx,
                                                                                     );
                                                                                 } else {
                                                                                     this.confirm_remove_worktree =
-                                                                                        Some(
+                                                                                        Some((
                                                                                             rm_path
                                                                                                 .clone(),
-                                                                                        );
+                                                                                            false,
+                                                                                        ));
                                                                                     cx.notify();
                                                                                 }
                                                                             },
@@ -2456,10 +2483,9 @@ fn extract_diff_chunk_path(chunk: &str) -> Option<String> {
         .trim_end();
     if let Some(rest) = first.strip_prefix("a/") {
         if rest.len() > 3 {
-            let mid = rest.len() / 2;
-            if rest.is_char_boundary(mid) {
-                let left = &rest[..mid.saturating_sub(1)];
-                if rest[mid.saturating_sub(1)..].strip_prefix(" b/") == Some(left) {
+            let split = (rest.len() / 2).saturating_sub(1);
+            if let (Some(left), Some(right)) = (rest.get(..split), rest.get(split..)) {
+                if right.strip_prefix(" b/") == Some(left) {
                     return Some(left.trim_matches('"').to_owned());
                 }
             }
@@ -2876,7 +2902,7 @@ pub fn parse_blame_porcelain(stdout: &str) -> Option<String> {
     if hash.chars().all(|c| c == '0') {
         return Some("Not committed yet".to_owned());
     }
-    let short = &hash[..hash.len().min(7)];
+    let short: String = hash.chars().take(7).collect();
     let mut author = String::new();
     let mut summary = String::new();
     for line in lines {
@@ -2886,7 +2912,7 @@ pub fn parse_blame_porcelain(stdout: &str) -> Option<String> {
             summary = rest.trim().to_owned();
         }
     }
-    let mut out = short.to_owned();
+    let mut out = short;
     if !author.is_empty() {
         out.push_str(" · ");
         out.push_str(&author);
@@ -2959,7 +2985,9 @@ pub fn parse_porcelain_status(stdout: &str) -> Vec<GitStatusEntry> {
         let Some(worktree) = chars.next() else {
             continue;
         };
-        let raw_path = line[3..].trim();
+        let Some(raw_path) = line.get(3..).map(str::trim) else {
+            continue;
+        };
         let path = raw_path
             .rsplit_once(" -> ")
             .map(|(_, new)| new)
@@ -3129,6 +3157,14 @@ pub fn revert_hunk_in_text(text: &str, hunk: &GitHunk) -> String {
     out
 }
 
+fn is_dirty_worktree_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("modified or untracked")
+        || lower.contains("contains modified")
+        || lower.contains("use --force")
+        || lower.contains("untracked files")
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_component::diff::{DiffFile, DiffParseOptions};
@@ -3178,5 +3214,25 @@ mod tests {
 
         let bin = "diff --git a/a.png b/a.png\nBinary files a/a.png and b/a.png differ\n";
         assert!(super::build_single_hunk_patch(bin, 0).is_none());
+    }
+
+    #[test]
+    fn utf8_diff_paths_and_status_parsing_never_panic() {
+        assert_eq!(
+            super::extract_diff_chunk_path("diff --git a/éé b/x\n").as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            super::extract_diff_chunk_path("diff --git a/éé b/éé\n").as_deref(),
+            Some("éé")
+        );
+        assert_eq!(
+            super::parse_blame_porcelain("éééééééé 1 1 1\nauthor Dev\nsummary Fix\n").as_deref(),
+            Some("ééééééé · Dev — Fix")
+        );
+        assert!(super::parse_porcelain_status("éé x").is_empty());
+        let parsed = super::parse_porcelain_status(" M src/café.rs\n");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "src/café.rs");
     }
 }

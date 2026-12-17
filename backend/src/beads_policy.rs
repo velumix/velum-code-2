@@ -665,6 +665,28 @@ pub struct TurnComplianceCheck {
     pub beads_touched: bool,
 }
 
+fn has_active_in_progress_hook(workspace: &Path, agent_id: &str) -> bool {
+    beads::check_hook(workspace, agent_id)
+        .ok()
+        .is_some_and(|v| {
+            let has_work = v.get("has_work").and_then(Value::as_bool).unwrap_or(false);
+            if !has_work {
+                return false;
+            }
+            let has_bead_id = v
+                .get("hook")
+                .and_then(|h| h.get("bead_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+            let is_in_progress = v
+                .get("bead")
+                .and_then(|b| b.get("status"))
+                .and_then(Value::as_str)
+                .is_some_and(|st| st == beads::BeadStatus::InProgress.as_str());
+            has_bead_id && is_in_progress
+        })
+}
+
 /// Post-turn compliance audit across all providers (works even when a CLI edits
 /// files through its own native edit/shell tools instead of Velum MCP tools).
 /// Returns an optional user-facing notice string when a violation or auto-capture happens.
@@ -690,19 +712,7 @@ pub fn observe_completed_turn(app: &AppHandle, check: TurnComplianceCheck) -> Op
         return None;
     }
 
-    let has_active_hook = beads::check_hook(&check.workspace, &check.agent_id)
-        .ok()
-        .and_then(|v| {
-            let has_work = v.get("has_work").and_then(Value::as_bool).unwrap_or(false);
-            if !has_work {
-                return Some(false);
-            }
-            v.get("hook")
-                .and_then(|h| h.get("bead_id"))
-                .and_then(Value::as_str)
-                .map(|_| true)
-        })
-        .unwrap_or(false);
+    let has_active_hook = has_active_in_progress_hook(&check.workspace, &check.agent_id);
 
     if check.beads_touched || has_active_hook {
         state.push_event(
@@ -842,19 +852,7 @@ pub fn enforce_strict_tool_gate(
     if cfg.enforcement != BeadsEnforcementMode::Strict {
         return Ok(());
     }
-    let has_hook = beads::check_hook(workspace, agent_id)
-        .ok()
-        .and_then(|v| {
-            let has_work = v.get("has_work").and_then(Value::as_bool).unwrap_or(false);
-            if !has_work {
-                return Some(false);
-            }
-            v.get("hook")
-                .and_then(|h| h.get("bead_id"))
-                .and_then(Value::as_str)
-                .map(|_| true)
-        })
-        .unwrap_or(false);
+    let has_hook = has_active_in_progress_hook(workspace, agent_id);
     if has_hook {
         return Ok(());
     }
@@ -1003,5 +1001,38 @@ mod tests {
         assert!(!state.has_pending_nudge("s1"));
         assert!(state.drain_compliance_nudge("s1").is_empty());
         let _ = fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn active_hook_check_requires_in_progress_bead_status() {
+        let ws = std::env::temp_dir().join(format!(
+            "velum-beads-policy-hook-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&ws).unwrap();
+        beads::init(&ws, Some("vb")).unwrap();
+        let bead = beads::create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Track work".into(),
+                description: String::new(),
+                kind: BeadKind::Task,
+                priority: 2,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+
+        // Pinned Open (unclaimed) bead does not satisfy InProgress active hook check.
+        beads::pin_hook(&ws, "codex", &bead.id, None, None, None, None).unwrap();
+        assert!(!has_active_in_progress_hook(&ws, "codex"));
+
+        // Claiming transitions bead to InProgress -> active hook check passes.
+        beads::claim_bead(&ws, &bead.id, "codex").unwrap();
+        assert!(has_active_in_progress_hook(&ws, "codex"));
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

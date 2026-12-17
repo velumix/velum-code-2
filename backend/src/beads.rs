@@ -375,17 +375,19 @@ fn beads_dir(workspace: &Path) -> PathBuf {
     if let Some(root) = std::env::var_os("VELUM_BEADS_ROOT").filter(|v| !v.is_empty()) {
         return PathBuf::from(root).join(BEADS_DIR);
     }
-    let direct = workspace.join(BEADS_DIR);
-    if direct.exists() {
-        return direct;
-    }
     if let Some(common_root) = crate::worktrees::resolve_git_common_root(workspace) {
-        let common_beads = common_root.join(BEADS_DIR);
-        if common_beads.exists() {
-            return common_beads;
+        let same_root = match (fs::canonicalize(&common_root), fs::canonicalize(workspace)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => common_root == workspace,
+        };
+        if !same_root {
+            let common_beads = common_root.join(BEADS_DIR);
+            if common_beads.exists() {
+                return common_beads;
+            }
         }
     }
-    direct
+    workspace.join(BEADS_DIR)
 }
 
 fn config_path(workspace: &Path) -> PathBuf {
@@ -684,7 +686,8 @@ fn open_cache_db(workspace: &Path) -> Result<Connection, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let conn = Connection::open(cache_db_path(workspace)).map_err(|e| e.to_string())?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          CREATE TABLE IF NOT EXISTS meta (
              key TEXT PRIMARY KEY,
              val TEXT NOT NULL
@@ -830,8 +833,23 @@ fn ensure_initialized_unlocked(
 
     let gitignore = dir.join(".gitignore");
     if !gitignore.is_file() {
-        let content = "# Local SQLite read cache (rebuilt automatically from beads.jsonl)\ncache.db\ncache.db-shm\ncache.db-wal\n*.tmp\n";
+        let content = "# Local SQLite read cache (rebuilt automatically from beads.jsonl)\ncache.db\ncache.db-shm\ncache.db-wal\n*.tmp\nworktrees/\n";
         fs::write(&gitignore, content).map_err(|e| e.to_string())?;
+    } else if let Ok(existing) = fs::read_to_string(&gitignore) {
+        let has_worktrees = existing.lines().any(|line| {
+            matches!(
+                line.trim(),
+                "worktrees" | "worktrees/" | "/worktrees" | "/worktrees/"
+            )
+        });
+        if !has_worktrees {
+            let mut updated = existing;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str("worktrees/\n");
+            let _ = fs::write(&gitignore, updated);
+        }
     }
 
     let cfg_path = config_path(workspace);
@@ -1051,6 +1069,47 @@ fn append_bead(
     Ok(bead)
 }
 
+fn add_dependency_in_memory(
+    beads: &mut [Bead],
+    bead_id: &str,
+    target_id: &str,
+    kind: DepKind,
+) -> Result<Bead, String> {
+    let has_src = beads.iter().any(|b| b.id == bead_id);
+    let has_tgt = beads.iter().any(|b| b.id == target_id);
+    if !has_src {
+        return Err(format!("Bead `{bead_id}` not found."));
+    }
+    if !has_tgt {
+        return Err(format!("Target bead `{target_id}` not found."));
+    }
+    if matches!(kind, DepKind::Blocks | DepKind::ParentChild)
+        && creates_cycle(beads, bead_id, target_id)
+    {
+        return Err(format!(
+            "Dependency cycle detected: `{bead_id}` -> `{target_id}` would deadlock the graph."
+        ));
+    }
+
+    let now = now_iso();
+    let bead = beads
+        .iter_mut()
+        .find(|b| b.id == bead_id)
+        .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+    let dep = Dependency {
+        target_id: target_id.to_string(),
+        kind: kind.clone(),
+    };
+    if !bead.deps.contains(&dep) {
+        bead.deps.push(dep);
+    }
+    if kind == DepKind::ParentChild && bead.parent_id.is_none() {
+        bead.parent_id = Some(target_id.to_string());
+    }
+    bead.updated_at = now;
+    Ok(bead.clone())
+}
+
 /// Add a typed dependency edge `bead_id -> target_id` (rejecting cycles on blocking/parent edges).
 pub fn add_dependency(
     workspace: &Path,
@@ -1062,41 +1121,7 @@ pub fn add_dependency(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut beads = read_beads_unlocked(workspace)?;
-    let has_src = beads.iter().any(|b| b.id == bead_id);
-    let has_tgt = beads.iter().any(|b| b.id == target_id);
-    if !has_src {
-        return Err(format!("Bead `{bead_id}` not found."));
-    }
-    if !has_tgt {
-        return Err(format!("Target bead `{target_id}` not found."));
-    }
-    if matches!(kind, DepKind::Blocks | DepKind::ParentChild)
-        && creates_cycle(&beads, bead_id, target_id)
-    {
-        return Err(format!(
-            "Dependency cycle detected: `{bead_id}` -> `{target_id}` would deadlock the graph."
-        ));
-    }
-
-    let now = now_iso();
-    let updated = {
-        let bead = beads
-            .iter_mut()
-            .find(|b| b.id == bead_id)
-            .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
-        let dep = Dependency {
-            target_id: target_id.to_string(),
-            kind: kind.clone(),
-        };
-        if !bead.deps.contains(&dep) {
-            bead.deps.push(dep);
-        }
-        if kind == DepKind::ParentChild && bead.parent_id.is_none() {
-            bead.parent_id = Some(target_id.to_string());
-        }
-        bead.updated_at = now;
-        bead.clone()
-    };
+    let updated = add_dependency_in_memory(&mut beads, bead_id, target_id, kind)?;
     write_beads_unlocked(workspace, &mut beads)?;
     Ok(updated)
 }
@@ -2128,8 +2153,36 @@ pub fn pour_molecule(
     if template.steps.is_empty() {
         return Err("Molecule template must contain at least one step.".into());
     }
-    let root = create_bead(
-        workspace,
+    let mut step_keys: HashSet<&str> = HashSet::new();
+    for step in &template.steps {
+        let key = step.key.trim();
+        if key.is_empty() {
+            return Err("Molecule step key cannot be empty.".into());
+        }
+        if !step_keys.insert(key) {
+            return Err(format!("Duplicate molecule step key `{key}`."));
+        }
+    }
+    for step in &template.steps {
+        for req_key in &step.after {
+            if !step_keys.contains(req_key.trim()) {
+                return Err(format!(
+                    "Molecule step `{}` references unknown dependency key `{req_key}`.",
+                    step.key
+                ));
+            }
+        }
+    }
+
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cfg = ensure_initialized_unlocked(workspace, None)?;
+    let mut beads = read_beads_unlocked(workspace)?;
+
+    let root = append_bead(
+        &mut beads,
+        &cfg,
         CreateBeadInput {
             title: title.to_string(),
             description: format!(
@@ -2146,10 +2199,11 @@ pub fn pour_molecule(
     )?;
 
     let mut key_to_id: HashMap<String, String> = HashMap::new();
-    let mut created_children = Vec::new();
+    let mut steps_created = 0usize;
     for step in &template.steps {
-        let child = create_bead(
-            workspace,
+        let child = append_bead(
+            &mut beads,
+            &cfg,
             CreateBeadInput {
                 title: step.title.clone(),
                 description: step.description.clone(),
@@ -2160,31 +2214,40 @@ pub fn pour_molecule(
                 blocked_by: vec![],
             },
         )?;
-        key_to_id.insert(step.key.clone(), child.id.clone());
-        created_children.push(child);
+        key_to_id.insert(step.key.trim().to_string(), child.id);
+        steps_created += 1;
     }
 
     for step in &template.steps {
-        let Some(child_id) = key_to_id.get(&step.key) else {
+        let Some(child_id) = key_to_id.get(step.key.trim()) else {
             continue;
         };
         for req_key in &step.after {
-            let blocker_id = key_to_id.get(req_key).ok_or_else(|| {
+            let blocker_id = key_to_id.get(req_key.trim()).ok_or_else(|| {
                 format!(
                     "Molecule step `{}` references unknown dependency key `{req_key}`.",
                     step.key
                 )
             })?;
-            let _ = add_dependency(workspace, child_id, blocker_id, DepKind::Blocks)?;
+            add_dependency_in_memory(&mut beads, child_id, blocker_id, DepKind::Blocks)?;
         }
     }
 
-    let refreshed = list_beads(workspace, None, None, Some(&root.id))?;
+    write_beads_unlocked(workspace, &mut beads)?;
+    let mut refreshed: Vec<Bead> = beads
+        .into_iter()
+        .filter(|b| b.id == root.id || b.parent_id.as_deref() == Some(root.id.as_str()))
+        .collect();
+    refreshed.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
     Ok(json!({
         "ok": true,
         "molecule_id": root.id,
         "template": template.name,
-        "steps_created": created_children.len(),
+        "steps_created": steps_created,
         "beads": refreshed,
     }))
 }
@@ -2774,8 +2837,30 @@ pub fn create_convoy(
     priority: u8,
     bead_ids: &[String],
 ) -> Result<Value, String> {
-    let convoy = create_bead(
-        workspace,
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cfg = ensure_initialized_unlocked(workspace, None)?;
+    let mut beads = read_beads_unlocked(workspace)?;
+
+    let mut unique_targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for bid in bead_ids {
+        let trimmed = bid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !beads.iter().any(|b| b.id == trimmed) {
+            return Err(format!("Bead `{trimmed}` not found."));
+        }
+        if seen.insert(trimmed.to_string()) {
+            unique_targets.push(trimmed.to_string());
+        }
+    }
+
+    let convoy = append_bead(
+        &mut beads,
+        &cfg,
         CreateBeadInput {
             title: title.to_string(),
             description: description.to_string(),
@@ -2786,15 +2871,17 @@ pub fn create_convoy(
             blocked_by: vec![],
         },
     )?;
+
     let mut attached = Vec::new();
-    for bid in bead_ids {
-        let trimmed = bid.trim();
-        if trimmed.is_empty() || trimmed == convoy.id {
+    for target_id in &unique_targets {
+        if target_id == &convoy.id {
             continue;
         }
-        let _ = add_dependency(workspace, trimmed, &convoy.id, DepKind::ParentChild)?;
-        attached.push(trimmed.to_string());
+        add_dependency_in_memory(&mut beads, target_id, &convoy.id, DepKind::ParentChild)?;
+        attached.push(target_id.clone());
     }
+
+    write_beads_unlocked(workspace, &mut beads)?;
     Ok(json!({
         "ok": true,
         "convoy": convoy,
@@ -3952,6 +4039,80 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v["id"] == blocked.id));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn gitignore_includes_worktrees_and_atomic_pour_and_convoy_rollback() {
+        let ws = temp_workspace("atomic_pour_gitignore");
+        init(&ws, Some("vb")).expect("init");
+
+        let gitignore = ws.join(BEADS_DIR).join(".gitignore");
+        let content = fs::read_to_string(&gitignore).expect("gitignore");
+        assert!(content.lines().any(|l| l.trim() == "worktrees/"));
+
+        // Legacy .gitignore without worktrees/ gets updated on next init/write.
+        fs::write(&gitignore, "cache.db\n*.tmp").expect("rewrite legacy gitignore");
+        init(&ws, None).expect("re-init");
+        let updated = fs::read_to_string(&gitignore).expect("updated gitignore");
+        assert!(updated.lines().any(|l| l.trim() == "worktrees/"));
+
+        // Invalid molecule (unknown dependency key) writes zero beads.
+        let bad_tpl = MoleculeTemplate {
+            name: "bad-mol".into(),
+            description: "Should roll back".into(),
+            steps: vec![
+                MoleculeStepSpec {
+                    key: "a".into(),
+                    title: "Step A".into(),
+                    description: String::new(),
+                    kind: BeadKind::Task,
+                    priority: 2,
+                    after: vec![],
+                },
+                MoleculeStepSpec {
+                    key: "b".into(),
+                    title: "Step B".into(),
+                    description: String::new(),
+                    kind: BeadKind::Task,
+                    priority: 2,
+                    after: vec!["missing".into()],
+                },
+            ],
+        };
+        assert!(pour_molecule(&ws, &bad_tpl, "Should Fail", 2).is_err());
+        assert!(list_beads(&ws, None, None, None).unwrap().is_empty());
+
+        // Cyclic molecule writes zero beads.
+        let cyclic_tpl = MoleculeTemplate {
+            name: "cyclic-mol".into(),
+            description: "Cyclic".into(),
+            steps: vec![
+                MoleculeStepSpec {
+                    key: "a".into(),
+                    title: "Step A".into(),
+                    description: String::new(),
+                    kind: BeadKind::Task,
+                    priority: 2,
+                    after: vec!["b".into()],
+                },
+                MoleculeStepSpec {
+                    key: "b".into(),
+                    title: "Step B".into(),
+                    description: String::new(),
+                    kind: BeadKind::Task,
+                    priority: 2,
+                    after: vec!["a".into()],
+                },
+            ],
+        };
+        assert!(pour_molecule(&ws, &cyclic_tpl, "Cyclic Fail", 2).is_err());
+        assert!(list_beads(&ws, None, None, None).unwrap().is_empty());
+
+        // create_convoy with unknown bead ID rolls back without creating orphan convoy.
+        assert!(create_convoy(&ws, "Bad Convoy", "", 2, &["vb-missing".to_string()]).is_err());
+        assert!(list_beads(&ws, None, None, None).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&ws);
     }
