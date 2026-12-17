@@ -66,11 +66,15 @@ pub(crate) fn phase_indicator(id: impl Into<ElementId>, phase: ModelPhase) -> An
 }
 
 /// Slash commands offered by the composer popup.
-const SLASH_COMMANDS: [(&str, &str); 15] = [
+const SLASH_COMMANDS: [(&str, &str); 16] = [
     ("/beads", "Toggle inline Beads queue, memory & molecules"),
     ("/bead", "Create & pin a new bead (/bead <title>)"),
     ("/next", "Claim & work on the next ready bead"),
     ("/done", "Close the active pinned bead (/done [summary])"),
+    (
+        "/handoff",
+        "Hand off active bead to another agent (/handoff [@target] [note])",
+    ),
     (
         "/remember",
         "Save a durable Beads memory (/remember key: fact)",
