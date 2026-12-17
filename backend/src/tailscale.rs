@@ -103,9 +103,11 @@ pub(crate) fn parse_status_json(value: &Value) -> Status {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let https_enabled = value["CertDomains"]
-        .as_array()
-        .is_some_and(|domains| domains.iter().any(|d| d.as_str().is_some_and(|s| !s.trim().is_empty())));
+    let https_enabled = value["CertDomains"].as_array().is_some_and(|domains| {
+        domains
+            .iter()
+            .any(|d| d.as_str().is_some_and(|s| !s.trim().is_empty()))
+    });
     let auth_url = if backend_state == "NeedsLogin" {
         value["AuthURL"]
             .as_str()

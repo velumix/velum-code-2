@@ -1561,8 +1561,8 @@ impl Workspace {
                 self.threads[ix].running = false;
                 // A turn that ends out of sight gets a toast; one on screen
                 // already shows its own result.
-                let on_screen =
-                    ix == self.active && (self.view == ViewKind::Chat || self.is_agent_dock_visible());
+                let on_screen = ix == self.active
+                    && (self.view == ViewKind::Chat || self.is_agent_dock_visible());
                 if !on_screen {
                     let title = self.threads[ix].title.clone();
                     let (text, kind) = match (&error, status.as_str()) {

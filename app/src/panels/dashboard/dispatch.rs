@@ -2,7 +2,12 @@
 use super::*;
 use gpui_component::input::Textarea;
 
-fn dispatch_row(badge: Option<&'static str>, author: String, body: String, tint: Hsla) -> AnyElement {
+fn dispatch_row(
+    badge: Option<&'static str>,
+    author: String,
+    body: String,
+    tint: Hsla,
+) -> AnyElement {
     v_flex()
         .w_full()
         .min_w_0()
@@ -455,9 +460,7 @@ impl Workspace {
                 } else {
                     pulse_dot(("dispatch-target-dot", i), c::green()).into_any_element()
                 };
-                pill = pill
-                    .child(indicator)
-                    .child(format!("@{}", w.agent_id));
+                pill = pill.child(indicator).child(format!("@{}", w.agent_id));
                 let phase_or_tool = w
                     .active_tool
                     .as_deref()

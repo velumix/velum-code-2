@@ -958,7 +958,10 @@ mod tests {
             specialist_provider: "antigravity".into(),
             ..Default::default()
         };
-        assert_eq!(role_for_agent("bonsai-fast", &custom), TriadRole::Orchestrator);
+        assert_eq!(
+            role_for_agent("bonsai-fast", &custom),
+            TriadRole::Orchestrator
+        );
         assert_eq!(
             role_for_agent("bonsai-fast-w4", &custom),
             TriadRole::Orchestrator

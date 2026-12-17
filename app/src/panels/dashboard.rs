@@ -441,11 +441,7 @@ fn weekday_short(d: NaiveDate) -> &'static str {
 }
 
 fn clip_single_line(raw: &str, max_chars: usize) -> Option<String> {
-    let line = raw
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
+    let line = raw.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
     let mut chars = line.chars();
     let clipped: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -1272,10 +1268,7 @@ fn triad_roster_card(
                 .child(div().h_full().rounded_full().bg(accent).with_animation(
                     rail_id,
                     Animation::new(StdDuration::from_millis(480)).with_easing(
-                        motion::staggered_curve(
-                            (idx as f32) * 0.14,
-                            motion::ease_out_expo,
-                        ),
+                        motion::staggered_curve((idx as f32) * 0.14, motion::ease_out_expo),
                     ),
                     move |bar, t| {
                         let target_w = if is_live {
@@ -1645,11 +1638,7 @@ fn quest_row_card(
                         .accent(c::purple())
                         .compact()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_beads_handoff(
-                                handoff_qid.clone(),
-                                handoff_from.clone(),
-                                cx,
-                            );
+                            this.open_beads_handoff(handoff_qid.clone(), handoff_from.clone(), cx);
                         }))
                         .build(),
                     )
@@ -1760,10 +1749,7 @@ impl Workspace {
             )
         } else if live.convoy_running {
             let label = if running > 0 {
-                format!(
-                    "Convoy · {} active · {} chat",
-                    live.active_workers, running
-                )
+                format!("Convoy · {} active · {} chat", live.active_workers, running)
             } else {
                 format!("Convoy · {} active", live.active_workers)
             };
@@ -1887,7 +1873,10 @@ impl Workspace {
                                                         .text_caption()
                                                         .font_semibold()
                                                         .text_color(c::yellow())
-                                                        .child(format!("{} mail", live.unread_mail)),
+                                                        .child(format!(
+                                                            "{} mail",
+                                                            live.unread_mail
+                                                        )),
                                                 ),
                                         )
                                     }),
@@ -1966,67 +1955,64 @@ impl Workspace {
         let tier_pct = (prog.tier_progress_ratio * 100.0).round() as u32;
 
         let unlocked_count = prog.achievements.iter().filter(|a| a.unlocked).count();
-        let achievements_strip =
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap_1p5()
-                .children(prog.achievements.iter().enumerate().map(|(ix, ach)| {
-                    let col = if ach.unlocked {
-                        tier_accent
+        let achievements_strip = h_flex().w_full().flex_wrap().gap_1p5().children(
+            prog.achievements.iter().enumerate().map(|(ix, ach)| {
+                let col = if ach.unlocked {
+                    tier_accent
+                } else {
+                    c::text_placeholder()
+                };
+                let hint = ach.hint;
+                let pill = h_flex()
+                    .id(ach.id)
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(3.))
+                    .chamfer_badge()
+                    .border_1()
+                    .border_color(if ach.unlocked {
+                        col.opacity(0.60)
                     } else {
-                        c::text_placeholder()
-                    };
-                    let hint = ach.hint;
-                    let pill = h_flex()
-                        .id(ach.id)
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py(px(3.))
-                        .chamfer_badge()
-                        .border_1()
-                        .border_color(if ach.unlocked {
-                            col.opacity(0.60)
+                        c::border().opacity(0.38)
+                    })
+                    .bg(if ach.unlocked {
+                        col.opacity(0.16)
+                    } else {
+                        c::editor_dark().opacity(0.45)
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+                    })
+                    .child(
+                        Icon::new(if ach.unlocked {
+                            IconName::CircleCheck
                         } else {
-                            c::border().opacity(0.38)
+                            IconName::Info
                         })
-                        .bg(if ach.unlocked {
-                            col.opacity(0.16)
-                        } else {
-                            c::editor_dark().opacity(0.45)
-                        })
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
-                        })
-                        .child(
-                            Icon::new(if ach.unlocked {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::Info
-                            })
-                            .size(px(10.))
-                            .text_color(col),
-                        )
-                        .child(
-                            div()
-                                .text_caption()
-                                .font_semibold()
-                                .text_color(if ach.unlocked {
-                                    c::text()
-                                } else {
-                                    c::text_subtle()
-                                })
-                                .child(ach.title),
-                        );
-                    motion::appear_stagger(
-                        ("dash-ach-in", gen.wrapping_mul(16).wrapping_add(ix as u64)),
-                        ix,
-                        35,
-                        4.0,
-                        pill,
+                        .size(px(10.))
+                        .text_color(col),
                     )
-                }));
+                    .child(
+                        div()
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(if ach.unlocked {
+                                c::text()
+                            } else {
+                                c::text_subtle()
+                            })
+                            .child(ach.title),
+                    );
+                motion::appear_stagger(
+                    ("dash-ach-in", gen.wrapping_mul(16).wrapping_add(ix as u64)),
+                    ix,
+                    35,
+                    4.0,
+                    pill,
+                )
+            }),
+        );
 
         let hero_surface = c::surface();
         let rank_hero_card = v_flex()
@@ -2331,7 +2317,7 @@ impl Workspace {
                     .max()
                     .unwrap_or(1)
                     .max(1) as f32;
-                let week_total: u64 = prog.week_pips.iter().map(|p| p.completions).sum();
+                let week_total: u32 = prog.week_pips.iter().map(|p| p.completions).sum();
                 v_flex()
                     .w_full()
                     .gap_1()
@@ -2359,99 +2345,94 @@ impl Workspace {
                                     .child(format!("{week_total} shipped")),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_end()
-                            .children(prog.week_pips.iter().enumerate().map(|(ix, pip)| {
-                                let lit = pip.completions > 0;
-                                let norm = (pip.completions as f32 / max_day).clamp(0.0, 1.0);
-                                let target_h = if lit {
-                                    (12.0 + norm * 20.0).clamp(12.0, 32.0)
-                                } else {
-                                    6.0
-                                };
-                                let intensity = (0.38 + norm * 0.52).clamp(0.38, 0.95);
-                                let bar_id = (
-                                    "dash-vel-bar",
-                                    gen.wrapping_mul(16).wrapping_add(ix as u64),
-                                );
-                                v_flex()
-                                    .flex_1()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(34.))
-                                            .flex()
-                                            .items_end()
-                                            .justify_center()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .rounded(px(4.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .border_1()
-                                                    .border_color(if pip.is_today {
-                                                        flame_accent.opacity(0.85)
-                                                    } else if lit {
-                                                        flame_accent.opacity(0.48)
-                                                    } else {
-                                                        c::border().opacity(0.35)
-                                                    })
-                                                    .bg(if lit {
-                                                        flame_accent.opacity(intensity * 0.36)
-                                                    } else {
-                                                        c::editor_dark().opacity(0.60)
-                                                    })
-                                                    .when(lit, |b| {
-                                                        b.child(
-                                                            div()
-                                                                .font_family(MONO)
-                                                                .text_caption()
-                                                                .font_semibold()
-                                                                .text_color(c::text())
-                                                                .child(pip.completions.to_string()),
-                                                        )
-                                                    })
-                                                    .with_animation(
-                                                        bar_id,
-                                                        Animation::new(StdDuration::from_millis(
-                                                            420 + (ix as u64) * 38,
+                    .child(h_flex().w_full().gap_1().items_end().children(
+                        prog.week_pips.iter().enumerate().map(|(ix, pip)| {
+                            let lit = pip.completions > 0;
+                            let norm = (pip.completions as f32 / max_day).clamp(0.0, 1.0);
+                            let target_h = if lit {
+                                (12.0 + norm * 20.0).clamp(12.0, 32.0)
+                            } else {
+                                6.0
+                            };
+                            let intensity = (0.38 + norm * 0.52).clamp(0.38, 0.95);
+                            let bar_id =
+                                ("dash-vel-bar", gen.wrapping_mul(16).wrapping_add(ix as u64));
+                            v_flex()
+                                .flex_1()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(34.))
+                                        .flex()
+                                        .items_end()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .rounded(px(4.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .border_1()
+                                                .border_color(if pip.is_today {
+                                                    flame_accent.opacity(0.85)
+                                                } else if lit {
+                                                    flame_accent.opacity(0.48)
+                                                } else {
+                                                    c::border().opacity(0.35)
+                                                })
+                                                .bg(if lit {
+                                                    flame_accent.opacity(intensity * 0.36)
+                                                } else {
+                                                    c::editor_dark().opacity(0.60)
+                                                })
+                                                .when(lit, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .font_family(MONO)
+                                                            .text_caption()
+                                                            .font_semibold()
+                                                            .text_color(c::text())
+                                                            .child(pip.completions.to_string()),
+                                                    )
+                                                })
+                                                .with_animation(
+                                                    bar_id,
+                                                    Animation::new(StdDuration::from_millis(
+                                                        420 + (ix as u64) * 38,
+                                                    ))
+                                                    .with_easing(motion::staggered_curve(
+                                                        ((ix as f32) * 0.08).min(0.5),
+                                                        motion::ease_out_expo,
+                                                    )),
+                                                    move |bar, t| {
+                                                        let cur = motion::lerp(
+                                                            3.0,
+                                                            target_h,
+                                                            motion::clamp01(t),
+                                                        );
+                                                        bar.h(px(cur)).opacity(motion::clamp01(
+                                                            0.25 + t * 0.75,
                                                         ))
-                                                        .with_easing(motion::staggered_curve(
-                                                            ((ix as f32) * 0.08).min(0.5),
-                                                            motion::ease_out_expo,
-                                                        )),
-                                                        move |bar, t| {
-                                                            let cur = motion::lerp(
-                                                                3.0,
-                                                                target_h,
-                                                                motion::clamp01(t),
-                                                            );
-                                                            bar.h(px(cur))
-                                                                .opacity(motion::clamp01(0.25 + t * 0.75))
-                                                        },
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_caption()
-                                            .font_semibold()
-                                            .text_color(if pip.is_today {
-                                                flame_accent
-                                            } else {
-                                                c::text_subtle()
-                                            })
-                                            .child(pip.short_day),
-                                    )
-                            })),
-                    )
+                                                    },
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_caption()
+                                        .font_semibold()
+                                        .text_color(if pip.is_today {
+                                            flame_accent
+                                        } else {
+                                            c::text_subtle()
+                                        })
+                                        .child(pip.short_day),
+                                )
+                        }),
+                    ))
             });
 
         let hero_row = h_flex()

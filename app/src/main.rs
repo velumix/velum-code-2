@@ -1690,11 +1690,8 @@ impl Workspace {
                                     &this.workspace_path(),
                                 ) {
                                     // Output-only changes require no disk, cache or policy refresh.
-                                    let output_only = this
-                                        .beads_hub
-                                        .convoy_run
-                                        .as_ref()
-                                        .is_some_and(|prev| {
+                                    let output_only =
+                                        this.beads_hub.convoy_run.as_ref().is_some_and(|prev| {
                                             convoy_view_is_output_only_delta(prev, &view)
                                         });
                                     this.beads_hub.dag_waves = view.waves.clone();

@@ -442,8 +442,7 @@ impl Workspace {
                                 cx.notify();
                             }))
                             .when(running, |row| {
-                                let col =
-                                    running_phase.map(phase_color).unwrap_or_else(c::accent);
+                                let col = running_phase.map(phase_color).unwrap_or_else(c::accent);
                                 row.child(spinner("toolbar-live-spin", col))
                             })
                             .when_some(running_phase, |row, phase| {

@@ -485,10 +485,7 @@ pub(super) fn accept(
         .labels
         .iter()
         .find_map(|l| l.strip_prefix("reply-provider:"));
-    let reply_role = b
-        .labels
-        .iter()
-        .find_map(|l| l.strip_prefix("reply-role:"));
+    let reply_role = b.labels.iter().find_map(|l| l.strip_prefix("reply-role:"));
     let roles: Vec<&str> = match address.as_str() {
         "@all" => vec!["workhorse", "specialist"],
         "@workhorse" => vec!["workhorse"],
@@ -496,7 +493,9 @@ pub(super) fn accept(
         "@orchestrator" => vec![],
         _ if pinned.is_some() => {
             let inferred = reply_role.unwrap_or_else(|| {
-                pinned.map_or("workhorse", |p| beads_policy::role_for_agent(p, cfg).as_str())
+                pinned.map_or("workhorse", |p| {
+                    beads_policy::role_for_agent(p, cfg).as_str()
+                })
             });
             vec![inferred]
         }
@@ -863,8 +862,15 @@ mod tests {
         )
         .unwrap();
         let malformed = "Implemented parser and tests pass.\r\nCONVOY_ASK {broken json";
-        let out = accept(&ws, &b1, malformed.into(), &cfg, "antigravity-w1", "antigravity")
-            .expect("coding bead must succeed even if CONVOY_ASK is malformed");
+        let out = accept(
+            &ws,
+            &b1,
+            malformed.into(),
+            &cfg,
+            "antigravity-w1",
+            "antigravity",
+        )
+        .expect("coding bead must succeed even if CONVOY_ASK is malformed");
         assert_eq!(out.summary, "Implemented parser and tests pass.");
         assert_eq!(out.staged_count, 0);
 
@@ -884,15 +890,25 @@ mod tests {
         .unwrap();
         let crlf_ask =
             "Shader updated.\r\nCONVOY_ASK {\"to\":\"CODEX\",\"message\":\"Review WGSL layout?\"}\r\n";
-        let out2 = accept(&ws, &b2, crlf_ask.into(), &cfg, "antigravity-w2", "antigravity")
-            .expect("CRLF + provider name should succeed");
+        let out2 = accept(
+            &ws,
+            &b2,
+            crlf_ask.into(),
+            &cfg,
+            "antigravity-w2",
+            "antigravity",
+        )
+        .expect("CRLF + provider name should succeed");
         assert_eq!(out2.summary, "Shader updated.");
         assert_eq!(out2.staged_count, 1);
         assert_eq!(out2.handed_off_to.as_deref(), Some("codex"));
         assert!(out2.waiting_peer);
         beads::close_bead(&ws, &b2.id, Some(&out2.summary), false).unwrap();
         let ready = beads::ready_beads(&ws, 0).unwrap();
-        let peer_bead = ready.iter().find(|x| x.description == "Review WGSL layout?").unwrap();
+        let peer_bead = ready
+            .iter()
+            .find(|x| x.description == "Review WGSL layout?")
+            .unwrap();
         assert_eq!(peer_bead.assignee.as_deref(), Some("codex"));
 
         // 3. Case-insensitive @ALL & @worker reply preserves accurate specialist role

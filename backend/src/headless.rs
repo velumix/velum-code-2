@@ -1764,10 +1764,7 @@ pub fn beads_escalate(
         true,
     )?;
     let bead = crate::beads::add_label(ws, id, "escalated")?;
-    if !cfg
-        .orchestrator_provider
-        .eq_ignore_ascii_case(&specialist)
-    {
+    if !cfg.orchestrator_provider.eq_ignore_ascii_case(&specialist) {
         let from_label = from_agent
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1782,12 +1779,7 @@ pub fn beads_escalate(
         );
     }
     if let Some(policy_state) = app.try_state::<crate::beads_policy::BeadsPolicyState>() {
-        policy_state.record_escalation(
-            app,
-            id,
-            from_agent.unwrap_or("user"),
-            &specialist,
-        );
+        policy_state.record_escalation(app, id, from_agent.unwrap_or("user"), &specialist);
     }
     crate::convoy_runner::emit_beads_changed(app, workspace);
     serde_json::to_value(bead).map_err(|e| e.to_string())

@@ -632,9 +632,7 @@ impl Workspace {
             dock.update(cx, |d, cx| d.send_input_to_active(&line, window, cx));
         }
         self.auth_notice = Some((
-            format!(
-                "Opened `{cmd}` in the terminal below. Click Refresh once sign-in finishes."
-            ),
+            format!("Opened `{cmd}` in the terminal below. Click Refresh once sign-in finishes."),
             false,
         ));
         cx.notify();
@@ -656,9 +654,7 @@ impl Workspace {
             dock.update(cx, |d, cx| d.send_input_to_active(&line, window, cx));
         }
         self.auth_notice = Some((
-            format!(
-                "Opened `{cmd}` in the terminal below. Click Refresh once sign-out finishes."
-            ),
+            format!("Opened `{cmd}` in the terminal below. Click Refresh once sign-out finishes."),
             false,
         ));
         cx.notify();

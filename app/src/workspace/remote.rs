@@ -96,7 +96,11 @@ impl RemoteUiState {
     }
 
     fn any_busy(&self) -> bool {
-        self.tailscale_busy || self.lan_busy || self.tunnel_busy || self.usb_busy || self.action_busy
+        self.tailscale_busy
+            || self.lan_busy
+            || self.tunnel_busy
+            || self.usb_busy
+            || self.action_busy
     }
 }
 
@@ -224,7 +228,12 @@ fn diag_chip(
             .xsmall()
             .text_color(color),
         )
-        .child(div().text_caption().text_color(c::text_subtle()).child(label))
+        .child(
+            div()
+                .text_caption()
+                .text_color(c::text_subtle())
+                .child(label),
+        )
         .child(
             div()
                 .text_caption()
@@ -263,22 +272,19 @@ impl Workspace {
         self.remote_ui.countdown_gen = self.remote_ui.countdown_gen.wrapping_add(1);
         let generation = self.remote_ui.countdown_gen;
 
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        if this.remote_ui.countdown_gen != generation || this.remote_invite.is_none()
-                        {
-                            return false;
-                        }
-                        cx.notify();
-                        now_unix_secs() < expires_at
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep_going = this
+                .update(cx, |this, cx| {
+                    if this.remote_ui.countdown_gen != generation || this.remote_invite.is_none() {
+                        return false;
+                    }
+                    cx.notify();
+                    now_unix_secs() < expires_at
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
             }
         })
         .detach();
@@ -934,7 +940,11 @@ impl Workspace {
                     .rounded_full()
                     .cursor_pointer()
                     .border_1()
-                    .border_color(if is_selected { c::accent() } else { c::border() })
+                    .border_color(if is_selected {
+                        c::accent()
+                    } else {
+                        c::border()
+                    })
                     .bg(if is_selected {
                         c::accent().opacity(0.14)
                     } else {
@@ -977,7 +987,11 @@ impl Workspace {
                         .child(diag_chip(
                             "Installed",
                             if ts.installed { "Yes" } else { "Missing" },
-                            if ts.installed { c::green() } else { c::yellow() },
+                            if ts.installed {
+                                c::green()
+                            } else {
+                                c::yellow()
+                            },
                             ts.installed,
                         ))
                         .child(diag_chip(
@@ -989,7 +1003,11 @@ impl Workspace {
                             } else {
                                 "Disconnected"
                             },
-                            if ts.connected { c::green() } else { c::yellow() },
+                            if ts.connected {
+                                c::green()
+                            } else {
+                                c::yellow()
+                            },
                             ts.connected,
                         ))
                         .child(diag_chip(
@@ -1009,9 +1027,7 @@ impl Workspace {
                         ))
                         .child(diag_chip(
                             "MagicDNS",
-                            ts.hostname
-                                .clone()
-                                .unwrap_or_else(|| "Not enabled".into()),
+                            ts.hostname.clone().unwrap_or_else(|| "Not enabled".into()),
                             if ts.hostname.is_some() {
                                 c::green()
                             } else {
@@ -1037,8 +1053,9 @@ impl Workspace {
                     hero_body = hero_body.child(diag_row);
 
                     // Direct remediation links when Tailscale needs installation, sign-in, or HTTPS certs
-                    let needs_remediation =
-                        !ts.installed || ts.auth_url.is_some() || (ts.connected && !ts.https_enabled);
+                    let needs_remediation = !ts.installed
+                        || ts.auth_url.is_some()
+                        || (ts.connected && !ts.https_enabled);
                     if needs_remediation {
                         let auth_url = ts.auth_url.clone();
                         let mut links = h_flex().gap_2().flex_wrap().items_center();
@@ -1072,7 +1089,9 @@ impl Workspace {
                                     .icon(IconName::ExternalLink)
                                     .label("Enable HTTPS in Tailscale Admin")
                                     .on_click(|_, _, _| {
-                                        crate::workspace::open_external_url(TAILSCALE_ADMIN_DNS_URL);
+                                        crate::workspace::open_external_url(
+                                            TAILSCALE_ADMIN_DNS_URL,
+                                        );
                                     }),
                             );
                         }
@@ -1127,9 +1146,8 @@ impl Workspace {
                     hero_body = hero_body.child(cta_row);
 
                     if let Some(err) = s.error.clone() {
-                        hero_body = hero_body.child(
-                            div().text_meta().text_color(c::red()).child(err),
-                        );
+                        hero_body =
+                            hero_body.child(div().text_meta().text_color(c::red()).child(err));
                     } else if !s.enabled {
                         hero_body = hero_body.child(
                             div()
@@ -1262,16 +1280,9 @@ impl Workspace {
                                 .gap_2()
                                 .items_center()
                                 .flex_wrap()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_label()
-                                        .text_color(c::green())
-                                        .child(format!(
-                                            "Connected via USB: {} ({})",
-                                            dev.name, dev.serial
-                                        )),
-                                )
+                                .child(div().flex_1().text_label().text_color(c::green()).child(
+                                    format!("Connected via USB: {} ({})", dev.name, dev.serial),
+                                ))
                                 .child(
                                     Button::new("remote-usb-hero-disconnect")
                                         .ghost()
@@ -1323,22 +1334,18 @@ impl Workspace {
                                     .border_1()
                                     .border_color(c::border())
                                     .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_meta()
-                                            .text_color(c::text())
-                                            .child(format!(
-                                                "{} ({}){}",
-                                                dev.name,
-                                                dev.serial,
-                                                if dev.authorized {
-                                                    ""
-                                                } else {
-                                                    " · unauthorized (accept prompt on phone)"
-                                                }
-                                            )),
-                                    )
+                                    .child(div().flex_1().text_meta().text_color(c::text()).child(
+                                        format!(
+                                            "{} ({}){}",
+                                            dev.name,
+                                            dev.serial,
+                                            if dev.authorized {
+                                                ""
+                                            } else {
+                                                " · unauthorized (accept prompt on phone)"
+                                            }
+                                        ),
+                                    ))
                                     .child(
                                         Button::new(("remote-usb-hero-conn", ix))
                                             .primary()
@@ -1356,12 +1363,10 @@ impl Workspace {
                 }
             }
         } else {
-            hero_body = hero_body.child(
-                div()
-                    .text_meta()
-                    .text_color(c::text_subtle())
-                    .child("Checking Tailscale, LAN, Cloudflare Tunnel, and Android USB transports…"),
-            );
+            hero_body =
+                hero_body.child(div().text_meta().text_color(c::text_subtle()).child(
+                    "Checking Tailscale, LAN, Cloudflare Tunnel, and Android USB transports…",
+                ));
         }
 
         // Pending Device Approval OR Active QR Pairing Card (right inside Hero Card)

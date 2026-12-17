@@ -553,25 +553,26 @@ impl Workspace {
                 )
         };
 
-        let action_row = |id: &'static str, icon: IconName, icon_color: Hsla, label: &'static str| {
-            h_flex()
-                .id(id)
-                .w_full()
-                .gap_2()
-                .px_2()
-                .py_1p5()
-                .radius_control()
-                .cursor_pointer()
-                .hover(|s| s.bg(c::element_hover()))
-                .child(Icon::new(icon).xsmall().text_color(icon_color))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_label()
-                        .text_color(c::text())
-                        .child(label),
-                )
-        };
+        let action_row =
+            |id: &'static str, icon: IconName, icon_color: Hsla, label: &'static str| {
+                h_flex()
+                    .id(id)
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .radius_control()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::element_hover()))
+                    .child(Icon::new(icon).xsmall().text_color(icon_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_label()
+                            .text_color(c::text())
+                            .child(label),
+                    )
+            };
 
         let terminal_active =
             self.terminal_open && self.bottom_drawer_tab == crate::BottomDrawerTab::Terminal;

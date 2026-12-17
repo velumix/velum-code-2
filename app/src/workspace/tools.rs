@@ -1081,7 +1081,10 @@ impl Workspace {
                 },
                 a.path
             ),
-            None => "Verify host & agent workspace read/write access or export sanitized diagnostics.".into(),
+            None => {
+                "Verify host & agent workspace read/write access or export sanitized diagnostics."
+                    .into()
+            }
         };
         let diag_copy = self.diagnostics_json.clone();
         let mut diag_card = v_flex()

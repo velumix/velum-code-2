@@ -132,9 +132,11 @@ impl Workspace {
                                 c::text_muted(),
                             )
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_branch_menu(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_branch_menu(window, cx);
+                                },
+                            )),
                         )
                     })
                     .children(self.update_chip(cx)),

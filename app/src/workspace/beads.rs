@@ -16,7 +16,6 @@ use serde_json::Value;
 
 use crate::backend;
 mod routing;
-use routing::{canonical_agent_id_str, provider_display_label, BeadsHandoffDraft};
 use crate::hud::{
     hud_badge, hud_gauge_bar, hud_gauge_bar_animated, HudButton, HudChamfer as _, HudMaterial,
 };
@@ -24,6 +23,7 @@ use crate::motion;
 use crate::ui::UiStyled as _;
 use crate::workspace::{dot, pulse_dot};
 use crate::{palette as c, Notification, ViewKind, Workspace, CONTENT_WIDTH, MONO};
+use routing::{canonical_agent_id_str, provider_display_label, BeadsHandoffDraft};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BeadsLiveState {
@@ -222,7 +222,14 @@ impl BeadsHubState {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    if this.beads_hub.mem_fact_input.read(cx).value().trim().is_empty() {
+                    if this
+                        .beads_hub
+                        .mem_fact_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty()
+                    {
                         this.beads_hub
                             .mem_fact_input
                             .update(cx, |s, cx| s.focus(window, cx));
@@ -417,7 +424,8 @@ impl Workspace {
         let active_workers = if convoy_active {
             convoy_run
                 .map(|r| {
-                    let running_workers = r.workers.iter().filter(|w| w.status == "running").count();
+                    let running_workers =
+                        r.workers.iter().filter(|w| w.status == "running").count();
                     if convoy_running {
                         running_workers.max(r.active_count)
                     } else {
@@ -442,7 +450,9 @@ impl Workspace {
                 .map(|r| {
                     r.workers
                         .iter()
-                        .filter(|w| w.status == "running" && (w.is_silent || w.phase == "silent_warn"))
+                        .filter(|w| {
+                            w.status == "running" && (w.is_silent || w.phase == "silent_warn")
+                        })
                         .count()
                 })
                 .unwrap_or(0)
@@ -3682,9 +3692,9 @@ impl Workspace {
                                         let node_live = node_worker.is_some()
                                             || live.chat_working_bead_id.as_deref()
                                                 == Some(n.id.as_str());
-                                        let node_silent = node_worker
-                                            .as_ref()
-                                            .is_some_and(|w| w.is_silent || w.phase == "silent_warn");
+                                        let node_silent = node_worker.as_ref().is_some_and(|w| {
+                                            w.is_silent || w.phase == "silent_warn"
+                                        });
                                         let nc = match n.status.as_str() {
                                             "closed" => c::green(),
                                             "in_progress" => c::accent(),
@@ -4134,18 +4144,16 @@ impl Workspace {
                                             .ghost()
                                             .xsmall()
                                             .label("Handoff")
-                                            .on_click(cx.listener(
-                                                move |this, _, window, cx| {
-                                                    this.open_beads_handoff_in_window(
-                                                        bid_handoff.clone(),
-                                                        Some(ag_handoff.clone()),
-                                                        false,
-                                                        None,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_beads_handoff_in_window(
+                                                    bid_handoff.clone(),
+                                                    Some(ag_handoff.clone()),
+                                                    false,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     )
                                     .child(
                                         Button::new(("hook-clear", hix))
@@ -4331,10 +4339,7 @@ impl Workspace {
                                                     .label("Ack")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            this.ack_beads_mail(
-                                                                mid.clone(),
-                                                                cx,
-                                                            );
+                                                            this.ack_beads_mail(mid.clone(), cx);
                                                         },
                                                     )),
                                             )
@@ -4405,7 +4410,14 @@ impl Workspace {
                         .child(self.beads_handoff_card("hub", cx)),
                 )
             })
-            .child(h_flex().flex_1().min_h_0().w_full().child(left_col).child(right_col))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(left_col)
+                    .child(right_col),
+            )
             .into_any_element()
     }
 }

@@ -69,10 +69,9 @@ impl Workspace {
         from_agent: Option<&str>,
     ) -> (String, Option<String>, String) {
         let snap = self.beads_hub.snapshot.as_ref();
-        let bead = snap.and_then(|s| s["beads"].as_array()).and_then(|arr| {
-            arr.iter()
-                .find(|b| b["id"].as_str() == Some(bead_id))
-        });
+        let bead = snap
+            .and_then(|s| s["beads"].as_array())
+            .and_then(|arr| arr.iter().find(|b| b["id"].as_str() == Some(bead_id)));
         let title = bead
             .and_then(|b| b["title"].as_str())
             .unwrap_or(bead_id)
@@ -414,8 +413,7 @@ impl Workspace {
             return;
         };
         let ws = self.workspace_path();
-        if let Err(err) =
-            backend::beads_escalate(&app, &ws, &bead_id, from_agent.as_deref(), &note)
+        if let Err(err) = backend::beads_escalate(&app, &ws, &bead_id, from_agent.as_deref(), &note)
         {
             self.beads_notify(err, true, cx);
             return;
@@ -440,11 +438,7 @@ impl Workspace {
             ToastKind::Success,
             cx,
         );
-        self.beads_notify(
-            format!("Escalated `{bead_id}` → {spec_label}."),
-            false,
-            cx,
-        );
+        self.beads_notify(format!("Escalated `{bead_id}` → {spec_label}."), false, cx);
     }
 
     pub(super) fn release_bead(
@@ -526,14 +520,7 @@ impl Workspace {
         let from_agent = self.active_beads_agent();
         let trimmed = rest.trim();
         if trimmed.is_empty() {
-            self.open_beads_handoff_in_window(
-                info.id,
-                Some(from_agent),
-                true,
-                None,
-                window,
-                cx,
-            );
+            self.open_beads_handoff_in_window(info.id, Some(from_agent), true, None, window, cx);
             return;
         }
 
@@ -663,11 +650,7 @@ impl Workspace {
                     .w_full()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Icon::new(IconName::ArrowRight)
-                            .xsmall()
-                            .text_color(primary),
-                    )
+                    .child(Icon::new(IconName::ArrowRight).xsmall().text_color(primary))
                     .child(
                         div()
                             .text_label()

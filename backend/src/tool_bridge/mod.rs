@@ -1344,7 +1344,10 @@ fn call(
                 "compact" => crate::beads::compact_closed(&scope.workspace),
                 other => Err(format!("Unknown beads_manage action `{other}`.")),
             }?;
-            crate::convoy_runner::emit_beads_changed(&inner.app, &scope.workspace.to_string_lossy());
+            crate::convoy_runner::emit_beads_changed(
+                &inner.app,
+                &scope.workspace.to_string_lossy(),
+            );
             Ok(res)
         }
         "beads_hook" => {

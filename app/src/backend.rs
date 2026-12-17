@@ -1218,11 +1218,7 @@ pub fn beads_escalate(
     headless::beads_escalate(app, workspace, id, from_agent, note)
 }
 
-pub fn beads_ack_mail(
-    app: &AppHandle,
-    workspace: &str,
-    mail_id: &str,
-) -> Result<Value, String> {
+pub fn beads_ack_mail(app: &AppHandle, workspace: &str, mail_id: &str) -> Result<Value, String> {
     headless::beads_ack_mail(app, workspace, mail_id)
 }
 

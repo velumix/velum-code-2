@@ -1406,10 +1406,7 @@ pub fn show_bead(workspace: &Path, bead_id: &str) -> Result<Value, String> {
 }
 
 fn is_container_kind(kind: &BeadKind) -> bool {
-    matches!(
-        kind,
-        BeadKind::Convoy | BeadKind::Epic | BeadKind::Molecule
-    )
+    matches!(kind, BeadKind::Convoy | BeadKind::Epic | BeadKind::Molecule)
 }
 
 fn derive_gas_town_role(agent: &str) -> String {
@@ -1520,16 +1517,16 @@ fn handoff_bead_inner(
             .find(|(k, h)| k.eq_ignore_ascii_case(f) && h.bead_id == id)
             .map(|(_, h)| h.clone())
     });
-    let prev_hook_any = prev_hook_from_agent.or_else(|| {
-        hooks
-            .values()
-            .find(|h| h.bead_id == id)
-            .cloned()
-    });
+    let prev_hook_any =
+        prev_hook_from_agent.or_else(|| hooks.values().find(|h| h.bead_id == id).cloned());
 
     let from_norm = from_opt
         .or_else(|| prev_assignee.clone())
-        .or_else(|| prev_hook_any.as_ref().map(|h| h.agent.trim().to_ascii_lowercase()))
+        .or_else(|| {
+            prev_hook_any
+                .as_ref()
+                .map(|h| h.agent.trim().to_ascii_lowercase())
+        })
         .unwrap_or_else(|| "user".to_string());
 
     let from_role = prev_hook_any
@@ -2616,10 +2613,7 @@ pub fn assign_bead(
             .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
         let was_in_progress = bead.status == BeadStatus::InProgress;
         let prev_assignee = bead.assignee.clone();
-        let owner_changed = prev_assignee
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            != next_assignee;
+        let owner_changed = prev_assignee.as_deref().map(str::to_ascii_lowercase) != next_assignee;
         bead.assignee = next_assignee.clone();
         bead.updated_at = now;
         (

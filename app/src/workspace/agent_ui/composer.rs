@@ -336,7 +336,13 @@ impl Workspace {
                     .gap_1()
                     .items_center()
                     .child(tools)
-                    .child(div().w(px(1.)).h(px(14.)).flex_none().bg(c::border().opacity(0.6)))
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .flex_none()
+                            .bg(c::border().opacity(0.6)),
+                    )
                     .child(self.composer_model_selector(cx)),
             )
             .child(
@@ -370,7 +376,10 @@ impl Workspace {
                             None => (
                                 format!("{prefix}{}", format_tokens(used)),
                                 c::text_subtle(),
-                                format!("Estimated context: {prefix}{} tokens", format_tokens(used)),
+                                format!(
+                                    "Estimated context: {prefix}{} tokens",
+                                    format_tokens(used)
+                                ),
                             ),
                         };
                         row.child(

@@ -1562,10 +1562,7 @@ fn supervise(
                 AgentEvent::ToolStart { name, detail, .. } => {
                     current_phase = "tool_running";
                     current_tool = Some(name.clone());
-                    let detail_clean = detail
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                    let detail_clean = detail.as_deref().map(str::trim).filter(|s| !s.is_empty());
                     let summary_line = match detail_clean {
                         Some(d) => format!("Using {name}: {d}"),
                         None => format!("Using {name}"),
@@ -1722,8 +1719,7 @@ fn update_worker_activity(
                     w.active_tool = tool_opt.map(str::to_owned);
                 }
                 if let Some(detail_opt) = update.active_tool_detail {
-                    w.active_tool_detail =
-                        detail_opt.map(|d| d.chars().take(120).collect());
+                    w.active_tool_detail = detail_opt.map(|d| d.chars().take(120).collect());
                 }
                 w.last_activity_at = now.clone();
             }
