@@ -473,25 +473,30 @@ impl Workspace {
     /// Vault notes for the workspace: search, expand, add, delete.
     pub(crate) fn memory_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let md_style = markdown_style(cx);
+        let note_count = self.memory_view.as_ref().map_or(0, |v| v.notes.len());
         let list: AnyElement = match &self.memory_view {
             None => div()
-                .p_4()
+                .p_3()
+                .radius_control()
+                .border_1()
+                .border_color(c::border())
+                .bg(c::surface())
                 .text_body()
                 .text_color(c::text_muted())
                 .child("Loading memory…")
                 .into_any_element(),
             Some(view) if view.notes.is_empty() => div()
-                .p_4()
+                .p_3()
+                .radius_control()
+                .border_1()
+                .border_color(c::border())
+                .bg(c::surface())
                 .text_body()
                 .text_color(c::text_muted())
                 .child("No notes match. Add the first one below.")
                 .into_any_element(),
             Some(view) => v_flex()
                 .id("memory-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_3()
                 .gap_2()
                 .children(view.notes.iter().enumerate().map(|(ix, note)| {
                     let note_id = note.meta.id.clone();
@@ -608,7 +613,7 @@ impl Workspace {
                                items: Vec<String>| {
                 v_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(220.))
                     .p_2p5()
                     .gap_1p5()
                     .radius_control()
@@ -676,8 +681,6 @@ impl Workspace {
             };
 
             v_flex()
-                .mx_3()
-                .mt_2()
                 .p_3()
                 .gap_2()
                 .flex_none()
@@ -694,6 +697,7 @@ impl Workspace {
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_2()
                         .items_start()
                         .child(render_list(
@@ -813,8 +817,6 @@ impl Workspace {
             c_bg.auto_background_reflect = !c_bg.auto_background_reflect;
 
             v_flex()
-                .mx_3()
-                .mt_2()
                 .p_3()
                 .gap_2()
                 .flex_none()
@@ -833,6 +835,7 @@ impl Workspace {
                 })
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -981,100 +984,130 @@ impl Workspace {
                     )
                 })
         });
-        let content = v_flex()
-            .flex_1()
-            .min_h_0()
-            .when_some(self_improve_card, |el, card| el.child(card))
-            .when_some(profile_card, |el, card| el.child(card))
+        let new_note_card = v_flex()
+            .flex_none()
+            .chamfer_panel()
+            .border_1()
+            .border_color(c::border_strong())
+            .bg(c::surface())
+            .p_3()
+            .gap_2()
             .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex_1()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::surface())
-                            .px_1()
-                            .child(Textarea::new(&self.memory_query).appearance(false)),
-                    )
-                    .child(
-                        Button::new("memory-search")
-                            .primary()
-                            .small()
-                            .icon(IconName::Search)
-                            .label("Search")
-                            .on_click(cx.listener(|this, _, _, cx| this.load_memory(cx))),
-                    )
-                    .child(
-                        Button::new("memory-open-vault")
-                            .small()
-                            .label("Open vault")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(app) = this.app_handle() {
-                                    if let Err(error) = backend::memory_open(&app) {
-                                        this.panel_error = Some(error);
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    ),
+                div()
+                    .text_meta()
+                    .font_semibold()
+                    .text_color(c::text_muted())
+                    .child("NEW NOTE"),
             )
             .child(
                 div()
-                    .px_3()
-                    .text_meta()
-                    .text_color(c::text_subtle())
-                    .child(settings_line),
+                    .radius_control()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::bg())
+                    .px_1()
+                    .child(Textarea::new(&self.memory_title).appearance(false)),
             )
-            .child(list)
+            .child(
+                div()
+                    .radius_control()
+                    .border_1()
+                    .border_color(c::border_strong())
+                    .bg(c::bg())
+                    .px_1()
+                    .child(Textarea::new(&self.memory_body).appearance(false)),
+            )
+            .child(
+                h_flex().child(div().flex_1()).child(
+                    Button::new("memory-save")
+                        .primary()
+                        .small()
+                        .label("Save note")
+                        .on_click(cx.listener(|this, _, window, cx| this.memory_save(window, cx))),
+                ),
+            );
+
+        let content = v_flex()
+            .flex_1()
+            .min_h_0()
             .child(
                 v_flex()
                     .flex_none()
-                    .border_t_1()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .border_b_1()
                     .border_color(c::border())
-                    .p_3()
-                    .gap_2()
+                    .bg(c::panel())
                     .child(
-                        div()
-                            .text_meta()
-                            .font_semibold()
-                            .text_color(c::text_muted())
-                            .child("NEW NOTE"),
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .radius_control()
+                                    .border_1()
+                                    .border_color(c::border_strong())
+                                    .bg(c::surface())
+                                    .px_1()
+                                    .child(Textarea::new(&self.memory_query).appearance(false)),
+                            )
+                            .child(
+                                Button::new("memory-search")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Search)
+                                    .label("Search")
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_memory(cx))),
+                            )
+                            .child(
+                                Button::new("memory-open-vault")
+                                    .small()
+                                    .label("Open vault")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(app) = this.app_handle() {
+                                            if let Err(error) = backend::memory_open(&app) {
+                                                this.panel_error = Some(error);
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
                     )
                     .child(
                         div()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::surface())
-                            .px_1()
-                            .child(Textarea::new(&self.memory_title).appearance(false)),
-                    )
-                    .child(
-                        div()
-                            .radius_control()
-                            .border_1()
-                            .border_color(c::border_strong())
-                            .bg(c::surface())
-                            .px_1()
-                            .child(Textarea::new(&self.memory_body).appearance(false)),
-                    )
-                    .child(
-                        h_flex().child(div().flex_1()).child(
-                            Button::new("memory-save")
-                                .primary()
-                                .small()
-                                .label("Save note")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.memory_save(window, cx)),
-                                ),
-                        ),
+                            .text_caption()
+                            .text_color(c::text_subtle())
+                            .truncate()
+                            .child(settings_line),
                     ),
+            )
+            .child(
+                v_flex()
+                    .id("memory-panel-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_meta()
+                                    .font_semibold()
+                                    .text_color(c::text_muted())
+                                    .child(format!("VAULT NOTES ({note_count})")),
+                            )
+                            .child(list),
+                    )
+                    .child(new_note_card)
+                    .when_some(profile_card, |el, card| el.child(card))
+                    .when_some(self_improve_card, |el, card| el.child(card)),
             )
             .into_any_element();
         self.panel_frame("Memory", content, cx)

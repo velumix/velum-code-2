@@ -21,7 +21,7 @@ impl Workspace {
             .flex_none()
             .bg(c::bg())
             .px_3()
-            .pb_3()
+            .pb_2p5()
             .pt_1()
             .flex()
             .justify_center()
@@ -124,9 +124,9 @@ impl Workspace {
     fn message_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let paste_target = cx.entity().clone();
         div()
-            .px_3p5()
-            .pt_3()
-            .pb_2()
+            .px_3()
+            .pt_2()
+            .pb_1()
             // The popups own Up/Down, Enter/Tab and Esc while
             // they are open, before the textarea sees them.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -207,12 +207,10 @@ impl Workspace {
             .get(self.active)
             .map_or(0, |t| t.skill_ids.len());
         let tools = h_flex()
-            .flex_wrap()
-            .min_w_0()
-            .w_full()
-            .gap_1()
+            .flex_none()
+            .gap_0p5()
             .items_center()
-            // Left icon cluster: attach, paste image, skills, approval policy
+            // Compact icon cluster: attach, paste image, skills, beads, approval policy
             .child(
                 icon_button("context", IconName::Plus, "Add file or context")
                     .on_click(cx.listener(|this, _, _, cx| this.add_context(cx))),
@@ -266,9 +264,7 @@ impl Workspace {
                 let ready_count = self.beads_ready_count();
                 let drawer_open = self.beads_hub.chat_drawer_open;
                 let highlighted = drawer_open || active_bead_id.is_some();
-                let label = if active_bead_id.is_some() {
-                    Some("Beads".to_owned())
-                } else if ready_count > 0 {
+                let label = if ready_count > 0 {
                     Some(ready_count.to_string())
                 } else {
                     None
@@ -322,97 +318,110 @@ impl Workspace {
                                 this.set_approval_mode(!yolo, cx);
                             })),
                     ),
-            )
-            .child(div().flex_1().min_w_0())
-            .when_some(context_meter, |row, (used, window_opt, estimated)| {
-                let prefix = if estimated { "~" } else { "" };
-                let (label, color, tip) = match window_opt {
-                    Some(window) => {
-                        let util = (used as f64 / window as f64).clamp(0.0, 1.0);
-                        let rem = remaining_percent(util);
-                        let color = if rem <= 10 {
-                            c::red()
-                        } else if rem <= 25 {
-                            c::yellow()
-                        } else {
-                            c::text_subtle()
-                        };
-                        (
-                            format!("Context {prefix}{rem}% left"),
-                            color,
-                            format!(
-                                "Context window: {prefix}{} / {} tokens ({rem}% remaining)",
-                                format_tokens(used),
-                                format_tokens(window)
-                            ),
-                        )
-                    }
-                    None => (
-                        format!("{prefix}{} tok", format_tokens(used)),
-                        c::text_subtle(),
-                        format!("Estimated context: {prefix}{} tokens", format_tokens(used)),
-                    ),
-                };
-                row.child(
-                    div()
-                        .id("context-meter")
-                        .px_1p5()
-                        .rounded_sm()
-                        .text_caption()
-                        .text_color(color)
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        })
-                        .child(label),
-                )
-            });
-        let actions = h_flex()
+            );
+
+        h_flex()
+            .flex_wrap()
             .w_full()
             .min_w_0()
-            .gap_2()
+            .px_2()
+            .pb_2()
+            .pt_0p5()
+            .gap_1()
             .items_center()
-            .child(self.composer_model_selector(cx))
-            .child(div().flex_1().min_w_0())
-            .when(
-                running && !composer_empty && self.queue_edit.is_none(),
-                |el| {
-                    el.child(
-                        div()
-                            .id("composer-steer")
-                            .h(px(28.))
-                            .px_2p5()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(c::accent().opacity(0.5))
-                            .bg(c::accent().opacity(0.14))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_caption()
-                            .font_semibold()
-                            .text_color(c::accent())
-                            .hover(|s| s.bg(c::accent().opacity(0.24)))
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(
-                                    "Steer active turn without interrupting",
-                                )
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.steer(window, cx);
-                            }))
-                            .child("Steer"),
-                    )
-                },
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .gap_1()
+                    .items_center()
+                    .child(tools)
+                    .child(div().w(px(1.)).h(px(14.)).flex_none().bg(c::border().opacity(0.6)))
+                    .child(self.composer_model_selector(cx)),
             )
-            .child(self.composer_action(running, composer_empty, cx));
-        v_flex()
-            .px_2p5()
-            .pb_2p5()
-            .gap_2()
-            .child(tools)
-            .child(div().h(px(1.)).w_full().bg(c::border().opacity(0.5)))
-            .child(actions)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .items_center()
+                    .when_some(context_meter, |row, (used, window_opt, estimated)| {
+                        let prefix = if estimated { "~" } else { "" };
+                        let (label, color, tip) = match window_opt {
+                            Some(window) => {
+                                let util = (used as f64 / window as f64).clamp(0.0, 1.0);
+                                let rem = remaining_percent(util);
+                                let color = if rem <= 10 {
+                                    c::red()
+                                } else if rem <= 25 {
+                                    c::yellow()
+                                } else {
+                                    c::text_subtle()
+                                };
+                                (
+                                    format!("{prefix}{rem}%"),
+                                    color,
+                                    format!(
+                                        "Context window: {prefix}{} / {} tokens ({rem}% remaining)",
+                                        format_tokens(used),
+                                        format_tokens(window)
+                                    ),
+                                )
+                            }
+                            None => (
+                                format!("{prefix}{}", format_tokens(used)),
+                                c::text_subtle(),
+                                format!("Estimated context: {prefix}{} tokens", format_tokens(used)),
+                            ),
+                        };
+                        row.child(
+                            div()
+                                .id("context-meter")
+                                .px_1()
+                                .rounded_sm()
+                                .font_family(MONO)
+                                .text_caption()
+                                .text_color(color)
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                })
+                                .child(label),
+                        )
+                    })
+                    .when(
+                        running && !composer_empty && self.queue_edit.is_none(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("composer-steer")
+                                    .h(px(26.))
+                                    .px_2()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(c::accent().opacity(0.5))
+                                    .bg(c::accent().opacity(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::accent())
+                                    .hover(|s| s.bg(c::accent().opacity(0.24)))
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(
+                                            "Steer active turn without interrupting",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.steer(window, cx);
+                                    }))
+                                    .child("Steer"),
+                            )
+                        },
+                    )
+                    .child(self.composer_action(running, composer_empty, cx)),
+            )
     }
 
     fn composer_model_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {

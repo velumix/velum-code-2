@@ -66,7 +66,7 @@ pub(crate) fn phase_indicator(id: impl Into<ElementId>, phase: ModelPhase) -> An
 }
 
 /// Slash commands offered by the composer popup.
-const SLASH_COMMANDS: [(&str, &str); 13] = [
+const SLASH_COMMANDS: [(&str, &str); 15] = [
     ("/beads", "Toggle inline Beads queue, memory & molecules"),
     ("/bead", "Create & pin a new bead (/bead <title>)"),
     ("/next", "Claim & work on the next ready bead"),
@@ -80,6 +80,8 @@ const SLASH_COMMANDS: [(&str, &str); 13] = [
     ("/terminal", "Toggle docked terminal"),
     ("/search", "Open workspace search"),
     ("/colab", "Open Built-in Google Colab Hub"),
+    ("/forge", "Open Velum Forge Studio"),
+    ("/gojo", "Open Gojo Roblox Studio Mission Control"),
     ("/kernel", "Select Notebook Kernel (Google Colab / Jupyter)"),
     ("/stop", "Stop the active agent turn"),
     ("/checkpoint", "Restore the latest agent checkpoint"),
@@ -190,20 +192,13 @@ impl Workspace {
             } else {
                 c::green()
             };
-            let compact = if relevant_windows.len() == 1 {
-                let w = &relevant_windows[0];
-                let rem = remaining_percent(w.utilization.unwrap_or(0.0));
-                format!("{} {}% left", short_window_label(&w.name), rem)
-            } else {
-                relevant_windows
+            let compact = {
+                let tightest = relevant_windows
                     .iter()
-                    .take(2)
-                    .map(|w| {
-                        let rem = remaining_percent(w.utilization.unwrap_or(0.0));
-                        format!("{} {}%", short_window_label(&w.name), rem)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ")
+                    .min_by_key(|w| remaining_percent(w.utilization.unwrap_or(0.0)))
+                    .unwrap_or(&relevant_windows[0]);
+                let rem = remaining_percent(tightest.utilization.unwrap_or(0.0));
+                format!("{} {}%", short_window_label(&tightest.name), rem)
             };
             let mut tip_parts: Vec<String> =
                 vec![format!("{} remaining usage", active_provider.label())];
@@ -246,7 +241,7 @@ impl Workspace {
                         c::text_muted()
                     };
                     Some((
-                        format!("Ctx {rem}% free"),
+                        format!("Ctx {rem}%"),
                         Some(rem),
                         color,
                         format!(
@@ -290,7 +285,7 @@ impl Workspace {
                 let accent = c::accent();
                 div()
                     .id(id)
-                    .w(px(28.))
+                    .w(px(26.))
                     .h(px(26.))
                     .chamfer_badge()
                     .border_1()
@@ -322,8 +317,8 @@ impl Workspace {
 
         h_flex()
             .h(px(44.))
-            .px_3p5()
-            .gap_2()
+            .px_2p5()
+            .gap_1p5()
             .items_center()
             .flex_none()
             .bg(HudMaterial::chrome_bar(
@@ -334,309 +329,292 @@ impl Workspace {
             ))
             .border_b_1()
             .border_color(c::border())
-            // Left: Hermes-style framed active chat title pill (click switches chats, right-click or menu renames)
-            .child(if self.chat_title_editing {
+            // Left: thread picker (takes available width so title never squashes at 430px)
+            .child(
                 h_flex()
-                    .w(px(260.))
-                    .h(px(28.))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .rounded(px(7.))
-                    .bg(c::surface())
-                    .border_1()
-                    .border_color(c::accent())
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Textarea::new(&self.chat_title_input)
-                                .appearance(false)
-                                .bordered(false),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .id("chat-title-save")
-                            .p_0p5()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_color(c::green())
-                            .hover(|s| s.bg(c::element_hover()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.commit_chat_title(window, cx);
-                            }))
-                            .child(Icon::new(IconName::Check).xsmall()),
-                    )
-                    .child(
-                        div()
-                            .id("chat-title-cancel")
-                            .p_0p5()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_color(c::text_subtle())
-                            .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_chat_title_edit(window, cx);
-                            }))
-                            .child(Icon::new(IconName::Close).xsmall()),
-                    )
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .id("agent-thread-picker")
-                    .max_w(px(320.))
+                    .flex_1()
                     .min_w_0()
-                    .h(px(28.))
-                    .px_2p5()
                     .gap_1p5()
                     .items_center()
-                    .overflow_hidden()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(if self.thread_picker_open {
-                        c::accent().opacity(0.65)
-                    } else {
-                        c::border()
-                    })
-                    .bg(if self.thread_picker_open {
-                        c::element_selected()
-                    } else {
-                        c::surface()
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("Switch chat (Right-click to rename)")
-                            .build(window, cx)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.begin_chat_title_edit(window, cx);
-                        }),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let opening = !this.thread_picker_open;
-                        this.thread_picker_open = opening;
-                        this.more_menu = false;
-                        this.model_menu = false;
-                        this.usage_menu = false;
-                        this.skills_menu = false;
-                        this.beads_hub.chat_drawer_open = false;
-                        if opening {
-                            if this.bots_view.is_none() {
-                                this.load_bots(cx);
-                            }
-                            this.thread_search.update(cx, |s, cx| s.focus(window, cx));
-                        }
-                        cx.notify();
-                    }))
-                    .when(running, |row| {
-                        let col = running_phase.map(phase_color).unwrap_or_else(c::accent);
-                        row.child(spinner("toolbar-live-spin", col))
-                    })
-                    .when_some(running_phase, |row, phase| {
-                        // Ely-style live status: the current phase, shimmering.
-                        row.child(crate::motion::shimmer_label(
-                            phase.short_label(),
-                            phase_color(phase),
-                        ))
-                    })
-                    .child(
-                        div()
+                    .child(if self.chat_title_editing {
+                        h_flex()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_label()
-                            .font_semibold()
-                            .text_color(c::text())
-                            .child(title),
-                    )
-                    .when(!chats_sidebar_open && open_count > 1, |row| {
-                        row.child(
-                            div()
-                                .px_1()
-                                .rounded(px(4.))
-                                .bg(c::element())
-                                .font_family(MONO)
-                                .text_size(px(10.))
-                                .text_color(c::text_subtle())
-                                .child(open_count.to_string()),
+                            .max_w(px(300.))
+                            .h(px(28.))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .rounded(px(7.))
+                            .bg(c::surface())
+                            .border_1()
+                            .border_color(c::accent())
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.chat_title_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-title-save")
+                                    .p_0p5()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_color(c::green())
+                                    .hover(|s| s.bg(c::element_hover()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_chat_title(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Check).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-title-cancel")
+                                    .p_0p5()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_color(c::text_subtle())
+                                    .hover(|s| s.bg(c::element_hover()).text_color(c::text()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_chat_title_edit(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).xsmall()),
+                            )
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .id("agent-thread-picker")
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(320.))
+                            .h(px(28.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .overflow_hidden()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(if self.thread_picker_open {
+                                c::accent().opacity(0.65)
+                            } else {
+                                c::border()
+                            })
+                            .bg(if self.thread_picker_open {
+                                c::element_selected()
+                            } else {
+                                c::surface()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new(
+                                    "Switch chat (Right-click to rename)",
+                                )
+                                .build(window, cx)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_chat_title_edit(window, cx);
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let opening = !this.thread_picker_open;
+                                this.thread_picker_open = opening;
+                                this.more_menu = false;
+                                this.model_menu = false;
+                                this.usage_menu = false;
+                                this.skills_menu = false;
+                                this.beads_hub.chat_drawer_open = false;
+                                if opening {
+                                    if this.bots_view.is_none() {
+                                        this.load_bots(cx);
+                                    }
+                                    this.thread_search.update(cx, |s, cx| s.focus(window, cx));
+                                }
+                                cx.notify();
+                            }))
+                            .when(running, |row| {
+                                let col =
+                                    running_phase.map(phase_color).unwrap_or_else(c::accent);
+                                row.child(spinner("toolbar-live-spin", col))
+                            })
+                            .when_some(running_phase, |row, phase| {
+                                // Ely-style live status: the current phase, shimmering.
+                                row.child(crate::motion::shimmer_label(
+                                    phase.short_label(),
+                                    phase_color(phase),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_label()
+                                    .font_semibold()
+                                    .text_color(c::text())
+                                    .child(title),
+                            )
+                            .when(!chats_sidebar_open && open_count > 1, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .bg(c::element())
+                                        .font_family(MONO)
+                                        .text_size(px(10.))
+                                        .text_color(c::text_subtle())
+                                        .child(open_count.to_string()),
+                                )
+                            })
+                            .child(
+                                Icon::new(if self.thread_picker_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .xsmall()
+                                .text_color(c::text_subtle()),
+                            )
+                            .into_any_element()
+                    })
+                    .when_some(active_bot_badge, |d, (bot_id, bot_name, color)| {
+                        d.child(
+                            h_flex()
+                                .id("toolbar-active-bot")
+                                .flex_none()
+                                .px_1p5()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded_full()
+                                .bg(color.opacity(0.12))
+                                .border_1()
+                                .border_color(color.opacity(0.38))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color.opacity(0.2)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.thread_picker_open = false;
+                                    this.more_menu = false;
+                                    this.show_view(ViewKind::Bots, cx);
+                                    if let Some(id) = bot_id.clone() {
+                                        this.select_bot_profile(id, window, cx);
+                                    }
+                                }))
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                                .child(
+                                    div()
+                                        .max_w(px(80.))
+                                        .truncate()
+                                        .text_caption()
+                                        .font_medium()
+                                        .text_color(color)
+                                        .child(bot_name),
+                                ),
                         )
                     })
-                    .child(
-                        Icon::new(if self.thread_picker_open {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall()
-                        .text_color(c::text_subtle()),
-                    )
-                    .into_any_element()
-            })
-            .when_some(active_bot_badge, |d, (bot_id, bot_name, color)| {
-                d.child(
-                    h_flex()
-                        .id("toolbar-active-bot")
-                        .px_2()
-                        .py_0p5()
-                        .gap_1()
-                        .items_center()
-                        .rounded_full()
-                        .bg(color.opacity(0.12))
-                        .border_1()
-                        .border_color(color.opacity(0.38))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color.opacity(0.2)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.thread_picker_open = false;
-                            this.more_menu = false;
-                            this.open_view(ViewKind::Bots, cx);
-                            if let Some(id) = bot_id.clone() {
-                                this.select_bot_profile(id, window, cx);
-                            }
-                        }))
-                        .child(div().size(px(6.)).rounded_full().bg(color))
-                        .child(
+                    .when(queued > 0, |d| {
+                        d.child(
                             div()
-                                .max_w(px(110.))
-                                .truncate()
-                                .text_caption()
-                                .font_medium()
-                                .text_color(color)
-                                .child(bot_name),
-                        ),
-                )
-            })
-            .when_some(usage_pill, |d, (label, rem_pct, color, tip)| {
-                let open = self.usage_menu;
-                d.child(
-                    h_flex()
-                        .id("toolbar-usage-pill")
-                        .h(px(24.))
-                        .px_2()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded_full()
-                        .bg(if open {
-                            c::element_selected()
-                        } else {
-                            c::surface()
-                        })
-                        .border_1()
-                        .border_color(if open {
-                            c::accent().opacity(0.65)
-                        } else if rem_pct.is_some_and(|r| r <= 35) {
-                            color.opacity(0.55)
-                        } else {
-                            c::border()
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c::element_hover()).border_color(c::border_strong()))
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let opening = !this.usage_menu;
-                            this.usage_menu = opening;
-                            this.thread_picker_open = false;
-                            this.more_menu = false;
-                            this.model_menu = false;
-                            this.skills_menu = false;
-                            this.beads_hub.chat_drawer_open = false;
-                            if opening {
-                                let p = this.active_provider();
-                                this.ensure_provider_quota(p, false, cx);
-                                this.ensure_catalog(p, cx);
-                            }
-                            cx.notify();
-                        }))
-                        .when_some(rem_pct, |row, pct| {
-                            row.child(
-                                div()
-                                    .w(px(22.))
-                                    .h(px(4.))
-                                    .rounded_full()
-                                    .bg(c::element())
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative((pct as f32 / 100.0).clamp(0.0, 1.0)))
-                                            .rounded_full()
-                                            .bg(color),
-                                    ),
-                            )
-                        })
-                        .when(rem_pct.is_none(), |row| {
-                            row.child(div().size(px(6.)).rounded_full().bg(color))
-                        })
-                        .child(
-                            div()
+                                .flex_none()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(c::surface())
+                                .border_1()
+                                .border_color(c::border())
                                 .font_family(MONO)
                                 .text_caption()
-                                .font_medium()
-                                .text_color(if rem_pct.is_some_and(|r| r <= 35) {
-                                    color
+                                .text_color(c::yellow())
+                                .child(if queue_paused {
+                                    format!("+{queued}‖")
                                 } else {
-                                    c::text_muted()
-                                })
-                                .child(label),
-                        ),
-                )
-            })
-            .when(queued > 0, |d| {
-                d.child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(c::surface())
-                        .border_1()
-                        .border_color(c::border())
-                        .font_family(MONO)
-                        .text_caption()
-                        .text_color(c::yellow())
-                        .child(if queue_paused {
-                            format!("+{queued}‖")
-                        } else {
-                            format!("+{queued}")
-                        }),
-                )
-            })
-            .child(div().flex_1().min_w_0())
-            // Right: Hermes-style framed workspace & chat controls
+                                    format!("+{queued}")
+                                }),
+                        )
+                    }),
+            )
+            // Right: compact usage pill + New + Expand + More
             .child(
                 h_flex()
                     .flex_none()
                     .gap_1()
                     .items_center()
+                    .when_some(usage_pill, |d, (label, rem_pct, color, tip)| {
+                        let open = self.usage_menu;
+                        d.child(
+                            h_flex()
+                                .id("toolbar-usage-pill")
+                                .h(px(26.))
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded_full()
+                                .bg(if open {
+                                    c::element_selected()
+                                } else {
+                                    c::surface()
+                                })
+                                .border_1()
+                                .border_color(if open {
+                                    c::accent().opacity(0.65)
+                                } else if rem_pct.is_some_and(|r| r <= 35) {
+                                    color.opacity(0.55)
+                                } else {
+                                    c::border()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(c::element_hover()).border_color(c::border_strong())
+                                })
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let opening = !this.usage_menu;
+                                    this.usage_menu = opening;
+                                    this.thread_picker_open = false;
+                                    this.more_menu = false;
+                                    this.model_menu = false;
+                                    this.skills_menu = false;
+                                    this.beads_hub.chat_drawer_open = false;
+                                    if opening {
+                                        let p = this.active_provider();
+                                        this.ensure_provider_quota(p, false, cx);
+                                        this.ensure_catalog(p, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_caption()
+                                        .font_medium()
+                                        .text_color(if rem_pct.is_some_and(|r| r <= 35) {
+                                            color
+                                        } else {
+                                            c::text_muted()
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                    })
                     .child(
                         toolbar_frame_btn(
-                            "toggle-chats-sidebar",
-                            if chats_sidebar_open {
-                                IconName::PanelLeftClose
-                            } else {
-                                IconName::PanelLeftOpen
-                            },
-                            chats_sidebar_open,
-                            if chats_sidebar_open {
-                                "Hide Chats sidebar"
-                            } else {
-                                "Show Chats sidebar"
-                            },
+                            "agent-new-thread",
+                            IconName::Plus,
+                            false,
+                            "New chat (Ctrl+N)",
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.thread_picker_open = false;
-                            this.more_menu = false;
-                            if this.sidebar_open && this.sidebar_mode == SidebarMode::Threads {
-                                this.sidebar_open = false;
-                            } else {
-                                this.sidebar_open = true;
-                                this.sidebar_mode = SidebarMode::Threads;
-                            }
-                            this.save_shell_preferences();
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_new_chat(window, cx);
                         })),
                     )
                     .child(
@@ -668,17 +646,6 @@ impl Workspace {
                     )
                     .child(
                         toolbar_frame_btn(
-                            "agent-new-thread",
-                            IconName::Plus,
-                            false,
-                            "New chat (Ctrl+N)",
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_new_chat(window, cx);
-                        })),
-                    )
-                    .child(
-                        toolbar_frame_btn(
                             "more",
                             if self.more_menu {
                                 IconName::ChevronUp
@@ -694,6 +661,7 @@ impl Workspace {
                             this.model_menu = false;
                             this.usage_menu = false;
                             this.skills_menu = false;
+                            this.beads_hub.chat_drawer_open = false;
                             cx.notify();
                         })),
                     ),
@@ -957,11 +925,9 @@ impl Workspace {
 
         let has_windows = !window_rows.is_empty();
         div()
-            .flex_none()
-            .bg(c::bg())
+            .w_full()
             .px_3()
-            .pt_1p5()
-            .pb_1()
+            .pb_2()
             .flex()
             .justify_center()
             .child(motion::dropdown_drop(
@@ -1042,9 +1008,12 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    // Quota windows
+                    // Quota windows (bounded + scrollable)
                     .child(
                         v_flex()
+                            .id("usage-popover-scroll")
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
                             .p_2()
                             .gap_1p5()
                             .when(has_windows, |col| col.children(window_rows))
@@ -1426,11 +1395,9 @@ impl Workspace {
         let no_matches = active_rows.is_empty() && history_rows.is_empty() && bot_rows.is_empty();
 
         div()
-            .flex_none()
-            .bg(c::bg())
+            .w_full()
             .px_3()
-            .pt_1p5()
-            .pb_1()
+            .pb_2()
             .flex()
             .justify_center()
             .child(motion::dropdown_drop(
@@ -1584,7 +1551,7 @@ impl Workspace {
                                             .label("Bots")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.thread_picker_open = false;
-                                                this.open_view(ViewKind::Bots, cx);
+                                                this.show_view(ViewKind::Bots, cx);
                                             })),
                                     ),
                             )
@@ -1688,14 +1655,13 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.skills_menu = false;
                             this.extensions_tab = ExtensionsTab::Skills;
-                            this.open_view(ViewKind::Extensions, cx);
+                            this.show_view(ViewKind::Extensions, cx);
                         })),
                 )
                 .into_any_element(),
         );
         div()
-            .flex_none()
-            .bg(c::bg())
+            .w_full()
             .px_3()
             .pb_2()
             .flex()
@@ -2772,6 +2738,16 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn dismiss_agent_popovers(&mut self, cx: &mut Context<Self>) {
+        self.thread_picker_open = false;
+        self.usage_menu = false;
+        self.more_menu = false;
+        self.skills_menu = false;
+        self.model_menu = false;
+        self.beads_hub.chat_drawer_open = false;
+        cx.notify();
+    }
+
     pub(crate) fn agent_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // The transcript is a cached view; tell it (next tick) when the agent
         // starts or stops so its working dots follow along.
@@ -2780,31 +2756,102 @@ impl Workspace {
             let transcript = self.transcript.clone();
             cx.defer(move |cx| transcript.update(cx, |t, cx| t.set_busy(running, cx)));
         }
+        let top_overlay_open = self.thread_picker_open || self.usage_menu || self.more_menu;
+        let bottom_overlay_open =
+            self.beads_hub.chat_drawer_open || self.skills_menu || self.model_menu;
         v_flex()
+            .relative()
             .size_full()
             .bg(c::bg())
             .child(self.agent_toolbar(cx))
-            .child(self.usage_popover(cx))
             .child(self.beads_chat_strip(cx))
-            .child(self.thread_picker_menu(cx))
-            .child(self.more_menu_panel(cx))
-            .child(if self.conversation_is_empty() {
-                self.welcome(cx).into_any_element()
-            } else {
-                self.transcript
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
-                    .into_any_element()
-            })
-            .child(self.approval_panel(cx))
-            .child(self.todos_panel(cx))
-            .child(self.status_monitor_panel(cx))
-            .child(self.queue_panel(cx))
-            .child(self.composer_suggestions(cx))
-            .child(self.beads_chat_drawer(cx))
-            .child(self.skills_menu(cx))
-            .child(self.model_menu(cx))
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(if self.conversation_is_empty() {
+                        self.welcome(cx).into_any_element()
+                    } else {
+                        self.transcript
+                            .clone()
+                            .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
+                            .into_any_element()
+                    })
+                    .child(self.approval_panel(cx))
+                    .child(self.todos_panel(cx))
+                    .child(self.status_monitor_panel(cx))
+                    .child(self.queue_panel(cx))
+                    .child(self.composer_suggestions(cx))
+                    .when(bottom_overlay_open, |panel| {
+                        panel.child(
+                            div()
+                                .id("agent-bottom-popover-scrim")
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.dismiss_agent_popovers(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(CONTENT_WIDTH + 24.))
+                                        .occlude()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .when(self.beads_hub.chat_drawer_open, |d| {
+                                            d.child(self.beads_chat_drawer(cx))
+                                        })
+                                        .when(self.skills_menu, |d| d.child(self.skills_menu(cx)))
+                                        .when(self.model_menu, |d| d.child(self.model_menu(cx))),
+                                ),
+                        )
+                    }),
+            )
             .child(self.composer(window, cx))
+            .when(top_overlay_open, |panel| {
+                panel.child(
+                    div()
+                        .id("agent-top-popover-scrim")
+                        .absolute()
+                        .inset_0()
+                        .pt(px(46.))
+                        .flex()
+                        .items_start()
+                        .when(self.more_menu, |d| d.justify_end())
+                        .when(!self.more_menu, |d| d.justify_center())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.dismiss_agent_popovers(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .when(!self.more_menu, |d| {
+                                    d.w_full().max_w(px(CONTENT_WIDTH + 24.))
+                                })
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .when(self.usage_menu, |d| d.child(self.usage_popover(cx)))
+                                .when(self.thread_picker_open, |d| {
+                                    d.child(self.thread_picker_menu(cx))
+                                })
+                                .when(self.more_menu, |d| d.child(self.more_menu_panel(cx))),
+                        ),
+                )
+            })
             // Files dropped anywhere on the chat attach to the next message.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let mut added = 0;

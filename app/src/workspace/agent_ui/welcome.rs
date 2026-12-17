@@ -138,14 +138,6 @@ impl Workspace {
 
         let beads_welcome = self.beads_welcome_strip(cx);
 
-        let quick_pill = |id: &'static str, label: &'static str, accent: Hsla, view: ViewKind| {
-            crate::hud::HudButton::new(id, label)
-                .accent(accent)
-                .compact()
-                .on_click(cx.listener(move |this, _, _, cx| this.open_view(view, cx)))
-                .build()
-        };
-
         v_flex()
             .id("agent-welcome")
             .flex_1()
@@ -232,48 +224,6 @@ impl Workspace {
                                         },
                                     ))
                             })),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_caption()
-                                    .text_color(c::text_subtle())
-                                    .child("Open"),
-                            )
-                            .child(quick_pill(
-                                "welcome-beads",
-                                "Beads",
-                                c::accent(),
-                                ViewKind::Beads,
-                            ))
-                            .child(quick_pill(
-                                "welcome-market",
-                                "Market",
-                                c::accent(),
-                                ViewKind::Extensions,
-                            ))
-                            .child(quick_pill(
-                                "welcome-routines",
-                                "Routines",
-                                c::accent(),
-                                ViewKind::Automations,
-                            ))
-                            .child(quick_pill(
-                                "welcome-bots",
-                                "Bots",
-                                c::accent(),
-                                ViewKind::Bots,
-                            ))
-                            .child(quick_pill(
-                                "welcome-team",
-                                "Team",
-                                c::accent(),
-                                ViewKind::Team,
-                            )),
                     )
                     .children(notices.into_iter().map(|(text, error)| {
                         h_flex()
