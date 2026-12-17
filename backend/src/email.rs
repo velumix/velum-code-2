@@ -1,9 +1,10 @@
 //! Email gateway providers: Gmail (Google API) and Outlook (Microsoft Graph)
-//! over OAuth2. The user supplies their own OAuth client (`client_id` /
-//! `client_secret` from Google Cloud Console or Azure App Registrations);
-//! Velum ships no bundled client credentials. Browser sign-in uses a local
-//! callback listener with per-attempt state and PKCE, then stores the refresh
-//! token on the gateway config in gateways.json.
+//! over OAuth2. Supports optional build-time bundled desktop OAuth client
+//! registrations (`EmailConfig::bundled`) as well as user-supplied client
+//! credentials (`client_id` / `client_secret` from Google Cloud Console or
+//! Azure App Registrations). Browser sign-in uses a local callback listener
+//! with per-attempt state and PKCE, then stores the refresh token on the
+//! gateway config in `gateways.json` (DPAPI-encrypted at rest on Windows).
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -600,7 +601,10 @@ fn exchange_code_pkce(
     token_request(cfg, &params)
 }
 
-pub fn refresh_access_token(cfg: &EmailConfig) -> Result<String, String> {
+/// Exchange the stored refresh token for a fresh access token, returning the
+/// full `TokenSet` so callers can persist any rotated `refresh_token` returned
+/// by the OAuth provider (e.g. Microsoft identity platform).
+pub fn refresh_token_set(cfg: &EmailConfig) -> Result<TokenSet, String> {
     cfg.validate_connected()?;
     let mut params: Vec<(&str, &str)> = vec![
         ("client_id", cfg.client_id.trim()),
@@ -613,7 +617,56 @@ pub fn refresh_access_token(cfg: &EmailConfig) -> Result<String, String> {
         params.push(("scope", &scopes));
     }
     params.retain(|(key, value)| *key != "client_secret" || !value.is_empty());
-    Ok(token_request(cfg, &params)?.access_token)
+    token_request(cfg, &params)
+}
+
+pub fn refresh_access_token(cfg: &EmailConfig) -> Result<String, String> {
+    Ok(refresh_token_set(cfg)?.access_token)
+}
+
+fn apply_rotated_refresh_token(cfg: &mut EmailConfig, tokens: &TokenSet) -> bool {
+    if let Some(rotated) = tokens
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|rt| !rt.is_empty() && *rt != cfg.refresh_token.trim())
+    {
+        cfg.refresh_token = rotated.to_string();
+        true
+    } else {
+        false
+    }
+}
+
+fn refresh_access_token_rotating(cfg: &mut EmailConfig) -> Result<String, String> {
+    let tokens = refresh_token_set(cfg)?;
+    let _ = apply_rotated_refresh_token(cfg, &tokens);
+    Ok(tokens.access_token)
+}
+
+fn is_invalid_segment_char(c: char) -> bool {
+    matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control()
+}
+
+/// Validate and percent-encode a single REST API path segment (`message_id` or
+/// `thread_id`) so untrusted IDs cannot perform path traversal or inject query
+/// strings / fragments.
+pub fn encode_api_segment(id: &str) -> Result<String, String> {
+    if id.is_empty() || id == "." || id.contains("..") {
+        return Err("Invalid email identifier.".into());
+    }
+    if id.chars().any(is_invalid_segment_char) {
+        return Err("Invalid email identifier.".into());
+    }
+    let mut out = String::with_capacity(id.len());
+    for byte in id.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(out)
 }
 
 /// Accept either a bare code or the full redirected URL the user copied.
@@ -787,7 +840,19 @@ pub fn list_messages_page(
     page_token: Option<&str>,
     include_body: bool,
 ) -> Result<EmailListPage, String> {
-    let token = refresh_access_token(cfg)?;
+    let mut cfg_copy = cfg.clone();
+    list_messages_page_mut(&mut cfg_copy, folder, query, limit, page_token, include_body)
+}
+
+pub(crate) fn list_messages_page_mut(
+    cfg: &mut EmailConfig,
+    folder: Option<EmailFolder>,
+    query: &str,
+    limit: usize,
+    page_token: Option<&str>,
+    include_body: bool,
+) -> Result<EmailListPage, String> {
+    let token = refresh_access_token_rotating(cfg)?;
     let client = http_client()?;
     let limit = limit.clamp(1, 50);
     let effective_folder = folder.map(|f| f.as_str().to_string()).unwrap_or_else(|| {
@@ -972,8 +1037,14 @@ fn fetch_gmail_summaries_parallel(
                     break;
                 }
                 let id = &ids[idx];
-                let res = if include_body {
-                    get_json_with(client, cfg, token, &format!("{GMAIL_API}/messages/{id}?format=full"))
+                let res = encode_api_segment(id).and_then(|encoded_id| {
+                    if include_body {
+                        get_json_with(
+                            client,
+                            cfg,
+                            token,
+                            &format!("{GMAIL_API}/messages/{encoded_id}?format=full"),
+                        )
                         .map(|val| {
                             let full = normalize_gmail(&val);
                             EmailSummary {
@@ -991,12 +1062,14 @@ fn fetch_gmail_summaries_parallel(
                                 body_text: Some(full.body_text),
                             }
                         })
-                } else {
-                    let url = format!(
-                        "{GMAIL_API}/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date"
-                    );
-                    get_json_with(client, cfg, token, &url).map(|val| normalize_gmail_summary(&val))
-                };
+                    } else {
+                        let url = format!(
+                            "{GMAIL_API}/messages/{encoded_id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date"
+                        );
+                        get_json_with(client, cfg, token, &url)
+                            .map(|val| normalize_gmail_summary(&val))
+                    }
+                });
                 if let Ok(mut slot) = results[idx].lock() {
                     *slot = Some(res);
                 }
@@ -1023,7 +1096,16 @@ pub fn list_messages(
     query: &str,
     limit: usize,
 ) -> Result<Vec<EmailMessage>, String> {
-    let page = list_messages_page(cfg, Some(EmailFolder::Inbox), query, limit, None, true)?;
+    let mut cfg_copy = cfg.clone();
+    list_messages_mut(&mut cfg_copy, query, limit)
+}
+
+pub(crate) fn list_messages_mut(
+    cfg: &mut EmailConfig,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<EmailMessage>, String> {
+    let page = list_messages_page_mut(cfg, Some(EmailFolder::Inbox), query, limit, None, true)?;
     Ok(page
         .messages
         .into_iter()
@@ -1053,11 +1135,21 @@ pub fn get_message_opts(
     id: &str,
     max_body_chars: Option<usize>,
 ) -> Result<EmailMessage, String> {
+    let mut cfg_copy = cfg.clone();
+    get_message_opts_mut(&mut cfg_copy, id, max_body_chars)
+}
+
+pub(crate) fn get_message_opts_mut(
+    cfg: &mut EmailConfig,
+    id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<EmailMessage, String> {
     let id = id.trim();
     if id.is_empty() {
         return Err("Provide a message_id.".into());
     }
-    let token = refresh_access_token(cfg)?;
+    let _ = encode_api_segment(id)?;
+    let token = refresh_access_token_rotating(cfg)?;
     let mut msg = get_message_with_token(&http_client()?, cfg, &token, id)?;
     if let Some(max_chars) = max_body_chars {
         truncate_message_body(&mut msg, max_chars);
@@ -1070,11 +1162,21 @@ pub fn get_thread(
     thread_id: &str,
     max_body_chars: Option<usize>,
 ) -> Result<Vec<EmailMessage>, String> {
+    let mut cfg_copy = cfg.clone();
+    get_thread_mut(&mut cfg_copy, thread_id, max_body_chars)
+}
+
+pub(crate) fn get_thread_mut(
+    cfg: &mut EmailConfig,
+    thread_id: &str,
+    max_body_chars: Option<usize>,
+) -> Result<Vec<EmailMessage>, String> {
     let thread_id = thread_id.trim();
     if thread_id.is_empty() {
         return Err("Provide a thread_id.".into());
     }
-    let token = refresh_access_token(cfg)?;
+    let encoded_thread_id = encode_api_segment(thread_id)?;
+    let token = refresh_access_token_rotating(cfg)?;
     let client = http_client()?;
     let mut messages = match cfg.provider {
         EmailProvider::Gmail => {
@@ -1082,7 +1184,7 @@ pub fn get_thread(
                 &client,
                 cfg,
                 &token,
-                &format!("{GMAIL_API}/threads/{thread_id}?format=full"),
+                &format!("{GMAIL_API}/threads/{encoded_thread_id}?format=full"),
             )?;
             val["messages"]
                 .as_array()
@@ -1113,18 +1215,28 @@ pub fn get_thread(
 }
 
 pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Result<(), String> {
+    let mut cfg_copy = cfg.clone();
+    modify_message_mut(&mut cfg_copy, id, action)
+}
+
+pub(crate) fn modify_message_mut(
+    cfg: &mut EmailConfig,
+    id: &str,
+    action: EmailAction,
+) -> Result<(), String> {
     let id = id.trim();
     if id.is_empty() {
         return Err("Provide a message_id.".into());
     }
-    let token = refresh_access_token(cfg)?;
+    let encoded_id = encode_api_segment(id)?;
+    let token = refresh_access_token_rotating(cfg)?;
     match cfg.provider {
         EmailProvider::Gmail => match action {
             EmailAction::Trash => {
                 post_json(
                     cfg,
                     &token,
-                    &format!("{GMAIL_API}/messages/{id}/trash"),
+                    &format!("{GMAIL_API}/messages/{encoded_id}/trash"),
                     &json!({}),
                 )?;
                 Ok(())
@@ -1141,7 +1253,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 post_json(
                     cfg,
                     &token,
-                    &format!("{GMAIL_API}/messages/{id}/modify"),
+                    &format!("{GMAIL_API}/messages/{encoded_id}/modify"),
                     &json!({ "addLabelIds": add, "removeLabelIds": remove }),
                 )?;
                 Ok(())
@@ -1152,7 +1264,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 patch_json(
                     cfg,
                     &token,
-                    &format!("{GRAPH_API}/messages/{id}"),
+                    &format!("{GRAPH_API}/messages/{encoded_id}"),
                     &json!({ "isRead": true }),
                 )?;
                 Ok(())
@@ -1161,7 +1273,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 patch_json(
                     cfg,
                     &token,
-                    &format!("{GRAPH_API}/messages/{id}"),
+                    &format!("{GRAPH_API}/messages/{encoded_id}"),
                     &json!({ "isRead": false }),
                 )?;
                 Ok(())
@@ -1170,7 +1282,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 patch_json(
                     cfg,
                     &token,
-                    &format!("{GRAPH_API}/messages/{id}"),
+                    &format!("{GRAPH_API}/messages/{encoded_id}"),
                     &json!({ "flag": { "flagStatus": "flagged" } }),
                 )?;
                 Ok(())
@@ -1179,7 +1291,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 patch_json(
                     cfg,
                     &token,
-                    &format!("{GRAPH_API}/messages/{id}"),
+                    &format!("{GRAPH_API}/messages/{encoded_id}"),
                     &json!({ "flag": { "flagStatus": "notFlagged" } }),
                 )?;
                 Ok(())
@@ -1188,7 +1300,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 post_json(
                     cfg,
                     &token,
-                    &format!("{GRAPH_API}/messages/{id}/move"),
+                    &format!("{GRAPH_API}/messages/{encoded_id}/move"),
                     &json!({ "destinationId": "archive" }),
                 )?;
                 Ok(())
@@ -1197,7 +1309,7 @@ pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Resul
                 post_json(
                     cfg,
                     &token,
-                    &format!("{GRAPH_API}/messages/{id}/move"),
+                    &format!("{GRAPH_API}/messages/{encoded_id}/move"),
                     &json!({ "destinationId": "deleteditems" }),
                 )?;
                 Ok(())
@@ -1212,18 +1324,24 @@ fn get_message_with_token(
     token: &str,
     id: &str,
 ) -> Result<EmailMessage, String> {
+    let encoded_id = encode_api_segment(id)?;
     match cfg.provider {
         EmailProvider::Gmail => {
             let val = get_json_with(
                 client,
                 cfg,
                 token,
-                &format!("{GMAIL_API}/messages/{id}?format=full"),
+                &format!("{GMAIL_API}/messages/{encoded_id}?format=full"),
             )?;
             Ok(normalize_gmail(&val))
         }
         EmailProvider::Outlook => {
-            let val = get_json_with(client, cfg, token, &format!("{GRAPH_API}/messages/{id}"))?;
+            let val = get_json_with(
+                client,
+                cfg,
+                token,
+                &format!("{GRAPH_API}/messages/{encoded_id}"),
+            )?;
             Ok(normalize_graph(&val))
         }
     }
@@ -1258,18 +1376,30 @@ pub fn send_message(
 
 /// Send or reply to an email message (with optional CC and reply threading).
 pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<String, String> {
+    let mut cfg_copy = cfg.clone();
+    send_message_opts_mut(&mut cfg_copy, opts)
+}
+
+pub(crate) fn send_message_opts_mut(
+    cfg: &mut EmailConfig,
+    opts: &SendEmailOptions,
+) -> Result<String, String> {
+    validate_header_value("To", &opts.to)?;
+    validate_header_value("Cc", &opts.cc)?;
+    validate_header_value("Subject", &opts.subject)?;
     let reply_id = opts
         .reply_to_message_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let encoded_reply_id = reply_id.map(encode_api_segment).transpose()?;
     if reply_id.is_none() && (opts.to.trim().is_empty() || !opts.to.contains('@')) {
         return Err("Provide a valid recipient email address.".into());
     }
     if reply_id.is_none() && opts.subject.trim().is_empty() {
         return Err("Provide a subject.".into());
     }
-    let token = refresh_access_token(cfg)?;
+    let token = refresh_access_token_rotating(cfg)?;
     let client = http_client()?;
     match cfg.provider {
         EmailProvider::Gmail => {
@@ -1287,14 +1417,16 @@ pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<S
             if let Some(rid) = reply_id {
                 let orig = get_message_with_token(&client, cfg, &token, rid)?;
                 if to.is_empty() {
-                    to = if !orig.reply_to.trim().is_empty() {
-                        orig.reply_to.clone()
+                    let reply_target = if !orig.reply_to.trim().is_empty() {
+                        &orig.reply_to
                     } else {
-                        orig.from.clone()
+                        &orig.from
                     };
+                    to = sanitize_inbound_header(reply_target);
                 }
                 if subject.is_empty() {
-                    let s = orig.subject.trim();
+                    let s_owned = sanitize_inbound_header(orig.subject.trim());
+                    let s = s_owned.trim();
                     subject = if s.to_ascii_lowercase().starts_with("re:") {
                         s.to_string()
                     } else {
@@ -1328,7 +1460,7 @@ pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<S
                 &in_reply_to,
                 &references,
                 &opts.body,
-            );
+            )?;
             let raw = base64_url_encode(raw_msg.as_bytes());
             let mut payload = json!({ "raw": raw });
             if let Some(tid) = thread_id {
@@ -1338,17 +1470,15 @@ pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<S
             Ok(val["id"].as_str().unwrap_or_default().to_string())
         }
         EmailProvider::Outlook => {
-            if let Some(rid) = reply_id {
-                if opts.to.trim().is_empty() && opts.cc.trim().is_empty() {
-                    let payload = json!({ "comment": opts.body });
-                    let val = post_json(
-                        cfg,
-                        &token,
-                        &format!("{GRAPH_API}/messages/{rid}/reply"),
-                        &payload,
-                    )?;
-                    return Ok(val["id"].as_str().unwrap_or_default().to_string());
-                }
+            if let Some(encoded_rid) = encoded_reply_id {
+                let payload = build_outlook_reply_payload(opts);
+                let val = post_json(
+                    cfg,
+                    &token,
+                    &format!("{GRAPH_API}/messages/{encoded_rid}/reply"),
+                    &payload,
+                )?;
+                return Ok(val["id"].as_str().unwrap_or_default().to_string());
             }
             if opts.to.trim().is_empty() || !opts.to.contains('@') {
                 return Err("Provide a valid recipient email address.".into());
@@ -1356,20 +1486,8 @@ pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<S
             if opts.subject.trim().is_empty() {
                 return Err("Provide a subject.".into());
             }
-            let to_recipients: Vec<Value> = opts
-                .to
-                .split([';', ','])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|addr| json!({ "emailAddress": { "address": addr } }))
-                .collect();
-            let cc_recipients: Vec<Value> = opts
-                .cc
-                .split([';', ','])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|addr| json!({ "emailAddress": { "address": addr } }))
-                .collect();
+            let to_recipients = parse_graph_recipients(&opts.to);
+            let cc_recipients = parse_graph_recipients(&opts.cc);
             let mut msg = json!({
                 "subject": opts.subject.trim(),
                 "body": { "contentType": "Text", "content": opts.body },
@@ -1385,8 +1503,67 @@ pub fn send_message_opts(cfg: &EmailConfig, opts: &SendEmailOptions) -> Result<S
     }
 }
 
+fn parse_graph_recipients(raw: &str) -> Vec<Value> {
+    raw.split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            if let (Some(lt), Some(gt)) = (entry.rfind('<'), entry.rfind('>')) {
+                if lt < gt {
+                    let addr = entry[lt + 1..gt].trim();
+                    let name = entry[..lt].trim().trim_matches('"');
+                    if !addr.is_empty() {
+                        return if name.is_empty() {
+                            json!({ "emailAddress": { "address": addr } })
+                        } else {
+                            json!({ "emailAddress": { "name": name, "address": addr } })
+                        };
+                    }
+                }
+            }
+            json!({ "emailAddress": { "address": entry } })
+        })
+        .collect()
+}
+
+fn build_outlook_reply_payload(opts: &SendEmailOptions) -> Value {
+    let to_recipients = parse_graph_recipients(&opts.to);
+    let cc_recipients = parse_graph_recipients(&opts.cc);
+    let mut message = serde_json::Map::new();
+    if !to_recipients.is_empty() {
+        message.insert("toRecipients".into(), Value::Array(to_recipients));
+    }
+    if !cc_recipients.is_empty() {
+        message.insert("ccRecipients".into(), Value::Array(cc_recipients));
+    }
+    if !opts.subject.trim().is_empty() {
+        message.insert("subject".into(), Value::String(opts.subject.trim().into()));
+    }
+    let mut payload = json!({ "comment": opts.body });
+    if !message.is_empty() {
+        payload["message"] = Value::Object(message);
+    }
+    payload
+}
+
+fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(format!(
+            "Invalid email {name} header: line breaks or NUL bytes are not allowed."
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_inbound_header(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn build_rfc822(from: &str, to: &str, subject: &str, body: &str) -> String {
+pub fn build_rfc822(from: &str, to: &str, subject: &str, body: &str) -> Result<String, String> {
     build_rfc822_full(from, to, "", subject, "", "", body)
 }
 
@@ -1398,21 +1575,27 @@ pub fn build_rfc822_full(
     in_reply_to: &str,
     references: &str,
     body: &str,
-) -> String {
+) -> Result<String, String> {
+    validate_header_value("From", from)?;
+    validate_header_value("To", to)?;
+    validate_header_value("Cc", cc)?;
+    validate_header_value("Subject", subject)?;
     let mut out = format!("From: {from}\r\nTo: {to}\r\n");
     if !cc.trim().is_empty() {
         out.push_str(&format!("Cc: {}\r\n", cc.trim()));
     }
     out.push_str(&format!("Subject: {subject}\r\n"));
-    if !in_reply_to.trim().is_empty() {
-        out.push_str(&format!("In-Reply-To: {}\r\n", in_reply_to.trim()));
+    let clean_in_reply_to = sanitize_inbound_header(in_reply_to);
+    if !clean_in_reply_to.trim().is_empty() {
+        out.push_str(&format!("In-Reply-To: {}\r\n", clean_in_reply_to.trim()));
     }
-    if !references.trim().is_empty() {
-        out.push_str(&format!("References: {}\r\n", references.trim()));
+    let clean_references = sanitize_inbound_header(references);
+    if !clean_references.trim().is_empty() {
+        out.push_str(&format!("References: {}\r\n", clean_references.trim()));
     }
     out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\n");
     out.push_str(body);
-    out
+    Ok(out)
 }
 
 fn header_value(headers: &Value, name: &str) -> String {
@@ -2032,7 +2215,7 @@ mod tests {
             );
         }
         assert_eq!(base64_url_encode(b"Hello"), "SGVsbG8");
-        let raw = build_rfc822("a@x.io", "b@y.io", "Hi", "Body");
+        let raw = build_rfc822("a@x.io", "b@y.io", "Hi", "Body").unwrap();
         assert!(raw.starts_with("From: a@x.io\r\nTo: b@y.io\r\nSubject: Hi\r\n"));
         assert!(raw.ends_with("\r\n\r\nBody"));
     }
@@ -2155,9 +2338,117 @@ mod tests {
             "<abc@x.io>",
             "<abc@x.io>",
             "Thanks!",
-        );
+        )
+        .unwrap();
         assert!(raw.contains("Cc: c@x.io\r\n"));
         assert!(raw.contains("In-Reply-To: <abc@x.io>\r\n"));
         assert!(raw.contains("References: <abc@x.io>\r\n"));
+    }
+
+    #[test]
+    fn rfc822_rejects_crlf_and_nul_in_headers_and_strips_inbound_threading() {
+        for (from, to, cc, subject) in [
+            ("me@x.io\r\nBcc: evil@y.io", "s@x.io", "", "Hi"),
+            ("me@x.io", "s@x.io\nBcc: evil@y.io", "", "Hi"),
+            ("me@x.io", "s@x.io", "c@x.io\r\nBcc: evil@y.io", "Hi"),
+            ("me@x.io", "s@x.io", "", "Hi\r\nX-Injected: yes"),
+            ("me@x.io", "s@x.io", "", "Hi\0null"),
+        ] {
+            let res = build_rfc822_full(from, to, cc, subject, "", "", "Body");
+            assert!(res.is_err());
+        }
+
+        // Inbound threading headers have CR/LF/NUL stripped rather than failing.
+        let raw = build_rfc822_full(
+            "me@x.io",
+            "s@x.io",
+            "",
+            "Re: Hello",
+            "<id1@x.io>\r\nBcc: evil@y.io",
+            "<id1@x.io>\n\0<id2@x.io>",
+            "Body",
+        )
+        .unwrap();
+        assert!(raw.contains("In-Reply-To: <id1@x.io>Bcc: evil@y.io\r\n"));
+        assert!(raw.contains("References: <id1@x.io><id2@x.io>\r\n"));
+        assert!(!raw.contains("\r\nBcc:"));
+    }
+
+    #[test]
+    fn encode_api_segment_rejects_traversal_and_encodes_unsafe_chars() {
+        let s1 = encode_api_segment("18f3a9b2c1d4e5f6").unwrap();
+        assert_eq!(s1, "18f3a9b2c1d4e5f6");
+        let s2 = encode_api_segment("AAMkAGI2TG93AAA=").unwrap();
+        assert_eq!(s2, "AAMkAGI2TG93AAA%3D");
+        let s3 = encode_api_segment("id+with%2f").unwrap();
+        assert_eq!(s3, "id%2Bwith%252f");
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../other",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "id?format=raw",
+            "id#frag",
+            "id with space",
+            " id",
+            "id\r\n",
+            "id\0",
+        ] {
+            assert!(encode_api_segment(bad).is_err(), "bad id: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn outlook_reply_payload_keeps_threading_even_with_recipients() {
+        let bare = build_outlook_reply_payload(&SendEmailOptions {
+            body: "Got it".into(),
+            reply_to_message_id: Some("msg-1".into()),
+            ..Default::default()
+        });
+        assert_eq!(bare["comment"], "Got it");
+        assert!(bare.get("message").is_none());
+
+        let populated = build_outlook_reply_payload(&SendEmailOptions {
+            to: "Alice <alice@example.com>".into(),
+            cc: "bob@example.com, Carol <carol@example.com>".into(),
+            subject: "Re: Quarterly Plan".into(),
+            body: "Sounds good!".into(),
+            reply_to_message_id: Some("msg-1".into()),
+            ..Default::default()
+        });
+        assert_eq!(populated["comment"], "Sounds good!");
+        let msg = &populated["message"];
+        let to0 = &msg["toRecipients"][0]["emailAddress"];
+        assert_eq!(to0["address"], "alice@example.com");
+        assert_eq!(to0["name"], "Alice");
+        let cc = &msg["ccRecipients"];
+        assert_eq!(cc[0]["emailAddress"]["address"], "bob@example.com");
+        assert_eq!(cc[1]["emailAddress"]["address"], "carol@example.com");
+        assert_eq!(msg["subject"], "Re: Quarterly Plan");
+    }
+
+    #[test]
+    fn rotated_refresh_token_updates_email_config() {
+        let mut config = EmailConfig {
+            refresh_token: "old_rt".into(),
+            ..cfg(EmailProvider::Outlook)
+        };
+        let same = TokenSet {
+            access_token: "at1".into(),
+            refresh_token: None,
+        };
+        assert!(!apply_rotated_refresh_token(&mut config, &same));
+        assert_eq!(config.refresh_token, "old_rt");
+
+        let rotated = TokenSet {
+            access_token: "at2".into(),
+            refresh_token: Some("new_rt".into()),
+        };
+        assert!(apply_rotated_refresh_token(&mut config, &rotated));
+        assert_eq!(config.refresh_token, "new_rt");
     }
 }

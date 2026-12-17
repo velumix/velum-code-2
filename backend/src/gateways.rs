@@ -145,10 +145,11 @@ pub struct GatewayState {
 
 impl GatewayState {
     fn load(app: AppHandle, path: PathBuf) -> Self {
-        let config = std::fs::read(&path)
+        let mut config = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<GatewaySnapshot>(&b).ok())
             .unwrap_or_default();
+        decrypt_snapshot(&mut config);
         Self {
             path,
             app,
@@ -190,7 +191,24 @@ impl GatewayState {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        crate::storage::write_json(&self.path, snap)
+        let on_disk = encrypt_snapshot(snap)?;
+        crate::storage::write_json(&self.path, &on_disk)
+    }
+
+    fn update_email_refresh_token(&self, gateway_id: &str, new_refresh_token: &str) {
+        let trimmed = new_refresh_token.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut snap = self.config.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gw) = snap.gateways.iter_mut().find(|g| g.id == gateway_id) {
+            if let Some(email) = gw.email.as_mut() {
+                if email.refresh_token != trimmed {
+                    email.refresh_token = trimmed.to_string();
+                    let _ = self.save_locked(&snap);
+                }
+            }
+        }
     }
 
     pub fn save_gateway(&self, mut gw: GatewayConfig) -> Result<GatewayConfig, String> {
@@ -418,8 +436,13 @@ impl GatewayState {
         query: &str,
         limit: usize,
     ) -> Result<Vec<crate::email::EmailMessage>, String> {
-        let (_, email) = self.email_gateway(gateway_id)?;
-        crate::email::list_messages(&email, query, limit)
+        let (gw, mut email) = self.email_gateway(gateway_id)?;
+        let prev_rt = email.refresh_token.clone();
+        let res = crate::email::list_messages_mut(&mut email, query, limit);
+        if email.refresh_token != prev_rt {
+            self.update_email_refresh_token(&gw.id, &email.refresh_token);
+        }
+        res
     }
 
     pub fn list_email_page(
@@ -431,15 +454,20 @@ impl GatewayState {
         page_token: Option<&str>,
         include_body: bool,
     ) -> Result<crate::email::EmailListPage, String> {
-        let (gw, email) = self.email_gateway(gateway_id)?;
-        let mut page = crate::email::list_messages_page(
-            &email,
+        let (gw, mut email) = self.email_gateway(gateway_id)?;
+        let prev_rt = email.refresh_token.clone();
+        let res = crate::email::list_messages_page_mut(
+            &mut email,
             folder,
             query,
             limit,
             page_token,
             include_body,
-        )?;
+        );
+        if email.refresh_token != prev_rt {
+            self.update_email_refresh_token(&gw.id, &email.refresh_token);
+        }
+        let mut page = res?;
         page.gateway_id = gw.id;
         if page.account_email.trim().is_empty() {
             page.account_email = gw.name;
@@ -452,8 +480,7 @@ impl GatewayState {
         gateway_id: &str,
         message_id: &str,
     ) -> Result<crate::email::EmailMessage, String> {
-        let (_, email) = self.email_gateway(gateway_id)?;
-        crate::email::get_message(&email, message_id)
+        self.read_email_opts(gateway_id, message_id, None)
     }
 
     pub fn read_email_opts(
@@ -462,8 +489,13 @@ impl GatewayState {
         message_id: &str,
         max_body_chars: Option<usize>,
     ) -> Result<crate::email::EmailMessage, String> {
-        let (_, email) = self.email_gateway(gateway_id)?;
-        crate::email::get_message_opts(&email, message_id, max_body_chars)
+        let (gw, mut email) = self.email_gateway(gateway_id)?;
+        let prev_rt = email.refresh_token.clone();
+        let res = crate::email::get_message_opts_mut(&mut email, message_id, max_body_chars);
+        if email.refresh_token != prev_rt {
+            self.update_email_refresh_token(&gw.id, &email.refresh_token);
+        }
+        res
     }
 
     pub fn read_email_thread(
@@ -472,8 +504,13 @@ impl GatewayState {
         thread_id: &str,
         max_body_chars: Option<usize>,
     ) -> Result<Vec<crate::email::EmailMessage>, String> {
-        let (_, email) = self.email_gateway(gateway_id)?;
-        crate::email::get_thread(&email, thread_id, max_body_chars)
+        let (gw, mut email) = self.email_gateway(gateway_id)?;
+        let prev_rt = email.refresh_token.clone();
+        let res = crate::email::get_thread_mut(&mut email, thread_id, max_body_chars);
+        if email.refresh_token != prev_rt {
+            self.update_email_refresh_token(&gw.id, &email.refresh_token);
+        }
+        res
     }
 
     pub fn modify_email(
@@ -482,8 +519,13 @@ impl GatewayState {
         message_id: &str,
         action: crate::email::EmailAction,
     ) -> Result<String, String> {
-        let (gw, email) = self.email_gateway(gateway_id)?;
-        crate::email::modify_message(&email, message_id, action)?;
+        let (gw, mut email) = self.email_gateway(gateway_id)?;
+        let prev_rt = email.refresh_token.clone();
+        let res = crate::email::modify_message_mut(&mut email, message_id, action);
+        if email.refresh_token != prev_rt {
+            self.update_email_refresh_token(&gw.id, &email.refresh_token);
+        }
+        res?;
         Ok(gw.id)
     }
 
@@ -494,8 +536,16 @@ impl GatewayState {
         subject: &str,
         body: &str,
     ) -> Result<String, String> {
-        let (_, email) = self.email_gateway(gateway_id)?;
-        crate::email::send_message(&email, to, subject, body)
+        let (_, msg_id) = self.send_email_opts(
+            gateway_id,
+            &crate::email::SendEmailOptions {
+                to: to.to_string(),
+                subject: subject.to_string(),
+                body: body.to_string(),
+                ..Default::default()
+            },
+        )?;
+        Ok(msg_id)
     }
 
     pub fn send_email_opts(
@@ -503,8 +553,13 @@ impl GatewayState {
         gateway_id: &str,
         opts: &crate::email::SendEmailOptions,
     ) -> Result<(String, String), String> {
-        let (gw, email) = self.email_gateway(gateway_id)?;
-        let message_id = crate::email::send_message_opts(&email, opts)?;
+        let (gw, mut email) = self.email_gateway(gateway_id)?;
+        let prev_rt = email.refresh_token.clone();
+        let res = crate::email::send_message_opts_mut(&mut email, opts);
+        if email.refresh_token != prev_rt {
+            self.update_email_refresh_token(&gw.id, &email.refresh_token);
+        }
+        let message_id = res?;
         Ok((gw.id, message_id))
     }
 
@@ -668,7 +723,7 @@ impl GatewayState {
                     &format!("webhook:{}", route.id),
                     &format!("Webhook · {}", route.name),
                     &rendered,
-                    0,
+                    1,
                 )?;
                 Ok(json!({ "ok": true, "action": "wake_bot", "bot_id": bot.id }))
             }
@@ -812,7 +867,7 @@ impl GatewayState {
                                                 &format!("telegram:{chat_id}"),
                                                 &format!("Telegram · {sender}"),
                                                 text,
-                                                0,
+                                                1,
                                             );
                                         }
                                     }
@@ -832,7 +887,7 @@ impl GatewayState {
     }
 
     fn start_email_poller(&self, gw: GatewayConfig) {
-        let Some(email_cfg) = gw.email.clone() else {
+        let Some(mut email_cfg) = gw.email.clone() else {
             return;
         };
         if email_cfg.validate_connected().is_err() {
@@ -865,14 +920,29 @@ impl GatewayState {
         };
         let bot_id = gw.bot_id.clone();
         let gw_name = gw.name.clone();
+        let allowed_senders = gw.allowed_chats.clone();
         std::thread::spawn(move || {
             let mut seen: Vec<String> = email_cfg.seen_message_ids.clone();
             let mut first = true;
             while !stop.load(Ordering::Relaxed) {
-                match crate::email::list_messages(&email_cfg, "in:inbox is:unread", 10) {
-                    Ok(messages) => {
+                let prev_rt = email_cfg.refresh_token.clone();
+                let poll = crate::email::list_messages_page_mut(
+                    &mut email_cfg,
+                    Some(crate::email::EmailFolder::Unread),
+                    "",
+                    10,
+                    None,
+                    true,
+                );
+                if email_cfg.refresh_token != prev_rt {
+                    if let Some(state) = app.try_state::<GatewayState>() {
+                        state.update_email_refresh_token(&gateway_id, &email_cfg.refresh_token);
+                    }
+                }
+                match poll {
+                    Ok(page) => {
                         let mut fresh_ids = Vec::new();
-                        for msg in messages.iter().rev() {
+                        for msg in page.messages.iter().rev() {
                             if seen.contains(&msg.id) {
                                 continue;
                             }
@@ -890,12 +960,18 @@ impl GatewayState {
                                     msg.subject.chars().take(60).collect::<String>()
                                 ));
                             }
+                            let body = msg
+                                .body_text
+                                .as_deref()
+                                .filter(|b| !b.trim().is_empty())
+                                .unwrap_or(&msg.snippet);
                             let text = format!(
                                 "New email from {} \u{2014} {}\n\n{}",
                                 msg.from,
                                 msg.subject,
-                                msg.body_text.chars().take(4000).collect::<String>()
+                                body.chars().take(4000).collect::<String>()
                             );
+                            let sender_allowed = email_sender_allowed(&allowed_senders, &msg.from);
                             crate::team::record(
                                 &app,
                                 &workspace,
@@ -906,19 +982,25 @@ impl GatewayState {
                                 None,
                                 None,
                                 None,
-                                bot_id.clone().into_iter().collect(),
+                                if sender_allowed {
+                                    bot_id.clone().into_iter().collect()
+                                } else {
+                                    Vec::new()
+                                },
                             );
-                            if let Some(bot_id) = bot_id.as_deref() {
-                                if let Ok(bot) = app.state::<crate::bots::Store>().get(bot_id) {
-                                    let _ = crate::team::wake(
-                                        &app,
-                                        &workspace,
-                                        &bot,
-                                        &format!("email:{gateway_id}"),
-                                        &format!("Email \u{b7} {gw_name}"),
-                                        &text,
-                                        0,
-                                    );
+                            if sender_allowed {
+                                if let Some(bot_id) = bot_id.as_deref() {
+                                    if let Ok(bot) = app.state::<crate::bots::Store>().get(bot_id) {
+                                        let _ = crate::team::wake(
+                                            &app,
+                                            &workspace,
+                                            &bot,
+                                            &format!("email:{gateway_id}"),
+                                            &format!("Email \u{b7} {gw_name}"),
+                                            &text,
+                                            1,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -945,6 +1027,285 @@ impl GatewayState {
             }
         });
     }
+}
+
+const DPAPI_PREFIX: &str = "dpapi:";
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const ENTROPY: &[u8] = b"velum-code-gateways-v1";
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(plain.len()).map_err(|_| "Gateway secret too large".to_owned())?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let entropy = DataBlob {
+            cb_data: ENTROPY.len() as u32,
+            pb_data: ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                &entropy,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptProtectData failed".to_owned());
+        }
+        let result =
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(cipher.len()).map_err(|_| "Ciphertext too large".to_owned())?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let entropy = DataBlob {
+            cb_data: ENTROPY.len() as u32,
+            pb_data: ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                &entropy,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptUnprotectData failed".to_owned());
+        }
+        let result =
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Ok(result)
+    }
+
+    pub fn base64_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(B64[(n >> 18) as usize & 63] as char);
+            out.push(B64[(n >> 12) as usize & 63] as char);
+            if chunk.len() > 1 {
+                out.push(B64[(n >> 6) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(B64[n as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+        let clean: Vec<u8> = input
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+            .collect();
+        let mut vals = Vec::with_capacity(clean.len());
+        for b in &clean {
+            let pos = B64
+                .iter()
+                .position(|c| c == b)
+                .ok_or_else(|| "Invalid base64 character in DPAPI payload".to_owned())?;
+            vals.push(pos as u8);
+        }
+        let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+        for chunk in vals.chunks(4) {
+            if chunk.len() == 1 {
+                return Err("Truncated base64 DPAPI payload".to_owned());
+            }
+            let shift = 6 * (4 - chunk.len());
+            let n = chunk.iter().fold(0u32, |acc, v| (acc << 6) | *v as u32) << shift;
+            out.push((n >> 16) as u8);
+            if chunk.len() > 2 {
+                out.push((n >> 8) as u8);
+            }
+            if chunk.len() > 3 {
+                out.push(n as u8);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn encrypt_secret(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    #[cfg(windows)]
+    {
+        let protected = dpapi::protect(value.as_bytes())?;
+        Ok(format!("{DPAPI_PREFIX}{}", dpapi::base64_encode(&protected)))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(value.to_string())
+    }
+}
+
+fn decrypt_secret(value: &str) -> Result<String, String> {
+    let Some(encoded) = value.strip_prefix(DPAPI_PREFIX) else {
+        return Ok(value.to_string());
+    };
+    if encoded.is_empty() {
+        return Ok(String::new());
+    }
+    #[cfg(windows)]
+    {
+        let raw = dpapi::base64_decode(encoded)?;
+        let plain = dpapi::unprotect(&raw)?;
+        String::from_utf8(plain).map_err(|e| format!("Invalid UTF-8 in gateway secret: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = encoded;
+        Err("DPAPI-encrypted gateway secrets require Windows to decrypt.".to_owned())
+    }
+}
+
+fn encrypt_snapshot(snap: &GatewaySnapshot) -> Result<GatewaySnapshot, String> {
+    let mut out = snap.clone();
+    for gw in &mut out.gateways {
+        gw.secret = encrypt_secret(&gw.secret)?;
+        if let Some(email) = gw.email.as_mut() {
+            email.refresh_token = encrypt_secret(&email.refresh_token)?;
+            email.client_secret = encrypt_secret(&email.client_secret)?;
+        }
+    }
+    for wh in &mut out.webhooks {
+        wh.secret = encrypt_secret(&wh.secret)?;
+    }
+    Ok(out)
+}
+
+fn decrypt_snapshot(snap: &mut GatewaySnapshot) {
+    let decode = |slot: &mut String| {
+        if slot.starts_with(DPAPI_PREFIX) {
+            match decrypt_secret(slot) {
+                Ok(plain) => *slot = plain,
+                Err(_) => slot.clear(),
+            }
+        }
+    };
+    for gw in &mut snap.gateways {
+        decode(&mut gw.secret);
+        if let Some(email) = gw.email.as_mut() {
+            decode(&mut email.refresh_token);
+            decode(&mut email.client_secret);
+        }
+    }
+    for wh in &mut snap.webhooks {
+        decode(&mut wh.secret);
+    }
+}
+
+fn extract_sender_address(from: &str) -> String {
+    if let (Some(lt), Some(gt)) = (from.rfind('<'), from.rfind('>')) {
+        if lt < gt {
+            let inner = from[lt + 1..gt].trim();
+            if !inner.is_empty() {
+                return inner.to_ascii_lowercase();
+            }
+        }
+    }
+    from.trim().to_ascii_lowercase()
+}
+
+/// Returns `true` if `allowed_chats` is empty (unrestricted) or `from` matches
+/// at least one configured sender address or domain (case-insensitive).
+pub fn email_sender_allowed(allowed_chats: &[String], from: &str) -> bool {
+    let rules: Vec<String> = allowed_chats
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if rules.is_empty() {
+        return true;
+    }
+    let addr = extract_sender_address(from);
+    if addr.is_empty() {
+        return false;
+    }
+    rules.iter().any(|rule| {
+        if rule.starts_with('@') {
+            addr.ends_with(rule)
+        } else if rule.contains('@') {
+            addr == *rule
+        } else if addr.contains('@') {
+            addr.ends_with(&format!("@{rule}")) || addr.ends_with(&format!(".{rule}"))
+        } else {
+            addr.contains(rule)
+        }
+    })
 }
 
 pub fn dispatch_outbound(gw: &GatewayConfig, text: &str) -> Result<(), String> {
@@ -1271,6 +1632,112 @@ mod tests {
         assert_eq!(state.email_gateway("outlook").unwrap().0.id, second.id);
         let missing_err = state.email_gateway("unknown").unwrap_err();
         assert!(missing_err.contains("alice@gmail.com") && missing_err.contains("bob@outlook.com"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn email_sender_allowlist_filters_addresses_and_domains() {
+        // Empty allowlist permits all senders.
+        assert!(email_sender_allowed(&[], "anyone@example.com"));
+        assert!(email_sender_allowed(&["  ".into()], "anyone@example.com"));
+
+        let allow = vec![
+            "Alice@Example.com".into(),
+            "@trusted.org".into(),
+            "corp.io".into(),
+        ];
+        assert!(email_sender_allowed(&allow, "alice@example.com"));
+        assert!(email_sender_allowed(&allow, "Alice <ALICE@EXAMPLE.COM>"));
+        assert!(email_sender_allowed(&allow, "Bob <bob@trusted.org>"));
+        assert!(email_sender_allowed(&allow, "ops@corp.io"));
+        assert!(email_sender_allowed(&allow, "alerts@mail.corp.io"));
+
+        // Non-matching senders and display-name spoofing must be rejected.
+        assert!(!email_sender_allowed(&allow, "mallory@evil.com"));
+        assert!(!email_sender_allowed(&allow, "bob@notcorp.io"));
+        let spoof = "alice@example.com <attacker@evil.com>";
+        assert!(!email_sender_allowed(&allow, spoof));
+    }
+
+    #[test]
+    fn gateways_json_encrypts_secrets_at_rest_and_reads_legacy_plaintext() {
+        let dir = std::env::temp_dir().join(format!(
+            "velum-gateways-dpapi-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("gateways.json");
+
+        // Write a legacy plaintext gateways.json and verify transparent load.
+        let legacy = GatewaySnapshot {
+            gateways: vec![
+                GatewayConfig {
+                    id: "gw_tg".into(),
+                    name: "Bot".into(),
+                    kind: GatewayKind::Telegram,
+                    enabled: false,
+                    secret: "123456:legacy-telegram-token".into(),
+                    ..Default::default()
+                },
+                GatewayConfig {
+                    id: "gw_mail".into(),
+                    name: "Mail".into(),
+                    kind: GatewayKind::Email,
+                    enabled: false,
+                    email: Some(crate::email::EmailConfig {
+                        provider: crate::email::EmailProvider::Gmail,
+                        client_id: "cid".into(),
+                        client_secret: "legacy-client-secret".into(),
+                        refresh_token: "legacy-refresh-token".into(),
+                        account_email: "me@example.com".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            webhooks: vec![WebhookRoute {
+                id: "wh_1".into(),
+                name: "CI".into(),
+                enabled: true,
+                secret: "legacy-webhook-secret".into(),
+                ..Default::default()
+            }],
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::storage::write_json(&path, &legacy).unwrap();
+
+        let loaded = GatewayState::load(AppHandle::new_unlocked(), path.clone());
+        let snap = loaded.snapshot();
+        assert_eq!(snap.gateways[0].secret, "123456:legacy-telegram-token");
+        let mail = snap.gateways[1].email.as_ref().unwrap();
+        assert_eq!(mail.client_secret, "legacy-client-secret");
+        assert_eq!(mail.refresh_token, "legacy-refresh-token");
+        assert_eq!(snap.webhooks[0].secret, "legacy-webhook-secret");
+
+        // Re-saving encrypts secrets at rest on Windows while keeping plaintext in memory.
+        loaded.save_webhook(snap.webhooks[0].clone()).unwrap();
+        let raw_on_disk = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(!raw_on_disk.contains("legacy-telegram-token"));
+            assert!(!raw_on_disk.contains("legacy-client-secret"));
+            assert!(!raw_on_disk.contains("legacy-refresh-token"));
+            assert!(!raw_on_disk.contains("legacy-webhook-secret"));
+            assert!(raw_on_disk.contains("dpapi:"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(raw_on_disk.contains("legacy-webhook-secret"));
+        }
+
+        // Reloading from the encrypted file recovers all original secrets transparently.
+        let reloaded = GatewayState::load(AppHandle::new_unlocked(), path.clone());
+        let snap2 = reloaded.snapshot();
+        assert_eq!(snap2.gateways[0].secret, "123456:legacy-telegram-token");
+        let mail2 = snap2.gateways[1].email.as_ref().unwrap();
+        assert_eq!(mail2.client_secret, "legacy-client-secret");
+        assert_eq!(mail2.refresh_token, "legacy-refresh-token");
+        assert_eq!(snap2.webhooks[0].secret, "legacy-webhook-secret");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
