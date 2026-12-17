@@ -920,15 +920,53 @@ pub fn init(workspace: &Path, prefix: Option<&str>) -> Result<Value, String> {
 
 /// Create a new bead with collision-resistant hash ID (or hierarchical child ID if `parent_id` set).
 pub fn create_bead(workspace: &Path, input: CreateBeadInput) -> Result<Bead, String> {
-    let title = input.title.trim().to_string();
-    if title.is_empty() || title.chars().count() > 200 {
-        return Err("Bead title must be 1..=200 characters.".into());
-    }
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cfg = ensure_initialized_unlocked(workspace, None)?;
     let mut beads = read_beads_unlocked(workspace)?;
+    let bead = append_bead(&mut beads, &cfg, input)?;
+    write_beads_unlocked(workspace, &mut beads)?;
+    Ok(bead)
+}
+
+// Stage the entire delegation before publishing any child to the ready queue.
+pub(crate) fn stage_handoffs(
+    workspace: &Path,
+    source: &str,
+    tasks: Vec<(CreateBeadInput, String, Vec<usize>)>,
+) -> Result<(), String> {
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = load_config(workspace);
+    let mut beads = read_beads_unlocked(workspace)?;
+    if beads.iter().any(|b| {
+        b.parent_id.as_deref() == Some(source) && b.labels.iter().any(|l| l == "convoy-handoff")
+    }) {
+        return Err("Delegation already staged. Review existing handoffs before retrying.".into());
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for (mut input, provider, after) in tasks {
+        for idx in after {
+            input
+                .blocked_by
+                .push(ids.get(idx).ok_or("Invalid handoff dependency")?.clone());
+        }
+        let child = append_bead(&mut beads, &cfg, input)?;
+        ids.push(child.id);
+        beads.last_mut().unwrap().assignee = Some(provider);
+    }
+    write_beads_unlocked(workspace, &mut beads)
+}
+
+fn append_bead(
+    beads: &mut Vec<Bead>,
+    cfg: &BeadsConfig,
+    input: CreateBeadInput,
+) -> Result<Bead, String> {
+    let title = input.title.trim().to_owned();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err("Bead title must be 1..=200 characters.".into());
+    }
     let existing: HashSet<String> = beads.iter().map(|b| b.id.clone()).collect();
 
     if let Some(parent) = &input.parent_id {
@@ -990,7 +1028,6 @@ pub fn create_bead(workspace: &Path, input: CreateBeadInput) -> Result<Bead, Str
         closed_at: None,
     };
     beads.push(bead.clone());
-    write_beads_unlocked(workspace, &mut beads)?;
     Ok(bead)
 }
 

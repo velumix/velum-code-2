@@ -10,6 +10,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{h_flex, v_flex, Icon, IconName, StyledExt as _};
 use serde_json::Value;
 
+mod dispatch;
 use super::folder_name;
 use crate::backend;
 use crate::hud::{
@@ -301,6 +302,10 @@ fn parse_utc_date(ts: &str) -> Option<NaiveDate> {
 fn normalize_agent_base(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let head = lower.split(':').next().unwrap_or(&lower);
+    let head = head
+        .rsplit_once("-w")
+        .filter(|(_, n)| n.parse::<usize>().is_ok())
+        .map_or(head, |(provider, _)| provider);
     if head == "agy" {
         "antigravity".to_owned()
     } else {
@@ -506,6 +511,16 @@ fn compute_beads_progression(
                     .collect()
             })
             .unwrap_or_default();
+        // A conversation or its automatic wrapper is not a finished quest.
+        if status == "closed"
+            && labels.iter().any(|l| {
+                l == "convoy-message"
+                    || l == "convoy-peer"
+                    || (kind == "convoy" && l == "dashboard")
+            })
+        {
+            continue;
+        }
         let has_summary = b["close_summary"]
             .as_str()
             .is_some_and(|s| s.trim().len() >= 24);
@@ -2114,7 +2129,7 @@ impl Workspace {
         let convoy_badge = if let Some(run) = convoy_running {
             hud_badge(
                 "dash-b-convoy",
-                format!("{} Workers Live", run.active_count),
+                format!("{} · {} active", run.status, run.active_count),
                 c::purple(),
                 true,
             )
@@ -2133,8 +2148,20 @@ impl Workspace {
 
         // Live Convoy Runner Telemetry (if running)
         if let Some(run) = convoy_running {
-            let total_w = (run.active_count + run.completed_count + run.failed_count).max(1);
-            let run_ratio = (run.completed_count as f32 / total_w as f32).clamp(0.0, 1.0);
+            let total_w = run
+                .waves
+                .iter()
+                .map(|w| w.nodes.len())
+                .sum::<usize>()
+                .max(1);
+            let run_ratio = (run
+                .waves
+                .iter()
+                .flat_map(|w| &w.nodes)
+                .filter(|n| n.status == "closed")
+                .count() as f32
+                / total_w as f32)
+                .clamp(0.0, 1.0);
             convoy_body = convoy_body.child(
                 v_flex()
                     .w_full()
@@ -2598,6 +2625,7 @@ impl Workspace {
                 8.0,
                 triad_row,
             ))
+            .child(self.dispatch_panel(cx))
             .child(motion::appear_stagger(
                 ("dash-stagger-3", gen),
                 3,
@@ -2794,6 +2822,13 @@ mod tests {
         assert_eq!(prog.convoys.len(), 1);
         assert_eq!(prog.week_pips.len(), 7);
         assert_eq!(format_xp(12_345), "12,345");
+    }
+
+    #[test]
+    fn worker_slots_credit_their_provider() {
+        assert_eq!(super::normalize_agent_base("codex-w12"), "codex");
+        assert_eq!(super::normalize_agent_base("muse-w1"), "muse");
+        assert_eq!(super::normalize_agent_base("agy-w2"), "antigravity");
     }
 
     #[test]

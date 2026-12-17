@@ -1687,6 +1687,30 @@ impl Workspace {
                             CoalescedEvent::TeamChanged => {
                                 this.load_team(cx);
                             }
+                            CoalescedEvent::ConvoyView(view) => {
+                                if view.workspace == this.workspace_path() {
+                                    // Output-only changes require no disk, cache or policy refresh.
+                                    if this.beads_hub.convoy_run.as_ref().is_some_and(|r| {
+                                        r.run_id == view.run_id
+                                            && r.status == view.status
+                                            && r.active_count == view.active_count
+                                            && r.completed_count == view.completed_count
+                                            && r.failed_count == view.failed_count
+                                            && r.workers.len() == view.workers.len()
+                                            && r.waves.iter().map(|w| w.nodes.len()).sum::<usize>()
+                                                == view
+                                                    .waves
+                                                    .iter()
+                                                    .map(|w| w.nodes.len())
+                                                    .sum::<usize>()
+                                    }) {
+                                        this.beads_hub.convoy_run = Some(*view);
+                                        cx.notify();
+                                    } else {
+                                        this.refresh_beads_hub(cx);
+                                    }
+                                }
+                            }
                             CoalescedEvent::BeadsConvoyChanged => {
                                 this.refresh_beads_hub(cx);
                             }
@@ -4183,6 +4207,7 @@ enum CoalescedEvent {
     RemoteChanged,
     AutomationChanged,
     TeamChanged,
+    ConvoyView(Box<backend::ConvoyRunView>),
     BeadsConvoyChanged,
     BotsChanged,
 }
@@ -4319,6 +4344,15 @@ fn coalesce_event(
         BackendEvent::TeamChanged => {
             flush_pending_deltas(pending_deltas, immediate);
             immediate.push(CoalescedEvent::TeamChanged);
+        }
+        BackendEvent::ConvoyView(view) => {
+            if let Some(CoalescedEvent::ConvoyView(last)) = immediate.last_mut() {
+                if last.run_id == view.run_id {
+                    *last = view;
+                    return;
+                }
+            }
+            immediate.push(CoalescedEvent::ConvoyView(view));
         }
         BackendEvent::BeadsConvoyChanged => {
             flush_pending_deltas(pending_deltas, immediate);

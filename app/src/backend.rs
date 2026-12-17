@@ -47,6 +47,7 @@ pub enum Event {
     /// A Team Room message was posted or the room was cleared.
     TeamChanged,
     /// An Autonomous Beads Convoy run or worker changed state.
+    ConvoyView(Box<ConvoyRunView>),
     BeadsConvoyChanged,
     /// Bot profiles were saved or deleted.
     BotsChanged,
@@ -112,8 +113,8 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                     let _ = team_events.unbounded_send(Event::TeamChanged);
                 });
                 let convoy_events = event_tx.clone();
-                headless::on_beads_convoy_changed(&app, move || {
-                    let _ = convoy_events.unbounded_send(Event::BeadsConvoyChanged);
+                headless::on_beads_convoy_view(&app, move |view| {
+                    let _ = convoy_events.unbounded_send(Event::ConvoyView(Box::new(view)));
                 });
                 let policy_events = event_tx.clone();
                 headless::on_beads_policy_changed(&app, move || {
@@ -1163,6 +1164,8 @@ pub fn beads_policy_snapshot(app: &AppHandle) -> BeadsPolicySnapshot {
 pub fn beads_policy_save(app: &AppHandle, cfg: BeadsTriadConfig) -> BeadsPolicySnapshot {
     headless::beads_policy_save(app, cfg)
 }
+
+pub use headless::beads_convoy_enqueue;
 
 pub fn beads_convoy_start(
     app: &AppHandle,

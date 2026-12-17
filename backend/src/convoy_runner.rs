@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_PARALLEL_WORKERS: usize = 4;
-const WORKER_TIMEOUT_SECS: u64 = 600;
+mod dispatch;
+pub use dispatch::enqueue;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +122,7 @@ struct RunRuntime {
     view: ConvoyRunView,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    inbox_revision: u64,
     worker_cancels: HashMap<String, Arc<AtomicBool>>,
 }
 
@@ -465,20 +467,7 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
     let key = ws_key(&req.workspace);
     let state = app.state::<ConvoyRunnerState>();
 
-    {
-        let map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
-        if let Some(existing) = map.get(&key) {
-            if matches!(
-                existing.view.status.as_str(),
-                "running" | "paused" | "stopping"
-            ) {
-                return Err("A convoy run is already active for this workspace.".into());
-            }
-        }
-    }
-
-    let waves =
-        dag_waves_for_workspace_with_app(app, &ws, req.convoy_id.as_deref()).unwrap_or_default();
+    let waves = dag_waves_for_workspace_with_app(app, &ws, req.convoy_id.as_deref())?;
     let run_id = format!("convoy-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let view = ConvoyRunView {
         run_id: run_id.clone(),
@@ -504,12 +493,19 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
     let stop = Arc::new(AtomicBool::new(false));
     {
         let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        if map
+            .get(&key)
+            .is_some_and(|rt| matches!(rt.view.status.as_str(), "running" | "paused" | "stopping"))
+        {
+            return Err("Convoy is already active".into());
+        }
         map.insert(
             key.clone(),
             RunRuntime {
                 view: view.clone(),
                 paused: Arc::clone(&paused),
                 stop: Arc::clone(&stop),
+                inbox_revision: 0,
                 worker_cancels: HashMap::new(),
             },
         );
@@ -571,7 +567,8 @@ fn run_scheduler_loop(
                     .ok()
                     .and_then(|m| m.get(&key).map(|rt| rt.view.triad_routing))
                     .unwrap_or(false);
-                let can_escalate = triad_on
+                let can_escalate = !stop.load(Ordering::Relaxed)
+                    && triad_on
                     && cfg.auto_escalate_to_specialist
                     && !escalated_beads.contains(&bead_id)
                     && provider_used != cfg.specialist_provider
@@ -637,9 +634,27 @@ fn run_scheduler_loop(
         }
 
         if !paused.load(Ordering::Relaxed) && active_beads.len() < max_parallel {
-            let all_beads = beads::list_beads(&root_ws, None, None, None).unwrap_or_default();
+            let revision = runs.lock().unwrap()[&key].inbox_revision;
+            let (Ok(all_beads), Ok(ready)) = (
+                beads::list_beads(&root_ws, None, None, None),
+                beads::ready_beads(&root_ws, 0),
+            ) else {
+                if active_beads.is_empty() {
+                    finish_run(
+                        &app,
+                        &runs,
+                        &key,
+                        &root_ws,
+                        convoy_id.as_deref(),
+                        "queue error",
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            };
             let scope = collect_convoy_scope(&all_beads, convoy_id.as_deref());
-            let ready = beads::ready_beads(&root_ws, 64).unwrap_or_default();
+
             let candidates: Vec<Bead> = ready
                 .into_iter()
                 .filter(|b| !is_container_kind(&b.kind))
@@ -648,42 +663,56 @@ fn run_scheduler_loop(
                 .collect();
 
             if candidates.is_empty() && active_beads.is_empty() {
-                // Auto-close parent convoy if every scoped child is closed.
-                if let Some(cid) = convoy_id.as_deref() {
-                    if let Some(scoped) = scope {
-                        let all_closed = !scoped.is_empty()
-                            && all_beads
-                                .iter()
-                                .filter(|b| scoped.contains(&b.id))
-                                .all(|b| b.status == BeadStatus::Closed);
-                        if all_closed {
-                            let _ = beads::close_bead(
-                                &root_ws,
-                                cid,
-                                Some("All convoy child beads completed."),
-                                false,
-                            );
-                        }
+                // Serialize the final empty check with dashboard enqueue.
+                let mut map = runs.lock().unwrap();
+                let rt = map.get_mut(&key).unwrap();
+                if rt.inbox_revision != revision
+                    || stop.load(Ordering::Relaxed)
+                    || paused.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                let unfinished = all_beads.iter().any(|b| {
+                    !is_container_kind(&b.kind)
+                        && scope.as_ref().is_none_or(|ids| ids.contains(&b.id))
+                        && b.status != BeadStatus::Closed
+                });
+                let mut status = if !attempted_failed.is_empty() {
+                    "failed"
+                } else if unfinished {
+                    "blocked"
+                } else {
+                    "completed"
+                };
+                if let (Some(cid), Some(ids)) = (convoy_id.as_deref(), scope.as_ref()) {
+                    if auto_close
+                        && !ids.is_empty()
+                        && all_beads
+                            .iter()
+                            .filter(|b| ids.contains(&b.id))
+                            .all(|b| b.status == BeadStatus::Closed)
+                        && beads::close_bead(
+                            &root_ws,
+                            cid,
+                            Some("All convoy child beads completed."),
+                            false,
+                        )
+                        .is_err()
+                    {
+                        status = "queue error";
                     }
                 }
-                let final_status = if attempted_failed.is_empty() {
-                    "completed"
-                } else {
-                    "failed"
-                };
-                finish_run(
-                    &app,
-                    &runs,
-                    &key,
-                    &root_ws,
-                    convoy_id.as_deref(),
-                    final_status,
-                );
+                rt.view.status = status.into();
+                rt.view.finished_at = Some(Utc::now().to_rfc3339());
+                emit_convoy_update(&app, &rt.view);
                 return;
             }
 
             for bead in candidates {
-                if active_beads.len() >= max_parallel || stop.load(Ordering::Relaxed) {
+                if active_beads.len() >= max_parallel
+                    || paused.load(Ordering::Relaxed)
+                    || stop.load(Ordering::Relaxed)
+                {
                     break;
                 }
                 // Snapshot the route once per dispatch. Running workers keep
@@ -702,13 +731,22 @@ fn run_scheduler_loop(
                     break;
                 };
                 let cfg = beads_policy::current_config(&app);
-                let (provider_id, options, role, route_reason) = if triad_on {
-                    let resolved = beads_policy::resolve_bead_route(
+                let (provider_id, options, role, route_reason) = if triad_on
+                    || dispatch::is_chat(&bead)
+                    || dispatch::is_handoff(&bead)
+                {
+                    let mut resolved = beads_policy::resolve_bead_route(
                         &bead,
                         &cfg,
                         &fallback_provider_id,
                         &fallback_options,
                     );
+                    if dispatch::is_chat(&bead) && !escalated_beads.contains(&bead.id) {
+                        resolved.provider = cfg.orchestrator_provider.clone();
+                        resolved.options = cfg.orchestrator_options.clone();
+                        resolved.role = TriadRole::Orchestrator;
+                        resolved.reason = "dashboard".into();
+                    }
                     if parse_provider(&resolved.provider)
                         .ok()
                         .and_then(|p| p.resolve())
@@ -721,9 +759,18 @@ fn run_scheduler_loop(
                             resolved.reason,
                         )
                     } else {
+                        let (id, opts) = [
+                            (&fallback_provider_id, &fallback_options),
+                            (&cfg.workhorse_provider, &cfg.workhorse_options),
+                            (&cfg.specialist_provider, &cfg.specialist_options),
+                            (&cfg.orchestrator_provider, &cfg.orchestrator_options),
+                        ]
+                        .into_iter()
+                        .find(|(id, _)| parse_provider(id).ok().and_then(|p| p.resolve()).is_some())
+                        .unwrap_or((&fallback_provider_id, &fallback_options));
                         (
-                            fallback_provider_id,
-                            fallback_options,
+                            id.clone(),
+                            opts.clone(),
                             resolved.role,
                             format!("fallback({})", resolved.provider),
                         )
@@ -737,19 +784,26 @@ fn run_scheduler_loop(
                     )
                 };
                 let Ok(provider) = parse_provider(&provider_id) else {
-                    break;
+                    attempted_failed.insert(bead.id.clone());
+                    continue;
                 };
                 let is_escalated = escalated_beads.contains(&bead.id);
                 slot_seq += 1;
                 let agent_id = format!("{provider_id}-w{slot_seq}");
-                if beads::claim_bead(&root_ws, &bead.id, &agent_id).is_err() {
+                if let Err(e) = beads::claim_bead(&root_ws, &bead.id, &agent_id) {
+                    attempted_failed.insert(bead.id.clone());
+                    let _ = beads::add_note(&root_ws, &bead.id, &format!("Dispatch failed: {e}"));
                     continue;
                 }
 
-                let (exec_ws, branch_opt, wt_opt) = if isolate_worktrees {
+                let mut setup_error = None;
+                let (exec_ws, branch_opt, wt_opt) = if isolate_worktrees
+                    && !dispatch::is_chat(&bead)
+                    && !dispatch::is_peer(&bead)
+                {
                     let branch = format!("velum/bead-{}", bead.id);
                     let wt_path = worktrees::suggest_worktree_path(&root_ws, &bead.id);
-                    let res = if wt_path.exists() {
+                    let res = if wt_path.join(".git").is_file() {
                         Ok(wt_path.clone())
                     } else {
                         worktrees::add_worktree(&root_ws, &wt_path, &branch, None, true)
@@ -761,7 +815,10 @@ fn run_scheduler_loop(
                             Some(branch),
                             Some(p.to_string_lossy().into_owned()),
                         ),
-                        Err(_) => (root_ws.clone(), None, None),
+                        Err(e) => {
+                            setup_error=Some(format!("Could not isolate {}: {e}. Check Git or change Worktrees in Beads Hub.",bead.id));
+                            (root_ws.clone(), None, None)
+                        }
                     }
                 } else {
                     (root_ws.clone(), None, None)
@@ -805,6 +862,9 @@ fn run_scheduler_loop(
                 };
                 if let Ok(mut map) = runs.lock() {
                     if let Some(rt) = map.get_mut(&key) {
+                        if stop.load(Ordering::Relaxed) {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
                         rt.worker_cancels
                             .insert(bead.id.clone(), Arc::clone(&cancel));
                         rt.view.workers.push(worker_view);
@@ -818,6 +878,30 @@ fn run_scheduler_loop(
                     }
                 }
 
+                if let Some(error) = setup_error {
+                    complete_worker(
+                        &app,
+                        &runs,
+                        &key,
+                        &root_ws,
+                        &bead.id,
+                        false,
+                        None,
+                        Some(error),
+                        false,
+                    );
+                    // A provider switch cannot fix a missing worktree.
+                    attempted_failed.insert(bead.id.clone());
+                    active_beads.remove(&bead.id);
+                    if let Ok(mut map) = runs.lock() {
+                        if let Some(rt) = map.get_mut(&key) {
+                            rt.worker_cancels.remove(&bead.id);
+                            rt.view.active_count = active_beads.len();
+                            emit_convoy_update(&app, &rt.view);
+                        }
+                    }
+                    continue;
+                }
                 let app_w = app.clone();
                 let runs_w = Arc::clone(&runs);
                 let key_w = key.clone();
@@ -899,7 +983,7 @@ fn run_convoy_worker(
         (TriadRole::Orchestrator, _) => "ORCHESTRATOR (Planning & Verification)",
         (TriadRole::Workhorse, _) => "WORKHORSE (Implementation & Verification)",
     };
-    let prompt_text = format!(
+    let mut prompt_text = format!(
         "You are autonomous worker `{agent_id}` ({role_banner}) executing Velum Bead `{}`: {}\n\
 Orchestrator: `{orchestrator_id}`\n\n\
 Description:\n{}\n\n\
@@ -915,6 +999,30 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         exec_ws.display()
     );
 
+    dispatch::prepare(&root_ws, &bead, &mut prompt_text);
+    if dispatch::is_chat(&bead) {
+        if let Ok(map) = runs.lock() {
+            if let Some(rt) = map.get(&key) {
+                prompt_text.push_str("\n\nWorker status at dispatch (context only):");
+                for worker in rt
+                    .view
+                    .workers
+                    .iter()
+                    .rev()
+                    .filter(|w| w.bead_id != bead.id)
+                    .take(12)
+                {
+                    prompt_text.push_str(&format!(
+                        "\n{} {} {} {}",
+                        worker.agent_id,
+                        worker.bead_id,
+                        worker.status,
+                        worker.last_line.chars().take(200).collect::<String>()
+                    ));
+                }
+            }
+        }
+    }
     let Some(exe) = provider.resolve() else {
         let err = provider.missing();
         complete_worker(
@@ -1003,91 +1111,45 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         }
     };
 
-    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-    if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if line_tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+    let result = supervise(
+        &mut child,
+        provider,
+        &agent_id,
+        &exec_ws,
+        &prompt_text,
+        options,
+        &cancel,
+        |line, last| update_worker_line(&app, &runs, &key, &bead.id, line, last),
+    );
+    if matches!(child.try_wait(), Ok(None)) {
+        #[cfg(windows)]
+        crate::runner::terminate_tree(child.id());
+        let _ = child.kill();
     }
-
-    let mut stream = Stream::new(provider);
-    let mut accumulated = String::new();
-    let mut final_text: Option<String> = None;
-    let mut err_msg: Option<String> = None;
-    let deadline = Instant::now() + Duration::from_secs(WORKER_TIMEOUT_SECS);
-    let mut last_emit = Instant::now();
-
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            err_msg = Some("Stopped by user.".into());
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            err_msg = Some("Worker timed out.".into());
-            break;
-        }
-        match line_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => {
-                for ev in stream.fold_line(&line) {
-                    match ev {
-                        AgentEvent::AssistantDelta { text } => {
-                            if accumulated.len() < 4096 {
-                                accumulated.push_str(&text);
-                            }
-                            if let Some(snippet) =
-                                text.lines().last().map(str::trim).filter(|s| !s.is_empty())
-                            {
-                                update_worker_line(
-                                    &app,
-                                    &runs,
-                                    &key,
-                                    &bead.id,
-                                    snippet,
-                                    &mut last_emit,
-                                );
-                            }
-                        }
-                        AgentEvent::TurnEnd {
-                            status,
-                            text,
-                            reason,
-                        } => {
-                            if let Some(t) = text {
-                                final_text = Some(t);
-                            }
-                            if status != "completed" {
-                                err_msg = reason.or_else(|| Some(format!("Turn ended: {status}")));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(Some(_)) = child.try_wait() {
-                    break;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    let exit_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let _ = child.wait();
     let _ = std::fs::remove_file(&prompt_file);
+    let result = if cancel.load(Ordering::Relaxed) {
+        Err("Stopped by user.".into())
+    } else {
+        result
+    };
+    let result = result.and_then(|text| {
+        dispatch::accept(
+            &root_ws,
+            &bead,
+            text,
+            &beads_policy::current_config(&app),
+            &agent_id,
+            &provider_id,
+        )
+    });
+    let ok = result.is_ok();
+    let (summary_text, err_msg) = match result {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(error)),
+    };
 
-    let ok = exit_ok && err_msg.is_none();
-    let summary_text = final_text
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!accumulated.trim().is_empty()).then_some(accumulated))
-        .map(|s| s.chars().take(360).collect::<String>());
-
-    complete_worker(
+    let ok = complete_worker(
         &app,
         &runs,
         &key,
@@ -1096,9 +1158,188 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         ok,
         summary_text.clone(),
         err_msg,
-        auto_close,
+        auto_close || dispatch::is_chat(&bead) || dispatch::is_peer(&bead),
     );
     let _ = done_tx.send((bead.id, ok, provider_id, summary_text));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supervise(
+    child: &mut std::process::Child,
+    provider: Provider,
+    agent: &str,
+    ws: &Path,
+    prompt: &str,
+    options: RunOptions,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(&str, &mut Instant),
+) -> Result<String, String> {
+    use crate::provider_control::Client;
+    let (tx, rx) = std::sync::mpsc::sync_channel(256);
+    fn drain(
+        pipe: impl std::io::Read + Send + 'static,
+        stderr: bool,
+        tx: std::sync::mpsc::SyncSender<(bool, String)>,
+    ) {
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                if tx
+                    .send((stderr, String::from_utf8_lossy(&line).into_owned()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    drain(
+        child.stdout.take().ok_or("Missing worker stdout")?,
+        false,
+        tx.clone(),
+    );
+    drain(
+        child.stderr.take().ok_or("Missing worker stderr")?,
+        true,
+        tx,
+    );
+    let mut control = if let Some(input) = child.stdin.take() {
+        let (broker, commands) = crate::interactions::Broker::new(agent.to_owned());
+        let path = ws.display().to_string();
+        Some(match provider {
+            Provider::Muse => Client::Muse(Box::new(crate::muse_msp::Client::new(
+                input,
+                broker,
+                commands,
+                String::new(),
+                path,
+                prompt.into(),
+                prompt.into(),
+                options,
+                true,
+            )?)),
+            Provider::Codex => Client::Codex(Box::new(crate::codex_control::Client::new(
+                input,
+                broker,
+                commands,
+                String::new(),
+                path,
+                prompt.into(),
+                options,
+                true,
+                None,
+            )?)),
+            Provider::Claude => Client::Claude(Box::new(crate::claude_control::Client::new(
+                input,
+                broker,
+                commands,
+                prompt,
+                &[],
+            )?)),
+            _ => return Err("Unexpected provider control pipe".into()),
+        })
+    } else {
+        None
+    };
+    let mut stream = Stream::new(provider);
+    let mut answer = String::new();
+    let mut diagnostic = String::new();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut activity = Instant::now();
+    let mut warned = false;
+    let mut ended = false;
+    let mut exited = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped by user.".into());
+        }
+        let silence = crate::runner::silence_state(activity.elapsed().as_millis() as u64);
+        if silence == crate::runner::Silence::Expired {
+            return Err(format!("No worker output for 10 minutes. {diagnostic}"));
+        }
+        if !warned && silence == crate::runner::Silence::Warn {
+            report(
+                "Waiting for provider • silent for 2 minutes",
+                &mut last_emit,
+            );
+            warned = true;
+        }
+        if let Some(client) = control.as_mut() {
+            client.poll()?;
+            if client.broker().waiting() {
+                return Err("Worker requested interactive input. Review the task in Agent Dock before retrying.".into());
+            }
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if exited.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2) {
+                return Err(format!(
+                    "Worker exited ({status}) without closing output. {diagnostic}"
+                ));
+            }
+        }
+        let (stderr, line) = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(item) => item,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    if status.success() && control.is_none() && (ended || !answer.trim().is_empty())
+                    {
+                        return Ok(answer);
+                    }
+                    return Err(format!(
+                        "Worker exited ({status}) without a successful turn. {diagnostic}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        if stderr {
+            diagnostic = line.chars().take(400).collect();
+            continue;
+        }
+        activity = Instant::now();
+        warned = false;
+        let events = match control.as_mut() {
+            Some(client) => client.observe_line(&line)?,
+            None => stream.fold_line(&line),
+        };
+        for ev in events {
+            match ev {
+                AgentEvent::AssistantDelta { text } => {
+                    if answer.len() < 65536 {
+                        answer.push_str(&text);
+                    }
+                    if let Some(line) = text.lines().last().filter(|s| !s.trim().is_empty()) {
+                        report(line, &mut last_emit);
+                    }
+                }
+                AgentEvent::ToolStart { name, .. } => {
+                    report(&format!("Using {name}"), &mut last_emit)
+                }
+                AgentEvent::Activity { text } => report(&text, &mut last_emit),
+                AgentEvent::TurnEnd {
+                    status,
+                    text,
+                    reason,
+                } => {
+                    if status != "completed" || control.as_ref().is_some_and(Client::denied) {
+                        return Err(
+                            reason.unwrap_or_else(|| format!("Turn ended: {status}. {diagnostic}"))
+                        );
+                    }
+                    if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+                        answer = text;
+                    }
+                    // Protocol hosts remain alive for the next turn.
+                    if control.is_some() {
+                        return Ok(answer);
+                    }
+                    ended = true;
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn update_worker_line(
@@ -1138,22 +1379,26 @@ fn complete_worker(
     bead_id: &str,
     ok: bool,
     summary: Option<String>,
-    error: Option<String>,
+    mut error: Option<String>,
     auto_close: bool,
-) {
+) -> bool {
+    let mut ok = ok;
     if ok {
         if let Some(s) = summary.as_deref() {
             let _ = beads::add_note(root_ws, bead_id, s);
         }
         if auto_close {
-            let _ = beads::close_bead(
+            if let Err(e) = beads::close_bead(
                 root_ws,
                 bead_id,
                 summary
                     .as_deref()
                     .or(Some("Completed by Autonomous Convoy Runner.")),
                 false,
-            );
+            ) {
+                ok = false;
+                error = Some(format!("Could not close {bead_id}: {e}"));
+            }
         }
     } else {
         if let Some(e) = error.as_deref() {
@@ -1164,9 +1409,10 @@ fn complete_worker(
 
     if let Ok(mut map) = runs.lock() {
         if let Some(rt) = map.get_mut(key) {
+            let stopped = !ok && rt.stop.load(Ordering::Relaxed);
             if ok {
                 rt.view.completed_count += 1;
-            } else {
+            } else if !stopped {
                 rt.view.failed_count += 1;
             }
             if let Some(w) = rt
@@ -1176,7 +1422,13 @@ fn complete_worker(
                 .rev()
                 .find(|w| w.bead_id == bead_id)
             {
-                w.status = if ok { "done".into() } else { "failed".into() };
+                w.status = if stopped {
+                    "stopped".into()
+                } else if ok {
+                    "done".into()
+                } else {
+                    "failed".into()
+                };
                 w.finished_at = Some(Utc::now().to_rfc3339());
                 w.summary = summary;
                 w.error = error.clone();
@@ -1189,6 +1441,7 @@ fn complete_worker(
             emit_convoy_update(app, &rt.view);
         }
     }
+    ok
 }
 
 #[cfg(test)]

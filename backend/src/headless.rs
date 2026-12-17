@@ -106,6 +106,14 @@ pub fn on_team_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
 }
 
 /// Calls `f` whenever an Autonomous Beads Convoy run or worker updates (`beads-convoy-changed`).
+pub fn on_beads_convoy_view(app: &AppHandle, f: impl Fn(ConvoyRunView) + Send + Sync + 'static) {
+    app.listen_any("beads-convoy-changed", move |event| {
+        if let Ok(view) = serde_json::from_str(event.payload()) {
+            f(view)
+        }
+    });
+}
+
 pub fn on_beads_convoy_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     app.listen_any("beads-convoy-changed", move |_| f());
 }
@@ -1709,6 +1717,8 @@ pub fn beads_policy_save(app: &AppHandle, cfg: BeadsTriadConfig) -> BeadsPolicyS
 pub use crate::convoy_runner::{
     ConvoyRunView, ConvoyStartRequest, ConvoyWorkerView, DagNodeView, DagWaveView,
 };
+
+pub use crate::convoy_runner::enqueue as beads_convoy_enqueue;
 
 pub fn beads_convoy_start(
     app: &AppHandle,

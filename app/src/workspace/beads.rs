@@ -9,7 +9,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Textarea, TextareaState},
+    input::{InputEvent, Textarea, TextareaState},
     v_flex, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use serde_json::Value;
@@ -83,6 +83,8 @@ pub(crate) struct BeadsHubState {
     pub chat_quick_input: Entity<TextareaState>,
     pub chat_mem_key_input: Entity<TextareaState>,
     pub chat_mem_fact_input: Entity<TextareaState>,
+    pub dispatch_input: Entity<TextareaState>,
+    pub dispatch_target: Option<String>,
     pub convoy_run: Option<backend::ConvoyRunView>,
     pub dag_waves: Vec<backend::DagWaveView>,
     pub policy: backend::BeadsPolicySnapshot,
@@ -125,7 +127,24 @@ impl BeadsHubState {
                 .auto_grow(1, 1)
                 .placeholder("Durable fact to remember…")
         });
+        let dispatch_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .placeholder("Ask for an update or delegate a task…")
+        });
+        cx.subscribe_in(
+            &dispatch_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.send_dispatch(window, cx);
+                }
+            },
+        )
+        .detach();
         Self {
+            dispatch_input,
+            dispatch_target: None,
             snapshot: None,
             filter: BeadsFilter::Ready,
             last_error: None,
@@ -182,6 +201,16 @@ impl Workspace {
             self.beads_hub.dag_waves =
                 backend::beads_dag_waves(&app, &ws, None).unwrap_or_default();
             self.beads_hub.convoy_run = backend::beads_convoy_status(&app, &ws);
+            if self.beads_hub.dispatch_target.as_ref().is_some_and(|id| {
+                id.contains("-w")
+                    && !self.beads_hub.convoy_run.as_ref().is_some_and(|r| {
+                        r.workers
+                            .iter()
+                            .any(|w| &w.agent_id == id && w.status == "running")
+                    })
+            }) {
+                self.beads_hub.dispatch_target = None;
+            }
         }
         let beads_detail = crate::bootstrap::format_beads_summary(self.beads_hub.snapshot.as_ref());
         self.bootstrap
@@ -228,17 +257,43 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn start_autonomous_convoy(
-        &mut self,
-        convoy_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn send_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(app) = self.app_handle() else {
             return;
         };
+        let text = self
+            .beads_hub
+            .dispatch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let message = match self.beads_hub.dispatch_target.as_deref() {
+            Some(target) => format!("@{target} {text}"),
+            None => text,
+        };
+        match backend::beads_convoy_enqueue(&app, self.convoy_request(None), &message) {
+            Ok(launch_error) => {
+                self.beads_hub.dispatch_target = None;
+                self.beads_hub
+                    .dispatch_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.refresh_beads_hub(cx);
+                if let Some(e) = launch_error {
+                    self.beads_notify(e, true, cx);
+                }
+            }
+            Err(e) => self.beads_notify(e, true, cx),
+        }
+    }
+
+    fn convoy_request(&self, convoy_id: Option<String>) -> backend::ConvoyStartRequest {
         let ws = self.workspace_path();
         let triad_on = self.beads_hub.policy.config.triad_routing_enabled;
-        let req = backend::ConvoyStartRequest {
+        backend::ConvoyStartRequest {
             workspace: ws,
             convoy_id,
             provider: if triad_on {
@@ -251,7 +306,19 @@ impl Workspace {
             isolate_worktrees: self.beads_hub.convoy_isolate_worktrees,
             auto_close: true,
             triad_routing: Some(triad_on),
+        }
+    }
+
+    pub(crate) fn start_autonomous_convoy(
+        &mut self,
+        convoy_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
         };
+        let req = self.convoy_request(convoy_id);
+        let triad_on = req.triad_routing.unwrap_or(false);
         match backend::beads_convoy_start(&app, req) {
             Ok(view) => {
                 self.beads_hub.dag_waves = view.waves.clone();
