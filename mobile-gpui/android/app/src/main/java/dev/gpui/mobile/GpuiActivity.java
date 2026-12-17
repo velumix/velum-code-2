@@ -9,12 +9,17 @@ import android.util.Log;
 
 import androidx.core.splashscreen.SplashScreen;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * VelumCode Mobile GPUI Activity: loads libvelum_mobile_gpui.so, holds AndroidX
  * SplashScreen until GPUI is initialized, and routes soft keyboard + deep links.
  */
 public class GpuiActivity extends GpuiInputActivity {
     private static volatile boolean sNativeLibLoaded = false;
+    private static final Object sDeepLinkLock = new Object();
+    private static final List<String> sPendingDeepLinks = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -38,12 +43,19 @@ public class GpuiActivity extends GpuiInputActivity {
 
         splash.setKeepOnScreenCondition(() -> !isNativeReady());
         super.onCreate(savedInstanceState);
+
+        handleIntent(getIntent());
+        flushPendingDeepLinks();
     }
 
     private boolean isNativeReady() {
         if (!sNativeLibLoaded) return false;
         try {
-            return nativeIsInitialized();
+            boolean ready = nativeIsInitialized();
+            if (ready) {
+                flushPendingDeepLinks();
+            }
+            return ready;
         } catch (UnsatisfiedLinkError e) {
             return false;
         }
@@ -52,12 +64,67 @@ public class GpuiActivity extends GpuiInputActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        setIntent(intent);
+        if (intent != null) {
+            setIntent(intent);
+            handleIntent(intent);
+        }
+    }
+
+    private static void handleIntent(Intent intent) {
+        if (intent == null) return;
         Uri data = intent.getData();
         if (data != null) {
+            deliverDeepLink(data.toString());
+            return;
+        }
+        String usbUrl = intent.getStringExtra("muse_usb_url");
+        if (usbUrl != null && !usbUrl.trim().isEmpty()) {
+            deliverDeepLink(usbUrl);
+        }
+    }
+
+    /**
+     * Delivers a deep link or scanned QR payload to Rust. Queues until the
+     * native library is loaded so cold-start intents are never lost.
+     */
+    public static void deliverDeepLink(String url) {
+        if (url == null) return;
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) return;
+        synchronized (sDeepLinkLock) {
+            if (!sNativeLibLoaded) {
+                sPendingDeepLinks.add(trimmed);
+                return;
+            }
+        }
+        try {
+            nativeOnDeepLink(trimmed);
+        } catch (UnsatisfiedLinkError e) {
+            synchronized (sDeepLinkLock) {
+                sPendingDeepLinks.add(trimmed);
+            }
+        }
+    }
+
+    private static void flushPendingDeepLinks() {
+        List<String> toSend;
+        synchronized (sDeepLinkLock) {
+            if (!sNativeLibLoaded || sPendingDeepLinks.isEmpty()) return;
+            toSend = new ArrayList<>(sPendingDeepLinks);
+            sPendingDeepLinks.clear();
+        }
+        for (int i = 0; i < toSend.size(); i++) {
+            String url = toSend.get(i);
             try {
-                nativeOnDeepLink(data.toString());
-            } catch (UnsatisfiedLinkError ignored) {}
+                nativeOnDeepLink(url);
+            } catch (UnsatisfiedLinkError e) {
+                synchronized (sDeepLinkLock) {
+                    for (int j = i; j < toSend.size(); j++) {
+                        sPendingDeepLinks.add(toSend.get(j));
+                    }
+                }
+                return;
+            }
         }
     }
 

@@ -43,8 +43,8 @@ try {
     if ($Install) {
         Write-Host "==> Installing via adb..." -ForegroundColor Cyan
         & adb install -r $apk
-        & adb reverse tcp:42891 tcp:42891
-        Write-Host "==> Installed & USB reverse port 42891 forwarded!" -ForegroundColor Green
+        & adb reverse tcp:43827 tcp:43827
+        Write-Host "==> Installed & USB reverse port 43827 forwarded!" -ForegroundColor Green
     }
 } finally {
     Pop-Location

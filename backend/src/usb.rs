@@ -6,7 +6,8 @@ use tokio::process::Command;
 pub const PORT: u16 = 43827;
 pub const ORIGIN: &str = "http://127.0.0.1:43827";
 const SOCKET: &str = "tcp:43827";
-const PACKAGES: [&str; 2] = [
+const PACKAGES: [&str; 3] = [
+    "dev.velum.mobile",
     "com.velumix.musecode.phone",
     "com.velumix.musecode.phone.debug",
 ];
@@ -178,21 +179,43 @@ pub async fn connect(serial: &str) -> Result<(), String> {
 }
 
 pub async fn open(serial: &str, package: &str, url: &str) -> Result<(), String> {
-    let component = format!("{package}/com.velumix.musecode.phone.MainActivity");
-    let output = run(&[
-        "-s",
-        serial,
-        "shell",
-        "am",
-        "start",
-        "-W",
-        "-n",
-        &component,
-        "--es",
-        "muse_usb_url",
-        url,
-    ])
-    .await?;
+    let output = if package == "dev.velum.mobile" {
+        let component = format!("{package}/dev.gpui.mobile.GpuiActivity");
+        run(&[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-a",
+            "android.intent.action.VIEW",
+            "-n",
+            &component,
+            "-d",
+            url,
+            "--es",
+            "muse_usb_url",
+            url,
+        ])
+        .await?
+    } else {
+        let component = format!("{package}/com.velumix.musecode.phone.MainActivity");
+        run(&[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-n",
+            &component,
+            "--es",
+            "muse_usb_url",
+            url,
+        ])
+        .await?
+    };
     if output.contains("Error:") {
         return Err("Could not open VelumCode. Install the latest APK on this phone.".into());
     }

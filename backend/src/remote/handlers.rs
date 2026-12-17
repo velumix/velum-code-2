@@ -502,6 +502,494 @@ pub(super) async fn self_improve_reflect(
     Ok(Json(out))
 }
 
+#[derive(Default, Deserialize)]
+pub(super) struct BeadsQuery {
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+fn clean_opt(value: Option<String>) -> Option<String> {
+    let trimmed = value?.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn require_field(value: Option<String>, message: &str) -> Result<String, ApiError> {
+    clean_opt(value).ok_or_else(|| bad(message))
+}
+
+fn resolve_beads_workspace(
+    app: &crate::AppHandle,
+    requested: Option<&str>,
+) -> Result<String, ApiError> {
+    let raw = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => path.to_owned(),
+        None => app
+            .state::<SessionLog>()
+            .summaries()
+            .into_iter()
+            .find(|s| !s.workspace.trim().is_empty())
+            .map(|s| s.workspace)
+            .ok_or_else(|| bad("Select a workspace or open a session first."))?,
+    };
+    let canon = clean_existing_dir(&raw)
+        .ok_or_else(|| bad("Workspace folder was not found on your desktop."))?;
+    let roots = allowed_browse_roots(app);
+    if !path_within_roots(&canon, &roots) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Workspace access is limited to your user project folders.".into(),
+        ));
+    }
+    Ok(strip_verbatim(&canon))
+}
+
+pub(super) async fn beads_get(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<BeadsQuery>,
+) -> ApiResult {
+    authenticate(&state, &headers, false)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let ws = resolve_beads_workspace(&app, query.workspace.as_deref())?;
+    let payload = crate::async_runtime::spawn_blocking(move || -> Result<Value, String> {
+        let ws_path = std::path::Path::new(&ws);
+        let snapshot = crate::beads::snapshot(ws_path)?;
+        let policy = crate::headless::beads_policy_snapshot(&app);
+        let convoy = crate::convoy_runner::status(&app, &ws);
+        let waves = crate::convoy_runner::dag_waves_for_workspace_with_app(&app, ws_path, None)?;
+        Ok(json!({
+            "workspace": ws,
+            "snapshot": snapshot,
+            "policy": policy,
+            "convoy": convoy,
+            "waves": waves,
+        }))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+pub(super) struct BeadsActionBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    action: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    priority: Option<u8>,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    labels: Option<Vec<String>>,
+    #[serde(default)]
+    blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    from_agent: Option<String>,
+    #[serde(default)]
+    to_agent: Option<String>,
+    #[serde(default)]
+    to_role: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    burn: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    pin_target: Option<bool>,
+    #[serde(default)]
+    send_mail: Option<bool>,
+    #[serde(default)]
+    mail_id: Option<String>,
+    #[serde(default)]
+    assignee: Option<String>,
+}
+
+enum ValidatedBeadsAction {
+    Create {
+        input: crate::beads::CreateBeadInput,
+    },
+    Claim {
+        id: String,
+        agent: String,
+    },
+    Close {
+        id: String,
+        summary: Option<String>,
+        burn: bool,
+    },
+    Release {
+        id: String,
+        agent: Option<String>,
+    },
+    Handoff {
+        id: String,
+        from_agent: Option<String>,
+        to_agent: String,
+        to_role: Option<String>,
+        note: String,
+        reason: String,
+        pin_target: bool,
+        send_mail: bool,
+    },
+    Escalate {
+        id: String,
+        from_agent: Option<String>,
+        note: String,
+    },
+    Assign {
+        id: String,
+        assignee: Option<String>,
+    },
+    AckMail {
+        mail_id: String,
+    },
+}
+
+fn parse_beads_action(body: BeadsActionBody) -> Result<ValidatedBeadsAction, ApiError> {
+    let action = body.action.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "create" => {
+            let title = require_field(body.title, "Bead title is required.")?;
+            if title.chars().count() > 500 {
+                return Err(bad("Bead title must be at most 500 characters."));
+            }
+            let kind = crate::beads::BeadKind::parse(body.kind.as_deref().unwrap_or("task"))
+                .map_err(bad)?;
+            let priority = body.priority.unwrap_or(2).min(4);
+            let description = body
+                .description
+                .or(body.note)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            Ok(ValidatedBeadsAction::Create {
+                input: crate::beads::CreateBeadInput {
+                    title,
+                    description,
+                    kind,
+                    priority,
+                    parent_id: clean_opt(body.parent_id),
+                    labels: body.labels.unwrap_or_default(),
+                    blocked_by: body.blocked_by.unwrap_or_default(),
+                },
+            })
+        }
+        "claim" => {
+            let id = require_field(body.id, "Bead id is required.")?;
+            let agent = clean_opt(body.agent)
+                .or_else(|| clean_opt(body.assignee))
+                .or_else(|| clean_opt(body.to_agent))
+                .or_else(|| clean_opt(body.from_agent))
+                .unwrap_or_else(|| "user".into());
+            Ok(ValidatedBeadsAction::Claim { id, agent })
+        }
+        "close" => {
+            let id = require_field(body.id, "Bead id is required.")?;
+            let summary = clean_opt(body.summary).or_else(|| clean_opt(body.note));
+            Ok(ValidatedBeadsAction::Close {
+                id,
+                summary,
+                burn: body.burn.unwrap_or(false),
+            })
+        }
+        "release" => {
+            let id = require_field(body.id, "Bead id is required.")?;
+            let agent = clean_opt(body.agent).or_else(|| clean_opt(body.from_agent));
+            Ok(ValidatedBeadsAction::Release { id, agent })
+        }
+        "handoff" => {
+            let id = require_field(body.id, "Bead id is required.")?;
+            let to_agent = clean_opt(body.to_agent)
+                .or_else(|| clean_opt(body.assignee))
+                .ok_or_else(|| bad("Target agent (to_agent) is required for handoff."))?;
+            let from_agent = clean_opt(body.from_agent).or_else(|| clean_opt(body.agent));
+            let to_role = clean_opt(body.to_role);
+            let note = body.note.unwrap_or_default().trim().to_owned();
+            let reason = clean_opt(body.reason).unwrap_or_else(|| "manual_handoff".into());
+            Ok(ValidatedBeadsAction::Handoff {
+                id,
+                from_agent,
+                to_agent,
+                to_role,
+                note,
+                reason,
+                pin_target: body.pin_target.unwrap_or(false),
+                send_mail: body.send_mail.unwrap_or(true),
+            })
+        }
+        "escalate" => {
+            let id = require_field(body.id, "Bead id is required.")?;
+            let from_agent = clean_opt(body.from_agent).or_else(|| clean_opt(body.agent));
+            let note = body.note.unwrap_or_default().trim().to_owned();
+            Ok(ValidatedBeadsAction::Escalate {
+                id,
+                from_agent,
+                note,
+            })
+        }
+        "assign" => {
+            let id = require_field(body.id, "Bead id is required.")?;
+            let assignee = clean_opt(body.assignee).or_else(|| clean_opt(body.to_agent));
+            Ok(ValidatedBeadsAction::Assign { id, assignee })
+        }
+        "ack_mail" => {
+            let mail_id = clean_opt(body.mail_id)
+                .or_else(|| clean_opt(body.id))
+                .ok_or_else(|| bad("Mail id (mail_id) is required."))?;
+            Ok(ValidatedBeadsAction::AckMail { mail_id })
+        }
+        other => Err(bad(format!("Unknown beads action `{other}`."))),
+    }
+}
+
+fn execute_beads_action(
+    app: Option<&crate::AppHandle>,
+    workspace: &str,
+    action: ValidatedBeadsAction,
+) -> Result<Value, String> {
+    let ws_path = std::path::Path::new(workspace);
+    match action {
+        ValidatedBeadsAction::Create { input } => {
+            let bead = crate::beads::create_bead(ws_path, input)?;
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        ValidatedBeadsAction::Claim { id, agent } => {
+            let bead = crate::beads::claim_bead(ws_path, &id, &agent)?;
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        ValidatedBeadsAction::Close { id, summary, burn } => {
+            crate::beads::close_bead(ws_path, &id, summary.as_deref(), burn)
+        }
+        ValidatedBeadsAction::Release { id, agent } => {
+            let bead = crate::beads::release_bead(ws_path, &id)?;
+            if let Some(clean_agent) = agent.as_deref() {
+                let _ = crate::beads::clear_hook(ws_path, clean_agent);
+            }
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        ValidatedBeadsAction::Handoff {
+            id,
+            from_agent,
+            to_agent,
+            to_role,
+            note,
+            reason,
+            pin_target,
+            send_mail,
+        } => {
+            let bead = crate::beads::handoff_bead(
+                ws_path,
+                &id,
+                from_agent.as_deref(),
+                &to_agent,
+                to_role.as_deref(),
+                &note,
+                &reason,
+                pin_target,
+                send_mail,
+            )?;
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        ValidatedBeadsAction::Escalate { id, from_agent, note } => {
+            let app = app.ok_or_else(|| "Desktop unavailable.".to_owned())?;
+            crate::headless::beads_escalate(app, workspace, &id, from_agent.as_deref(), &note)
+        }
+        ValidatedBeadsAction::Assign { id, assignee } => {
+            let bead = crate::beads::assign_bead(ws_path, &id, assignee.as_deref())?;
+            serde_json::to_value(bead).map_err(|e| e.to_string())
+        }
+        ValidatedBeadsAction::AckMail { mail_id } => {
+            let acked = crate::beads::ack_mail(ws_path, &mail_id)?;
+            Ok(json!({ "id": mail_id, "acked": acked }))
+        }
+    }
+}
+
+pub(super) async fn beads_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(mut body): Json<BeadsActionBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let requested_ws = body.workspace.take();
+    let validated = parse_beads_action(body)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let ws = resolve_beads_workspace(&app, requested_ws.as_deref())?;
+    let core = state.core.clone();
+    let result = crate::async_runtime::spawn_blocking(move || -> Result<Value, String> {
+        let val = execute_beads_action(Some(&app), &ws, validated)?;
+        crate::convoy_runner::emit_beads_changed(&app, &ws);
+        core.notify();
+        Ok(val)
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "result": result })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct BeadsConvoyBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    action: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    convoy_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    max_parallel: Option<usize>,
+    #[serde(default)]
+    isolate_worktrees: Option<bool>,
+    #[serde(default)]
+    auto_close: Option<bool>,
+}
+
+enum ValidatedConvoyAction {
+    Start {
+        convoy_id: Option<String>,
+        provider: String,
+        max_parallel: usize,
+        isolate_worktrees: bool,
+        auto_close: bool,
+    },
+    Pause,
+    Resume,
+    Stop,
+    Enqueue {
+        message: String,
+        convoy_id: Option<String>,
+        provider: String,
+        max_parallel: usize,
+        isolate_worktrees: bool,
+        auto_close: bool,
+    },
+}
+
+fn parse_convoy_action(body: BeadsConvoyBody) -> Result<ValidatedConvoyAction, ApiError> {
+    let action = body.action.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "start" => Ok(ValidatedConvoyAction::Start {
+            convoy_id: clean_opt(body.convoy_id),
+            provider: body.provider.unwrap_or_default(),
+            max_parallel: body.max_parallel.unwrap_or(2),
+            isolate_worktrees: body.isolate_worktrees.unwrap_or(true),
+            auto_close: body.auto_close.unwrap_or(true),
+        }),
+        "pause" => Ok(ValidatedConvoyAction::Pause),
+        "resume" => Ok(ValidatedConvoyAction::Resume),
+        "stop" => Ok(ValidatedConvoyAction::Stop),
+        "enqueue" => {
+            let message = require_field(body.message, "Dispatch message is required.")?;
+            if message.chars().count() > 8_000 {
+                return Err(bad("Send between 1 and 8,000 characters."));
+            }
+            Ok(ValidatedConvoyAction::Enqueue {
+                message,
+                convoy_id: clean_opt(body.convoy_id),
+                provider: body.provider.unwrap_or_default(),
+                max_parallel: body.max_parallel.unwrap_or(2),
+                isolate_worktrees: body.isolate_worktrees.unwrap_or(true),
+                auto_close: body.auto_close.unwrap_or(true),
+            })
+        }
+        other => Err(bad(format!("Unknown convoy action `{other}`."))),
+    }
+}
+
+pub(super) async fn beads_convoy(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(mut body): Json<BeadsConvoyBody>,
+) -> ApiResult {
+    authenticate(&state, &headers, true)?;
+    let requested_ws = body.workspace.take();
+    let validated = parse_convoy_action(body)?;
+    let app = state.app.ok_or_else(|| bad("Desktop unavailable."))?;
+    let ws = resolve_beads_workspace(&app, requested_ws.as_deref())?;
+    let core = state.core.clone();
+    let payload = crate::async_runtime::spawn_blocking(move || -> Result<Value, String> {
+        let out = match validated {
+            ValidatedConvoyAction::Start {
+                convoy_id,
+                provider,
+                max_parallel,
+                isolate_worktrees,
+                auto_close,
+            } => {
+                let req = crate::convoy_runner::ConvoyStartRequest {
+                    workspace: ws.clone(),
+                    convoy_id,
+                    provider,
+                    options: crate::provider_models::RunOptions::default(),
+                    max_parallel,
+                    isolate_worktrees,
+                    auto_close,
+                    triad_routing: None,
+                };
+                let view = crate::convoy_runner::start(&app, req)?;
+                json!({ "ok": true, "convoy": view })
+            }
+            ValidatedConvoyAction::Pause => {
+                let view = crate::convoy_runner::pause(&app, &ws)?;
+                json!({ "ok": true, "convoy": view })
+            }
+            ValidatedConvoyAction::Resume => {
+                let view = crate::convoy_runner::resume(&app, &ws)?;
+                json!({ "ok": true, "convoy": view })
+            }
+            ValidatedConvoyAction::Stop => {
+                let view = crate::convoy_runner::stop(&app, &ws)?;
+                json!({ "ok": true, "convoy": view })
+            }
+            ValidatedConvoyAction::Enqueue {
+                message,
+                convoy_id,
+                provider,
+                max_parallel,
+                isolate_worktrees,
+                auto_close,
+            } => {
+                let req = crate::convoy_runner::ConvoyStartRequest {
+                    workspace: ws.clone(),
+                    convoy_id,
+                    provider,
+                    options: crate::provider_models::RunOptions::default(),
+                    max_parallel,
+                    isolate_worktrees,
+                    auto_close,
+                    triad_routing: None,
+                };
+                let warning = crate::headless::beads_convoy_enqueue(&app, req, &message)?;
+                let convoy = crate::convoy_runner::status(&app, &ws);
+                json!({ "ok": true, "convoy": convoy, "warning": warning })
+            }
+        };
+        core.notify();
+        Ok(out)
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
+    Ok(Json(payload))
+}
+
 pub(super) async fn queue(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1394,4 +1882,380 @@ pub(super) async fn asset(uri: axum::http::Uri) -> Response {
         response.headers_mut().insert("content-type", mime);
     }
     response
+}
+
+#[cfg(test)]
+mod beads_tests {
+    use super::*;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn test_state(control: bool, transport: Transport) -> (WebState, String) {
+        let token = remote_auth::secret();
+        let saved = Saved {
+            enabled: transport == Transport::Tailscale,
+            lan_enabled: transport == Transport::Lan,
+            tunnel_enabled: false,
+            devices: vec![Device {
+                id: "phone".into(),
+                name: "Test phone".into(),
+                control,
+                usb: transport == Transport::Usb,
+                lan: transport == Transport::Lan,
+                tunnel: transport == Transport::Tunnel,
+                credential_hash: remote_auth::hash(&token),
+                created_at: remote_auth::now(),
+                expires_at: remote_auth::now() + 60,
+            }],
+        };
+        let (changes, _) = watch::channel(0);
+        let (stop, _stopped) = oneshot::channel();
+        let lan = (transport == Transport::Lan).then(|| LanLink {
+            ip: std::net::Ipv4Addr::new(10, 0, 0, 160),
+            origin: "http://10.0.0.160:43828".into(),
+            _stop: stop,
+        });
+        let test_id = uuid::Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("beads-remote-{test_id}.json"));
+        let core = Arc::new(Core {
+            inner: Mutex::new(Inner {
+                auth: Auth::new(saved),
+                origin: (transport == Transport::Tailscale)
+                    .then(|| "https://desktop.test.ts.net:8443".into()),
+                server: None,
+                serve: None,
+                tailscale: tailscale::Status::default(),
+                error: None,
+                usb: None,
+                usb_paused: false,
+                lan,
+                lan_status: lan::Status::default(),
+                lan_error: None,
+                tunnel: None,
+                tunnel_status: tunnel::Status::default(),
+                tunnel_error: None,
+                pushed_tunnel: None,
+            }),
+            changes,
+            operation: tokio::sync::Mutex::new(()),
+            path,
+        });
+        (
+            WebState {
+                core,
+                app: None,
+                transport,
+            },
+            token,
+        )
+    }
+
+    fn build_request(
+        transport: Transport,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Request<Body> {
+        let (host, origin) = match transport {
+            Transport::Lan => ("10.0.0.160:43828", "http://10.0.0.160:43828"),
+            _ => ("desktop.test.ts.net:8443", "https://desktop.test.ts.net:8443"),
+        };
+        let mut req = Request::builder().uri(path).header("host", host);
+        if let Some(tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        if let Some(json_body) = body {
+            req.method("POST")
+                .header("origin", origin)
+                .header("x-muse-request", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(json_body.to_string()))
+                .unwrap()
+        } else {
+            req.body(Body::empty()).unwrap()
+        }
+    }
+
+    async fn response_json(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn beads_endpoints_enforce_authentication_and_control() {
+        let (full_state, full_token) = test_state(true, Transport::Tailscale);
+        let (view_state, view_token) = test_state(false, Transport::Tailscale);
+        let (lan_state, lan_token) = test_state(true, Transport::Lan);
+
+        // Unauthenticated requests must be rejected with 401.
+        for (path, body) in [
+            ("/api/beads", None),
+            ("/api/beads/action", Some(json!({"action": "create", "title": "t"}))),
+            ("/api/beads/convoy", Some(json!({"action": "pause"}))),
+        ] {
+            let resp = router(full_state.clone())
+                .oneshot(build_request(Transport::Tailscale, path, None, body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path {path}");
+        }
+
+        // View-only device can reach GET /api/beads (past auth)
+        // but is forbidden on mutating endpoints.
+        let resp = router(view_state.clone())
+            .oneshot(build_request(
+                Transport::Tailscale,
+                "/api/beads",
+                Some(&view_token),
+                None,
+            ))
+            .await
+            .unwrap();
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "Desktop unavailable.");
+
+        for (path, payload) in [
+            ("/api/beads/action", json!({"action": "create", "title": "x"})),
+            ("/api/beads/convoy", json!({"action": "start"})),
+        ] {
+            let resp = router(view_state.clone())
+                .oneshot(build_request(
+                    Transport::Tailscale,
+                    path,
+                    Some(&view_token),
+                    Some(payload.clone()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "view-only {path}");
+
+            let lan_resp = router(lan_state.clone())
+                .oneshot(build_request(
+                    Transport::Lan,
+                    path,
+                    Some(&lan_token),
+                    Some(payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(lan_resp.status(), StatusCode::FORBIDDEN, "lan {path}");
+        }
+
+        // Full-control device passes auth on mutating endpoints.
+        let resp = router(full_state)
+            .oneshot(build_request(
+                Transport::Tailscale,
+                "/api/beads/convoy",
+                Some(&full_token),
+                Some(json!({"action": "pause"})),
+            ))
+            .await
+            .unwrap();
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "Desktop unavailable.");
+    }
+
+    async fn assert_bad_request(
+        state: &WebState,
+        token: &str,
+        path: &str,
+        payload: Value,
+        expected_substr: &str,
+    ) {
+        let resp = router(state.clone())
+            .oneshot(build_request(
+                Transport::Tailscale,
+                path,
+                Some(token),
+                Some(payload.clone()),
+            ))
+            .await
+            .unwrap();
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {payload}");
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(msg.contains(expected_substr), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn beads_action_and_convoy_validate_payloads() {
+        let (state, token) = test_state(true, Transport::Tailscale);
+
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/action",
+            json!({"action": "delete_everything"}),
+            "Unknown beads action",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/action",
+            json!({"action": "create", "title": "   "}),
+            "Bead title is required",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/action",
+            json!({"action": "create", "title": "ok", "kind": "banana"}),
+            "Unknown bead kind",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/action",
+            json!({"action": "claim"}),
+            "Bead id is required",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/action",
+            json!({"action": "handoff", "id": "vb-1"}),
+            "Target agent (to_agent) is required",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/action",
+            json!({"action": "ack_mail"}),
+            "Mail id (mail_id) is required",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/convoy",
+            json!({"action": "explode"}),
+            "Unknown convoy action",
+        )
+        .await;
+        assert_bad_request(
+            &state,
+            &token,
+            "/api/beads/convoy",
+            json!({"action": "enqueue", "message": "   "}),
+            "Dispatch message is required",
+        )
+        .await;
+    }
+
+    fn run_action(ws: &str, payload: Value) -> Value {
+        let body: BeadsActionBody = serde_json::from_value(payload).unwrap();
+        let parsed = parse_beads_action(body).unwrap();
+        execute_beads_action(None, ws, parsed).unwrap()
+    }
+
+    #[test]
+    fn beads_action_execution_supports_full_lifecycle() {
+        let run_id = uuid::Uuid::new_v4();
+        let ws_dir = std::env::temp_dir().join(format!("velum-beads-exec-{run_id}"));
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws = ws_dir.to_string_lossy().into_owned();
+
+        // 1. Create
+        let created = run_action(
+            &ws,
+            json!({
+                "action": "create",
+                "title": "Mobile beads smoke",
+                "kind": "feature",
+                "priority": 1
+            }),
+        );
+        let bead_id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["kind"], "feature");
+        assert_eq!(created["priority"], 1);
+
+        // 2. Assign
+        let assigned = run_action(
+            &ws,
+            json!({
+                "action": "assign",
+                "id": bead_id,
+                "assignee": "antigravity"
+            }),
+        );
+        assert_eq!(assigned["assignee"], "antigravity");
+
+        // 3. Claim
+        let claimed = run_action(
+            &ws,
+            json!({
+                "action": "claim",
+                "id": bead_id,
+                "assignee": "antigravity"
+            }),
+        );
+        assert_eq!(claimed["status"], "in_progress");
+
+        // 4. Handoff (defaults send_mail = true)
+        let handoff_body: BeadsActionBody = serde_json::from_value(json!({
+            "action": "handoff",
+            "id": bead_id,
+            "from_agent": "antigravity",
+            "to_agent": "codex",
+            "to_role": "architect",
+            "note": "Review security boundary"
+        }))
+        .unwrap();
+        let handoff_action = parse_beads_action(handoff_body).unwrap();
+        let ValidatedBeadsAction::Handoff { send_mail, .. } = &handoff_action else {
+            panic!("expected handoff action");
+        };
+        assert!(*send_mail);
+        let handed = execute_beads_action(None, &ws, handoff_action).unwrap();
+        assert_eq!(handed["assignee"], "codex");
+
+        // 5. Ack generated mail
+        let snap = crate::beads::snapshot(&ws_dir).unwrap();
+        let mail_id = snap["mail"][0]["id"]
+            .as_str()
+            .expect("handoff should send mail by default")
+            .to_owned();
+        let acked = run_action(
+            &ws,
+            json!({
+                "action": "ack_mail",
+                "mail_id": mail_id
+            }),
+        );
+        assert_eq!(acked["acked"], true);
+
+        // 6. Release
+        let released = run_action(
+            &ws,
+            json!({
+                "action": "release",
+                "id": bead_id
+            }),
+        );
+        assert_eq!(released["status"], "open");
+
+        // 7. Close
+        let closed = run_action(
+            &ws,
+            json!({
+                "action": "close",
+                "id": bead_id,
+                "note": "Verified end to end"
+            }),
+        );
+        assert_eq!(closed["status"], "closed");
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
 }
