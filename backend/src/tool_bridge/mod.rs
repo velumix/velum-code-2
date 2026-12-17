@@ -429,9 +429,10 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
     if scope.revoked.load(Ordering::Relaxed) || !scope.permissions.enabled || !current.enabled {
         return false;
     }
-    // Bot-initiated Team Room replies (depth > 0) are strictly read-only so
-    // untrusted room chatter cannot escalate into file deletion, browser/native
-    // control, Colab execution, or unbounded swarm spawning.
+    // Bot-initiated and external-gateway Team Room replies (depth > 0) are
+    // strictly read-only so untrusted room or external chatter cannot escalate
+    // into file deletion, browser/native control, Colab execution, outbound
+    // messages, routines, mutations, or unbounded subagent/swarm spawning.
     if crate::team::reply_depth(&scope.session).is_some_and(|d| d > 0)
         && (matches!(
             name,
@@ -442,6 +443,16 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
                 | "run_swarm"
                 | "list_swarm_providers"
                 | "swarm_board"
+                | "subagent"
+                | "email_send"
+                | "email_modify"
+                | "gateway_send"
+                | "routine_create"
+                | "routine_run"
+                | "skill_manage"
+                | "market_install"
+                | "beads_manage"
+                | "beads_convoy"
         ) || name.starts_with("browser_")
             || name.starts_with("colab_"))
     {
@@ -468,6 +479,7 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
                 | "colab_notebook_run_cell"
                 | "delegate_task"
                 | "run_swarm"
+                | "subagent"
         )
     {
         return false;
@@ -880,42 +892,144 @@ fn dispatch(inner: &Inner, scope: &Scope, request: &Value) -> Result<Value, Stri
     }
 }
 
+const MAX_SCHEMA_DEPTH: usize = 16;
+
 fn validate_arguments(args: &Value, schema: &Value) -> Result<(), String> {
-    let object = args
-        .as_object()
-        .ok_or("Tool arguments must be an object.")?;
-    let props = schema["properties"]
-        .as_object()
-        .ok_or("Tool schema is missing properties.")?;
-    for key in schema["required"].as_array().cloned().unwrap_or_default() {
-        if !object.contains_key(key.as_str().unwrap_or_default()) {
-            return Err(format!("Missing required argument: {key}"));
+    if !args.is_object() {
+        return Err("Tool arguments must be an object.".into());
+    }
+    if !schema["properties"].is_object() {
+        return Err("Tool schema is missing properties.".into());
+    }
+    validate_object("", args, schema, 0)
+}
+
+fn validate_object(path: &str, value: &Value, spec: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!("Argument nesting too deep: {path}"));
+    }
+    let object = value.as_object().ok_or_else(|| {
+        if path.is_empty() {
+            "Tool arguments must be an object.".to_string()
+        } else {
+            format!("Invalid argument: {path}")
+        }
+    })?;
+    let props = spec.get("properties").and_then(Value::as_object);
+    if let Some(required) = spec.get("required").and_then(Value::as_array) {
+        for key in required {
+            let key_str = key.as_str().unwrap_or_default();
+            if !object.contains_key(key_str) {
+                let full_key = if path.is_empty() {
+                    key_str.to_string()
+                } else {
+                    format!("{path}.{key_str}")
+                };
+                return Err(format!("Missing required argument: {full_key}"));
+            }
         }
     }
-    for (key, value) in object {
-        let spec = props
-            .get(key)
-            .ok_or_else(|| format!("Unknown argument: {key}"))?;
-        let valid = match spec["type"].as_str() {
-            Some("string") => {
-                let max_len = spec["maxLength"].as_u64().unwrap_or(16000) as usize;
-                value.as_str().is_some_and(|s| s.len() <= max_len)
-            }
-            Some("boolean") => value.is_boolean(),
-            Some("integer") => value.as_u64().is_some_and(|n| {
-                spec["minimum"].as_u64().is_none_or(|min| n >= min)
-                    && spec["maximum"].as_u64().is_none_or(|max| n <= max)
-            }),
-            _ => true,
+    let additional = spec.get("additionalProperties");
+    for (key, val) in object {
+        let full_key = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
         };
-        if !valid
-            || spec
-                .get("enum")
-                .and_then(|v| v.as_array())
-                .is_some_and(|allowed| !allowed.contains(value))
-        {
-            return Err(format!("Invalid argument: {key}"));
+        if let Some(prop_spec) = props.and_then(|p| p.get(key)) {
+            validate_value(&full_key, val, prop_spec, depth + 1)?;
+        } else {
+            match additional {
+                Some(Value::Bool(false)) => {
+                    return Err(format!("Unknown argument: {full_key}"));
+                }
+                Some(ap_spec) if ap_spec.is_object() => {
+                    validate_value(&full_key, val, ap_spec, depth + 1)?;
+                }
+                _ => {}
+            }
         }
+    }
+    Ok(())
+}
+
+fn validate_value(path: &str, value: &Value, spec: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!("Argument nesting too deep: {path}"));
+    }
+    match spec["type"].as_str() {
+        Some("string") => {
+            let max_len = spec["maxLength"].as_u64().unwrap_or(16000) as usize;
+            let min_len = spec["minLength"].as_u64().unwrap_or(0) as usize;
+            let Some(s) = value.as_str() else {
+                return Err(format!("Invalid argument: {path}"));
+            };
+            if s.len() < min_len || s.len() > max_len {
+                return Err(format!("Invalid argument: {path}"));
+            }
+        }
+        Some("boolean") => {
+            if !value.is_boolean() {
+                return Err(format!("Invalid argument: {path}"));
+            }
+        }
+        Some("integer") => {
+            let valid = value.as_i64().is_some_and(|n| {
+                spec["minimum"].as_i64().is_none_or(|min| n >= min)
+                    && spec["maximum"].as_i64().is_none_or(|max| n <= max)
+            });
+            if !valid {
+                return Err(format!("Invalid argument: {path}"));
+            }
+        }
+        Some("number") => {
+            let valid = value.as_f64().is_some_and(|n| {
+                n.is_finite()
+                    && spec["minimum"].as_f64().is_none_or(|min| n >= min)
+                    && spec["maximum"].as_f64().is_none_or(|max| n <= max)
+            });
+            if !valid {
+                return Err(format!("Invalid argument: {path}"));
+            }
+        }
+        Some("array") => {
+            let Some(arr) = value.as_array() else {
+                return Err(format!("Invalid argument: {path}"));
+            };
+            if let Some(max_items) = spec["maxItems"].as_u64() {
+                if arr.len() > max_items as usize {
+                    return Err(format!("Invalid argument: {path}"));
+                }
+            }
+            if let Some(min_items) = spec["minItems"].as_u64() {
+                if arr.len() < min_items as usize {
+                    return Err(format!("Invalid argument: {path}"));
+                }
+            }
+            if spec["uniqueItems"].as_bool() == Some(true) {
+                for (i, item) in arr.iter().enumerate() {
+                    if arr[i + 1..].contains(item) {
+                        return Err(format!("Invalid argument: {path}"));
+                    }
+                }
+            }
+            if let Some(item_spec) = spec.get("items").filter(|s| s.is_object()) {
+                for (idx, item) in arr.iter().enumerate() {
+                    validate_value(&format!("{path}[{idx}]"), item, item_spec, depth + 1)?;
+                }
+            }
+        }
+        Some("object") => {
+            validate_object(path, value, spec, depth)?;
+        }
+        _ => {}
+    }
+    if spec
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|allowed| !allowed.contains(value))
+    {
+        return Err(format!("Invalid argument: {path}"));
     }
     Ok(())
 }
@@ -2604,6 +2718,134 @@ mod connection_evidence_tests {
                 .as_array()
                 .expect("pane enum");
             assert!(panes.iter().any(|v| v.as_str() == Some("email")));
+        }
+    }
+
+    fn test_scope(workspace: PathBuf, session: &str, perms: &Permissions) -> Scope {
+        Scope {
+            workspace,
+            bot: None,
+            session: session.into(),
+            agent_id: "test".into(),
+            team_posts: std::sync::atomic::AtomicUsize::new(0),
+            shared_vault: false,
+            permissions: perms.clone(),
+            revoked: AtomicBool::new(false),
+            measurement: Arc::new(Mutex::new(Measurement::default())),
+            started: Mutex::new(Instant::now()),
+            searches: Mutex::new(HashMap::new()),
+            steer_inbox: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[test]
+    fn validate_arguments_supports_negative_integers_numbers_and_recursive_schemas() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "delta": {"type": "integer", "minimum": -1200, "maximum": 1200},
+                "scale": {"type": "number", "minimum": -10.5, "maximum": 10.5},
+                "actions": {
+                    "type": "array",
+                    "maxItems": 2,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"enum": ["scroll", "click"]},
+                            "delta_y": {"type": "integer", "minimum": -4000, "maximum": 4000}
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }
+                },
+                "meta": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["delta"],
+            "additionalProperties": false
+        });
+
+        // Negative integer scroll delta, negative float, and nested array objects pass.
+        let valid_args = json!({
+            "delta": -360,
+            "scale": -2.5,
+            "actions": [
+                {"action": "scroll", "delta_y": -500},
+                {"action": "click"}
+            ],
+            "meta": {"name": "ok"}
+        });
+        assert!(validate_arguments(&valid_args, &schema).is_ok());
+
+        // Invalid integers, numbers, maxItems, required fields, and unknown keys fail.
+        for bad in [
+            json!({"delta": -1201}),
+            json!({"delta": 1201}),
+            json!({"delta": 1.5}),
+            json!({"delta": 0, "scale": 10.6}),
+            json!({"delta": 0, "scale": "bad"}),
+            json!({
+                "delta": 0,
+                "actions": [
+                    {"action": "click"},
+                    {"action": "click"},
+                    {"action": "click"}
+                ]
+            }),
+            json!({"delta": 0, "actions": [{"delta_y": -100}]}),
+            json!({"delta": 0, "actions": [{"action": "scroll", "delta_y": -5000}]}),
+            json!({"delta": 0, "actions": [{"action": "click", "extra": true}]}),
+            json!({"delta": 0, "meta": {}}),
+            json!({"delta": 0, "meta": {"name": "ok", "extra": 1}}),
+        ] {
+            assert!(validate_arguments(&bad, &schema).is_err());
+        }
+    }
+
+    #[test]
+    fn depth_one_blocks_mutating_and_outbound_tools_and_profile_root_blocks_subagent() {
+        let perms = Permissions::default();
+        let depth1 = test_scope(PathBuf::from("."), "team-reply-1-abc", &perms);
+        for blocked in [
+            "delete_file",
+            "email_send",
+            "email_modify",
+            "gateway_send",
+            "subagent",
+            "routine_create",
+            "routine_run",
+            "skill_manage",
+            "market_install",
+            "beads_manage",
+            "beads_convoy",
+            "delegate_task",
+            "run_swarm",
+            "browser_open",
+            "colab_exec",
+        ] {
+            assert!(!allowed(&depth1, &perms, blocked), "blocked: {blocked}");
+        }
+        // Read-only tools remain available at depth=1.
+        for read_only in ["email_list", "email_read", "inspect_file", "git_status"] {
+            assert!(allowed(&depth1, &perms, read_only), "allowed: {read_only}");
+        }
+
+        // Depth 0 interactive turns retain those tools when enabled.
+        let depth0 = test_scope(PathBuf::from("."), "team-reply-0-abc", &perms);
+        assert!(allowed(&depth0, &perms, "email_send"));
+        assert!(allowed(&depth0, &perms, "delete_file"));
+
+        // Profile root must also block subagent.
+        let home = crate::pty::home_dir();
+        if crate::workspace_access::is_profile_root(&home) {
+            let root_scope = test_scope(home, "", &perms);
+            assert!(!allowed(&root_scope, &perms, "subagent"));
         }
     }
 }

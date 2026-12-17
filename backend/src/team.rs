@@ -442,7 +442,10 @@ pub fn record(
         .is_ok()
     {
         changed(app);
-        if !author_id.starts_with("telegram:") && !author_id.starts_with("webhook:") {
+        if !author_id.starts_with("telegram:")
+            && !author_id.starts_with("webhook:")
+            && !author_id.starts_with("email:")
+        {
             if let Some(gw) = app.try_state::<crate::gateways::GatewayState>() {
                 gw.mirror_team_message(workspace, author_name, text.trim());
             }
@@ -727,7 +730,10 @@ fn try_wake(
     if !target.enabled {
         return Err("it is turned off.".into());
     }
-    if depth > 0 && !target.allow_handoffs {
+    let is_external_gateway = asker_id.starts_with("webhook:")
+        || asker_id.starts_with("telegram:")
+        || asker_id.starts_with("email:");
+    if depth > 0 && !is_external_gateway && !target.allow_handoffs {
         return Err("its teammate setting is off.".into());
     }
     if app.state::<Store>().rate_limited(&room, &target.id) {
@@ -764,6 +770,8 @@ fn try_wake(
     changed(app);
     let scope = if depth == 0 {
         "If the user asked for work, do it when it is quick, or plan it on the board (create/assign cards, delegate) and say who is doing what. Board actions follow your normal interactive rules."
+    } else if is_external_gateway {
+        "This external gateway reply turn is strictly read-only and cannot change the board, delete files, or trigger external side effects. Summarize or recommend next steps for the user instead."
     } else {
         "This bot-to-bot reply turn is strictly read-only and cannot change the board or files. If work is needed, say who should do it; to pull in another teammate, use an `ask` action or the team_post tool."
     };
@@ -890,7 +898,10 @@ pub fn finish_reply(app: &crate::AppHandle, session_id: &str, status: &str, answ
     };
     let text = visible_reply(answer);
     if status == "completed" && !text.is_empty() {
-        let mentions = if reply.asker_id == "user" {
+        let is_external_gateway = reply.asker_id.starts_with("webhook:")
+            || reply.asker_id.starts_with("telegram:")
+            || reply.asker_id.starts_with("email:");
+        let mentions = if reply.asker_id == "user" || is_external_gateway {
             vec![]
         } else {
             vec![reply.asker_id]
