@@ -639,21 +639,44 @@ fn get_json_with(
     token: &str,
     url: &str,
 ) -> Result<Value, String> {
-    let resp = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .map_err(|e| format!("{} request failed: {e}", cfg.provider.label()))?;
-    let status = resp.status();
-    let body = resp.text().map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(format!(
-            "{} HTTP {status}: {}",
-            cfg.provider.label(),
-            body.chars().take(300).collect::<String>()
-        ));
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(200 * attempt));
+        }
+        let resp = match client.get(url).bearer_auth(token).send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("{} request failed: {e}", cfg.provider.label());
+                continue;
+            }
+        };
+        let status = resp.status();
+        let body = match resp.text() {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        if matches!(status.as_u16(), 429 | 502 | 503 | 504) && attempt < 2 {
+            last_err = format!(
+                "{} HTTP {status}: {}",
+                cfg.provider.label(),
+                body.chars().take(300).collect::<String>()
+            );
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "{} HTTP {status}: {}",
+                cfg.provider.label(),
+                body.chars().take(300).collect::<String>()
+            ));
+        }
+        return serde_json::from_str(&body).map_err(|e| e.to_string());
     }
-    serde_json::from_str(&body).map_err(|e| e.to_string())
+    Err(last_err)
 }
 
 fn get_json(cfg: &EmailConfig, token: &str, url: &str) -> Result<Value, String> {

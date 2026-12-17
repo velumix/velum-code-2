@@ -187,3 +187,19 @@ fn browser_form_and_native_shortcuts() {
     drop(browser);
     assert!(!profile.exists(), "test profile must be cleaned");
 }
+
+#[cfg(windows)]
+#[test]
+fn native_windows_fast_rust_enumeration() {
+    let started = Instant::now();
+    let result = native("native_windows", &json!({})).expect("native_windows succeeds");
+    let elapsed = started.elapsed();
+    assert!(
+        result["windows"].is_array(),
+        "expected windows array: {result}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "native_windows should run in pure Rust without PowerShell startup overhead, took {elapsed:?}"
+    );
+}

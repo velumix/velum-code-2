@@ -84,46 +84,68 @@ public static class VelumNative {
     exit 0
   }
   if ($request.tool -ne 'native_input') { throw 'Unsupported desktop operation' }
-  [VelumNative]::Focus($window)
-  Start-Sleep -Milliseconds 150
-  if ([VelumNative]::GetForegroundWindow() -ne $window) { throw 'Windows did not allow focus. Select the window manually and retry.' }
+  if ([VelumNative]::GetForegroundWindow() -ne $window) {
+    [VelumNative]::Focus($window)
+    Start-Sleep -Milliseconds 120
+    if ([VelumNative]::GetForegroundWindow() -ne $window) { throw 'Windows did not allow focus. Select the window manually and retry.' }
+  }
   # Focusing can move/resize a window. Use its current physical pixel rectangle.
   if (-not [VelumNative]::GetWindowRect($window, [ref]$rect)) { throw 'Window bounds unavailable' }
   $width=$rect.Right-$rect.Left; $height=$rect.Bottom-$rect.Top
-  $performed=$false
-  switch ($argsData.action) {
-    'focus' { $performed=$true }
-    'click' {
-      if ($null -eq $argsData.x -or $null -eq $argsData.y -or $argsData.x -lt 0 -or $argsData.y -lt 0 -or $argsData.x -ge $width -or $argsData.y -ge $height) { throw 'Click coordinates leave the selected window' }
-      if (-not [VelumNative]::SetCursorPos($rect.Left+$argsData.x,$rect.Top+$argsData.y)) { throw 'Cursor movement failed' }
-      $performed=[VelumNative]::Click()
+  function Invoke-NativeStep($step) {
+    $ok=$false
+    switch ([string]$step.action) {
+      'focus' { $ok=$true }
+      'wait' {
+        $ms = if ($null -ne $step.wait_ms) { [Math]::Min([Math]::Max([int]$step.wait_ms, 20), 4000) } else { 200 }
+        Start-Sleep -Milliseconds $ms
+        $ok=$true
+      }
+      'click' {
+        if ($null -eq $step.x -or $null -eq $step.y -or $step.x -lt 0 -or $step.y -lt 0 -or $step.x -ge $width -or $step.y -ge $height) { throw 'Click coordinates leave the selected window' }
+        if (-not [VelumNative]::SetCursorPos($rect.Left+$step.x,$rect.Top+$step.y)) { throw 'Cursor movement failed' }
+        $ok=[VelumNative]::Click()
+      }
+      'type' { if ($null -eq $step.text -or $step.text.Length -gt 4000) { throw 'Text input exceeds 4000 characters' };$ok=[VelumNative]::Text([string]$step.text) }
+      'press' {
+        $keys=@{ Enter=13;Tab=9;Escape=27;Backspace=8;ArrowDown=40;ArrowUp=38;ArrowLeft=37;ArrowRight=39;Home=36;End=35;PageUp=33;PageDown=34;Delete=46;Space=32;F5=116;F6=117 }
+        $key=[string]$step.key
+        if ($keys.ContainsKey($key)) { $code=$keys[$key] }
+        elseif ($key -cmatch '^[A-Z0-9]$') { $code=[int][char]$key }
+        else { throw 'Unsupported key' }
+        $modifierKeys=@{ Control=17;Shift=16;Alt=18 }
+        $modifiers=@($step.modifiers | Where-Object { $null -ne $_ })
+        if ($modifiers.Count -gt 3 -or @($modifiers | Select-Object -Unique).Count -ne $modifiers.Count) { throw 'Invalid modifiers' }
+        $codes=@(foreach ($modifier in $modifiers) { if (-not $modifierKeys.ContainsKey([string]$modifier)) { throw 'Unsupported modifier' }; $modifierKeys[[string]$modifier] })
+        $ok=[VelumNative]::Chord($code,[uint16[]]$codes)
+      }
+      'scroll' {
+        if ($null -eq $step.x -or $null -eq $step.y -or $step.x -lt 0 -or $step.y -lt 0 -or $step.x -ge $width -or $step.y -ge $height) { throw 'Scroll coordinates leave the selected window' }
+        if ($null -eq $step.delta -or $step.delta -eq 0 -or [Math]::Abs([double]$step.delta) -gt 1200) { throw 'Scroll delta must be between -1200 and 1200 and nonzero' }
+        if (-not [VelumNative]::SetCursorPos($rect.Left+$step.x,$rect.Top+$step.y)) { throw 'Cursor movement failed' }
+        $ok=[VelumNative]::Scroll([int]$step.delta)
+      }
+      default { throw 'Unsupported input operation' }
     }
-    'type' { if ($null -eq $argsData.text -or $argsData.text.Length -gt 4000) { throw 'Text input exceeds 4000 characters' };$performed=[VelumNative]::Text([string]$argsData.text) }
-    'press' {
-      $keys=@{ Enter=13;Tab=9;Escape=27;Backspace=8;ArrowDown=40;ArrowUp=38;ArrowLeft=37;ArrowRight=39;Home=36;End=35;PageUp=33;PageDown=34;Delete=46;Space=32;F5=116;F6=117 }
-      $key=[string]$argsData.key
-      if ($keys.ContainsKey($key)) { $code=$keys[$key] }
-      elseif ($key -cmatch '^[A-Z0-9]$') { $code=[int][char]$key }
-      else { throw 'Unsupported key' }
-      $modifierKeys=@{ Control=17;Shift=16;Alt=18 }
-      $modifiers=@($argsData.modifiers | Where-Object { $null -ne $_ })
-      if ($modifiers.Count -gt 3 -or @($modifiers | Select-Object -Unique).Count -ne $modifiers.Count) { throw 'Invalid modifiers' }
-      $codes=@(foreach ($modifier in $modifiers) { if (-not $modifierKeys.ContainsKey([string]$modifier)) { throw 'Unsupported modifier' }; $modifierKeys[[string]$modifier] })
-      $performed=[VelumNative]::Chord($code,[uint16[]]$codes)
-    }
-    'scroll' {
-      if ($null -eq $argsData.x -or $null -eq $argsData.y -or $argsData.x -lt 0 -or $argsData.y -lt 0 -or $argsData.x -ge $width -or $argsData.y -ge $height) { throw 'Scroll coordinates leave the selected window' }
-      if ($null -eq $argsData.delta -or $argsData.delta -eq 0 -or [Math]::Abs([double]$argsData.delta) -gt 1200) { throw 'Scroll delta must be between -1200 and 1200 and nonzero' }
-      if (-not [VelumNative]::SetCursorPos($rect.Left+$argsData.x,$rect.Top+$argsData.y)) { throw 'Cursor movement failed' }
-      $performed=[VelumNative]::Scroll([int]$argsData.delta)
-    }
-    default { throw 'Unsupported input operation' }
+    if (-not $ok) { throw 'Windows rejected native input (possibly an elevated or protected window)' }
   }
-  if (-not $performed) { throw 'Windows rejected native input (possibly an elevated or protected window)' }
-  @{ performed=$true; window_id=$windowValue.ToString() } | ConvertTo-Json -Compress
+  $completed = 0
+  if ($argsData.action -eq 'batch') {
+    $steps = @($argsData.steps)
+    if ($steps.Count -lt 1 -or $steps.Count -gt 20) { throw 'Supply 1 to 20 steps for batch' }
+    foreach ($step in $steps) {
+      Invoke-NativeStep $step
+      $completed++
+      Start-Sleep -Milliseconds 40
+    }
+  } else {
+    Invoke-NativeStep $argsData
+    $completed = 1
+  }
+  @{ performed=$true; completed=$completed; window_id=$windowValue.ToString() } | ConvertTo-Json -Compress
 } catch {
   # Do not return raw PowerShell errors, command text or filesystem paths.
-  $safeErrors=@('Invalid window ID','Window is unavailable or minimized','Window bounds unavailable','Window dimensions unavailable or exceed capture limit','Screenshot exceeds 6 MiB','Unsupported desktop operation','Windows did not allow focus. Select the window manually and retry.','Click coordinates leave the selected window','Cursor movement failed','Text input exceeds 4000 characters','Unsupported key','Invalid modifiers','Unsupported modifier','Scroll coordinates leave the selected window','Scroll delta must be between -1200 and 1200 and nonzero','Unsupported input operation','Windows rejected native input (possibly an elevated or protected window)')
+  $safeErrors=@('Invalid window ID','Window is unavailable or minimized','Window bounds unavailable','Window dimensions unavailable or exceed capture limit','Screenshot exceeds 6 MiB','Unsupported desktop operation','Windows did not allow focus. Select the window manually and retry.','Click coordinates leave the selected window','Cursor movement failed','Text input exceeds 4000 characters','Unsupported key','Invalid modifiers','Unsupported modifier','Scroll coordinates leave the selected window','Scroll delta must be between -1200 and 1200 and nonzero','Unsupported input operation','Windows rejected native input (possibly an elevated or protected window)','Supply 1 to 20 steps for batch')
   $message='Native operation failed or was blocked. Check the window ID, coordinates, focus and Windows application policy.'
   if ($safeErrors -ccontains $_.Exception.Message) { $message=$_.Exception.Message }
   @{ error=$message } | ConvertTo-Json -Compress

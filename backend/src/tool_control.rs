@@ -377,9 +377,103 @@ impl Drop for Browser {
     }
 }
 
+#[cfg(windows)]
+fn native_windows_fast() -> Result<Value, String> {
+    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, RECT},
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        },
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<HWND>);
+        if list.len() >= 80 {
+            return BOOL(0);
+        }
+        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 {
+                list.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let mut hwnds: Vec<HWND> = Vec::with_capacity(32);
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut hwnds as *mut Vec<HWND> as isize),
+        );
+        let fg = GetForegroundWindow();
+        let mut items = Vec::with_capacity(hwnds.len());
+        for hwnd in hwnds {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                continue;
+            }
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf) as usize;
+            let title = String::from_utf16_lossy(&title_buf[..title_len]);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let process = if pid != 0 {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                    .ok()
+                    .map(|handle| {
+                        let mut path_buf = [0u16; 512];
+                        let mut len = path_buf.len() as u32;
+                        let name = if QueryFullProcessImageNameW(
+                            handle,
+                            PROCESS_NAME_WIN32,
+                            PWSTR(path_buf.as_mut_ptr()),
+                            &mut len,
+                        )
+                        .is_ok()
+                        {
+                            let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                            std::path::Path::new(&full)
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let _ = CloseHandle(handle);
+                        name
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            items.push(json!({
+                "window_id": (hwnd.0 as usize).to_string(),
+                "title": title,
+                "process": process,
+                "foreground": hwnd == fg,
+                "width": rect.right - rect.left,
+                "height": rect.bottom - rect.top
+            }));
+        }
+        Ok(json!({ "windows": items }))
+    }
+}
+
 pub fn native(name: &str, args: &Value) -> Result<Value, String> {
     if !cfg!(windows) {
         return Err("Native window controls are available on Windows only.".into());
+    }
+    #[cfg(windows)]
+    if name == "native_windows" {
+        return native_windows_fast();
     }
     if matches!(name, "native_snapshot" | "native_agent_action") {
         let executable =
