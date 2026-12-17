@@ -116,16 +116,82 @@ pub fn list_worktrees(workspace: &Path) -> Result<Vec<GitWorktree>, String> {
     Ok(parse_worktree_porcelain(&out))
 }
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        return PathBuf::from(format!("//{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix("//?/") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn normalize_compare_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .map(strip_verbatim_prefix)
+        .unwrap_or_else(|_| strip_verbatim_prefix(path.to_path_buf()));
+    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s.make_ascii_lowercase();
+    }
+    s
+}
+
 /// Validates a branch name against unsafe characters / git ref hazards.
 pub fn validate_branch_name(branch: &str) -> Result<String, String> {
     let b = branch.trim();
     if b.is_empty() {
         return Err("Branch name cannot be empty.".into());
     }
-    if b.starts_with('-')
+    if b == "@"
+        || b.starts_with('-')
+        || b.starts_with('/')
+        || b.starts_with('.')
         || b.contains("..")
+        || b.contains("//")
+        || b.contains("/.")
+        || b.contains("@{")
         || b.contains('\\')
-        || b.contains(' ')
         || b.contains('~')
         || b.contains('^')
         || b.contains(':')
@@ -135,10 +201,63 @@ pub fn validate_branch_name(branch: &str) -> Result<String, String> {
         || b.ends_with('/')
         || b.ends_with('.')
         || b.ends_with(".lock")
+        || b.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
     {
         return Err(format!("Invalid git branch name: '{b}'"));
     }
+    for segment in b.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.ends_with(".lock")
+            || is_windows_reserved_name(segment)
+        {
+            return Err(format!("Invalid git branch name: '{b}'"));
+        }
+    }
     Ok(b.to_owned())
+}
+
+fn validate_base_ref(base_ref: &str) -> Result<&str, String> {
+    let r = base_ref.trim();
+    if r.is_empty() {
+        return Err("Base ref cannot be empty.".into());
+    }
+    if r == "@"
+        || r.starts_with('-')
+        || r.starts_with('/')
+        || r.ends_with('/')
+        || r.ends_with('.')
+        || r.ends_with(".lock")
+        || r.contains("..")
+        || r.contains("//")
+        || r.contains("/.")
+        || r.contains("@{")
+        || r.contains('\\')
+        || r.contains(':')
+        || r.contains('?')
+        || r.contains('*')
+        || r.contains('[')
+        || r.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err(format!("Invalid git base ref: '{r}'"));
+    }
+    Ok(r)
+}
+
+fn validate_target_path(target_path: &Path) -> Result<String, String> {
+    let path_str = target_path.to_string_lossy().into_owned();
+    let trimmed = path_str.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(format!("Invalid worktree target path: '{path_str}'"));
+    }
+    Ok(path_str)
 }
 
 /// Adds a new linked git worktree at `target_path` on `branch`.
@@ -151,34 +270,39 @@ pub fn add_worktree(
     create_branch: bool,
 ) -> Result<GitWorktree, String> {
     let branch = validate_branch_name(branch)?;
+    let path_str = validate_target_path(target_path)?;
+    let base = base_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_base_ref)
+        .transpose()?;
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create worktree parent directory: {e}"))?;
     }
-    let path_str = target_path.to_string_lossy().into_owned();
-    let base = base_ref.map(str::trim).filter(|s| !s.is_empty());
 
     let mut args: Vec<&str> = vec!["worktree", "add"];
     if create_branch {
         args.push("-b");
         args.push(&branch);
+        args.push("--");
         args.push(&path_str);
         if let Some(b) = base {
             args.push(b);
         }
     } else {
+        args.push("--");
         args.push(&path_str);
         args.push(&branch);
     }
 
     run_git(workspace, &args)?;
     let list = list_worktrees(workspace)?;
-    let target_canon =
-        std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
-    if let Some(found) = list.into_iter().find(|wt| {
-        let wt_canon = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| PathBuf::from(&wt.path));
-        wt_canon == target_canon
-    }) {
+    let target_key = normalize_compare_key(target_path);
+    if let Some(found) = list
+        .into_iter()
+        .find(|wt| normalize_compare_key(Path::new(&wt.path)) == target_key)
+    {
         return Ok(found);
     }
     Ok(GitWorktree {
@@ -193,25 +317,30 @@ pub fn add_worktree(
     })
 }
 
-/// Removes a linked git worktree cleanly (refuses removing the main worktree).
+/// Removes a linked git worktree cleanly (refuses removing the main worktree
+/// or any path not registered as a linked worktree of `workspace`).
 pub fn remove_worktree(workspace: &Path, target_path: &Path, force: bool) -> Result<(), String> {
-    let target_canon =
-        std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
-    if let Ok(list) = list_worktrees(workspace) {
-        if let Some(main_wt) = list.iter().find(|w| w.is_main) {
-            let main_canon = std::fs::canonicalize(&main_wt.path)
-                .unwrap_or_else(|_| PathBuf::from(&main_wt.path));
-            if main_canon == target_canon {
-                return Err("Cannot remove the primary repository worktree.".into());
-            }
-        }
+    validate_target_path(target_path)?;
+    let list = list_worktrees(workspace)?;
+    let target_key = normalize_compare_key(target_path);
+    let matched = list
+        .into_iter()
+        .find(|wt| normalize_compare_key(Path::new(&wt.path)) == target_key)
+        .ok_or_else(|| {
+            "Target path is not a registered linked git worktree for this repository.".to_owned()
+        })?;
+    if matched.is_main {
+        return Err("Cannot remove the primary repository worktree.".into());
     }
-    let path_str = target_path.to_string_lossy().into_owned();
+    if matched.path.trim().is_empty() || matched.path.trim().starts_with('-') {
+        return Err(format!("Invalid registered worktree path: '{}'", matched.path));
+    }
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
     }
-    args.push(&path_str);
+    args.push("--");
+    args.push(&matched.path);
     run_git(workspace, &args)?;
     Ok(())
 }
@@ -237,7 +366,7 @@ pub fn resolve_git_common_root(workspace: &Path) -> Option<PathBuf> {
             workspace.join(p)
         }
     };
-    let canon = std::fs::canonicalize(&common_path).unwrap_or(common_path);
+    let canon = strip_verbatim_prefix(std::fs::canonicalize(&common_path).unwrap_or(common_path));
     // Standard layout: `<repo_root>/.git` -> parent is `<repo_root>`.
     if canon.file_name().and_then(|n| n.to_str()) == Some(".git") {
         canon.parent().map(Path::to_path_buf)
@@ -260,8 +389,14 @@ pub fn suggest_worktree_path(workspace: &Path, branch: &str) -> PathBuf {
         })
         .collect();
     let slug = slug.trim_matches('-');
-    let slug = if slug.is_empty() { "worktree" } else { slug };
-    workspace.join(".beads").join("worktrees").join(slug)
+    let safe_slug = if slug.is_empty() {
+        "worktree".to_owned()
+    } else if is_windows_reserved_name(slug) {
+        format!("wt-{slug}")
+    } else {
+        slug.to_owned()
+    };
+    workspace.join(".beads").join("worktrees").join(safe_slug)
 }
 
 #[cfg(test)]
@@ -299,13 +434,56 @@ mod tests {
     #[test]
     fn validates_branch_names_and_suggests_safe_paths() {
         assert!(validate_branch_name("feat/worktrees").is_ok());
+        assert!(validate_branch_name("velum/bead-vb-1234").is_ok());
         assert!(validate_branch_name("-bad").is_err());
         assert!(validate_branch_name("a..b").is_err());
         assert!(validate_branch_name("bad branch").is_err());
+        assert!(validate_branch_name("@").is_err());
+        assert!(validate_branch_name("foo@{1}").is_err());
+        assert!(validate_branch_name("a//b").is_err());
+        assert!(validate_branch_name("/leading").is_err());
+        assert!(validate_branch_name("feat/.hidden").is_err());
+        assert!(validate_branch_name("bad\x07ctrl").is_err());
+        assert!(validate_branch_name("CON").is_err());
+        assert!(validate_branch_name("feat/nul").is_err());
+        assert!(validate_branch_name("COM1").is_err());
+        assert!(validate_branch_name("lpt9.txt").is_err());
+        assert!(validate_branch_name("aux").is_err());
+        assert!(validate_branch_name("prn").is_err());
+
+        assert!(validate_base_ref("main").is_ok());
+        assert!(validate_base_ref("origin/main").is_ok());
+        assert!(validate_base_ref("HEAD~1").is_ok());
+        assert!(validate_base_ref("--orphan").is_err());
+        assert!(validate_base_ref("main..other").is_err());
+        assert!(validate_base_ref("main branch").is_err());
+        assert!(validate_base_ref("bad\x00ref").is_err());
+        assert!(validate_target_path(Path::new("--force")).is_err());
+        assert!(validate_target_path(Path::new("/tmp/-evil")).is_err());
 
         let ws = Path::new("C:/workspace/app");
         let suggested = suggest_worktree_path(ws, "feat/my-branch");
         assert!(suggested.ends_with(Path::new(".beads/worktrees/feat-my-branch")));
+        let reserved = suggest_worktree_path(ws, "CON");
+        assert!(reserved.ends_with(Path::new(".beads/worktrees/wt-CON")));
+        let reserved_lower = suggest_worktree_path(ws, "nul");
+        assert!(reserved_lower.ends_with(Path::new(".beads/worktrees/wt-nul")));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\app")),
+            PathBuf::from(r"C:\repo\app")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/tmp/repo")),
+            PathBuf::from("/tmp/repo")
+        );
     }
 
     #[test]
@@ -330,15 +508,19 @@ mod tests {
         let list = list_worktrees(&repo).unwrap();
         assert_eq!(list.len(), 2);
 
-        // Linked worktree resolves back to the canonical main repo root!
+        // Linked worktree resolves back to the canonical main repo root without \\?\ prefix!
         let common_root = resolve_git_common_root(&wt_dir).expect("common root");
+        assert!(!common_root.to_string_lossy().starts_with(r"\\?\"));
         assert_eq!(
             std::fs::canonicalize(&common_root).unwrap(),
             std::fs::canonicalize(&repo).unwrap()
         );
 
-        // Main worktree cannot be removed; linked worktree removes cleanly.
+        // Main worktree and unregistered directories cannot be removed; linked worktree removes cleanly.
         assert!(remove_worktree(&repo, &repo, true).is_err());
+        let unrelated = root.join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        assert!(remove_worktree(&repo, &unrelated, true).is_err());
         remove_worktree(&repo, &wt_dir, true).unwrap();
         assert_eq!(list_worktrees(&repo).unwrap().len(), 1);
 

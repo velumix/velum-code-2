@@ -219,6 +219,7 @@ struct TurnContext {
     usage_session: String,
     usage_baseline: Option<crate::provider_usage::TurnUsage>,
     muse_offset: u64,
+    user_prompt: String,
 }
 
 mod attachments;
