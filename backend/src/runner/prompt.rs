@@ -464,15 +464,25 @@ pub(super) fn prepare_turn_prompt(
             })
             .unwrap_or_default()
     };
-    let beads_prime_block = if check_access {
-        String::new()
+    let (beads_prime_block, beads_compliance_block) = if check_access {
+        (String::new(), String::new())
     } else {
         let beads_agent = crate::beads::canonical_agent_id(provider, bot.map(|b| b.name.as_str()));
-        let block = crate::beads::prompt_block(workspace, Some(&beads_agent));
-        next_reuse.prepare_beads_prime(&block, can_reuse)
+        let beads_cfg = crate::beads_policy::current_config(app);
+        let compliance = app
+            .try_state::<crate::beads_policy::BeadsPolicyState>()
+            .map(|s| s.drain_compliance_nudge(id))
+            .unwrap_or_default();
+        let block =
+            crate::beads::prompt_block_with_policy(workspace, Some(&beads_agent), &beads_cfg);
+        let allow_reuse = can_reuse && compliance.is_empty();
+        (
+            next_reuse.prepare_beads_prime(&block, allow_reuse),
+            compliance,
+        )
     };
     prepared = format!(
-        "{host_tools_block}{profile_mem_block}{beads_prime_block}{skills_idx_block}{learning_loop_block}{learning_nudge_block}{prepared}"
+        "{host_tools_block}{profile_mem_block}{beads_prime_block}{beads_compliance_block}{skills_idx_block}{learning_loop_block}{learning_nudge_block}{prepared}"
     );
 
     // Diagnostic probe turns skip bot/kanban/pack blocks; never retain partial

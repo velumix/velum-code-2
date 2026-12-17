@@ -110,6 +110,11 @@ pub fn on_beads_convoy_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'st
     app.listen_any("beads-convoy-changed", move |_| f());
 }
 
+/// Calls `f` whenever Mandatory Beads policy or compliance counters change (`beads-policy-changed`).
+pub fn on_beads_policy_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
+    app.listen_any("beads-policy-changed", move |_| f());
+}
+
 /// Calls `f` whenever bot profiles are saved or deleted (`bots-changed` event).
 pub fn on_bots_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     app.listen_any("bots-changed", move |_| f());
@@ -1664,6 +1669,43 @@ pub fn beads_clear_hook(workspace: &str, agent: &str) -> Result<serde_json::Valu
     crate::beads::clear_hook(std::path::Path::new(workspace), agent)
 }
 
+pub fn beads_assign(
+    workspace: &str,
+    bead_id: &str,
+    assignee: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let bead = crate::beads::assign_bead(std::path::Path::new(workspace), bead_id, assignee)?;
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub use crate::beads_policy::{
+    BeadsComplianceStats, BeadsEnforcementMode, BeadsPolicySnapshot, BeadsTriadConfig,
+    ComplianceEvent, ResolvedBeadRoute, TriadRole,
+};
+
+pub fn beads_policy_snapshot(app: &AppHandle) -> BeadsPolicySnapshot {
+    app.try_state::<crate::beads_policy::BeadsPolicyState>()
+        .map(|s| s.snapshot())
+        .unwrap_or_default()
+}
+
+pub fn beads_policy_get(app: &AppHandle) -> BeadsTriadConfig {
+    crate::beads_policy::current_config(app)
+}
+
+pub fn beads_policy_save(app: &AppHandle, cfg: BeadsTriadConfig) -> BeadsPolicySnapshot {
+    if let Some(state) = app.try_state::<crate::beads_policy::BeadsPolicyState>() {
+        let _ = state.save_config(cfg);
+        let snap = state.snapshot();
+        crate::beads_policy::emit_policy_changed(app, &snap);
+        return snap;
+    }
+    BeadsPolicySnapshot {
+        config: cfg.normalized(),
+        ..Default::default()
+    }
+}
+
 pub use crate::convoy_runner::{
     ConvoyRunView, ConvoyStartRequest, ConvoyWorkerView, DagNodeView, DagWaveView,
 };
@@ -1696,4 +1738,16 @@ pub fn beads_dag_waves(
     convoy_id: Option<&str>,
 ) -> Result<Vec<DagWaveView>, String> {
     crate::convoy_runner::dag_waves_for_workspace(std::path::Path::new(workspace), convoy_id)
+}
+
+pub fn beads_dag_waves_with_app(
+    app: &AppHandle,
+    workspace: &str,
+    convoy_id: Option<&str>,
+) -> Result<Vec<DagWaveView>, String> {
+    crate::convoy_runner::dag_waves_for_workspace_with_app(
+        app,
+        std::path::Path::new(workspace),
+        convoy_id,
+    )
 }

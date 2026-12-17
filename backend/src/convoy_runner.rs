@@ -9,6 +9,7 @@
 
 use crate::app_handle::AppHandle;
 use crate::beads::{self, Bead, BeadKind, BeadStatus, DepKind};
+use crate::beads_policy::{self, BeadsPolicyState, BeadsTriadConfig, TriadRole};
 use crate::events::AgentEvent;
 use crate::provider_events::Stream;
 use crate::provider_models::RunOptions;
@@ -42,6 +43,10 @@ pub struct ConvoyStartRequest {
     pub isolate_worktrees: bool,
     #[serde(default)]
     pub auto_close: bool,
+    /// When `true` (or `None` with empty/`"triad"` provider), routes each bead
+    /// per Triad rules (Muse orchestrator, Antigravity workhorse, Codex assets/hard choices).
+    #[serde(default)]
+    pub triad_routing: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +59,12 @@ pub struct DagNodeView {
     pub priority: u8,
     pub assignee: Option<String>,
     pub blockers: Vec<String>,
+    #[serde(default)]
+    pub routed_provider: String,
+    #[serde(default)]
+    pub routed_role: String,
+    #[serde(default)]
+    pub routed_reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +81,8 @@ pub struct ConvoyWorkerView {
     pub title: String,
     pub agent_id: String,
     pub provider: String,
+    #[serde(default)]
+    pub role: String,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub status: String,
@@ -89,6 +102,8 @@ pub struct ConvoyRunView {
     pub provider: String,
     #[serde(default)]
     pub options: RunOptions,
+    #[serde(default)]
+    pub triad_routing: bool,
     pub max_parallel: usize,
     pub isolate_worktrees: bool,
     pub auto_close: bool,
@@ -168,6 +183,15 @@ fn collect_convoy_scope(beads: &[Bead], convoy_id: Option<&str>) -> Option<HashS
 /// Computes topological execution waves over Beads `Blocks` dependencies so
 /// Wave 1 holds immediately runnable roots, Wave 2 holds tasks blocked only by Wave 1, etc.
 pub fn compute_dag_waves(beads: &[Bead], convoy_id: Option<&str>) -> Vec<DagWaveView> {
+    compute_dag_waves_with_policy(beads, convoy_id, &BeadsTriadConfig::default())
+}
+
+/// Computes topological execution waves annotated with each bead's resolved Triad route.
+pub fn compute_dag_waves_with_policy(
+    beads: &[Bead],
+    convoy_id: Option<&str>,
+    cfg: &BeadsTriadConfig,
+) -> Vec<DagWaveView> {
     let scope = collect_convoy_scope(beads, convoy_id);
     let nodes: Vec<&Bead> = beads
         .iter()
@@ -219,6 +243,12 @@ pub fn compute_dag_waves(beads: &[Bead], convoy_id: Option<&str>) -> Vec<DagWave
                     .filter(|d| d.kind == DepKind::Blocks)
                     .map(|d| d.target_id.clone())
                     .collect();
+                let route = beads_policy::resolve_bead_route(
+                    b,
+                    cfg,
+                    &cfg.workhorse_provider,
+                    &cfg.workhorse_options,
+                );
                 DagNodeView {
                     id: b.id.clone(),
                     title: b.title.clone(),
@@ -227,6 +257,9 @@ pub fn compute_dag_waves(beads: &[Bead], convoy_id: Option<&str>) -> Vec<DagWave
                     priority: b.priority,
                     assignee: b.assignee.clone(),
                     blockers,
+                    routed_provider: route.provider,
+                    routed_role: route.role.as_str().to_owned(),
+                    routed_reason: route.reason,
                 }
             })
             .collect();
@@ -249,6 +282,16 @@ pub fn dag_waves_for_workspace(
     Ok(compute_dag_waves(&all, convoy_id))
 }
 
+pub fn dag_waves_for_workspace_with_app(
+    app: &AppHandle,
+    workspace: &Path,
+    convoy_id: Option<&str>,
+) -> Result<Vec<DagWaveView>, String> {
+    let all = beads::list_beads(workspace, None, None, None)?;
+    let cfg = beads_policy::current_config(app);
+    Ok(compute_dag_waves_with_policy(&all, convoy_id, &cfg))
+}
+
 fn ws_key(workspace: &str) -> String {
     workspace
         .trim()
@@ -269,7 +312,9 @@ pub fn status(app: &AppHandle, workspace: &str) -> Option<ConvoyRunView> {
         .lock()
         .ok()
         .and_then(|m| m.get(&key).map(|r| r.view.clone()))?;
-    if let Ok(waves) = dag_waves_for_workspace(Path::new(workspace), view.convoy_id.as_deref()) {
+    if let Ok(waves) =
+        dag_waves_for_workspace_with_app(app, Path::new(workspace), view.convoy_id.as_deref())
+    {
         view.waves = waves;
     }
     Some(view)
@@ -388,15 +433,33 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
     if !ws.is_dir() {
         return Err("Workspace folder does not exist.".into());
     }
-    let provider_id = if req.provider.trim().is_empty() {
-        "claude".to_owned()
+    let cfg = beads_policy::current_config(app);
+    let raw_prov = req.provider.trim().to_ascii_lowercase();
+    let triad_routing = req.triad_routing.unwrap_or_else(|| {
+        cfg.triad_routing_enabled && (raw_prov.is_empty() || raw_prov == "triad")
+    });
+    let provider_id = if raw_prov.is_empty() || raw_prov == "triad" {
+        cfg.workhorse_provider.clone()
     } else {
-        req.provider.trim().to_ascii_lowercase()
+        raw_prov
     };
     let provider = parse_provider(&provider_id)?;
     req.options.validate(provider)?;
-    if provider.resolve().is_none() {
+    if !triad_routing && provider.resolve().is_none() {
         return Err(provider.missing());
+    }
+    if triad_routing {
+        let any_installed = [
+            provider_id.as_str(),
+            cfg.workhorse_provider.as_str(),
+            cfg.specialist_provider.as_str(),
+            cfg.orchestrator_provider.as_str(),
+        ]
+        .iter()
+        .any(|id| parse_provider(id).ok().and_then(|p| p.resolve()).is_some());
+        if !any_installed {
+            return Err(provider.missing());
+        }
     }
     let max_parallel = req.max_parallel.clamp(1, MAX_PARALLEL_WORKERS);
     let key = ws_key(&req.workspace);
@@ -414,7 +477,8 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
         }
     }
 
-    let waves = dag_waves_for_workspace(&ws, req.convoy_id.as_deref()).unwrap_or_default();
+    let waves =
+        dag_waves_for_workspace_with_app(app, &ws, req.convoy_id.as_deref()).unwrap_or_default();
     let run_id = format!("convoy-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let view = ConvoyRunView {
         run_id: run_id.clone(),
@@ -422,6 +486,7 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
         convoy_id: req.convoy_id.clone().filter(|s| !s.trim().is_empty()),
         provider: provider_id,
         options: req.options,
+        triad_routing,
         max_parallel,
         isolate_worktrees: req.isolate_worktrees,
         auto_close: req.auto_close,
@@ -491,21 +556,70 @@ fn run_scheduler_loop(
 ) {
     let mut active_beads: HashSet<String> = HashSet::new();
     let mut attempted_failed: HashSet<String> = HashSet::new();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<(String, bool, Option<String>)>();
+    let mut escalated_beads: HashSet<String> = HashSet::new();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(String, bool, String, Option<String>)>();
     let mut slot_seq = 0usize;
 
     loop {
         // Drain completed worker notifications first.
-        while let Ok((bead_id, ok, _summary)) = done_rx.try_recv() {
+        while let Ok((bead_id, ok, provider_used, _summary)) = done_rx.try_recv() {
             active_beads.remove(&bead_id);
             if !ok {
-                attempted_failed.insert(bead_id.clone());
+                let cfg = beads_policy::current_config(&app);
+                let triad_on = runs
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&key).map(|rt| rt.view.triad_routing))
+                    .unwrap_or(false);
+                let can_escalate = triad_on
+                    && cfg.auto_escalate_to_specialist
+                    && !escalated_beads.contains(&bead_id)
+                    && provider_used != cfg.specialist_provider
+                    && parse_provider(&cfg.specialist_provider)
+                        .ok()
+                        .and_then(|p| p.resolve())
+                        .is_some();
+                if can_escalate {
+                    escalated_beads.insert(bead_id.clone());
+                    let _ = beads::assign_bead(&root_ws, &bead_id, Some(&cfg.specialist_provider));
+                    let _ = beads::add_note(
+                        &root_ws,
+                        &bead_id,
+                        &format!(
+                            "Auto-escalated from `{provider_used}` to specialist `{}`.",
+                            cfg.specialist_provider
+                        ),
+                    );
+                    let _ = beads::send_mail(
+                        &root_ws,
+                        "convoy-runner",
+                        &cfg.orchestrator_provider,
+                        &format!("Escalated {bead_id} to {}", cfg.specialist_provider),
+                        &format!(
+                            "Workhorse `{provider_used}` failed on bead `{bead_id}`. Automatically reassigned to specialist `{}` for retry.",
+                            cfg.specialist_provider
+                        ),
+                        Some(&bead_id),
+                    );
+                    if let Some(policy_state) = app.try_state::<BeadsPolicyState>() {
+                        policy_state.record_escalation(
+                            &app,
+                            &bead_id,
+                            &provider_used,
+                            &cfg.specialist_provider,
+                        );
+                    }
+                } else {
+                    attempted_failed.insert(bead_id.clone());
+                }
             }
             if let Ok(mut map) = runs.lock() {
                 if let Some(rt) = map.get_mut(&key) {
                     rt.worker_cancels.remove(&bead_id);
                     rt.view.active_count = active_beads.len();
-                    if let Ok(waves) = dag_waves_for_workspace(&root_ws, convoy_id.as_deref()) {
+                    if let Ok(waves) =
+                        dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref())
+                    {
                         rt.view.waves = waves;
                     }
                     emit_convoy_update(&app, &rt.view);
@@ -574,17 +688,60 @@ fn run_scheduler_loop(
                 }
                 // Snapshot the route once per dispatch. Running workers keep
                 // their own provider and options even if the user switches.
-                let Some((provider_id, options)) = runs.lock().ok().and_then(|map| {
-                    map.get(&key)
-                        .map(|rt| (rt.view.provider.clone(), rt.view.options.clone()))
-                }) else {
+                let Some((triad_on, fallback_provider_id, fallback_options)) =
+                    runs.lock().ok().and_then(|map| {
+                        map.get(&key).map(|rt| {
+                            (
+                                rt.view.triad_routing,
+                                rt.view.provider.clone(),
+                                rt.view.options.clone(),
+                            )
+                        })
+                    })
+                else {
                     break;
+                };
+                let cfg = beads_policy::current_config(&app);
+                let (provider_id, options, role, route_reason) = if triad_on {
+                    let resolved = beads_policy::resolve_bead_route(
+                        &bead,
+                        &cfg,
+                        &fallback_provider_id,
+                        &fallback_options,
+                    );
+                    if parse_provider(&resolved.provider)
+                        .ok()
+                        .and_then(|p| p.resolve())
+                        .is_some()
+                    {
+                        (
+                            resolved.provider,
+                            resolved.options,
+                            resolved.role,
+                            resolved.reason,
+                        )
+                    } else {
+                        (
+                            fallback_provider_id,
+                            fallback_options,
+                            resolved.role,
+                            format!("fallback({})", resolved.provider),
+                        )
+                    }
+                } else {
+                    (
+                        fallback_provider_id.clone(),
+                        fallback_options,
+                        beads_policy::role_for_agent(&fallback_provider_id, &cfg),
+                        "single-provider".into(),
+                    )
                 };
                 let Ok(provider) = parse_provider(&provider_id) else {
                     break;
                 };
+                let is_escalated = escalated_beads.contains(&bead.id);
                 slot_seq += 1;
-                let agent_id = format!("polecat-{slot_seq}");
+                let agent_id = format!("{provider_id}-w{slot_seq}");
                 if beads::claim_bead(&root_ws, &bead.id, &agent_id).is_err() {
                     continue;
                 }
@@ -614,26 +771,35 @@ fn run_scheduler_loop(
                     &root_ws,
                     &agent_id,
                     &bead.id,
-                    Some("polecat"),
+                    Some(role.gas_town_role()),
                     branch_opt.as_deref(),
                     wt_opt.as_deref(),
-                    Some("Dispatched by Autonomous Beads Convoy Runner"),
+                    Some(&format!(
+                        "Dispatched by Triad Convoy Runner ({}, {route_reason})",
+                        role.label()
+                    )),
                 );
 
                 let cancel = Arc::new(AtomicBool::new(false));
                 active_beads.insert(bead.id.clone());
 
+                let worker_role_label = if is_escalated {
+                    "escalated".to_owned()
+                } else {
+                    role.as_str().to_owned()
+                };
                 let worker_view = ConvoyWorkerView {
                     bead_id: bead.id.clone(),
                     title: bead.title.clone(),
                     agent_id: agent_id.clone(),
                     provider: provider_id.clone(),
+                    role: worker_role_label,
                     branch: branch_opt.clone(),
                     worktree_path: wt_opt.clone(),
                     status: "running".into(),
                     started_at: Utc::now().to_rfc3339(),
                     finished_at: None,
-                    last_line: format!("Starting {} worker…", provider.label()),
+                    last_line: format!("Starting {} ({}) worker…", provider.label(), role.label()),
                     summary: None,
                     error: None,
                 };
@@ -643,7 +809,9 @@ fn run_scheduler_loop(
                             .insert(bead.id.clone(), Arc::clone(&cancel));
                         rt.view.workers.push(worker_view);
                         rt.view.active_count = active_beads.len();
-                        if let Ok(waves) = dag_waves_for_workspace(&root_ws, convoy_id.as_deref()) {
+                        if let Ok(waves) =
+                            dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref())
+                        {
                             rt.view.waves = waves;
                         }
                         emit_convoy_update(&app, &rt.view);
@@ -655,10 +823,25 @@ fn run_scheduler_loop(
                 let key_w = key.clone();
                 let root_w = root_ws.clone();
                 let done_tx_w = done_tx.clone();
+                let orch_id = cfg.orchestrator_provider.clone();
                 std::thread::spawn(move || {
                     run_convoy_worker(
-                        app_w, runs_w, key_w, root_w, exec_ws, bead, agent_id, provider, options,
-                        auto_close, cancel, done_tx_w,
+                        app_w,
+                        runs_w,
+                        key_w,
+                        root_w,
+                        exec_ws,
+                        bead,
+                        agent_id,
+                        provider,
+                        provider_id,
+                        role,
+                        is_escalated,
+                        orch_id,
+                        options,
+                        auto_close,
+                        cancel,
+                        done_tx_w,
                     );
                 });
             }
@@ -681,7 +864,7 @@ fn finish_run(
             rt.view.status = status.to_owned();
             rt.view.active_count = 0;
             rt.view.finished_at = Some(Utc::now().to_rfc3339());
-            if let Ok(waves) = dag_waves_for_workspace(root_ws, convoy_id) {
+            if let Ok(waves) = dag_waves_for_workspace_with_app(app, root_ws, convoy_id) {
                 rt.view.waves = waves;
             }
             emit_convoy_update(app, &rt.view);
@@ -699,16 +882,29 @@ fn run_convoy_worker(
     bead: Bead,
     agent_id: String,
     provider: Provider,
+    provider_id: String,
+    role: TriadRole,
+    is_escalated: bool,
+    orchestrator_id: String,
     options: RunOptions,
     auto_close: bool,
     cancel: Arc<AtomicBool>,
-    done_tx: std::sync::mpsc::Sender<(String, bool, Option<String>)>,
+    done_tx: std::sync::mpsc::Sender<(String, bool, String, Option<String>)>,
 ) {
+    let role_banner = match (role, is_escalated) {
+        (TriadRole::Specialist, true) => {
+            "ESCALATED SPECIALIST (Hard Choices / Asset Creation — previous workhorse attempt failed; resolve root cause decisively)"
+        }
+        (TriadRole::Specialist, false) => "SPECIALIST (Assets, Design & Hard Architectural Choices)",
+        (TriadRole::Orchestrator, _) => "ORCHESTRATOR (Planning & Verification)",
+        (TriadRole::Workhorse, _) => "WORKHORSE (Implementation & Verification)",
+    };
     let prompt_text = format!(
-        "You are autonomous worker `{agent_id}` executing Velum Bead `{}`: {}\n\n\
+        "You are autonomous worker `{agent_id}` ({role_banner}) executing Velum Bead `{}`: {}\n\
+Orchestrator: `{orchestrator_id}`\n\n\
 Description:\n{}\n\n\
 Working directory: {}\n\
-Complete this task cleanly, verify with tests/checks where appropriate, and provide a concise 2-sentence completion summary.",
+Complete this bead cleanly, verify with tests/checks where appropriate, and provide a concise 2-sentence completion summary.",
         bead.id,
         bead.title,
         if bead.description.trim().is_empty() {
@@ -732,7 +928,7 @@ Complete this task cleanly, verify with tests/checks where appropriate, and prov
             Some(err),
             false,
         );
-        let _ = done_tx.send((bead.id, false, None));
+        let _ = done_tx.send((bead.id, false, provider_id, None));
         return;
     };
 
@@ -753,7 +949,7 @@ Complete this task cleanly, verify with tests/checks where appropriate, and prov
             Some(format!("Failed writing worker prompt: {e}")),
             false,
         );
-        let _ = done_tx.send((bead.id, false, None));
+        let _ = done_tx.send((bead.id, false, provider_id, None));
         return;
     }
 
@@ -780,7 +976,7 @@ Complete this task cleanly, verify with tests/checks where appropriate, and prov
                 Some(e),
                 false,
             );
-            let _ = done_tx.send((bead.id, false, None));
+            let _ = done_tx.send((bead.id, false, provider_id, None));
             return;
         }
     };
@@ -802,7 +998,7 @@ Complete this task cleanly, verify with tests/checks where appropriate, and prov
                 Some(format!("Failed spawning worker: {e}")),
                 false,
             );
-            let _ = done_tx.send((bead.id, false, None));
+            let _ = done_tx.send((bead.id, false, provider_id, None));
             return;
         }
     };
@@ -902,7 +1098,7 @@ Complete this task cleanly, verify with tests/checks where appropriate, and prov
         err_msg,
         auto_close,
     );
-    let _ = done_tx.send((bead.id, ok, summary_text));
+    let _ = done_tx.send((bead.id, ok, provider_id, summary_text));
 }
 
 fn update_worker_line(
@@ -1008,6 +1204,7 @@ mod tests {
             convoy_id: None,
             provider: "claude".into(),
             options: RunOptions::default(),
+            triad_routing: false,
             max_parallel: 2,
             isolate_worktrees: false,
             auto_close: false,

@@ -200,7 +200,17 @@ pub(super) fn spawn_reader(
         let mut si_did_skill_manage = false;
         let mut si_did_memory_manage = false;
         let mut si_skills_viewed: Vec<String> = Vec::new();
+        let mut beads_touched = false;
         let is_bot_run = id.starts_with("bot-run-");
+        let beads_audit_enabled = !is_bot_run
+            && probe_id.is_none()
+            && !id.starts_with("subagent-")
+            && !id.starts_with("routine-");
+        let beads_before_dirty = if beads_audit_enabled {
+            crate::beads_policy::snapshot_dirty_files(&session.workspace)
+        } else {
+            std::collections::BTreeSet::new()
+        };
         let mut last_live_push = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(2))
             .unwrap_or_else(std::time::Instant::now);
@@ -407,6 +417,12 @@ pub(super) fn spawn_reader(
                         AgentEvent::ToolStart { name, detail, .. } => {
                             si_tool_calls = si_tool_calls.saturating_add(1);
                             let low = name.to_ascii_lowercase();
+                            if low.contains("beads_manage")
+                                || low.contains("beads_hook")
+                                || low.contains("beads_convoy")
+                            {
+                                beads_touched = true;
+                            }
                             if low.contains("skill_manage") {
                                 si_did_skill_manage = true;
                             } else if low.contains("memory_manage") {
@@ -960,6 +976,27 @@ pub(super) fn spawn_reader(
                             assistant_answer: answer.clone(),
                         },
                     );
+                    let bot_name = session.bot_id.as_deref().and_then(|bid| {
+                        app.state::<crate::bots::Store>()
+                            .get(bid)
+                            .ok()
+                            .map(|b| b.name)
+                    });
+                    let agent_id =
+                        crate::beads::canonical_agent_id(session.provider, bot_name.as_deref());
+                    if let Some(notice) = crate::beads_policy::observe_completed_turn(
+                        &app,
+                        crate::beads_policy::TurnComplianceCheck {
+                            session_id: id.clone(),
+                            workspace: session.workspace.clone(),
+                            agent_id,
+                            user_prompt: String::new(),
+                            before_dirty: beads_before_dirty,
+                            beads_touched,
+                        },
+                    ) {
+                        emit(&app, &id, AgentEvent::Notice { text: notice });
+                    }
                 }
                 // If the user sent a mid-turn steer after the last tool call, promote
                 // it into the front of the queue so it runs immediately next.

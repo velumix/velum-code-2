@@ -47,9 +47,25 @@ impl Workspace {
         let provider = self.active_provider();
         let model = self.model_label();
         let label = format!("{} · {model}", provider.label());
-        let detail = match self.active_bead_info() {
+        let active_bead = self.active_bead_info();
+        let detail = match &active_bead {
             Some(bead) => format!("{} · {label}", bead.id),
             None => label,
+        };
+        let enf = self.beads_hub.policy.config.enforcement;
+        let (pill_label, pill_color) = if active_bead.is_some() {
+            (Some("BEAD LOCKED".to_owned()), c::green())
+        } else if enf.is_mandatory() {
+            let color = match enf {
+                backend::BeadsEnforcementMode::Strict => c::red(),
+                _ => c::yellow(),
+            };
+            (
+                Some(format!("NO BEAD · {}", enf.label().to_uppercase())),
+                color,
+            )
+        } else {
+            (None, c::text_muted())
         };
         h_flex()
             .w_full()
@@ -78,6 +94,21 @@ impl Workspace {
                     .text_color(c::text())
                     .child(detail),
             )
+            .when_some(pill_label, |row, pill| {
+                row.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(pill_color.opacity(0.14))
+                        .border_1()
+                        .border_color(pill_color.opacity(0.45))
+                        .font_family(MONO)
+                        .text_meta()
+                        .text_color(pill_color)
+                        .child(pill),
+                )
+            })
             .child(
                 Button::new(id)
                     .ghost()

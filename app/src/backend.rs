@@ -115,6 +115,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 headless::on_beads_convoy_changed(&app, move || {
                     let _ = convoy_events.unbounded_send(Event::BeadsConvoyChanged);
                 });
+                let policy_events = event_tx.clone();
+                headless::on_beads_policy_changed(&app, move || {
+                    let _ = policy_events.unbounded_send(Event::BeadsConvoyChanged);
+                });
                 let bots_events = event_tx.clone();
                 headless::on_bots_changed(&app, move || {
                     let _ = bots_events.unbounded_send(Event::BotsChanged);
@@ -1139,7 +1143,26 @@ pub fn beads_canonical_agent_id(provider: Provider, bot_name: Option<&str>) -> S
     velum_code_lib::beads::canonical_agent_id(provider, bot_name)
 }
 
-pub use headless::{ConvoyRunView, ConvoyStartRequest, DagWaveView};
+pub fn beads_assign(
+    workspace: &str,
+    bead_id: &str,
+    assignee: Option<&str>,
+) -> Result<Value, String> {
+    headless::beads_assign(workspace, bead_id, assignee)
+}
+
+pub use headless::{
+    BeadsEnforcementMode, BeadsPolicySnapshot, BeadsTriadConfig, ConvoyRunView, ConvoyStartRequest,
+    DagWaveView,
+};
+
+pub fn beads_policy_snapshot(app: &AppHandle) -> BeadsPolicySnapshot {
+    headless::beads_policy_snapshot(app)
+}
+
+pub fn beads_policy_save(app: &AppHandle, cfg: BeadsTriadConfig) -> BeadsPolicySnapshot {
+    headless::beads_policy_save(app, cfg)
+}
 
 pub fn beads_convoy_start(
     app: &AppHandle,
@@ -1165,10 +1188,11 @@ pub fn beads_convoy_status(app: &AppHandle, workspace: &str) -> Option<ConvoyRun
 }
 
 pub fn beads_dag_waves(
+    app: &AppHandle,
     workspace: &str,
     convoy_id: Option<&str>,
 ) -> Result<Vec<DagWaveView>, String> {
-    headless::beads_dag_waves(workspace, convoy_id)
+    headless::beads_dag_waves_with_app(app, workspace, convoy_id)
 }
 
 /// Decodes an `agent-event` payload into its session id and update.

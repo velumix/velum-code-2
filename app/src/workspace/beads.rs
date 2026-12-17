@@ -85,6 +85,7 @@ pub(crate) struct BeadsHubState {
     pub chat_mem_fact_input: Entity<TextareaState>,
     pub convoy_run: Option<backend::ConvoyRunView>,
     pub dag_waves: Vec<backend::DagWaveView>,
+    pub policy: backend::BeadsPolicySnapshot,
     pub convoy_provider: &'static str,
     pub convoy_options: backend::RunOptions,
     pub convoy_preview: Option<backend::Provider>,
@@ -139,7 +140,8 @@ impl BeadsHubState {
             chat_mem_fact_input,
             convoy_run: None,
             dag_waves: Vec::new(),
-            convoy_provider: "claude",
+            policy: backend::BeadsPolicySnapshot::default(),
+            convoy_provider: "antigravity",
             convoy_options: backend::RunOptions::default(),
             convoy_preview: None,
             convoy_parallel: 2,
@@ -175,14 +177,55 @@ impl Workspace {
                 self.beads_hub.last_error = Some(err);
             }
         }
-        self.beads_hub.dag_waves = backend::beads_dag_waves(&ws, None).unwrap_or_default();
         if let Some(app) = self.app_handle() {
+            self.beads_hub.policy = backend::beads_policy_snapshot(&app);
+            self.beads_hub.dag_waves =
+                backend::beads_dag_waves(&app, &ws, None).unwrap_or_default();
             self.beads_hub.convoy_run = backend::beads_convoy_status(&app, &ws);
         }
         let beads_detail = crate::bootstrap::format_beads_summary(self.beads_hub.snapshot.as_ref());
         self.bootstrap
             .complete_stage(crate::bootstrap::BootStage::Beads, beads_detail);
         cx.notify();
+    }
+
+    pub(crate) fn update_beads_policy(
+        &mut self,
+        edit: impl FnOnce(&mut backend::BeadsTriadConfig),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let mut cfg = self.beads_hub.policy.config.clone();
+        edit(&mut cfg);
+        self.beads_hub.policy = backend::beads_policy_save(&app, cfg);
+        let ws = self.workspace_path();
+        self.beads_hub.dag_waves = backend::beads_dag_waves(&app, &ws, None).unwrap_or_default();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_bead_triad_assignee(
+        &mut self,
+        bead_id: &str,
+        current: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.workspace_path();
+        let next = match current.map(|s| s.to_ascii_lowercase()).as_deref() {
+            None => Some("antigravity"),
+            Some("antigravity") => Some("codex"),
+            Some("codex") => Some("muse"),
+            _ => None,
+        };
+        match backend::beads_assign(&ws, bead_id, next) {
+            Ok(_) => {
+                self.refresh_beads_hub(cx);
+                let label = next.unwrap_or("auto (Triad rules)");
+                self.beads_notify(format!("Routed `{bead_id}` → `{label}`."), false, cx);
+            }
+            Err(err) => self.beads_notify(err, true, cx),
+        }
     }
 
     pub(crate) fn start_autonomous_convoy(
@@ -194,23 +237,38 @@ impl Workspace {
             return;
         };
         let ws = self.workspace_path();
+        let triad_on = self.beads_hub.policy.config.triad_routing_enabled;
         let req = backend::ConvoyStartRequest {
             workspace: ws,
             convoy_id,
-            provider: self.beads_hub.convoy_provider.to_owned(),
+            provider: if triad_on {
+                "triad".to_owned()
+            } else {
+                self.beads_hub.convoy_provider.to_owned()
+            },
             options: self.beads_hub.convoy_options.clone(),
             max_parallel: self.beads_hub.convoy_parallel,
             isolate_worktrees: self.beads_hub.convoy_isolate_worktrees,
             auto_close: true,
+            triad_routing: Some(triad_on),
         };
         match backend::beads_convoy_start(&app, req) {
             Ok(view) => {
                 self.beads_hub.dag_waves = view.waves.clone();
                 self.beads_hub.convoy_run = Some(view);
+                let route_label = if triad_on {
+                    format!(
+                        "Triad ({} → {} + {})",
+                        self.beads_hub.policy.config.orchestrator_provider,
+                        self.beads_hub.policy.config.workhorse_provider,
+                        self.beads_hub.policy.config.specialist_provider,
+                    )
+                } else {
+                    self.beads_hub.convoy_provider.to_owned()
+                };
                 self.beads_notify(
                     format!(
-                        "Autonomous Convoy Runner started ({} × {}, worktrees: {}).",
-                        self.beads_hub.convoy_provider,
+                        "Autonomous Convoy Runner started ({route_label} × {}, worktrees: {}).",
                         self.beads_hub.convoy_parallel,
                         if self.beads_hub.convoy_isolate_worktrees {
                             "ON"
@@ -2367,6 +2425,23 @@ impl Workspace {
                                                 .text_color(w_color)
                                                 .child(format!("{} · {}", w.bead_id, w.agent_id)),
                                         )
+                                        .when(!w.role.is_empty(), |row| {
+                                            let rc = match w.role.as_str() {
+                                                "specialist" | "escalated" => c::purple(),
+                                                "orchestrator" => c::yellow(),
+                                                _ => c::accent(),
+                                            };
+                                            row.child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rc.opacity(0.14))
+                                                    .font_family(MONO)
+                                                    .text_meta()
+                                                    .text_color(rc)
+                                                    .child(w.role.to_uppercase()),
+                                            )
+                                        })
                                         .child(div().flex_1())
                                         .when_some(wt_open, |row, wt| {
                                             row.child(
@@ -2422,27 +2497,270 @@ impl Workspace {
                                         .text_color(c::text_subtle())
                                         .child(format!("W{}:", wave.wave)),
                                 )
-                                .children(wave.nodes.into_iter().take(6).map(|n| {
-                                    let nc = match n.status.as_str() {
-                                        "closed" => c::green(),
-                                        "in_progress" => c::accent(),
-                                        _ => c::text_muted(),
-                                    };
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(c::bg())
-                                        .border_1()
-                                        .border_color(nc.opacity(0.45))
-                                        .font_family(MONO)
-                                        .text_label()
-                                        .text_color(nc)
-                                        .child(n.id)
-                                }))
+                                .children(wave.nodes.into_iter().take(6).enumerate().map(
+                                    |(nix, n)| {
+                                        let nc = match n.status.as_str() {
+                                            "closed" => c::green(),
+                                            "in_progress" => c::accent(),
+                                            _ => match n.routed_role.as_str() {
+                                                "specialist" => c::purple(),
+                                                "orchestrator" => c::yellow(),
+                                                _ => c::text_muted(),
+                                            },
+                                        };
+                                        let short_prov = match n.routed_provider.as_str() {
+                                            "antigravity" => "AGY",
+                                            "codex" => "Codex",
+                                            "muse" => "Muse",
+                                            "claude" => "Claude",
+                                            other if !other.is_empty() => other,
+                                            _ => "Auto",
+                                        };
+                                        let bid = n.id.clone();
+                                        let cur_assignee = n.assignee.clone();
+                                        div()
+                                            .id(("dag-wave-node", wave.wave * 100 + nix))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(c::bg())
+                                            .border_1()
+                                            .border_color(nc.opacity(0.45))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(c::element_hover()))
+                                            .font_family(MONO)
+                                            .text_label()
+                                            .text_color(nc)
+                                            .child(format!("{} · {short_prov}", n.id))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cycle_bead_triad_assignee(
+                                                    &bid,
+                                                    cur_assignee.as_deref(),
+                                                    cx,
+                                                );
+                                            }))
+                                    },
+                                ))
                         })),
                 )
             });
+
+        let policy_snap = self.beads_hub.policy.clone();
+        let p_cfg = policy_snap.config.clone();
+        let p_stats = policy_snap.stats.clone();
+        let enf = p_cfg.enforcement;
+        let enf_color = match enf {
+            backend::BeadsEnforcementMode::Strict => c::red(),
+            backend::BeadsEnforcementMode::Required => c::green(),
+            backend::BeadsEnforcementMode::Off => c::text_muted(),
+        };
+        let cycle_triad_provider = |cur: &str| -> String {
+            match cur {
+                "muse" => "antigravity".into(),
+                "antigravity" => "codex".into(),
+                "codex" => "claude".into(),
+                "claude" => "hermes".into(),
+                _ => "muse".into(),
+            }
+        };
+        let orch_cur = p_cfg.orchestrator_provider.clone();
+        let work_cur = p_cfg.workhorse_provider.clone();
+        let spec_cur = p_cfg.specialist_provider.clone();
+        let triad_card = v_flex()
+            .p_2p5()
+            .gap_2()
+            .rounded_md()
+            .bg(c::surface())
+            .border_1()
+            .border_color(enf_color.opacity(0.5))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(c::text())
+                            .child("Mandatory Process & Triad Router"),
+                    )
+                    .child(hud_badge(
+                        "beads-enf-badge",
+                        enf.label().to_uppercase(),
+                        enf_color,
+                        enf.is_mandatory(),
+                    )),
+            )
+            .child(
+                h_flex().gap_1().children(
+                    [
+                        (backend::BeadsEnforcementMode::Off, "Off", "enf-off"),
+                        (
+                            backend::BeadsEnforcementMode::Required,
+                            "Required",
+                            "enf-req",
+                        ),
+                        (
+                            backend::BeadsEnforcementMode::Strict,
+                            "Strict",
+                            "enf-strict",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(mode, label, bid)| {
+                        let active = enf == mode;
+                        Button::new(bid)
+                            .xsmall()
+                            .map(|b| if active { b.primary() } else { b.ghost() })
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_beads_policy(|c| c.enforcement = mode, cx);
+                            }))
+                    }),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("triad-role-orch")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("Orchestrator: {}", orch_cur))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = cycle_triad_provider(&orch_cur);
+                                this.update_beads_policy(|c| c.orchestrator_provider = next, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("triad-role-work")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("Workhorse: {}", work_cur))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = cycle_triad_provider(&work_cur);
+                                this.update_beads_policy(|c| c.workhorse_provider = next, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("triad-role-spec")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("Assets/Hard: {}", spec_cur))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = cycle_triad_provider(&spec_cur);
+                                this.update_beads_policy(|c| c.specialist_provider = next, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("triad-route-toggle")
+                            .xsmall()
+                            .map(|b| {
+                                if p_cfg.triad_routing_enabled {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .label(if p_cfg.triad_routing_enabled {
+                                "Triad: ON"
+                            } else {
+                                "Triad: OFF"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_beads_policy(
+                                    |c| c.triad_routing_enabled = !c.triad_routing_enabled,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("triad-autoinit-toggle")
+                            .xsmall()
+                            .map(|b| {
+                                if p_cfg.auto_init {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .label(if p_cfg.auto_init {
+                                "Auto-Init: ON"
+                            } else {
+                                "Auto-Init: OFF"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_beads_policy(|c| c.auto_init = !c.auto_init, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("triad-escalate-toggle")
+                            .xsmall()
+                            .map(|b| {
+                                if p_cfg.auto_escalate_to_specialist {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .label(if p_cfg.auto_escalate_to_specialist {
+                                "Escalate→Codex: ON"
+                            } else {
+                                "Escalate→Codex: OFF"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_beads_policy(
+                                    |c| {
+                                        c.auto_escalate_to_specialist =
+                                            !c.auto_escalate_to_specialist
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("triad-autocap-toggle")
+                            .xsmall()
+                            .map(|b| {
+                                if p_cfg.auto_create_audit_bead {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .label(if p_cfg.auto_create_audit_bead {
+                                "Auto-Capture: ON"
+                            } else {
+                                "Auto-Capture: OFF"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_beads_policy(
+                                    |c| c.auto_create_audit_bead = !c.auto_create_audit_bead,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_meta()
+                    .text_color(c::text_muted())
+                    .child(format!(
+                        "Compliant {} · Violations {} · Escalations {} · Strict Blocks {}",
+                        p_stats.compliant_turns,
+                        p_stats.off_bead_violations,
+                        p_stats.specialist_escalations,
+                        p_stats.strict_blocks,
+                    )),
+            );
 
         let right_col = v_flex()
             .id("beads-right-scroll")
@@ -2452,6 +2770,7 @@ impl Workspace {
             .overflow_y_scroll()
             .p_3()
             .gap_3()
+            .child(triad_card)
             .child(convoy_runner_card)
             .child(
                 v_flex()

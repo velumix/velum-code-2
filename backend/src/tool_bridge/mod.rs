@@ -536,7 +536,8 @@ fn allowed(scope: &Scope, current: &Permissions, name: &str) -> bool {
         | "beads_manage"
         | "beads_hook"
         | "beads_memory"
-        | "beads_mail" => true,
+        | "beads_mail"
+        | "beads_convoy" => true,
         "gojo_doctor"
         | "gojo_list_studios"
         | "gojo_execute_luau"
@@ -691,10 +692,11 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         // Velum Beads (native Rust Gas Town + Beads git-backed work graph, GUPP hooks & durable memory)
         define("beads_prime","Get a compact session-start briefing from Velum Beads (.beads/beads.jsonl): active Gas Town GUPP hook (if any), unread agent mail, top ready dependency-free tasks, active convoys/molecules, and durable project memories.",json!({"agent":string}),vec![],true),
         define("beads_ready","Query the Velum Beads dependency graph: `ready` (open tasks with zero unresolved blockers), `list` (filtered by status/kind/query), `search` (SQLite FTS5 BM25 search), or `show` (full detail + blockers + child rollup for one `id`).",json!({"action":{"enum":["ready","list","search","show"]},"id":string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"query":string,"limit":{"type":"integer","minimum":1,"maximum":100}}),vec![],true),
-        define("beads_manage","Mutate the pure-Rust Git-backed Velum Beads work graph: `init`, `create`, `update`, `reopen`, `dep_add`, `dep_rm`, `claim`, `release`, `note`, `close` (or `burn: true` for ephemeral wisps), `convoy_create`, `pour_molecule` (`feature-delivery` | `bugfix-triage` | `3d-asset-forge`), `sync` (reconcile JSONL merge duplicates + rebuild SQLite FTS5), `install_git_hooks`, or `compact`.",json!({"action":{"enum":["init","create","update","reopen","dep_add","dep_rm","claim","release","note","close","convoy_create","pour_molecule","sync","install_git_hooks","compact"]},"id":string,"target_id":string,"title":string,"description":code_string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"dep_kind":{"enum":["blocks","parent_child","related","discovered_from"]},"priority":{"type":"integer","minimum":0,"maximum":4},"parent_id":string,"labels":{"type":"array","items":string},"blocked_by":{"type":"array","items":string},"bead_ids":{"type":"array","items":string},"agent":string,"note":code_string,"summary":code_string,"burn":boolean,"template":string,"prefix":string,"update_agents_md":boolean}),vec!["action"],false),
+        define("beads_manage","Mutate the pure-Rust Git-backed Velum Beads work graph: `init`, `create`, `update`, `assign`, `reopen`, `dep_add`, `dep_rm`, `claim`, `release`, `note`, `close` (or `burn: true` for ephemeral wisps), `convoy_create`, `pour_molecule` (`feature-delivery` | `bugfix-triage` | `3d-asset-forge`), `sync` (reconcile JSONL merge duplicates + rebuild SQLite FTS5), `install_git_hooks`, or `compact`. Pass `assignee` (e.g. `antigravity`, `codex`, `muse`) on `create`, `update`, or `assign` to pin a Triad provider.",json!({"action":{"enum":["init","create","update","assign","reopen","dep_add","dep_rm","claim","release","note","close","convoy_create","pour_molecule","sync","install_git_hooks","compact"]},"id":string,"target_id":string,"title":string,"description":code_string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"dep_kind":{"enum":["blocks","parent_child","related","discovered_from"]},"priority":{"type":"integer","minimum":0,"maximum":4},"parent_id":string,"assignee":string,"labels":{"type":"array","items":string},"blocked_by":{"type":"array","items":string},"bead_ids":{"type":"array","items":string},"agent":string,"note":code_string,"summary":code_string,"burn":boolean,"template":string,"prefix":string,"update_agents_md":boolean}),vec!["action"],false),
         define("beads_hook","Manage Gas Town GUPP agent hooks (`pin`, `check`, `clear`, `list`): pin an active bead + branch/worktree/handoff note to an agent identity so restarted or compacted agents resume seamlessly.",json!({"action":{"enum":["pin","check","clear","list"]},"agent":string,"bead_id":string,"role":string,"branch":string,"worktree":string,"handoff_note":code_string}),vec!["action"],false),
         define("beads_memory","Store, recall, or forget durable Git-tracked project architecture facts in `.beads/memory.jsonl` (`remember`, `recall` by exact `key` and/or `query`, `forget`).",json!({"action":{"enum":["remember","recall","forget"]},"key":string,"fact":code_string,"tags":{"type":"array","items":string},"query":string}),vec!["action"],false),
         define("beads_mail","Gas Town asynchronous agent-to-agent mail & persistent agent roster (`send`, `read`, `ack`, `register_agent`, `list_agents`).",json!({"action":{"enum":["send","read","ack","register_agent","list_agents"]},"from":string,"to":string,"subject":string,"body":code_string,"bead_id":string,"mail_id":string,"agent":string,"role":string,"unread_only":boolean}),vec!["action"],false),
+        define("beads_convoy","Orchestrate autonomous multi-provider Beads Convoys over topological DAG waves (`start`, `status`, `pause`, `resume`, `stop`, `waves`, `policy`). With `triad_routing: true` (default), routes standard beads to Workhorse (`antigravity`) and asset/hard/architecture/P0 beads to Specialist (`codex`) with automatic failure escalation.",json!({"action":{"enum":["start","status","pause","resume","stop","waves","policy"]},"convoy_id":string,"provider":string,"triad_routing":boolean,"max_parallel":{"type":"integer","minimum":1,"maximum":4},"isolate_worktrees":boolean,"auto_close":boolean}),vec!["action"],false),
         // Velum-native Gojo Roblox Studio bridge tools (pure Rust, no external processes)
         define("gojo_doctor","Check Velum Gojo Roblox Studio health: RobloxStudioBeta.exe, the auto-installed VelumGojo plugin, the native Rust bridge port, connected Studios, and local place.json.",json!({}),vec![],true),
         define("gojo_list_studios","List all Roblox Studio sessions connected to the Velum Gojo native bridge plugin.",json!({}),vec![],true),
@@ -942,6 +944,17 @@ fn call(
     args: &Value,
 ) -> Result<Value, String> {
     let string = |key: &str| args[key].as_str().unwrap_or("");
+    let strict_gated = matches!(name, "delete_file" | "delegate_task" | "run_swarm")
+        || (name == "beads_convoy" && string("action") == "start");
+    if strict_gated {
+        crate::beads_policy::enforce_strict_tool_gate(
+            &inner.app,
+            &scope.workspace,
+            &scope.agent_id,
+            name,
+            &scope.session,
+        )?;
+    }
     match name {
         "inspect_file" => crate::workspace_tools::inspect(&scope.workspace, string("path")),
         "delete_file" => crate::workspace_tools::delete(
@@ -1144,7 +1157,7 @@ fn call(
                             .collect()
                     })
                     .unwrap_or_default();
-                let bead = crate::beads::create_bead(
+                let mut bead = crate::beads::create_bead(
                     &scope.workspace,
                     crate::beads::CreateBeadInput {
                         title: string("title").to_string(),
@@ -1159,6 +1172,9 @@ fn call(
                         blocked_by,
                     },
                 )?;
+                if let Some(assignee) = args["assignee"].as_str().filter(|s| !s.trim().is_empty()) {
+                    bead = crate::beads::assign_bead(&scope.workspace, &bead.id, Some(assignee))?;
+                }
                 serde_json::to_value(bead).map_err(|e| e.to_string())
             }
             "dep_add" => {
@@ -1194,7 +1210,7 @@ fn call(
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect()
                 });
-                let bead = crate::beads::update_bead(
+                let mut bead = crate::beads::update_bead(
                     &scope.workspace,
                     string("id"),
                     crate::beads::UpdateBeadInput {
@@ -1206,6 +1222,21 @@ fn call(
                         parent_id: args["parent_id"].as_str().map(str::to_string),
                     },
                 )?;
+                if let Some(assignee) = args["assignee"].as_str() {
+                    bead = crate::beads::assign_bead(
+                        &scope.workspace,
+                        &bead.id,
+                        (!assignee.trim().is_empty()).then_some(assignee),
+                    )?;
+                }
+                serde_json::to_value(bead).map_err(|e| e.to_string())
+            }
+            "assign" => {
+                let assignee = args["assignee"]
+                    .as_str()
+                    .or_else(|| args["agent"].as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let bead = crate::beads::assign_bead(&scope.workspace, string("id"), assignee)?;
                 serde_json::to_value(bead).map_err(|e| e.to_string())
             }
             "reopen" => {
@@ -1376,6 +1407,61 @@ fn call(
                     serde_json::to_value(list).map_err(|e| e.to_string())
                 }
                 other => Err(format!("Unknown beads_mail action `{other}`.")),
+            }
+        }
+        "beads_convoy" => {
+            let ws_str = scope.workspace.display().to_string();
+            match string("action") {
+                "start" => {
+                    let req = crate::convoy_runner::ConvoyStartRequest {
+                        workspace: ws_str,
+                        convoy_id: args["convoy_id"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string),
+                        provider: string("provider").to_string(),
+                        options: Default::default(),
+                        max_parallel: args["max_parallel"].as_u64().unwrap_or(2) as usize,
+                        isolate_worktrees: args["isolate_worktrees"].as_bool().unwrap_or(true),
+                        auto_close: args["auto_close"].as_bool().unwrap_or(true),
+                        triad_routing: Some(args["triad_routing"].as_bool().unwrap_or(true)),
+                    };
+                    let view = crate::convoy_runner::start(&inner.app, req)?;
+                    serde_json::to_value(view).map_err(|e| e.to_string())
+                }
+                "status" => match crate::convoy_runner::status(&inner.app, &ws_str) {
+                    Some(view) => serde_json::to_value(view).map_err(|e| e.to_string()),
+                    None => Ok(json!({ "active": false, "status": "idle" })),
+                },
+                "pause" => {
+                    let view = crate::convoy_runner::pause(&inner.app, &ws_str)?;
+                    serde_json::to_value(view).map_err(|e| e.to_string())
+                }
+                "resume" => {
+                    let view = crate::convoy_runner::resume(&inner.app, &ws_str)?;
+                    serde_json::to_value(view).map_err(|e| e.to_string())
+                }
+                "stop" => {
+                    let view = crate::convoy_runner::stop(&inner.app, &ws_str)?;
+                    serde_json::to_value(view).map_err(|e| e.to_string())
+                }
+                "waves" => {
+                    let waves = crate::convoy_runner::dag_waves_for_workspace_with_app(
+                        &inner.app,
+                        &scope.workspace,
+                        args["convoy_id"].as_str().filter(|s| !s.trim().is_empty()),
+                    )?;
+                    serde_json::to_value(waves).map_err(|e| e.to_string())
+                }
+                "policy" => {
+                    let snap = inner
+                        .app
+                        .try_state::<crate::beads_policy::BeadsPolicyState>()
+                        .map(|s| s.snapshot())
+                        .unwrap_or_default();
+                    serde_json::to_value(snap).map_err(|e| e.to_string())
+                }
+                other => Err(format!("Unknown beads_convoy action `{other}`.")),
             }
         }
         "memory_manage" => {
@@ -2119,6 +2205,7 @@ pub(crate) fn context_for(current: &Permissions, workspace: Option<&Path>) -> Va
                 "beads_hook",
                 "beads_memory",
                 "beads_mail",
+                "beads_convoy",
             ]);
         }
         if current.colab && colab_available() {

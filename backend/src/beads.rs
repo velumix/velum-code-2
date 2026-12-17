@@ -2052,6 +2052,34 @@ pub fn update_bead(
     Ok(updated)
 }
 
+/// Set or clear a bead's target `assignee` without changing its `status`
+/// (e.g. Muse pre-assigning an open bead to `antigravity` or `codex`).
+pub fn assign_bead(
+    workspace: &Path,
+    bead_id: &str,
+    assignee: Option<&str>,
+) -> Result<Bead, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut beads = read_beads_unlocked(workspace)?;
+    let now = now_iso();
+    let updated = {
+        let bead = beads
+            .iter_mut()
+            .find(|b| b.id == bead_id)
+            .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+        bead.assignee = assignee
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        bead.updated_at = now;
+        bead.clone()
+    };
+    write_beads_unlocked(workspace, &mut beads)?;
+    Ok(updated)
+}
+
 /// Reopen a closed bead back into `open`.
 pub fn reopen_bead(workspace: &Path, bead_id: &str) -> Result<Bead, String> {
     let _guard = store_lock()
@@ -2395,8 +2423,30 @@ pub fn install_git_hooks(workspace: &Path, update_agents_md: bool) -> Result<Val
 /// Render a compact `<velum-beads>` auto-injection prompt block for Velum Code 2 agent turns.
 /// Returns an empty string when `<workspace>/.beads/` has not been initialized.
 pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
+    let cfg = crate::beads_policy::BeadsTriadConfig {
+        enforcement: crate::beads_policy::BeadsEnforcementMode::Off,
+        auto_init: false,
+        ..Default::default()
+    };
+    prompt_block_with_policy(workspace, agent, &cfg)
+}
+
+/// Render a policy- and Triad-role-aware `<velum-beads>` + `<velum-beads-loop>` prompt block.
+/// When mandatory enforcement is active (`Required` or `Strict`), auto-initializes `.beads/`
+/// if configured and emits explicit Orchestrator / Workhorse / Specialist contracts.
+pub fn prompt_block_with_policy(
+    workspace: &Path,
+    agent: Option<&str>,
+    cfg: &crate::beads_policy::BeadsTriadConfig,
+) -> String {
+    let mandatory = cfg.enforcement.is_mandatory();
     if !beads_dir(workspace).is_dir() {
-        return String::new();
+        if mandatory && cfg.auto_init && workspace.is_dir() {
+            let _ = init(workspace, None);
+        }
+        if !beads_dir(workspace).is_dir() {
+            return String::new();
+        }
     }
     let Ok(mut summary) = prime(workspace, agent) else {
         return String::new();
@@ -2405,7 +2455,7 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
     let memories = summary["counts"]["memories"].as_u64().unwrap_or(0);
     let hooks = summary["counts"]["hooks"].as_u64().unwrap_or(0);
     let unread_mail = summary["counts"]["unread_mail"].as_u64().unwrap_or(0);
-    if total == 0 && memories == 0 && hooks == 0 && unread_mail == 0 {
+    if !mandatory && total == 0 && memories == 0 && hooks == 0 && unread_mail == 0 {
         return String::new();
     }
     // Historical facts are retrieved deliberately, never presented as live state.
@@ -2422,24 +2472,76 @@ pub fn prompt_block(workspace: &Path, agent: Option<&str>) -> String {
     summary["memory_index"] = json!(index);
     summary["memory_index_omitted"] = json!(entries.len().saturating_sub(24));
     summary["memory_guidance"] = json!("Recall relevant facts with beads_memory(action=recall, key=...) or query. An empty query lists all memories. Updated timestamps record storage, not verification. Current tool results and repository state take precedence over historical facts. Tag replaced memories superseded; do not infer supersession from age alone.");
+    let agent_clean = agent.map(str::trim).filter(|s| !s.is_empty());
+    let role = agent_clean
+        .map(|a| crate::beads_policy::role_for_agent(a, cfg))
+        .unwrap_or(crate::beads_policy::TriadRole::Workhorse);
+    if mandatory {
+        summary["policy"] = cfg.summary_json();
+        summary["your_triad_role"] = json!(role.as_str());
+    }
     let raw = serde_json::to_string(&summary).unwrap_or_default();
     if raw.is_empty() {
         return String::new();
     }
-    let identity_hint = agent
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let identity_hint = agent_clean
         .map(|a| format!(" (your stable agent identity is `{a}`)"))
         .unwrap_or_default();
+    if !mandatory {
+        return format!(
+            "Velum Beads workspace graph & Gas Town hooks{identity_hint}:\n\
+             <velum-beads>\n{raw}\n</velum-beads>\n\
+             <velum-beads-loop>\n\
+             Active Beads workflow (this workspace has `.beads/` initialized):\n\
+             1. GUPP first: if `active_hook` or `unread_mail` is present above, resume that hooked bead or acknowledge mail before starting unrelated work.\n\
+             2. Track multi-step work: before editing code for a non-trivial task, claim a matching ready bead (or create + claim one) via `beads_manage` and pin it via `beads_hook(action=\"pin\")`. Skip creating beads for trivial 1-turn Q&A.\n\
+             3. Close & remember: close completed beads with a concrete `summary` via `beads_manage(action=\"close\")` (auto-clears the hook), and save durable architecture facts or pitfalls via `beads_memory(action=\"remember\")`.\n\
+             </velum-beads-loop>\n\n"
+        );
+    }
+
+    let strict_clause = if cfg.enforcement == crate::beads_policy::BeadsEnforcementMode::Strict {
+        "\n4. STRICT ENFORCEMENT ACTIVE: mutating host tools are blocked unless you have a claimed + pinned bead, and post-turn file diffs are audited automatically."
+    } else {
+        "\n4. MANDATORY AUDIT ACTIVE: workspace file mutations without a claimed/pinned bead are flagged at turn end as off-bead violations."
+    };
+
+    let role_rules = match role {
+        crate::beads_policy::TriadRole::Orchestrator => format!(
+            "MANDATORY BEADS PROCESS ({mode} · Role: ORCHESTRATOR `{orch}`):\n\
+             1. Plan in Beads FIRST: decompose every non-trivial feature, refactor, or project into a Beads DAG/Convoy via `beads_manage` (`create` + `dep_add` + `convoy_create`), and pin your own active epic/convoy via `beads_hook(action=\"pin\", role=\"mayor\")`.\n\
+             2. Route via the Triad: assign standard implementation/UI/test beads to workhorse `{work}` (default), and tag asset, 3D/Forge, design, architecture, security, or hard-decision beads with labels (`asset`, `hard`, `architecture`, `decision`) or `assignee: \"{spec}\"`.\n\
+             3. Orchestrate & Verify: launch parallel execution with `beads_convoy(action=\"start\", triad_routing=true)` (or `delegate_task`), review `beads_mail` escalations, close completed epics with concrete summaries, and persist durable facts via `beads_memory(action=\"remember\")`.{strict_clause}",
+            mode = cfg.enforcement.label().to_uppercase(),
+            orch = cfg.orchestrator_provider,
+            work = cfg.workhorse_provider,
+            spec = cfg.specialist_provider,
+        ),
+        crate::beads_policy::TriadRole::Specialist => format!(
+            "MANDATORY BEADS PROCESS ({mode} · Role: SPECIALIST `{spec}` — Assets & Hard Choices):\n\
+             1. GUPP first: resume `active_hook` or acknowledge `unread_mail` before starting unrelated work.\n\
+             2. Mandatory bead lock: before creating assets or modifying code, claim a matching bead (or create + claim one) via `beads_manage` and pin it via `beads_hook(action=\"pin\", role=\"architect\")`. Only pure 1-turn read-only Q&A is exempt.\n\
+             3. Close & report: close completed beads with a concrete summary via `beads_manage(action=\"close\")`, save architectural decisions via `beads_memory(action=\"remember\")`, and report outcomes to orchestrator `{orch}` via `beads_mail` when coordinating.{strict_clause}",
+            mode = cfg.enforcement.label().to_uppercase(),
+            spec = cfg.specialist_provider,
+            orch = cfg.orchestrator_provider,
+        ),
+        crate::beads_policy::TriadRole::Workhorse => format!(
+            "MANDATORY BEADS PROCESS ({mode} · Role: WORKHORSE `{work}`):\n\
+             1. GUPP first: resume `active_hook` or acknowledge `unread_mail` before starting unrelated work.\n\
+             2. Mandatory bead lock: BEFORE editing any code or files, claim a matching ready bead (or create + claim one) via `beads_manage` and pin it via `beads_hook(action=\"pin\", role=\"polecat\")`. Only pure 1-turn read-only Q&A is exempt.\n\
+             3. Close & escalate: close completed beads with a concrete `summary` via `beads_manage(action=\"close\")` (auto-clears hook) and save pitfalls via `beads_memory(action=\"remember\")`. Escalate complex asset creation or hard architectural choices to `{spec}` / notify `{orch}` via `beads_mail`.{strict_clause}",
+            mode = cfg.enforcement.label().to_uppercase(),
+            work = cfg.workhorse_provider,
+            spec = cfg.specialist_provider,
+            orch = cfg.orchestrator_provider,
+        ),
+    };
+
     format!(
         "Velum Beads workspace graph & Gas Town hooks{identity_hint}:\n\
          <velum-beads>\n{raw}\n</velum-beads>\n\
-         <velum-beads-loop>\n\
-         Active Beads workflow (this workspace has `.beads/` initialized):\n\
-         1. GUPP first: if `active_hook` or `unread_mail` is present above, resume that hooked bead or acknowledge mail before starting unrelated work.\n\
-         2. Track multi-step work: before editing code for a non-trivial task, claim a matching ready bead (or create + claim one) via `beads_manage` and pin it via `beads_hook(action=\"pin\")`. Skip creating beads for trivial 1-turn Q&A.\n\
-         3. Close & remember: close completed beads with a concrete `summary` via `beads_manage(action=\"close\")` (auto-clears the hook), and save durable architecture facts or pitfalls via `beads_memory(action=\"remember\")`.\n\
-         </velum-beads-loop>\n\n"
+         <velum-beads-loop>\n{role_rules}\n</velum-beads-loop>\n\n"
     )
 }
 

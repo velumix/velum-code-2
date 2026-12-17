@@ -3,6 +3,7 @@ mod app_handle;
 pub mod async_runtime;
 mod automation;
 pub mod beads;
+pub mod beads_policy;
 mod bot_actions;
 mod bots;
 mod child_process;
@@ -151,6 +152,7 @@ pub fn build_backend() -> Result<AppHandle, Box<dyn std::error::Error>> {
     team::setup(&app);
     subagents::setup(&app);
     convoy_runner::setup(&app);
+    beads_policy::setup(&app);
     automation::setup(&app);
     desktop::setup(&app)?;
     preferences::setup(&app)?;
