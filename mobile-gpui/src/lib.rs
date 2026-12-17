@@ -16,7 +16,7 @@ use gpui_mobile::android::jni as gpui_jni;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnDeepLink<'local>(
+pub extern "system" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnVelumDeepLink<'local>(
     mut env: ::jni::EnvUnowned<'local>,
     _class: ::jni::objects::JClass<'local>,
     url: ::jni::objects::JString<'local>,

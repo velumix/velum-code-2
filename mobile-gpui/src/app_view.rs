@@ -5887,15 +5887,33 @@ impl MobileApp {
 // Root Render Shell (Desktop-Style Top Chrome + Floating 5-Tab Dock)
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn platform_safe_insets() -> (f32, f32) {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(platform) = gpui_mobile::android::jni::platform() {
+            if let Some(win) = platform.primary_window() {
+                let insets = win.safe_area_insets_logical();
+                return (insets.top, insets.bottom);
+            }
+        }
+        (48.0, 20.0)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let (top, bottom, _left, _right) = gpui_mobile::safe_area_insets();
+        (top, bottom)
+    }
+}
+
 impl Render for MobileApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (safe_top, _safe_right, safe_bottom, _safe_left) = gpui_mobile::safe_area_insets();
-        let top_pad = safe_top.max(28.0);
+        let (safe_top, safe_bottom) = platform_safe_insets();
+        let top_pad = (safe_top + 6.0).max(48.0);
         let kb_h = gpui_mobile::keyboard_height();
         let bottom_pad = if kb_h > 40.0 {
             kb_h
         } else {
-            safe_bottom.max(12.0)
+            (safe_bottom + 8.0).max(16.0)
         };
 
         let tel = compute_home_telemetry(self.beads.as_ref());

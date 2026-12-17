@@ -8,6 +8,9 @@ use crate::theme as c;
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Div, ElementId, FontWeight, Hsla, SharedString, Stateful};
 
+#[cfg(target_os = "android")]
+pub const MONO: &str = "Droid Sans Mono";
+#[cfg(not(target_os = "android"))]
 pub const MONO: &str = "monospace";
 
 /// Sleek themed chamfered card with a flush 2px luminous top accent rail and

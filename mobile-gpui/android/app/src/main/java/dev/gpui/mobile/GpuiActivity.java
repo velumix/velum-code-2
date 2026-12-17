@@ -98,7 +98,7 @@ public class GpuiActivity extends GpuiInputActivity {
             }
         }
         try {
-            nativeOnDeepLink(trimmed);
+            nativeOnVelumDeepLink(trimmed);
         } catch (UnsatisfiedLinkError e) {
             synchronized (sDeepLinkLock) {
                 sPendingDeepLinks.add(trimmed);
@@ -116,7 +116,7 @@ public class GpuiActivity extends GpuiInputActivity {
         for (int i = 0; i < toSend.size(); i++) {
             String url = toSend.get(i);
             try {
-                nativeOnDeepLink(url);
+                nativeOnVelumDeepLink(url);
             } catch (UnsatisfiedLinkError e) {
                 synchronized (sDeepLinkLock) {
                     for (int j = i; j < toSend.size(); j++) {
@@ -129,5 +129,5 @@ public class GpuiActivity extends GpuiInputActivity {
     }
 
     private static native boolean nativeIsInitialized();
-    private static native void nativeOnDeepLink(String url);
+    private static native void nativeOnVelumDeepLink(String url);
 }
