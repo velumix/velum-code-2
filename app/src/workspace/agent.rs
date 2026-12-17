@@ -680,6 +680,10 @@ impl Workspace {
                 self.beads_close_active_in_chat(summary, cx);
                 true
             }
+            "/handoff" => {
+                self.beads_slash_handoff(rest, window, cx);
+                true
+            }
             "/remember" => {
                 if let Some((key, fact)) = rest
                     .split_once(':')
@@ -1968,6 +1972,38 @@ impl Workspace {
             );
             return;
         }
+        let bead_context = bead.as_deref().map(|task| {
+            let snap = self.beads_hub.snapshot.as_ref();
+            let title = snap
+                .and_then(|s| s["beads"].as_array())
+                .and_then(|arr| arr.iter().find(|b| b["id"].as_str() == Some(task)))
+                .and_then(|b| b["title"].as_str())
+                .unwrap_or(task)
+                .to_string();
+            let note = snap
+                .and_then(|s| s["hooks"].as_array())
+                .and_then(|hooks| {
+                    hooks
+                        .iter()
+                        .find(|h| h["bead_id"].as_str() == Some(task))
+                        .and_then(|h| h["handoff_note"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    snap.and_then(|s| s["beads"].as_array())
+                        .and_then(|arr| arr.iter().find(|b| b["id"].as_str() == Some(task)))
+                        .and_then(|b| b["handoffs"].as_array())
+                        .and_then(|hs| hs.last())
+                        .and_then(|h| h["note"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            (title, note)
+        });
         let Backend::Ready { app, sessions } = &mut self.backend else {
             self.toast(
                 "Wait for the agent backend to connect.",
@@ -1994,12 +2030,21 @@ impl Workspace {
         };
         let mut next = sample::live_thread(session.id, id, provider, options.clone());
         next.workspace = session.workspace;
+        let mut handoff_summary: Option<(String, String, String)> = None;
         if let Some(task) = bead {
-            if let Err(err) = velum_code_lib::beads::handoff_chat_bead(
-                std::path::Path::new(&workspace),
+            let (bead_title, handoff_note) =
+                bead_context.unwrap_or_else(|| (task.clone(), String::new()));
+            if let Err(err) = backend::beads_handoff(
+                app,
+                &workspace,
                 &task,
-                &from,
+                Some(&from),
                 &to,
+                None,
+                &handoff_note,
+                "provider_switch",
+                true,
+                true,
             ) {
                 if let Some(id) = &next.session {
                     let _ = velum_code_lib::headless::discard_new_session(app, id);
@@ -2016,6 +2061,16 @@ impl Workspace {
             }
             next.title = format!("{} · {}", task, provider.label()).into();
             next.active_bead_id = Some(task.clone());
+            let notice = if handoff_note.is_empty() {
+                format!("Handoff for `{task}` ({bead_title}): {from} → {to}.")
+            } else {
+                format!("Handoff for `{task}` ({bead_title}): {from} → {to} — {handoff_note}")
+            };
+            next.entries.push(Entry::Notice {
+                text: notice.into(),
+                error: false,
+            });
+            handoff_summary = Some((task.clone(), bead_title, handoff_note));
             self.toast(
                 format!(
                     "Moved {task} to {}. Previous messages stay in the original chat.",
@@ -2035,6 +2090,27 @@ impl Workspace {
             next.pending_context = previous.pending_context.clone();
             next.draft = previous.draft.clone();
         }
+        if let Some((task, bead_title, handoff_note)) = handoff_summary {
+            if next.draft.trim().is_empty() {
+                next.draft = if handoff_note.is_empty() {
+                    format!(
+                        "Continuing Velum Bead `{task}`: {bead_title} (handed off from `{from}`).\n\n\
+                         Inspect via `beads_ready(action=\"show\", id=\"{task}\")` and continue the work."
+                    )
+                } else {
+                    format!(
+                        "Continuing Velum Bead `{task}`: {bead_title} (handed off from `{from}`).\n\
+                         Handoff note: {handoff_note}\n\n\
+                         Inspect via `beads_ready(action=\"show\", id=\"{task}\")` and continue the work."
+                    )
+                };
+            } else if !handoff_note.is_empty() && !next.draft.contains(&handoff_note) {
+                next.draft = format!(
+                    "[Handoff from `{from}` on `{task}`: {handoff_note}]\n\n{}",
+                    next.draft
+                );
+            }
+        }
         self.threads.insert(0, next);
         self.active += 1;
         self.model_menu = false;
@@ -2044,6 +2120,94 @@ impl Workspace {
             self.view = ViewKind::Beads;
             self.agent_dock_open = true;
         }
+        self.refresh_beads_hub(cx);
+    }
+
+    /// Opens a fresh Chat thread on `provider` for a bead that was just handed off
+    /// via `backend::beads_handoff`, injecting the handoff banner and context draft.
+    pub(crate) fn open_handed_off_chat_thread(
+        &mut self,
+        provider: Provider,
+        bead_id: String,
+        bead_title: String,
+        from_agent: Option<String>,
+        handoff_note: String,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace_path();
+        let to = backend::beads_canonical_agent_id(provider, None);
+        let options = RunOptions::default();
+        let Backend::Ready { app, sessions } = &mut self.backend else {
+            self.toast(
+                "Wait for the agent backend to connect.",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        };
+        *sessions += 1;
+        let id = format!("gpui-{}-{}", std::process::id(), sessions);
+        let session = match backend::new_session(
+            app,
+            &id,
+            Some(workspace),
+            provider,
+            options.clone(),
+            None,
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                self.toast(err, ToastKind::Error, cx);
+                return;
+            }
+        };
+        let mut next = sample::live_thread(session.id, id, provider, options);
+        next.workspace = session.workspace;
+        next.title = format!("{} · {}", bead_id, provider.label()).into();
+        next.active_bead_id = Some(bead_id.clone());
+        let from_label = from_agent
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("previous agent");
+        let notice = if handoff_note.trim().is_empty() {
+            format!("Handoff for `{bead_id}` ({bead_title}): {from_label} → {to}.")
+        } else {
+            format!(
+                "Handoff for `{bead_id}` ({bead_title}): {from_label} → {to} — {}",
+                handoff_note.trim()
+            )
+        };
+        next.entries.push(Entry::Notice {
+            text: notice.into(),
+            error: false,
+        });
+        next.draft = if handoff_note.trim().is_empty() {
+            format!(
+                "Continue Velum Bead `{bead_id}`: {bead_title} (handed off from `{from_label}`).\n\n\
+                 Inspect via `beads_ready(action=\"show\", id=\"{bead_id}\")`, finish the work, verify tests, and close with `beads_manage(action=\"close\", id=\"{bead_id}\", summary=\"...\")`."
+            )
+        } else {
+            format!(
+                "Continue Velum Bead `{bead_id}`: {bead_title} (handed off from `{from_label}`).\n\
+                 Handoff note: {}\n\n\
+                 Inspect via `beads_ready(action=\"show\", id=\"{bead_id}\")`, finish the work, verify tests, and close with `beads_manage(action=\"close\", id=\"{bead_id}\", summary=\"...\")`.",
+                handoff_note.trim()
+            )
+        };
+        self.persist_active_draft(cx);
+        self.threads.insert(0, next);
+        self.active += 1;
+        self.model_menu = false;
+        self.select(0, cx);
+        self.reveal_agent_dock();
+        self.toast(
+            format!(
+                "Handed off `{bead_id}` → {} and opened Chat.",
+                provider.label()
+            ),
+            ToastKind::Success,
+            cx,
+        );
         self.refresh_beads_hub(cx);
     }
 
