@@ -18,7 +18,10 @@ use crate::hud::{
     HudChamfer as _, HudMaterial, HudPanel,
 };
 use crate::motion;
+use crate::status_monitor::{format_elapsed_live, ModelPhase};
 use crate::ui::UiStyled as _;
+use crate::workspace::beads::format_elapsed_rfc3339;
+use crate::workspace::{dot, pulse_dot};
 use crate::{palette as c, ViewKind, Workspace, MONO};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -182,6 +185,17 @@ impl TriadSeatKind {
 }
 
 #[derive(Clone, Debug)]
+struct TriadLiveActivity {
+    source: &'static str,
+    bead_id: String,
+    phase: String,
+    active_tool: Option<String>,
+    elapsed: Option<String>,
+    last_line: Option<String>,
+    is_silent: bool,
+}
+
+#[derive(Clone, Debug)]
 struct TriadSeatTelemetry {
     seat: TriadSeatKind,
     provider: String,
@@ -190,7 +204,15 @@ struct TriadSeatTelemetry {
     xp_contributed: u64,
     share_ratio: f32,
     pinned_bead: Option<(String, String)>,
-    live_worker_status: Option<String>,
+    live_activity: Option<TriadLiveActivity>,
+}
+
+#[derive(Clone, Debug)]
+struct QuestLiveExec {
+    phase: String,
+    active_tool: Option<String>,
+    elapsed: Option<String>,
+    is_silent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +222,7 @@ struct QuestCardItem {
     kind: String,
     status: String,
     priority: u8,
+    assignee: Option<String>,
     routed_provider: String,
     routed_seat: TriadSeatKind,
     base_xp: u64,
@@ -413,6 +436,69 @@ fn weekday_short(d: NaiveDate) -> &'static str {
         chrono::Weekday::Fri => "F",
         chrono::Weekday::Sat => "S",
         chrono::Weekday::Sun => "S",
+    }
+}
+
+fn clip_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    let line = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let mut chars = line.chars();
+    let clipped: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        Some(format!("{clipped}…"))
+    } else {
+        Some(clipped)
+    }
+}
+
+fn apply_live_chat_to_triad(
+    seats: &mut [TriadSeatTelemetry; 3],
+    threads: &[crate::sample::Thread],
+    cfg: &backend::BeadsTriadConfig,
+) {
+    for t in threads {
+        if !t.running {
+            continue;
+        }
+        let Some(bead_id) = t
+            .active_bead_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let seat_idx = seat_for_provider(t.provider.command(), cfg) as usize;
+        if seats[seat_idx].live_activity.is_some() {
+            continue;
+        }
+        let active_tool = t.monitor.active_tools.first().map(|tool| tool.name.clone());
+        let last_line = t
+            .monitor
+            .detail_text
+            .as_deref()
+            .and_then(|s| clip_single_line(s, 76))
+            .or_else(|| clip_single_line(&t.monitor.status_text, 76));
+        let waiting_user = matches!(
+            t.monitor.phase,
+            ModelPhase::WaitingApproval | ModelPhase::WaitingQuestion | ModelPhase::Retrying
+        );
+        let is_silent = !waiting_user && t.monitor.quiet_seconds().is_some_and(|q| q >= 25);
+        seats[seat_idx].live_activity = Some(TriadLiveActivity {
+            source: "Chat",
+            bead_id: bead_id.to_owned(),
+            phase: t.monitor.phase.short_label().to_owned(),
+            active_tool,
+            elapsed: Some(format_elapsed_live(t.monitor.elapsed())),
+            last_line,
+            is_silent,
+        });
+        if seats[seat_idx].active_count == 0 {
+            seats[seat_idx].active_count = 1;
+        }
     }
 }
 
@@ -681,7 +767,7 @@ fn compute_beads_progression(
     ];
 
     // Live convoy worker activity per Triad seat.
-    let mut seat_worker_status: [Option<String>; 3] = [None, None, None];
+    let mut seat_live_activity: [Option<TriadLiveActivity>; 3] = [None, None, None];
     if let Some(run) = convoy_run {
         for w in &run.workers {
             if matches!(w.status.as_str(), "running" | "spawning") {
@@ -691,7 +777,27 @@ fn compute_beads_progression(
                     "workhorse" => TriadSeatKind::Workhorse,
                     _ => seat_for_provider(&w.provider, cfg),
                 };
-                seat_worker_status[seat as usize] = Some(format!("{} · {}", w.bead_id, w.status));
+                let phase = if !w.phase.trim().is_empty() {
+                    w.phase.trim().to_owned()
+                } else {
+                    w.status.clone()
+                };
+                let active_tool = w
+                    .active_tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let is_silent = w.is_silent || phase == "silent_warn";
+                seat_live_activity[seat as usize] = Some(TriadLiveActivity {
+                    source: "Convoy",
+                    bead_id: w.bead_id.clone(),
+                    phase,
+                    active_tool,
+                    elapsed: format_elapsed_rfc3339(&w.started_at),
+                    last_line: clip_single_line(&w.last_line, 76),
+                    is_silent,
+                });
             }
         }
     }
@@ -706,7 +812,7 @@ fn compute_beads_progression(
             xp_contributed: seat_xp[0],
             share_ratio: (seat_closed[0] as f32 / closed_denom).clamp(0.0, 1.0),
             pinned_bead: seat_hooks[0].clone(),
-            live_worker_status: seat_worker_status[0].clone(),
+            live_activity: seat_live_activity[0].clone(),
         },
         TriadSeatTelemetry {
             seat: TriadSeatKind::Workhorse,
@@ -716,7 +822,7 @@ fn compute_beads_progression(
             xp_contributed: seat_xp[1],
             share_ratio: (seat_closed[1] as f32 / closed_denom).clamp(0.0, 1.0),
             pinned_bead: seat_hooks[1].clone(),
-            live_worker_status: seat_worker_status[1].clone(),
+            live_activity: seat_live_activity[1].clone(),
         },
         TriadSeatTelemetry {
             seat: TriadSeatKind::Specialist,
@@ -726,7 +832,7 @@ fn compute_beads_progression(
             xp_contributed: seat_xp[2],
             share_ratio: (seat_closed[2] as f32 / closed_denom).clamp(0.0, 1.0),
             pinned_bead: seat_hooks[2].clone(),
-            live_worker_status: seat_worker_status[2].clone(),
+            live_activity: seat_live_activity[2].clone(),
         },
     ];
 
@@ -768,6 +874,7 @@ fn compute_beads_progression(
             kind: kind.to_owned(),
             status: status.to_owned(),
             priority,
+            assignee: assignee.map(str::to_owned),
             routed_provider,
             routed_seat,
             base_xp,
@@ -1041,9 +1148,17 @@ fn triad_roster_card(
     let accent = seat.seat.accent();
     let surf = c::surface();
     let idx = seat.seat as usize;
-    let is_live = seat.live_worker_status.is_some();
+    let is_live = seat.live_activity.is_some();
+    let is_silent = seat.live_activity.as_ref().is_some_and(|a| a.is_silent);
     let is_pinned = seat.pinned_bead.is_some();
-    let status_badge = if is_live {
+    let status_badge = if is_live && is_silent {
+        hud_badge(
+            SharedString::from(format!("dash-triad-silent-{idx}")),
+            "SILENT",
+            c::yellow(),
+            false,
+        )
+    } else if is_live {
         hud_badge(
             SharedString::from(format!("dash-triad-live-{idx}")),
             "ACTIVE",
@@ -1066,12 +1181,33 @@ fn triad_roster_card(
         )
     };
 
-    let hook_line = if let Some(worker) = &seat.live_worker_status {
-        format!("Convoy: {worker}")
+    let (hook_line, hook_subline) = if let Some(act) = &seat.live_activity {
+        let mut headline = format!("{}: {} · {}", act.source, act.bead_id, act.phase);
+        if let Some(tool) = &act.active_tool {
+            headline.push_str(&format!(" · {tool}"));
+        }
+        if let Some(elapsed) = &act.elapsed {
+            headline.push_str(&format!(" · {elapsed}"));
+        }
+        (headline, act.last_line.clone())
     } else if let Some((id, title)) = &seat.pinned_bead {
-        format!("{id} · {title}")
+        (format!("{id} · {title}"), None)
     } else {
-        "No pinned GUPP hook — ready for dispatch".into()
+        ("No pinned GUPP hook — ready for dispatch".into(), None)
+    };
+
+    let hook_indicator: AnyElement = if is_live && is_silent {
+        dot(c::yellow()).into_any_element()
+    } else if is_live {
+        pulse_dot(
+            SharedString::from(format!("dash-triad-hook-dot-{idx}")),
+            accent,
+        )
+        .into_any_element()
+    } else if is_pinned {
+        dot(accent).into_any_element()
+    } else {
+        dot(c::text_placeholder()).into_any_element()
     };
 
     let share_pct = (seat.share_ratio * 100.0).round() as u32;
@@ -1153,44 +1289,66 @@ fn triad_roster_card(
         )
         // GUPP Hook / Active Mission Strip
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
-                .items_center()
-                .gap_1p5()
+                .gap_0p5()
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
                 .border_1()
-                .border_color(if is_live || is_pinned {
+                .border_color(if is_live && is_silent {
+                    c::yellow().opacity(0.45)
+                } else if is_live || is_pinned {
                     accent.opacity(0.32)
                 } else {
                     c::border().opacity(0.40)
                 })
                 .bg(c::editor_dark().opacity(0.75))
                 .child(
-                    div()
-                        .size(px(6.))
-                        .rounded_full()
-                        .flex_none()
-                        .bg(if is_live || is_pinned {
-                            accent
-                        } else {
-                            c::text_placeholder()
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .child(hook_indicator)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_caption()
+                                .text_color(if is_live || is_pinned {
+                                    c::text()
+                                } else {
+                                    c::text_subtle()
+                                })
+                                .truncate()
+                                .child(hook_line),
+                        )
+                        .when(is_live && is_silent, |row| {
+                            row.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.))
+                                    .bg(c::yellow().opacity(0.18))
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::yellow())
+                                    .flex_none()
+                                    .child("SILENT"),
+                            )
                         }),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_caption()
-                        .text_color(if is_live || is_pinned {
-                            c::text()
-                        } else {
-                            c::text_subtle()
-                        })
-                        .truncate()
-                        .child(hook_line),
-                ),
+                .when_some(hook_subline, |col, sub| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .pl_3()
+                            .font_family(MONO)
+                            .text_caption()
+                            .text_color(c::text_subtle())
+                            .truncate()
+                            .child(sub),
+                    )
+                }),
         )
         // Metrics row: Shipped + Active + XP Earned
         .child(
@@ -1229,7 +1387,12 @@ fn triad_roster_card(
         .into_any_element()
 }
 
-fn quest_row_card(quest: &QuestCardItem, index: usize, cx: &mut Context<Workspace>) -> AnyElement {
+fn quest_row_card(
+    quest: &QuestCardItem,
+    index: usize,
+    live_exec: Option<&QuestLiveExec>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
     let accent = quest.routed_seat.accent();
     let surf = c::editor_dark();
     let prio_color = match quest.priority {
@@ -1239,7 +1402,10 @@ fn quest_row_card(quest: &QuestCardItem, index: usize, cx: &mut Context<Workspac
     };
     let qid = quest.id.clone();
     let qtitle = quest.title.clone();
+    let handoff_qid = quest.id.clone();
+    let handoff_from = quest.assignee.clone();
     let is_active = quest.status == "in_progress";
+    let is_closed = quest.status == "closed";
 
     h_flex()
         .id(("dash-quest-row", index))
@@ -1315,6 +1481,46 @@ fn quest_row_card(quest: &QuestCardItem, index: usize, cx: &mut Context<Workspac
                                     .flex_none()
                                     .child("HOOKED"),
                             )
+                        })
+                        .when_some(live_exec, |row, exec| {
+                            let indicator = if exec.is_silent {
+                                dot(c::yellow()).into_any_element()
+                            } else {
+                                pulse_dot(
+                                    SharedString::from(format!("dash-quest-live-{index}")),
+                                    c::green(),
+                                )
+                                .into_any_element()
+                            };
+                            let tint = if exec.is_silent {
+                                c::yellow()
+                            } else {
+                                c::green()
+                            };
+                            let mut label = exec.phase.clone();
+                            if let Some(tool) = &exec.active_tool {
+                                label.push_str(&format!(" · {tool}"));
+                            }
+                            if let Some(elapsed) = &exec.elapsed {
+                                label.push_str(&format!(" · {elapsed}"));
+                            }
+                            row.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(tint.opacity(0.14))
+                                    .border_1()
+                                    .border_color(tint.opacity(0.38))
+                                    .font_family(MONO)
+                                    .text_caption()
+                                    .text_color(tint)
+                                    .flex_none()
+                                    .child(indicator)
+                                    .child(label),
+                            )
                         }),
                 )
                 .child(
@@ -1363,6 +1569,25 @@ fn quest_row_card(quest: &QuestCardItem, index: usize, cx: &mut Context<Workspac
                             )
                         }),
                 )
+                .when(!is_closed, |row| {
+                    row.child(
+                        HudButton::new(
+                            SharedString::from(format!("dash-quest-handoff-{index}")),
+                            "Handoff",
+                        )
+                        .icon(IconName::Replace)
+                        .accent(c::purple())
+                        .compact()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_beads_handoff(
+                                handoff_qid.clone(),
+                                handoff_from.clone(),
+                                cx,
+                            );
+                        }))
+                        .build(),
+                    )
+                })
                 .child(
                     HudButton::new(
                         SharedString::from(format!("dash-quest-go-{index}")),
@@ -1421,13 +1646,19 @@ impl Workspace {
 
         // ── Gamified Beads Progression Snapshot ───────────────────────────
         let today = Utc::now().date_naive();
-        let prog = compute_beads_progression(
+        let mut prog = compute_beads_progression(
             self.beads_hub.snapshot.as_ref(),
             &self.beads_hub.policy,
             self.beads_hub.convoy_run.as_ref(),
             forge_ready && forge_qa_pass > 0,
             today,
         );
+        apply_live_chat_to_triad(
+            &mut prog.triad_seats,
+            &self.threads,
+            &self.beads_hub.policy.config,
+        );
+        let live = self.beads_live_activity();
         let tier_accent = prog.tier.accent();
 
         // ── Agent & Diagnostics Telemetry ─────────────────────────────────
@@ -1461,6 +1692,16 @@ impl Workspace {
                 c::red(),
                 false,
             )
+        } else if live.convoy_running {
+            let label = if running > 0 {
+                format!(
+                    "Convoy · {} active · {} chat",
+                    live.active_workers, running
+                )
+            } else {
+                format!("Convoy · {} active", live.active_workers)
+            };
+            hud_badge("dash-hero-health", label, c::purple(), true)
         } else if running > 0 {
             hud_badge(
                 "dash-hero-health",
@@ -1468,6 +1709,8 @@ impl Workspace {
                 primary,
                 true,
             )
+        } else if live.convoy_paused {
+            hud_badge("dash-hero-health", "Convoy Paused", c::yellow(), false)
         } else {
             hud_badge("dash-hero-health", "Nominal", c::green(), false)
         };
@@ -2016,23 +2259,18 @@ impl Workspace {
             .child(triad_roster_card(&prog.triad_seats[2], gen, cx));
 
         // ── Row 3: Active Quest Board & Convoy Operations Deck ────────────
-        let convoy_is_running = self
-            .beads_hub
-            .convoy_run
-            .as_ref()
-            .is_some_and(|r| r.status == "running");
         let quest_board_badge = hud_badge(
             "dash-b-quests",
             format!(
                 "{} Active · {} Ready",
                 prog.in_progress_beads, prog.ready_beads
             ),
-            if prog.ready_beads > 0 {
+            if !live.is_actively_working() && prog.ready_beads > 0 {
                 primary
             } else {
                 c::green()
             },
-            convoy_is_running,
+            live.is_actively_working(),
         );
 
         let mut quest_list = v_flex().flex_1().w_full().gap_1p5();
@@ -2074,7 +2312,46 @@ impl Workspace {
             );
         } else {
             for (idx, q) in prog.active_quests.iter().enumerate() {
-                quest_list = quest_list.child(quest_row_card(q, idx, cx));
+                let live_exec = if q.status == "in_progress" {
+                    if let Some(w) = self.beads_worker_running_for(&q.id) {
+                        let phase = if !w.phase.trim().is_empty() {
+                            w.phase.trim().to_owned()
+                        } else {
+                            w.status.clone()
+                        };
+                        let is_silent = w.is_silent || phase == "silent_warn";
+                        Some(QuestLiveExec {
+                            phase,
+                            active_tool: w
+                                .active_tool
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                            elapsed: format_elapsed_rfc3339(&w.started_at),
+                            is_silent,
+                        })
+                    } else {
+                        self.threads
+                            .iter()
+                            .find(|t| {
+                                t.running && t.active_bead_id.as_deref() == Some(q.id.as_str())
+                            })
+                            .map(|t| QuestLiveExec {
+                                phase: t.monitor.phase.short_label().to_owned(),
+                                active_tool: t
+                                    .monitor
+                                    .active_tools
+                                    .first()
+                                    .map(|tool| tool.name.clone()),
+                                elapsed: Some(format_elapsed_live(t.monitor.elapsed())),
+                                is_silent: false,
+                            })
+                    }
+                } else {
+                    None
+                };
+                quest_list = quest_list.child(quest_row_card(q, idx, live_exec.as_ref(), cx));
             }
         }
 

@@ -2,7 +2,7 @@
 use super::*;
 use gpui_component::input::Textarea;
 
-fn dispatch_row(author: String, body: String, tint: Hsla) -> AnyElement {
+fn dispatch_row(badge: Option<&'static str>, author: String, body: String, tint: Hsla) -> AnyElement {
     v_flex()
         .w_full()
         .min_w_0()
@@ -10,16 +10,115 @@ fn dispatch_row(author: String, body: String, tint: Hsla) -> AnyElement {
         .pl_2()
         .border_l_2()
         .border_color(tint.opacity(0.65))
-        .child(div().text_xs().text_color(tint).child(author))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .when_some(badge, |row, tag| {
+                    row.child(
+                        div()
+                            .px_1()
+                            .py(px(0.5))
+                            .rounded(px(3.))
+                            .bg(tint.opacity(0.16))
+                            .border_1()
+                            .border_color(tint.opacity(0.45))
+                            .font_family(MONO)
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(tint)
+                            .flex_none()
+                            .child(tag),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(tint)
+                        .truncate()
+                        .child(author),
+                ),
+        )
         .child(div().text_sm().text_color(c::text()).child(body))
         .into_any_element()
 }
 
-#[derive(Debug, PartialEq)]
+fn dispatch_worker_row(
+    indicator: AnyElement,
+    header: String,
+    body: String,
+    tint: Hsla,
+    is_silent: bool,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .pl_2()
+        .border_l_2()
+        .border_color(tint.opacity(0.65))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .child(indicator)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(tint)
+                        .truncate()
+                        .child(header),
+                )
+                .when(is_silent, |row| {
+                    row.child(
+                        div()
+                            .px_1()
+                            .rounded(px(3.))
+                            .bg(c::yellow().opacity(0.18))
+                            .font_family(MONO)
+                            .text_caption()
+                            .font_semibold()
+                            .text_color(c::yellow())
+                            .flex_none()
+                            .child("SILENT"),
+                    )
+                }),
+        )
+        .child(div().text_sm().text_color(c::text()).child(body))
+        .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Speaker {
     User,
+    Handoff,
+    Peer,
+    Escalated,
+    Mail,
     Agent,
     Reply,
+}
+
+impl Speaker {
+    fn badge_and_color(self) -> (Option<&'static str>, Hsla) {
+        match self {
+            Self::User => (None, c::accent()),
+            Self::Handoff => (Some("HANDOFF"), c::purple()),
+            Self::Peer => (Some("PEER"), c::accent()),
+            Self::Escalated => (Some("ESCALATED"), c::red()),
+            Self::Mail => (Some("MAIL"), c::yellow()),
+            Self::Agent => (None, c::purple()),
+            Self::Reply => (Some("REPLY"), c::green()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -28,6 +127,12 @@ struct Post<'a> {
     header: String,
     body: &'a str,
     speaker: Speaker,
+}
+
+fn has_label(b: &Value, name: &str) -> bool {
+    b["labels"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|l| l == name))
 }
 
 fn tag<'a>(b: &'a Value, key: &str) -> Option<&'a str> {
@@ -53,9 +158,7 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
     let mut posts = Vec::new();
     for &b in messages {
         let id = b["id"].as_str().unwrap_or_default();
-        let user = b["labels"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|l| l == "convoy-message"));
+        let user = has_label(b, "convoy-message");
         let parent = b["parent_id"].as_str().unwrap_or_default();
         let sender = if user {
             "You"
@@ -73,6 +176,17 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
             Some("closed") => "done",
             _ => "blocked",
         };
+        let speaker = if user {
+            Speaker::User
+        } else if has_label(b, "escalated") {
+            Speaker::Escalated
+        } else if has_label(b, "convoy-peer") || tag(b, "peer-from:").is_some() {
+            Speaker::Peer
+        } else if has_label(b, "convoy-handoff") {
+            Speaker::Handoff
+        } else {
+            Speaker::Agent
+        };
         let created = b["created_at"].as_str().unwrap_or_default();
         posts.push(Post {
             time: created,
@@ -82,7 +196,7 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
                 .filter(|s| !s.is_empty())
                 .or_else(|| b["title"].as_str())
                 .unwrap_or_default(),
-            speaker: if user { Speaker::User } else { Speaker::Agent },
+            speaker,
         });
         if let Some(reply) = b["close_summary"]
             .as_str()
@@ -107,9 +221,9 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
         ) {
             posts.push(Post {
                 time: m["created_at"].as_str().unwrap_or_default(),
-                header: format!("{from} → {to}  ·  {id}  ·  mail"),
+                header: format!("{from} → {to}  ·  {id}"),
                 body,
-                speaker: Speaker::Agent,
+                speaker: Speaker::Mail,
             });
         }
     }
@@ -120,9 +234,10 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
 impl Workspace {
     pub(super) fn dispatch_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let hub = &self.beads_hub;
+        let beads_live = self.beads_live_activity();
         let run = hub.convoy_run.as_ref();
         let status = run.map_or("standby", |r| r.status.as_str());
-        let live = status == "running";
+        let live = beads_live.convoy_running;
         let tint = match status {
             "failed" | "queue error" => c::red(),
             "blocked" | "paused" | "stopping" => c::yellow(),
@@ -144,8 +259,12 @@ impl Workspace {
             .flatten()
             .filter(|b| {
                 b["labels"].as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|l| l == "convoy-message" || l == "convoy-handoff")
+                    a.iter().any(|l| {
+                        l == "convoy-message"
+                            || l == "convoy-handoff"
+                            || l == "convoy-peer"
+                            || l == "escalated"
+                    })
                 })
             })
             .collect::<Vec<_>>();
@@ -158,9 +277,12 @@ impl Workspace {
             .unwrap_or_default();
         let posts = transcript(&messages, mail);
         if posts.is_empty() {
-            feed=feed.child(dispatch_row("Orchestrator".into(),
+            feed = feed.child(dispatch_row(
+                None,
+                "Orchestrator".into(),
                 "Ask the team a question or describe the next mission. Agent discussions and replies appear here.".into(),
-                c::purple()));
+                c::purple(),
+            ));
         }
         let pending = messages
             .iter()
@@ -169,12 +291,8 @@ impl Workspace {
             .and_then(|b| b["parent_id"].as_str())
             .map(str::to_owned);
         for post in posts.into_iter().rev().take(100) {
-            let color = match post.speaker {
-                Speaker::User => c::accent(),
-                Speaker::Agent => c::purple(),
-                Speaker::Reply => c::green(),
-            };
-            feed = feed.child(dispatch_row(post.header, post.body.into(), color));
+            let (badge, color) = post.speaker.badge_and_color();
+            feed = feed.child(dispatch_row(badge, post.header, post.body.into(), color));
         }
         let mut roster = v_flex()
             .id("convoy-telemetry")
@@ -186,20 +304,66 @@ impl Workspace {
         if let Some(r) = run {
             let nodes = r.waves.iter().flat_map(|w| &w.nodes).collect::<Vec<_>>();
             let queued = nodes.iter().filter(|n| n.status == "open").count();
-            roster = roster.child(div().text_xs().text_color(tint).child(format!(
+            let mut summary = format!(
                 "{} active   ·   {queued} open   ·   {} done   ·   {} failed",
                 r.active_count, r.completed_count, r.failed_count
-            )));
+            );
+            if r.handed_off_count > 0 {
+                summary.push_str(&format!("   ·   {} handoff", r.handed_off_count));
+            }
+            if r.escalated_count > 0 {
+                summary.push_str(&format!("   ·   {} escalated", r.escalated_count));
+            }
+            roster = roster.child(div().text_xs().text_color(tint).child(summary));
             let mut workers = r.workers.iter().rev().collect::<Vec<_>>();
             workers.sort_by_key(|w| w.status != "running");
-            for w in workers.into_iter().take(12) {
+            for (idx, w) in workers.into_iter().take(12).enumerate() {
+                let is_running = matches!(w.status.as_str(), "running" | "spawning");
+                let is_silent = is_running && (w.is_silent || w.phase == "silent_warn");
                 let color = match w.status.as_str() {
                     "failed" => c::red(),
                     "done" => c::green(),
+                    _ if w.phase == "escalated" => c::red(),
+                    _ if is_silent => c::yellow(),
                     _ => c::accent(),
                 };
-                roster = roster.child(dispatch_row(
-                    format!("{}  ·  {}  ·  {}", w.agent_id, w.role, w.status),
+                let indicator: AnyElement = if is_silent {
+                    dot(c::yellow()).into_any_element()
+                } else if is_running && live {
+                    pulse_dot(("dispatch-worker-dot", idx), c::green()).into_any_element()
+                } else {
+                    dot(color).into_any_element()
+                };
+                let phase = if !w.phase.trim().is_empty() {
+                    w.phase.trim()
+                } else {
+                    w.status.as_str()
+                };
+                let mut header = format!("{}  ·  {}  ·  {}", w.agent_id, w.role, phase);
+                if let Some(tool) = w
+                    .active_tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    header.push_str(&format!("  ·  {tool}"));
+                }
+                if is_running {
+                    if let Some(elapsed) = format_elapsed_rfc3339(&w.started_at) {
+                        header.push_str(&format!("  ·  {elapsed}"));
+                    }
+                }
+                if let Some(to) = w
+                    .handed_off_to
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    header.push_str(&format!("  →  {to}"));
+                }
+                roster = roster.child(dispatch_worker_row(
+                    indicator,
+                    header,
                     format!(
                         "{}\n{}",
                         w.title,
@@ -212,6 +376,7 @@ impl Workspace {
                             .collect::<String>()
                     ),
                     color,
+                    is_silent,
                 ));
             }
             for n in nodes
@@ -231,6 +396,7 @@ impl Workspace {
                     format!("waiting for {}", waiting.join(", "))
                 };
                 roster = roster.child(dispatch_row(
+                    None,
                     format!("{}  ·  {label}", n.routed_provider),
                     n.title.clone(),
                     c::text_muted(),
@@ -239,6 +405,7 @@ impl Workspace {
         } else {
             let cfg = &hub.policy.config;
             roster = roster.child(dispatch_row(
+                None,
                 "Triad routing".into(),
                 format!(
                     "Orchestrator   {}\nWorkhorse   {}\nSpecialist   {}",
@@ -253,45 +420,112 @@ impl Workspace {
             .filter(|_| live || status == "paused")
             .flat_map(|r| r.workers.iter())
             .filter(|w| w.status == "running")
-            .map(|w| Some(w.agent_id.clone()));
-        let choices = [
-            None,
-            Some("workhorse".to_owned()),
-            Some("specialist".to_owned()),
-            Some("all".to_owned()),
+            .map(|w| (Some(w.agent_id.clone()), Some(w)));
+        let choices: [(Option<String>, Option<&backend::ConvoyWorkerView>); 4] = [
+            (None, None),
+            (Some("workhorse".to_owned()), None),
+            (Some("specialist".to_owned()), None),
+            (Some("all".to_owned()), None),
         ];
-        for (i, target) in choices.into_iter().chain(workers).enumerate() {
+        for (i, (target, worker_opt)) in choices.into_iter().chain(workers).enumerate() {
             let selected = hub.dispatch_target == target;
-            targets = targets.child(
-                div()
-                    .id(("dispatch-target", i))
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .bg(if selected {
-                        c::purple().opacity(0.18)
-                    } else {
-                        c::element()
-                    })
-                    .text_color(if selected {
-                        c::purple()
-                    } else {
-                        c::text_muted()
-                    })
-                    .child(format!("@{}", target.as_deref().unwrap_or("orchestrator")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.beads_hub.dispatch_target = target.clone();
-                        cx.notify();
-                    })),
-            );
+            let mut pill = h_flex()
+                .id(("dispatch-target", i))
+                .items_center()
+                .gap_1p5()
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .bg(if selected {
+                    c::purple().opacity(0.18)
+                } else {
+                    c::element()
+                })
+                .text_color(if selected {
+                    c::purple()
+                } else {
+                    c::text_muted()
+                });
+            if let Some(w) = worker_opt {
+                let is_silent = w.is_silent || w.phase == "silent_warn";
+                let indicator: AnyElement = if is_silent || !live {
+                    dot(c::yellow()).into_any_element()
+                } else {
+                    pulse_dot(("dispatch-target-dot", i), c::green()).into_any_element()
+                };
+                pill = pill
+                    .child(indicator)
+                    .child(format!("@{}", w.agent_id));
+                let phase_or_tool = w
+                    .active_tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let p = w.phase.trim();
+                        (!p.is_empty()).then_some(p)
+                    });
+                let elapsed = format_elapsed_rfc3339(&w.started_at);
+                let meta = match (phase_or_tool, elapsed) {
+                    (Some(pt), Some(el)) => Some(format!("{pt} · {el}")),
+                    (Some(pt), None) => Some(pt.to_owned()),
+                    (None, Some(el)) => Some(el),
+                    (None, None) => None,
+                };
+                if let Some(meta) = meta {
+                    pill = pill.child(
+                        div()
+                            .font_family(MONO)
+                            .text_caption()
+                            .text_color(if is_silent {
+                                c::yellow()
+                            } else {
+                                c::text_subtle()
+                            })
+                            .child(meta),
+                    );
+                }
+            } else {
+                pill = pill.child(format!("@{}", target.as_deref().unwrap_or("orchestrator")));
+            }
+            targets = targets.child(pill.on_click(cx.listener(move |this, _, _, cx| {
+                this.beads_hub.dispatch_target = target.clone();
+                cx.notify();
+            })));
         }
+        let header_badges = h_flex()
+            .items_center()
+            .gap_1p5()
+            .when(beads_live.unread_mail > 0, |row| {
+                row.child(
+                    h_flex()
+                        .id("dispatch-unread-mail")
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(2.))
+                        .chamfer_badge()
+                        .border_1()
+                        .border_color(c::yellow().opacity(0.45))
+                        .bg(c::yellow().opacity(0.14))
+                        .text_caption()
+                        .font_semibold()
+                        .text_color(c::yellow())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx)))
+                        .child(dot(c::yellow()))
+                        .child(format!("{} mail", beads_live.unread_mail)),
+                )
+            })
+            .child(hud_badge("dispatch-state", status.to_owned(), tint, live));
         let mut panel = HudPanel::new("Convoy channel")
             .kicker("Mission control")
             .accent(tint)
             .icon(IconName::Cpu)
-            .badge(hud_badge("dispatch-state", status.to_owned(), tint, live))
+            .badge(header_badges)
+            .child(motion::busy_line("dispatch-convoy-busy", live, tint))
             .child(
                 h_flex()
                     .items_start()
@@ -346,7 +580,10 @@ impl Workspace {
                                     _ => backend::beads_convoy_stop(&app, &ws),
                                 };
                                 match result {
-                                    Ok(view) => this.beads_hub.convoy_run = Some(view),
+                                    Ok(view) => {
+                                        this.beads_hub.convoy_run = Some(view);
+                                        this.sync_beads_elapsed_ticker(cx);
+                                    }
                                     Err(e) => this.beads_hub.last_error = Some(e),
                                 }
                                 cx.notify();
@@ -382,7 +619,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::transcript;
+    use super::{transcript, Speaker};
     use serde_json::json;
 
     #[test]
@@ -398,6 +635,30 @@ mod tests {
             ["Can you check?", "Assigned", "Looks good", "Thanks"]
         );
         assert!(posts[0].header.starts_with("muse-w1 → specialist"));
+        assert_eq!(posts[0].speaker, Speaker::Peer);
+        assert_eq!(posts[1].speaker, Speaker::Mail);
         assert!(posts[2].header.starts_with("codex-w2 → muse-w1"));
+        assert_eq!(posts[2].speaker, Speaker::Peer);
+        assert_eq!(posts[3].speaker, Speaker::Reply);
+    }
+
+    #[test]
+    fn dispatch_transcript_classifies_handoff_peer_escalated_and_mail_speakers() {
+        let handoff = json!({"id":"h1","labels":["convoy-handoff"],"description":"Delegated work","assignee":"antigravity","created_at":"01"});
+        let peer = json!({"id":"p1","labels":["convoy-peer","peer-from:agy-w1","peer-to:codex"],"description":"Review diff","assignee":"codex","created_at":"02"});
+        let escalated = json!({"id":"e1","labels":["convoy-handoff","escalated"],"description":"Build failed twice","assignee":"codex","created_at":"03"});
+        let mail = [
+            json!({"bead_id":"e1","from":"workhorse","to":"codex","body":"Escalated note","created_at":"04"}),
+        ];
+        let posts = transcript(&[&handoff, &peer, &escalated], &mail);
+        assert_eq!(
+            posts.iter().map(|p| p.speaker).collect::<Vec<_>>(),
+            [
+                Speaker::Handoff,
+                Speaker::Peer,
+                Speaker::Escalated,
+                Speaker::Mail
+            ]
+        );
     }
 }

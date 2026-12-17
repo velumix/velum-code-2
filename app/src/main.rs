@@ -691,6 +691,8 @@ struct Workspace {
     _terminal_events: Option<Subscription>,
     /// Lightweight 250ms tick loop active only while at least one thread is running.
     _status_timer: Option<Task<()>>,
+    /// Lightweight 1s elapsed-time ticker active strictly while a Beads convoy is running.
+    beads_elapsed_tick: Option<Task<()>>,
     /// Serialized background writer for `settings.gpui` so rapid changes never race.
     prefs_tx: std::sync::mpsc::Sender<(backend::AppHandle, serde_json::Value)>,
     /// The shell window, for restoring it from the tray.
@@ -1683,31 +1685,38 @@ impl Workspace {
                                 this.load_team(cx);
                             }
                             CoalescedEvent::ConvoyView(view) => {
-                                if view.workspace == this.workspace_path() {
+                                if crate::workspace::same_workspace(
+                                    &view.workspace,
+                                    &this.workspace_path(),
+                                ) {
                                     // Output-only changes require no disk, cache or policy refresh.
-                                    if this.beads_hub.convoy_run.as_ref().is_some_and(|r| {
-                                        r.run_id == view.run_id
-                                            && r.status == view.status
-                                            && r.active_count == view.active_count
-                                            && r.completed_count == view.completed_count
-                                            && r.failed_count == view.failed_count
-                                            && r.workers.len() == view.workers.len()
-                                            && r.waves.iter().map(|w| w.nodes.len()).sum::<usize>()
-                                                == view
-                                                    .waves
-                                                    .iter()
-                                                    .map(|w| w.nodes.len())
-                                                    .sum::<usize>()
-                                    }) {
-                                        this.beads_hub.convoy_run = Some(*view);
+                                    let output_only = this
+                                        .beads_hub
+                                        .convoy_run
+                                        .as_ref()
+                                        .is_some_and(|prev| {
+                                            convoy_view_is_output_only_delta(prev, &view)
+                                        });
+                                    this.beads_hub.dag_waves = view.waves.clone();
+                                    this.beads_hub.convoy_run = Some(*view);
+                                    if output_only {
+                                        this.sync_beads_elapsed_ticker(cx);
                                         cx.notify();
                                     } else {
                                         this.refresh_beads_hub(cx);
+                                        this.sync_beads_elapsed_ticker(cx);
                                     }
+                                }
+                            }
+                            CoalescedEvent::BeadsChanged(ws) => {
+                                if crate::workspace::same_workspace(&ws, &this.workspace_path()) {
+                                    this.refresh_beads_hub(cx);
+                                    this.sync_beads_elapsed_ticker(cx);
                                 }
                             }
                             CoalescedEvent::BeadsConvoyChanged => {
                                 this.refresh_beads_hub(cx);
+                                this.sync_beads_elapsed_ticker(cx);
                             }
                             CoalescedEvent::BotsChanged => {
                                 this.load_bots(cx);
@@ -2006,6 +2015,7 @@ impl Workspace {
             terminal_open: false,
             _terminal_events: None,
             _status_timer: None,
+            beads_elapsed_tick: None,
             prefs_tx,
             window_handle: window.window_handle(),
             _tray: tray,
@@ -2101,7 +2111,48 @@ impl Workspace {
         this.refresh_file_index(cx);
         this.scan_toolchains(cx);
         this.refresh_beads_hub(cx);
+        this.sync_beads_elapsed_ticker(cx);
         this
+    }
+
+    /// Keeps a lightweight 1-second elapsed-time ticker running strictly while
+    /// an autonomous Beads convoy is active; drops the task immediately when
+    /// paused or finished so idle CPU/GPU stays at 0%.
+    pub(crate) fn sync_beads_elapsed_ticker(&mut self, cx: &mut Context<Self>) {
+        let convoy_is_running = self
+            .beads_hub
+            .convoy_run
+            .as_ref()
+            .is_some_and(|r| r.status == "running");
+        if !convoy_is_running {
+            self.beads_elapsed_tick = None;
+            return;
+        }
+        if self.beads_elapsed_tick.is_some() {
+            return;
+        }
+        self.beads_elapsed_tick = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let keep_going = this.update(cx, |this, cx| {
+                let running = this
+                    .beads_hub
+                    .convoy_run
+                    .as_ref()
+                    .is_some_and(|r| r.status == "running");
+                if !running {
+                    this.beads_elapsed_tick = None;
+                    return false;
+                }
+                cx.notify();
+                true
+            });
+            match keep_going {
+                Ok(true) => continue,
+                _ => break,
+            }
+        }));
     }
 }
 
@@ -4197,8 +4248,37 @@ enum CoalescedEvent {
     AutomationChanged,
     TeamChanged,
     ConvoyView(Box<backend::ConvoyRunView>),
+    BeadsChanged(String),
     BeadsConvoyChanged,
     BotsChanged,
+}
+
+fn convoy_view_is_output_only_delta(
+    prev: &backend::ConvoyRunView,
+    next: &backend::ConvoyRunView,
+) -> bool {
+    prev.run_id == next.run_id
+        && prev.status == next.status
+        && prev.active_count == next.active_count
+        && prev.completed_count == next.completed_count
+        && prev.failed_count == next.failed_count
+        && prev.escalated_count == next.escalated_count
+        && prev.handed_off_count == next.handed_off_count
+        && prev.workers.len() == next.workers.len()
+        && prev.workers.iter().zip(&next.workers).all(|(a, b)| {
+            a.agent_id == b.agent_id
+                && a.status == b.status
+                && a.phase == b.phase
+                && a.is_silent == b.is_silent
+        })
+        && prev.waves.len() == next.waves.len()
+        && prev.waves.iter().zip(&next.waves).all(|(wa, wb)| {
+            wa.wave == wb.wave
+                && wa.nodes.len() == wb.nodes.len()
+                && wa.nodes.iter().zip(&wb.nodes).all(|(na, nb)| {
+                    na.id == nb.id && na.status == nb.status && na.assignee == nb.assignee
+                })
+        })
 }
 
 enum PendingDelta {
@@ -4342,6 +4422,15 @@ fn coalesce_event(
                 }
             }
             immediate.push(CoalescedEvent::ConvoyView(view));
+        }
+        BackendEvent::BeadsChanged(ws) => {
+            flush_pending_deltas(pending_deltas, immediate);
+            if let Some(CoalescedEvent::BeadsChanged(last)) = immediate.last_mut() {
+                if crate::workspace::same_workspace(last, &ws) {
+                    return;
+                }
+            }
+            immediate.push(CoalescedEvent::BeadsChanged(ws));
         }
         BackendEvent::BeadsConvoyChanged => {
             flush_pending_deltas(pending_deltas, immediate);

@@ -4,7 +4,7 @@ mod agent;
 mod agent_ui;
 mod auth;
 mod automation;
-mod beads;
+pub(crate) mod beads;
 mod bots;
 mod chrome;
 mod colab;
@@ -436,6 +436,14 @@ impl Workspace {
 /// Width of the activity bar (the far-left icon column).
 pub(crate) const ACTIVITY_BAR_WIDTH: Pixels = px(44.);
 
+/// Optional live status indicator dot displayed on an activity-bar icon.
+/// Only use `Pulse` while real work is actively running so idle GPU stays 0%.
+#[derive(Clone, Copy)]
+pub(crate) enum ActivityStatusDot {
+    Static(Hsla),
+    Pulse { id: &'static str, color: Hsla },
+}
+
 /// One activity-bar icon: an accent line on the left when active, a count
 /// badge when there is one, and a tooltip naming it.
 pub(crate) fn activity_item(
@@ -444,6 +452,18 @@ pub(crate) fn activity_item(
     tip: &'static str,
     active: bool,
     badge: Option<String>,
+) -> Stateful<Div> {
+    activity_item_with_status(id, icon, tip, active, badge, None)
+}
+
+/// One activity-bar icon with an optional bottom-right live status dot.
+pub(crate) fn activity_item_with_status(
+    id: &'static str,
+    icon: IconName,
+    tip: &'static str,
+    active: bool,
+    badge: Option<String>,
+    status_dot: Option<ActivityStatusDot>,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -523,6 +543,25 @@ pub(crate) fn activity_item(
                     .text_caption()
                     .font_semibold()
                     .child(b),
+            )
+        })
+        .when_some(status_dot, |d, status| {
+            let indicator = match status {
+                ActivityStatusDot::Static(color) => dot(color).into_any_element(),
+                ActivityStatusDot::Pulse { id, color } => pulse_dot(id, color).into_any_element(),
+            };
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(5.))
+                    .right(px(6.))
+                    .p(px(1.))
+                    .rounded_full()
+                    .bg(c::activity_bar())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(indicator),
             )
         })
 }
