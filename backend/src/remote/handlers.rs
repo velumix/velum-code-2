@@ -804,7 +804,11 @@ fn execute_beads_action(
             )?;
             serde_json::to_value(bead).map_err(|e| e.to_string())
         }
-        ValidatedBeadsAction::Escalate { id, from_agent, note } => {
+        ValidatedBeadsAction::Escalate {
+            id,
+            from_agent,
+            note,
+        } => {
             let app = app.ok_or_else(|| "Desktop unavailable.".to_owned())?;
             crate::headless::beads_escalate(app, workspace, &id, from_agent.as_deref(), &note)
         }
@@ -1958,7 +1962,10 @@ mod beads_tests {
     ) -> Request<Body> {
         let (host, origin) = match transport {
             Transport::Lan => ("10.0.0.160:43828", "http://10.0.0.160:43828"),
-            _ => ("desktop.test.ts.net:8443", "https://desktop.test.ts.net:8443"),
+            _ => (
+                "desktop.test.ts.net:8443",
+                "https://desktop.test.ts.net:8443",
+            ),
         };
         let mut req = Request::builder().uri(path).header("host", host);
         if let Some(tok) = token {
@@ -1994,7 +2001,10 @@ mod beads_tests {
         // Unauthenticated requests must be rejected with 401.
         for (path, body) in [
             ("/api/beads", None),
-            ("/api/beads/action", Some(json!({"action": "create", "title": "t"}))),
+            (
+                "/api/beads/action",
+                Some(json!({"action": "create", "title": "t"})),
+            ),
             ("/api/beads/convoy", Some(json!({"action": "pause"}))),
         ] {
             let resp = router(full_state.clone())
@@ -2020,7 +2030,10 @@ mod beads_tests {
         assert_eq!(body["error"], "Desktop unavailable.");
 
         for (path, payload) in [
-            ("/api/beads/action", json!({"action": "create", "title": "x"})),
+            (
+                "/api/beads/action",
+                json!({"action": "create", "title": "x"}),
+            ),
             ("/api/beads/convoy", json!({"action": "start"})),
         ] {
             let resp = router(view_state.clone())

@@ -197,6 +197,7 @@ pub struct Status {
 }
 
 type ApiResult = Result<Json<Value>, ApiError>;
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
