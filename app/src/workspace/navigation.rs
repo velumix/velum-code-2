@@ -489,6 +489,7 @@ impl Workspace {
             || self.usage_menu
             || self.skills_menu
             || self.beads_hub.chat_drawer_open
+            || self.beads_hub.handoff_draft.is_some()
             || self.kernel_picker_open
             || self.ext_quick_pick.is_some()
             || self.ext_input_box.is_some()
@@ -519,6 +520,11 @@ impl Workspace {
         self.usage_menu = false;
         self.skills_menu = false;
         self.beads_hub.chat_drawer_open = false;
+        if self.beads_hub.handoff_draft.take().is_some() {
+            self.beads_hub
+                .handoff_note_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.modal_selected_index = 0;
         self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
         self.editor_split

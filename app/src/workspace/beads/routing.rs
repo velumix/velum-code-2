@@ -5,7 +5,7 @@ use crate::backend::{Provider, RunOptions};
 use crate::workspace::ToastKind;
 
 #[derive(Clone, Debug)]
-pub(super) struct BeadsHandoffDraft {
+pub(crate) struct BeadsHandoffDraft {
     pub bead_id: String,
     pub bead_title: String,
     pub from_agent: Option<String>,
@@ -241,8 +241,17 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn close_beads_handoff(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_beads_handoff(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.beads_hub.handoff_draft = None;
+        if let Some(win) = window {
+            self.beads_hub
+                .handoff_note_input
+                .update(cx, |s, cx| s.set_value("", win, cx));
+        }
         cx.notify();
     }
 
@@ -695,8 +704,8 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_beads_handoff(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_beads_handoff(Some(window), cx);
                             })),
                     ),
             )

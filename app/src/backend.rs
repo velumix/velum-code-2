@@ -1226,6 +1226,7 @@ pub fn beads_ack_mail(
     headless::beads_ack_mail(app, workspace, mail_id)
 }
 
+#[allow(dead_code)]
 pub fn beads_send_mail(
     app: &AppHandle,
     workspace: &str,
@@ -1238,6 +1239,7 @@ pub fn beads_send_mail(
     headless::beads_send_mail(app, workspace, from, to, subject, body, bead_id)
 }
 
+#[allow(dead_code)]
 pub fn beads_add_note(
     app: &AppHandle,
     workspace: &str,

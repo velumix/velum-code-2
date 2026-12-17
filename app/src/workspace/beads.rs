@@ -143,7 +143,7 @@ pub(crate) struct BeadsHubState {
     pub chat_mem_fact_input: Entity<TextareaState>,
     pub dispatch_input: Entity<TextareaState>,
     pub dispatch_target: Option<String>,
-    pub(super) handoff_draft: Option<BeadsHandoffDraft>,
+    pub(crate) handoff_draft: Option<BeadsHandoffDraft>,
     pub handoff_note_input: Entity<TextareaState>,
     pub convoy_run: Option<backend::ConvoyRunView>,
     pub dag_waves: Vec<backend::DagWaveView>,
@@ -368,6 +368,7 @@ impl Workspace {
                 self.beads_hub.dispatch_target = None;
             }
         }
+        self.sync_beads_elapsed_ticker(cx);
         let beads_detail = crate::bootstrap::format_beads_summary(self.beads_hub.snapshot.as_ref());
         self.bootstrap
             .complete_stage(crate::bootstrap::BootStage::Beads, beads_detail);
@@ -627,6 +628,7 @@ impl Workspace {
             Ok(view) => {
                 self.beads_hub.dag_waves = view.waves.clone();
                 self.beads_hub.convoy_run = Some(view);
+                self.sync_beads_elapsed_ticker(cx);
                 let route_label = if triad_on {
                     format!(
                         "Triad ({} → {} + {})",
@@ -1826,14 +1828,14 @@ impl Workspace {
                                 c::text_subtle()
                             })
                             .hover(|s| s.text_color(c::text()).bg(c::element_hover()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .beads_hub
                                     .handoff_draft
                                     .as_ref()
                                     .is_some_and(|d| d.open_in_chat)
                                 {
-                                    this.beads_hub.handoff_draft = None;
+                                    this.close_beads_handoff(Some(window), cx);
                                 }
                                 this.beads_hub.chat_drawer_tab = t;
                                 cx.notify();
@@ -1851,7 +1853,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .label("Full Hub")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.beads_hub.chat_drawer_open = false;
                                 if this
                                     .beads_hub
@@ -1859,7 +1861,7 @@ impl Workspace {
                                     .as_ref()
                                     .is_some_and(|d| d.open_in_chat)
                                 {
-                                    this.beads_hub.handoff_draft = None;
+                                    this.close_beads_handoff(Some(window), cx);
                                 }
                                 this.show_view(ViewKind::Beads, cx);
                             })),
@@ -1878,7 +1880,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.beads_hub.chat_drawer_open = false;
                                 if this
                                     .beads_hub
@@ -1886,7 +1888,7 @@ impl Workspace {
                                     .as_ref()
                                     .is_some_and(|d| d.open_in_chat)
                                 {
-                                    this.beads_hub.handoff_draft = None;
+                                    this.close_beads_handoff(Some(window), cx);
                                 }
                                 cx.notify();
                             })),
@@ -3427,6 +3429,7 @@ impl Workspace {
                                             Ok(v) => {
                                                 this.beads_hub.convoy_run = Some(v);
                                                 this.beads_hub.last_error = None;
+                                                this.sync_beads_elapsed_ticker(cx);
                                                 cx.notify();
                                             }
                                             Err(err) => this.beads_notify(err, true, cx),
@@ -3448,6 +3451,7 @@ impl Workspace {
                                             Ok(v) => {
                                                 this.beads_hub.convoy_run = Some(v);
                                                 this.beads_hub.last_error = None;
+                                                this.sync_beads_elapsed_ticker(cx);
                                                 cx.notify();
                                             }
                                             Err(err) => this.beads_notify(err, true, cx),
@@ -3469,6 +3473,7 @@ impl Workspace {
                                             Ok(v) => {
                                                 this.beads_hub.convoy_run = Some(v);
                                                 this.beads_hub.last_error = None;
+                                                this.sync_beads_elapsed_ticker(cx);
                                                 cx.notify();
                                             }
                                             Err(err) => this.beads_notify(err, true, cx),
