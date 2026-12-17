@@ -967,31 +967,6 @@ fn emblem_ring_dial(
         .into_any_element()
 }
 
-fn launch_button(
-    id: &'static str,
-    label: &'static str,
-    icon: IconName,
-    accent: Hsla,
-    meta: Option<String>,
-    target: DashTarget,
-    cx: &mut Context<Workspace>,
-) -> AnyElement {
-    let mut btn = HudButton::new(id, label)
-        .icon(icon)
-        .accent(accent)
-        .compact()
-        .fill_width()
-        .on_click(cx.listener(move |this, _, _, cx| target.open(this, cx)));
-    if let Some(tag) = meta {
-        btn = btn.meta(tag);
-    }
-    div()
-        .flex_1()
-        .min_w_0()
-        .child(btn.build())
-        .into_any_element()
-}
-
 struct MiniRingSpec {
     id: &'static str,
     title: &'static str,
@@ -1080,7 +1055,7 @@ fn triad_roster_card(
             SharedString::from(format!("dash-triad-pin-{idx}")),
             "HOOKED",
             c::green(),
-            true,
+            false,
         )
     } else {
         hud_badge(
@@ -1484,7 +1459,7 @@ impl Workspace {
                 "dash-hero-health",
                 format!("{} Errors", self.lsp_errors),
                 c::red(),
-                true,
+                false,
             )
         } else if running > 0 {
             hud_badge(
@@ -1507,7 +1482,7 @@ impl Workspace {
             "dash-hero-beads-policy",
             format!("Beads {}", enf.label()),
             enf_color,
-            enf.is_mandatory(),
+            false,
         );
 
         let primary_cta = if prog.ready_beads > 0 {
@@ -1534,6 +1509,7 @@ impl Workspace {
 
         let command_strip = h_flex()
             .w_full()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
@@ -1667,8 +1643,9 @@ impl Workspace {
                 }));
 
         let rank_hero_card = v_flex()
-            .flex_1()
-            .min_w(px(360.))
+            .flex_grow_1()
+            .flex_basis(px(420.))
+            .min_w(px(280.))
             .p_3p5()
             .gap_3()
             .justify_between()
@@ -1715,7 +1692,7 @@ impl Workspace {
                                         "dash-rank-xp-chip",
                                         format!("{} XP", format_xp(prog.total_xp)),
                                         tier_accent,
-                                        prog.initialized,
+                                        false,
                                     ))
                                     .child(
                                         div().text_caption().text_color(c::text_subtle()).child(
@@ -1800,8 +1777,9 @@ impl Workspace {
         };
 
         let momentum_card = v_flex()
-            .w(px(286.))
-            .flex_none()
+            .flex_grow_1()
+            .flex_basis(px(286.))
+            .min_w(px(240.))
             .p_3()
             .gap_2p5()
             .justify_between()
@@ -2021,6 +1999,7 @@ impl Workspace {
 
         let hero_row = h_flex()
             .w_full()
+            .flex_wrap()
             .items_stretch()
             .gap_2p5()
             .child(rank_hero_card)
@@ -2029,6 +2008,7 @@ impl Workspace {
         // ── Row 2: Live Triad Roster Telemetry (3 Equal-Width Role Cards) ─
         let triad_row = h_flex()
             .w_full()
+            .flex_wrap()
             .items_stretch()
             .gap_2p5()
             .child(triad_roster_card(&prog.triad_seats[0], gen, cx))
@@ -2036,6 +2016,11 @@ impl Workspace {
             .child(triad_roster_card(&prog.triad_seats[2], gen, cx));
 
         // ── Row 3: Active Quest Board & Convoy Operations Deck ────────────
+        let convoy_is_running = self
+            .beads_hub
+            .convoy_run
+            .as_ref()
+            .is_some_and(|r| r.status == "running");
         let quest_board_badge = hud_badge(
             "dash-b-quests",
             format!(
@@ -2047,7 +2032,7 @@ impl Workspace {
             } else {
                 c::green()
             },
-            prog.in_progress_beads > 0,
+            convoy_is_running,
         );
 
         let mut quest_list = v_flex().flex_1().w_full().gap_1p5();
@@ -2131,7 +2116,7 @@ impl Workspace {
                 "dash-b-convoy",
                 format!("{} · {} active", run.status, run.active_count),
                 c::purple(),
-                true,
+                run.status == "running",
             )
         } else if !prog.convoys.is_empty() {
             hud_badge(
@@ -2412,15 +2397,17 @@ impl Workspace {
 
         let operations_row = h_flex()
             .w_full()
+            .flex_wrap()
             .items_stretch()
             .gap_2p5()
             .child(quest_board)
             .child(convoy_deck);
 
-        // ── Row 4: Compact Subsystems Ring Strip + Quick-Launch Deck ──────
+        // ── Row 4: Compact Subsystems Ring Strip ──────────────────────────
         let beads_pct = (prog.completion_ratio * 100.0).round() as u32;
         let subsystems_strip = h_flex()
             .w_full()
+            .flex_wrap()
             .gap_2()
             .child(mini_ring_stat(
                 MiniRingSpec {
@@ -2491,111 +2478,6 @@ impl Workspace {
                 cx,
             ));
 
-        let quick_launch = v_flex()
-            .w_full()
-            .p_2p5()
-            .gap_2()
-            .chamfer_panel()
-            .border_1()
-            .border_color(c::border().opacity(0.65))
-            .bg(HudMaterial::panel(c::surface(), primary, 0.25, 0.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(launch_button(
-                        "dash-q-forge",
-                        "Forge",
-                        IconName::Cpu,
-                        primary,
-                        forge_known.then(|| forge_assets_count.to_string()),
-                        DashTarget::ForgeExtension,
-                        cx,
-                    ))
-                    .child(launch_button(
-                        "dash-q-beads",
-                        "Beads",
-                        IconName::LayoutDashboard,
-                        primary,
-                        prog.initialized.then(|| format!("{}", prog.ready_beads)),
-                        DashTarget::View(ViewKind::Beads),
-                        cx,
-                    ))
-                    .child(launch_button(
-                        "dash-q-gojo",
-                        "Gojo",
-                        IconName::Globe,
-                        primary,
-                        None,
-                        DashTarget::View(ViewKind::Gojo),
-                        cx,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(launch_button(
-                        "dash-q-kanban",
-                        "Kanban",
-                        IconName::Inbox,
-                        primary,
-                        None,
-                        DashTarget::View(ViewKind::Kanban),
-                        cx,
-                    ))
-                    .child(launch_button(
-                        "dash-q-bots",
-                        "Bots",
-                        IconName::Bot,
-                        primary,
-                        None,
-                        DashTarget::View(ViewKind::Bots),
-                        cx,
-                    ))
-                    .child(launch_button(
-                        "dash-q-team",
-                        "Team",
-                        IconName::User,
-                        primary,
-                        None,
-                        DashTarget::View(ViewKind::Team),
-                        cx,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(launch_button(
-                        "dash-q-memory",
-                        "Memory",
-                        IconName::BookOpen,
-                        primary,
-                        Some(prog.memories_count.to_string()),
-                        DashTarget::View(ViewKind::Memory),
-                        cx,
-                    ))
-                    .child(launch_button(
-                        "dash-q-extensions",
-                        "Extensions",
-                        IconName::Frame,
-                        primary,
-                        Some(self.installed_extensions.len().to_string()),
-                        DashTarget::View(ViewKind::Extensions),
-                        cx,
-                    ))
-                    .child(launch_button(
-                        "dash-q-settings",
-                        "Settings",
-                        IconName::Settings,
-                        primary,
-                        None,
-                        DashTarget::View(ViewKind::Settings),
-                        cx,
-                    )),
-            );
-
         let content = v_flex()
             .id("dashboard-scroll")
             .flex_1()
@@ -2639,13 +2521,6 @@ impl Workspace {
                 35,
                 8.0,
                 subsystems_strip,
-            ))
-            .child(motion::appear_stagger(
-                ("dash-stagger-5", gen),
-                5,
-                35,
-                8.0,
-                quick_launch,
             ))
             .into_any_element();
 

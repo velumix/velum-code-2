@@ -133,6 +133,85 @@ impl BeadsHubState {
                 .placeholder("Ask for an update or delegate a task…")
         });
         cx.subscribe_in(
+            &new_title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.beads_create_from_input(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &chat_quick_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.beads_quick_create_from_chat_input(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &mem_key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    if this.beads_hub.mem_fact_input.read(cx).value().trim().is_empty() {
+                        this.beads_hub
+                            .mem_fact_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    } else {
+                        this.beads_remember_from_input(window, cx);
+                    }
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &mem_fact_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.beads_remember_from_input(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &chat_mem_key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    if this
+                        .beads_hub
+                        .chat_mem_fact_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty()
+                    {
+                        this.beads_hub
+                            .chat_mem_fact_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    } else {
+                        this.beads_remember_from_chat_input(window, cx);
+                    }
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &chat_mem_fact_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.beads_remember_from_chat_input(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
             &dispatch_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -598,6 +677,7 @@ impl Workspace {
             self.beads_hub.chat_drawer_gen = self.beads_hub.chat_drawer_gen.wrapping_add(1);
             self.skills_menu = false;
             self.model_menu = false;
+            self.usage_menu = false;
             self.thread_picker_open = false;
             self.more_menu = false;
             self.refresh_beads_hub(cx);
@@ -623,6 +703,7 @@ impl Workspace {
         self.beads_hub.chat_drawer_gen = self.beads_hub.chat_drawer_gen.wrapping_add(1);
         self.skills_menu = false;
         self.model_menu = false;
+        self.usage_menu = false;
         self.thread_picker_open = false;
         self.more_menu = false;
         self.refresh_beads_hub(cx);
@@ -796,6 +877,56 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn beads_quick_create_from_chat_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .beads_hub
+            .chat_quick_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !title.is_empty() {
+            self.beads_hub
+                .chat_quick_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.beads_quick_create_in_chat(title, true, cx);
+        }
+    }
+
+    pub(crate) fn beads_remember_from_chat_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self
+            .beads_hub
+            .chat_mem_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let fact = self
+            .beads_hub
+            .chat_mem_fact_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !key.is_empty() && !fact.is_empty() {
+            self.beads_hub
+                .chat_mem_key_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.beads_hub
+                .chat_mem_fact_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.beads_remember_inline(&key, &fact, cx);
+        }
+    }
+
     /// Slim live Beads strip docked at the top of Chat (below `agent_toolbar`).
     pub(crate) fn beads_chat_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.beads_hub.snapshot.as_ref();
@@ -810,42 +941,12 @@ impl Workspace {
             .unwrap_or(0);
         let drawer_open = self.beads_hub.chat_drawer_open;
         let primary = c::accent();
+        let active_bead = self.active_bead_info();
 
-        if !initialized {
-            return h_flex()
-                .h(px(30.))
-                .px_3p5()
-                .gap_2()
-                .items_center()
-                .flex_none()
-                .bg(HudMaterial::chrome_bar(c::surface(), primary, false, 0.10))
-                .border_b_1()
-                .border_color(c::border().opacity(0.65))
-                .child(
-                    Icon::new(IconName::CircleCheck)
-                        .xsmall()
-                        .text_color(c::text_subtle()),
-                )
-                .child(
-                    div()
-                        .text_caption()
-                        .text_color(c::text_subtle())
-                        .child("Beads · Workspace graph inactive"),
-                )
-                .child(div().flex_1())
-                .child(
-                    HudButton::new("chat-beads-init", "Init .beads")
-                        .accent(primary)
-                        .compact()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.beads_init_workspace(cx);
-                        }))
-                        .build(),
-                )
-                .into_any_element();
+        if !initialized && active_bead.is_none() {
+            return div().into_any_element();
         }
 
-        let active_bead = self.active_bead_info();
         let next_ready = self.next_ready_bead();
 
         let toggle_chip = h_flex()
@@ -1363,7 +1464,7 @@ impl Workspace {
                             .label("Full Hub")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.beads_hub.chat_drawer_open = false;
-                                this.open_view(ViewKind::Beads, cx);
+                                this.show_view(ViewKind::Beads, cx);
                             })),
                     )
                     .child(
@@ -1447,19 +1548,7 @@ impl Workspace {
                                         .primary()
                                         .compact()
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let title = this
-                                                .beads_hub
-                                                .chat_quick_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            if !title.is_empty() {
-                                                this.beads_hub
-                                                    .chat_quick_input
-                                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                                this.beads_quick_create_in_chat(title, true, cx);
-                                            }
+                                            this.beads_quick_create_from_chat_input(window, cx);
                                         }))
                                         .build(),
                                 ),
@@ -1642,31 +1731,7 @@ impl Workspace {
                                         .primary()
                                         .compact()
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let key = this
-                                                .beads_hub
-                                                .chat_mem_key_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            let fact = this
-                                                .beads_hub
-                                                .chat_mem_fact_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            if !key.is_empty() && !fact.is_empty() {
-                                                this.beads_hub.chat_mem_key_input.update(
-                                                    cx,
-                                                    |s, cx| s.set_value("", window, cx),
-                                                );
-                                                this.beads_hub.chat_mem_fact_input.update(
-                                                    cx,
-                                                    |s, cx| s.set_value("", window, cx),
-                                                );
-                                                this.beads_remember_inline(&key, &fact, cx);
-                                            }
+                                            this.beads_remember_from_chat_input(window, cx);
                                         }))
                                         .build(),
                                 ),
@@ -1810,67 +1875,73 @@ impl Workspace {
                                         .build(),
                                 ),
                         )
-                        .when(convoys.is_empty(), |d| {
-                            d.child(div().text_caption().text_color(c::text_subtle()).child(
-                                "No active molecules/convoys. Pour a workflow template above.",
-                            ))
-                        })
-                        .children(convoys.into_iter().take(6).map(|cv| {
-                            let id = cv["id"].as_str().unwrap_or("").to_string();
-                            let title = cv["title"].as_str().unwrap_or("").to_string();
-                            let done = cv["done"].as_u64().unwrap_or(0);
-                            let total = cv["total"].as_u64().unwrap_or(0);
-                            let ratio = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                        .child(
                             v_flex()
-                                .p_2()
-                                .gap_1()
-                                .chamfer_button()
-                                .border_1()
-                                .border_color(c::border().opacity(0.45))
-                                .bg(HudMaterial::tile(c::surface(), primary, 0.0, 0.0))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
+                                .id("chat-beads-mol-scroll")
+                                .max_h(px(210.))
+                                .overflow_y_scroll()
+                                .gap_1p5()
+                                .when(convoys.is_empty(), |d| {
+                                    d.child(div().text_caption().text_color(c::text_subtle()).child(
+                                        "No active molecules/convoys. Pour a workflow template above.",
+                                    ))
+                                })
+                                .children(convoys.into_iter().take(6).map(|cv| {
+                                    let id = cv["id"].as_str().unwrap_or("").to_string();
+                                    let title = cv["title"].as_str().unwrap_or("").to_string();
+                                    let done = cv["done"].as_u64().unwrap_or(0);
+                                    let total = cv["total"].as_u64().unwrap_or(0);
+                                    let ratio = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                                    v_flex()
+                                        .p_2()
+                                        .gap_1()
+                                        .chamfer_button()
+                                        .border_1()
+                                        .border_color(c::border().opacity(0.45))
+                                        .bg(HudMaterial::tile(c::surface(), primary, 0.0, 0.0))
                                         .child(
-                                            div()
-                                                .text_caption()
-                                                .font_medium()
-                                                .text_color(c::text())
-                                                .truncate()
-                                                .child(format!("{id} · {title}")),
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_caption()
+                                                        .font_medium()
+                                                        .text_color(c::text())
+                                                        .truncate()
+                                                        .child(format!("{id} · {title}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO)
+                                                        .text_caption()
+                                                        .text_color(primary)
+                                                        .child(format!("{done}/{total}")),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .font_family(MONO)
-                                                .text_caption()
-                                                .text_color(primary)
-                                                .child(format!("{done}/{total}")),
-                                        ),
-                                )
-                                .child(hud_gauge_bar_animated(
-                                    ElementId::Name(
-                                        format!(
-                                            "chat-beads-convoy-{}-{}",
-                                            id, self.beads_hub.chat_drawer_gen
-                                        )
-                                        .into(),
-                                    ),
-                                    ratio,
-                                    4,
-                                    primary,
-                                    px(4.),
-                                ))
-                        }))
+                                        .child(hud_gauge_bar_animated(
+                                            ElementId::Name(
+                                                format!(
+                                                    "chat-beads-convoy-{}-{}",
+                                                    id, self.beads_hub.chat_drawer_gen
+                                                )
+                                                .into(),
+                                            ),
+                                            ratio,
+                                            4,
+                                            primary,
+                                            px(4.),
+                                        ))
+                                })),
+                        )
                         .into_any_element()
                 }
             }
         };
 
         div()
-            .flex_none()
-            .bg(c::bg())
+            .w_full()
             .px_3()
             .pb_1p5()
             .flex()
@@ -1884,9 +1955,8 @@ impl Workspace {
                     .border_1()
                     .border_color(primary.opacity(0.45))
                     .bg(HudMaterial::modal(c::elevated(), primary, 0.42, 0.78))
-                    .shadow_md()
+                    .shadow_lg()
                     .child(header)
-                    .child(self.bead_route_bar("drawer-route", cx))
                     .child(body),
             ))
             .into_any_element()
@@ -1915,10 +1985,17 @@ impl Workspace {
         } else {
             0.0
         };
+        let convoy_is_running = self
+            .beads_hub
+            .convoy_run
+            .as_ref()
+            .is_some_and(|r| r.status == "running");
         let header = h_flex()
-            .h(px(42.))
+            .min_h(px(42.))
             .flex_none()
+            .flex_wrap()
             .px_3()
+            .py_1p5()
             .gap_2()
             .items_center()
             .bg(HudMaterial::chrome_bar(c::surface(), c::purple(), false, 0.18))
@@ -1947,7 +2024,7 @@ impl Workspace {
                     "NOT INITIALIZED".to_string()
                 },
                 if initialized { c::green() } else { c::yellow() },
-                in_prog > 0,
+                convoy_is_running,
             ))
             .when(initialized && total > 0, |row| {
                 row.child(div().w(px(72.)).child(hud_gauge_bar(
@@ -2083,8 +2160,9 @@ impl Workspace {
             }));
 
         let left_col = v_flex()
-            .flex_1()
-            .min_w(px(340.))
+            .flex_grow_1()
+            .flex_basis(px(420.))
+            .min_w(px(260.))
             .h_full()
             .p_3()
             .gap_2()
@@ -2362,7 +2440,7 @@ impl Workspace {
                         } else {
                             c::text_muted()
                         },
-                        convoy_active,
+                        convoy_is_running,
                     )),
             )
             .child(
@@ -2656,7 +2734,7 @@ impl Workspace {
                         "beads-enf-badge",
                         enf.label().to_uppercase(),
                         enf_color,
-                        enf.is_mandatory(),
+                        false,
                     )),
             )
             .child(
@@ -2831,8 +2909,10 @@ impl Workspace {
 
         let right_col = v_flex()
             .id("beads-right-scroll")
-            .w(px(380.))
-            .flex_none()
+            .flex_grow_1()
+            .flex_basis(px(340.))
+            .min_w(px(260.))
+            .max_w(px(440.))
             .h_full()
             .overflow_y_scroll()
             .p_3()
@@ -3029,7 +3109,7 @@ impl Workspace {
             .bg(c::bg())
             .child(header)
             .child(self.bead_route_bar("board-route", cx))
-            .child(h_flex().flex_1().min_h_0().child(left_col).child(right_col))
+            .child(h_flex().flex_1().min_h_0().w_full().child(left_col).child(right_col))
             .into_any_element()
     }
 }
