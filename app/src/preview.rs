@@ -673,10 +673,7 @@ impl PreviewPane {
                     }
                 }
                 Err(err) => {
-                    if let PreviewContent::Audio {
-                        playing, error, ..
-                    } = &mut self.content
-                    {
+                    if let PreviewContent::Audio { playing, error, .. } = &mut self.content {
                         *playing = false;
                         *error = Some(err);
                     }
@@ -3036,12 +3033,10 @@ mod tests {
 
     #[test]
     fn web_html_does_not_redirect_on_svg_xmlns_or_external_links() {
-        let svg_doc =
-            r#"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg></body></html>"#;
+        let svg_doc = r#"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg></body></html>"#;
         assert_eq!(extract_loopback_redirect_url(svg_doc), None);
 
-        let cdn_doc =
-            r#"<html><head><link rel="stylesheet" href="https://cdn.example.com/app.css"></head><body><a href="http://127.0.0.1:8080/docs">Local</a></body></html>"#;
+        let cdn_doc = r#"<html><head><link rel="stylesheet" href="https://cdn.example.com/app.css"></head><body><a href="http://127.0.0.1:8080/docs">Local</a></body></html>"#;
         assert_eq!(extract_loopback_redirect_url(cdn_doc), None);
 
         let external_meta =
@@ -3059,8 +3054,7 @@ mod tests {
 
     #[test]
     fn web_html_extracts_explicit_loopback_redirects() {
-        let meta_refresh =
-            r#"<!doctype html><html><head><meta http-equiv="refresh" content="0; url=http://127.0.0.1:4173/dashboard"></head></html>"#;
+        let meta_refresh = r#"<!doctype html><html><head><meta http-equiv="refresh" content="0; url=http://127.0.0.1:4173/dashboard"></head></html>"#;
         assert_eq!(
             extract_loopback_redirect_url(meta_refresh).as_deref(),
             Some("http://127.0.0.1:4173/dashboard")

@@ -135,7 +135,10 @@ impl DirectXRenderer {
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.wgpu
             .as_ref()
-            .map(|wgpu| wgpu.sprite_atlas().clone())
+            .map(|wgpu| {
+                let atlas: Arc<dyn PlatformAtlas> = wgpu.sprite_atlas().clone();
+                atlas
+            })
             .unwrap_or_else(|| self.sprite_atlas.clone())
     }
 

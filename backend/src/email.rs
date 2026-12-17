@@ -620,6 +620,7 @@ pub fn refresh_token_set(cfg: &EmailConfig) -> Result<TokenSet, String> {
     token_request(cfg, &params)
 }
 
+#[allow(dead_code)]
 pub fn refresh_access_token(cfg: &EmailConfig) -> Result<String, String> {
     Ok(refresh_token_set(cfg)?.access_token)
 }
@@ -832,6 +833,7 @@ pub fn compose_gmail_query(folder: Option<EmailFolder>, query: &str) -> String {
 /// When `include_body` is false (default for browsing), Gmail uses
 /// `format=metadata` with concurrent header fetches so 20 messages load in a
 /// fraction of a second with compact output.
+#[allow(dead_code)]
 pub fn list_messages_page(
     cfg: &EmailConfig,
     folder: Option<EmailFolder>,
@@ -841,7 +843,14 @@ pub fn list_messages_page(
     include_body: bool,
 ) -> Result<EmailListPage, String> {
     let mut cfg_copy = cfg.clone();
-    list_messages_page_mut(&mut cfg_copy, folder, query, limit, page_token, include_body)
+    list_messages_page_mut(
+        &mut cfg_copy,
+        folder,
+        query,
+        limit,
+        page_token,
+        include_body,
+    )
 }
 
 pub(crate) fn list_messages_page_mut(
@@ -1091,6 +1100,7 @@ fn fetch_gmail_summaries_parallel(
 
 /// List inbox messages (newest first) with full bodies (used by background
 /// inbox poller and legacy callers).
+#[allow(dead_code)]
 pub fn list_messages(
     cfg: &EmailConfig,
     query: &str,
@@ -1126,10 +1136,12 @@ pub(crate) fn list_messages_mut(
         .collect())
 }
 
+#[allow(dead_code)]
 pub fn get_message(cfg: &EmailConfig, id: &str) -> Result<EmailMessage, String> {
     get_message_opts(cfg, id, None)
 }
 
+#[allow(dead_code)]
 pub fn get_message_opts(
     cfg: &EmailConfig,
     id: &str,
@@ -1157,6 +1169,7 @@ pub(crate) fn get_message_opts_mut(
     Ok(msg)
 }
 
+#[allow(dead_code)]
 pub fn get_thread(
     cfg: &EmailConfig,
     thread_id: &str,
@@ -1214,6 +1227,7 @@ pub(crate) fn get_thread_mut(
     Ok(messages)
 }
 
+#[allow(dead_code)]
 pub fn modify_message(cfg: &EmailConfig, id: &str, action: EmailAction) -> Result<(), String> {
     let mut cfg_copy = cfg.clone();
     modify_message_mut(&mut cfg_copy, id, action)

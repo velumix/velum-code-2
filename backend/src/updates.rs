@@ -1075,12 +1075,14 @@ fn expected_authenticode_pin_with_running(
 /// 4. Fallback strict Organization + display name pin (`EXPECTED_AUTHENTICODE_PUBLISHER`).
 pub fn expected_authenticode_pin() -> AuthenticodePin {
     #[cfg(windows)]
-    let running = std::env::current_exe()
-        .ok()
-        .and_then(|exe| match inspect_authenticode_status(&exe) {
-            AuthenticodeInspection::Signed(identity) => Some(identity),
-            AuthenticodeInspection::Unsigned | AuthenticodeInspection::VerificationFailed(_) => None,
-        });
+    let running =
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| match inspect_authenticode_status(&exe) {
+                AuthenticodeInspection::Signed(identity) => Some(identity),
+                AuthenticodeInspection::Unsigned
+                | AuthenticodeInspection::VerificationFailed(_) => None,
+            });
     #[cfg(not(windows))]
     let running: Option<AuthenticodeIdentity> = None;
     expected_authenticode_pin_with_running(running.as_ref())
@@ -2048,7 +2050,9 @@ mod tests {
         assert!(is_allowed_redirect_url(release_url));
         assert!(is_allowed_redirect_url(cdn_url));
         assert!(is_allowed_redirect_url(api_url));
-        assert!(!is_allowed_redirect_url("https://evil.example.com/Setup.exe"));
+        assert!(!is_allowed_redirect_url(
+            "https://evil.example.com/Setup.exe"
+        ));
     }
 
     #[test]

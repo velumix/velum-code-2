@@ -1574,8 +1574,8 @@ mod tests {
         assert!(super::dpapi::unprotect_without_entropy(&raw_cipher).is_err());
 
         // Legacy secrets encrypted with null entropy still decrypt transparently.
-        let legacy = super::dpapi::protect_legacy_without_entropy(b"legacy-secret")
-            .expect("legacy protect");
+        let legacy =
+            super::dpapi::protect_legacy_without_entropy(b"legacy-secret").expect("legacy protect");
         let legacy_hex = format!("dpapi:{}", super::hex_encode(&legacy));
         assert_eq!(
             super::unprotect_secret(&legacy_hex).expect("legacy unprotect"),

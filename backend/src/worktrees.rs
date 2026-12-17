@@ -333,7 +333,10 @@ pub fn remove_worktree(workspace: &Path, target_path: &Path, force: bool) -> Res
         return Err("Cannot remove the primary repository worktree.".into());
     }
     if matched.path.trim().is_empty() || matched.path.trim().starts_with('-') {
-        return Err(format!("Invalid registered worktree path: '{}'", matched.path));
+        return Err(format!(
+            "Invalid registered worktree path: '{}'",
+            matched.path
+        ));
     }
     let mut args = vec!["worktree", "remove"];
     if force {

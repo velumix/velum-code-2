@@ -1204,7 +1204,10 @@ fn encrypt_secret(value: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
         let protected = dpapi::protect(value.as_bytes())?;
-        Ok(format!("{DPAPI_PREFIX}{}", dpapi::base64_encode(&protected)))
+        Ok(format!(
+            "{DPAPI_PREFIX}{}",
+            dpapi::base64_encode(&protected)
+        ))
     }
     #[cfg(not(windows))]
     {
