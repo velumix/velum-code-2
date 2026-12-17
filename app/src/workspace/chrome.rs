@@ -15,7 +15,8 @@ use crate::tray;
 use crate::ui::UiStyled as _;
 use crate::workspace::agent_ui::{phase_color, phase_indicator};
 use crate::workspace::{
-    activity_item, chip, chip_button, dot, icon_button, pulse_dot, ACTIVITY_BAR_WIDTH,
+    activity_item, activity_item_with_status, chip, chip_button, dot, icon_button, pulse_dot,
+    ActivityStatusDot, ACTIVITY_BAR_WIDTH,
 };
 use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
@@ -409,16 +410,40 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Diff, cx))),
             )
             .child(div().mx_2p5().my_1().h(px(1.)).bg(c::border()))
-            .child(
-                activity_item(
+            .child({
+                let beads_live = self.beads_live_activity();
+                let beads_status = if beads_live.is_actively_working() {
+                    Some(ActivityStatusDot::Pulse {
+                        id: "activity-beads-live",
+                        color: c::green(),
+                    })
+                } else if beads_live.unread_mail > 0
+                    || beads_live.pending_peer_handoffs > 0
+                    || beads_live.convoy_paused
+                {
+                    Some(ActivityStatusDot::Static(c::yellow()))
+                } else {
+                    None
+                };
+                let beads_badge = if beads_live.convoy_running && beads_live.active_workers > 0 {
+                    Some(beads_live.active_workers.to_string())
+                } else if let Some(ready) = self.beads_badge() {
+                    Some(ready)
+                } else if beads_live.unread_mail > 0 {
+                    Some(beads_live.unread_mail.to_string())
+                } else {
+                    None
+                };
+                activity_item_with_status(
                     "activity-beads",
                     IconName::CircleCheck,
                     "Velum Beads",
                     self.view == ViewKind::Beads,
-                    self.beads_badge(),
+                    beads_badge,
+                    beads_status,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx))),
-            )
+                .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx)))
+            })
             .child(
                 activity_item(
                     "activity-gojo",
@@ -834,6 +859,128 @@ impl Workspace {
                         .child(status.language.label),
                 )
             })
+            .when_some(
+                {
+                    let live = self.beads_live_activity();
+                    let show = live.convoy_running
+                        || live.pinned_bead_id.is_some()
+                        || live.unread_mail > 0
+                        || live.convoy_paused
+                        || live.pending_peer_handoffs > 0;
+                    show.then_some(live)
+                },
+                |d, live| {
+                    let open_beads_hub = live.convoy_running || live.pinned_bead_id.is_none();
+                    let unread_mail = live.unread_mail;
+                    let silent_workers = live.silent_workers;
+                    let is_chat_working = live.chat_working_bead_id.is_some();
+                    let (leading_dot, primary_label, primary_color, tip): (
+                        AnyElement,
+                        String,
+                        Hsla,
+                        &'static str,
+                    ) = if live.convoy_running {
+                        (
+                            pulse_dot("status-beads-convoy-dot", c::on_status_bar(c::green()))
+                                .into_any_element(),
+                            format!(
+                                "Convoy · {} active ({}/{})",
+                                live.active_workers, live.completed_workers, live.total_workers
+                            ),
+                            c::on_status_bar(c::green()),
+                            "Autonomous Beads Convoy running — click to open Beads Hub",
+                        )
+                    } else if let Some(ref bead_id) = live.pinned_bead_id {
+                        let indicator = if is_chat_working {
+                            pulse_dot("status-beads-chat-dot", c::on_status_bar(c::green()))
+                                .into_any_element()
+                        } else {
+                            dot(c::on_status_bar(c::accent())).into_any_element()
+                        };
+                        let color = if is_chat_working {
+                            c::on_status_bar(c::green())
+                        } else {
+                            c::on_status_bar(c::accent())
+                        };
+                        (
+                            indicator,
+                            format!("Bead {bead_id}"),
+                            color,
+                            "Pinned Velum Bead — click to open Beads Drawer or Hub",
+                        )
+                    } else if live.convoy_paused {
+                        (
+                            dot(c::on_status_bar(c::yellow())).into_any_element(),
+                            "Convoy paused".to_string(),
+                            c::on_status_bar(c::yellow()),
+                            "Autonomous Beads Convoy paused — click to open Beads Hub",
+                        )
+                    } else if unread_mail > 0 {
+                        (
+                            dot(c::on_status_bar(c::yellow())).into_any_element(),
+                            format!("{unread_mail} mail"),
+                            c::on_status_bar(c::yellow()),
+                            "Unread Beads agent mail — click to open Beads Hub",
+                        )
+                    } else {
+                        let count = live.pending_peer_handoffs;
+                        (
+                            dot(c::on_status_bar(c::yellow())).into_any_element(),
+                            format!("{count} handoff{}", if count == 1 { "" } else { "s" }),
+                            c::on_status_bar(c::yellow()),
+                            "Pending Beads peer handoffs — click to open Beads Hub",
+                        )
+                    };
+                    let show_mail_suffix = unread_mail > 0
+                        && (live.convoy_running
+                            || live.pinned_bead_id.is_some()
+                            || live.convoy_paused);
+                    d.child(
+                        h_flex()
+                            .id("status-beads-activity")
+                            .gap_1p5()
+                            .px_1p5()
+                            .row_compact()
+                            .radius_control()
+                            .bg(c::status_bar_fg().opacity(0.1))
+                            .cursor_pointer()
+                            .text_color(primary_color)
+                            .hover(|s| s.bg(c::status_bar_fg().opacity(0.18)))
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if open_beads_hub {
+                                    this.show_view(ViewKind::Beads, cx);
+                                } else if this.view == ViewKind::Chat || this.agent_dock_open {
+                                    this.toggle_chat_beads_drawer(Some(window), cx);
+                                } else {
+                                    this.show_view(ViewKind::Beads, cx);
+                                }
+                            }))
+                            .child(leading_dot)
+                            .child(div().font_family(crate::MONO).child(primary_label))
+                            .when(live.convoy_running && silent_workers > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_color(c::on_status_bar(c::yellow()))
+                                        .child(format!("· {silent_workers} silent")),
+                                )
+                            })
+                            .when(show_mail_suffix, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(c::on_status_bar(c::yellow()))
+                                        .child("·")
+                                        .child(dot(c::on_status_bar(c::yellow())))
+                                        .child(format!("{unread_mail} mail")),
+                                )
+                            }),
+                    )
+                },
+            )
             .when_some(
                 {
                     let running_count = self.threads.iter().filter(|t| t.running).count();
