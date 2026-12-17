@@ -73,26 +73,20 @@ enum Transport {
 }
 
 impl Transport {
-    fn of_device(device: &Device) -> Self {
-        if device.usb {
-            Self::Usb
-        } else if device.lan {
-            Self::Lan
-        } else if device.tunnel {
-            Self::Tunnel
-        } else {
-            Self::Tailscale
+    fn allows_device(self, device: &Device) -> bool {
+        match self {
+            Self::Tailscale => device.tailscale || (!device.usb && !device.lan && !device.tunnel),
+            Self::Usb => device.usb,
+            Self::Lan => device.lan,
+            Self::Tunnel => device.tunnel,
         }
     }
-    fn of_pairing(pair: &remote_auth::Pairing) -> Self {
-        if pair.usb {
-            Self::Usb
-        } else if pair.lan {
-            Self::Lan
-        } else if pair.tunnel {
-            Self::Tunnel
-        } else {
-            Self::Tailscale
+    fn allows_pairing(self, pair: &remote_auth::Pairing) -> bool {
+        match self {
+            Self::Tailscale => pair.tailscale || (!pair.usb && !pair.lan && !pair.tunnel),
+            Self::Usb => pair.usb,
+            Self::Lan => pair.lan,
+            Self::Tunnel => pair.tunnel,
         }
     }
     fn cookie_name(self) -> &'static str {
@@ -138,6 +132,7 @@ struct Inner {
     tunnel_status: tunnel::Status,
     tunnel_error: Option<String>,
     pushed_tunnel: Option<(String, String)>,
+    pushed_usb: Option<(String, String)>,
 }
 
 pub struct Core {
@@ -293,6 +288,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             tunnel_status: tunnel::status(),
             tunnel_error: None,
             pushed_tunnel: None,
+            pushed_usb: None,
         }),
         changes,
         operation: tokio::sync::Mutex::new(()),
@@ -314,7 +310,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             let _ = remote_check_tailscale(handle.clone()).await;
         }
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             if handle
                 .state::<crate::desktop::DesktopState>()
                 .quitting
@@ -380,7 +376,7 @@ fn shutdown_tailscale(app: &AppHandle) {
             .auth
             .pairing
             .as_ref()
-            .is_some_and(|pair| Transport::of_pairing(pair) == Transport::Tailscale)
+            .is_some_and(|pair| Transport::Tailscale.allows_pairing(pair) && !pair.usb)
         {
             inner.auth.pairing = None;
         }
@@ -403,7 +399,7 @@ fn shutdown_lan(core: &Core) {
         .auth
         .pairing
         .as_ref()
-        .is_some_and(|pair| Transport::of_pairing(pair) == Transport::Lan)
+        .is_some_and(|pair| Transport::Lan.allows_pairing(pair))
     {
         inner.auth.pairing = None;
     }
@@ -420,7 +416,7 @@ fn shutdown_tunnel(core: &Core) {
         .auth
         .pairing
         .as_ref()
-        .is_some_and(|pair| Transport::of_pairing(pair) == Transport::Tunnel)
+        .is_some_and(|pair| Transport::Tunnel.allows_pairing(pair))
     {
         inner.auth.pairing = None;
     }
@@ -441,7 +437,7 @@ fn take_usb(core: &Core) -> Option<usb::Device> {
         .auth
         .pairing
         .as_ref()
-        .is_some_and(|pair| Transport::of_pairing(pair) == Transport::Usb)
+        .is_some_and(|pair| Transport::Usb.allows_pairing(pair) && !pair.tailscale)
     {
         inner.auth.pairing = None;
     }
@@ -567,6 +563,8 @@ pub fn remote_revoke(app: AppHandle, id: String) -> Result<(), String> {
 fn router(state: WebState) -> Router {
     Router::new()
         .route("/api/me", get(me))
+        .route("/api/usb/bootstrap", get(usb_bootstrap))
+        .route("/api/usb/request-pair", post(usb_request_pair))
         .route("/api/logout", post(logout))
         .route("/api/pair/claim", post(claim))
         .route("/api/pair/finish", post(finish))
@@ -751,7 +749,7 @@ fn authenticate(state: &WebState, headers: &HeaderMap, control: bool) -> Result<
             credential(headers, state.transport).unwrap_or_default(),
             remote_auth::now(),
         )
-        .filter(|device| Transport::of_device(device) == state.transport)
+        .filter(|device| state.transport.allows_device(device))
         .ok_or_else(unauthorized)?;
     if control && (!device.effective_control() || state.transport == Transport::Lan) {
         let message = if state.transport == Transport::Lan {
@@ -766,24 +764,126 @@ fn authenticate(state: &WebState, headers: &HeaderMap, control: bool) -> Result<
 
 async fn me(State(state): State<WebState>, headers: HeaderMap) -> ApiResult {
     let device = authenticate(&state, &headers, false)?;
-    let computer = {
+    let (computer, tailscale_url, usb_url) = {
         let inner = state
             .core
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match state.transport {
+        let computer = match state.transport {
             Transport::Lan => inner.lan.as_ref().map(|link| link.ip.to_string()),
             Transport::Tunnel => inner
                 .tunnel
                 .as_ref()
                 .and_then(|link| link.origin.strip_prefix("https://").map(str::to_owned)),
             _ => inner.tailscale.hostname.clone(),
-        }
+        };
+        (
+            computer,
+            inner.origin.clone(),
+            inner.usb.as_ref().map(|_| usb::ORIGIN.to_string()),
+        )
     };
-    Ok(Json(
-        json!({"device": device.public(), "computer": computer}),
-    ))
+    Ok(Json(json!({
+        "device": device.public(),
+        "computer": computer,
+        "tailscale_url": tailscale_url,
+        "usb_url": usb_url,
+    })))
+}
+
+/// Loopback-only USB discovery endpoint (404 on every other transport).
+/// Exposes zero credentials — only desktop identity and Tailscale/USB availability.
+async fn usb_bootstrap(State(state): State<WebState>) -> ApiResult {
+    if state.transport != Transport::Usb {
+        return Err(ApiError(StatusCode::NOT_FOUND, "Not available.".into()));
+    }
+    let (computer, tailscale_url, tailscale_connected, tailscale_installed, tailscale_message) = {
+        let inner = state
+            .core
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let computer = inner
+            .tailscale
+            .hostname
+            .clone()
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "VelumCode Desktop".into());
+        (
+            computer,
+            inner.origin.clone(),
+            inner.tailscale.connected,
+            inner.tailscale.installed,
+            inner.tailscale.message.clone(),
+        )
+    };
+    Ok(Json(json!({
+        "computer": computer,
+        "usb_url": usb::ORIGIN,
+        "tailscale_url": tailscale_url,
+        "tailscale_ready": tailscale_url.is_some(),
+        "tailscale_connected": tailscale_connected,
+        "tailscale_installed": tailscale_installed,
+        "tailscale_message": tailscale_message,
+    })))
+}
+
+/// Loopback-only USB pairing bootstrap (404 on every other transport).
+/// Starts Tailscale Serve if connected on Desktop, mints a dual USB+Tailscale
+/// one-time pairing invitation (still requires explicit Desktop Approve).
+async fn usb_request_pair(State(state): State<WebState>) -> ApiResult {
+    if state.transport != Transport::Usb {
+        return Err(ApiError(StatusCode::NOT_FOUND, "Not available.".into()));
+    }
+    if let Some(app) = &state.app {
+        let needs_tailscale = {
+            let inner = state
+                .core
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.origin.is_none()
+        };
+        if needs_tailscale {
+            let ts = tailscale::status().await;
+            if ts.connected && ts.hostname.is_some() {
+                let _ = lifecycle::start(app, &state.core).await;
+            }
+        }
+    }
+    let (token, code, tailscale_url, computer) = {
+        let mut inner = state
+            .core
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = remote_auth::now();
+        let (token, code) = inner.auth.invite(now);
+        let ts_url = inner.origin.clone();
+        inner.auth.mark_pairing(true, false, false);
+        if ts_url.is_some() {
+            inner.auth.mark_pairing_tailscale(true);
+        }
+        let computer = inner
+            .tailscale
+            .hostname
+            .clone()
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .unwrap_or_else(|| "VelumCode Desktop".into());
+        (token, code, ts_url, computer)
+    };
+    if let Some(app) = &state.app {
+        publish(app, &state.core);
+    }
+    Ok(Json(json!({
+        "computer": computer,
+        "usb_url": usb::ORIGIN,
+        "tailscale_url": tailscale_url,
+        "invitation": token,
+        "code": code,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -803,7 +903,7 @@ async fn claim(State(state): State<WebState>, Json(body): Json<Claim>) -> ApiRes
             .auth
             .pairing
             .as_ref()
-            .is_some_and(|pair| Transport::of_pairing(pair) == state.transport)
+            .is_some_and(|pair| state.transport.allows_pairing(pair))
         {
             return Err(bad(
                 "Start pairing again using this connection on your desktop.",
@@ -842,7 +942,7 @@ async fn finish(
         .auth
         .pairing
         .as_ref()
-        .is_some_and(|pair| Transport::of_pairing(pair) == state.transport)
+        .is_some_and(|pair| state.transport.allows_pairing(pair))
     {
         return Err(bad(
             "Start pairing again using this connection on your desktop.",

@@ -51,6 +51,8 @@ pub struct Device {
     pub lan: bool,
     #[serde(default)]
     pub tunnel: bool,
+    #[serde(default)]
+    pub tailscale: bool,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub credential_hash: String,
 }
@@ -85,6 +87,7 @@ pub struct Pairing {
     pub usb: bool,
     pub lan: bool,
     pub tunnel: bool,
+    pub tailscale: bool,
     pub invitation_hash: String,
     pub expires_at: u64,
     pub code: String,
@@ -135,6 +138,7 @@ impl Auth {
             usb: false,
             lan: false,
             tunnel: false,
+            tailscale: false,
             invitation_hash: hash(&invitation),
             expires_at: time + PAIR_SECONDS,
             code: code.clone(),
@@ -154,6 +158,14 @@ impl Auth {
         pairing.usb |= usb;
         pairing.lan |= lan;
         pairing.tunnel |= tunnel;
+    }
+
+    /// Record Tailscale eligibility (used for dual USB + Tailscale auto-handoff pairings).
+    pub fn mark_pairing_tailscale(&mut self, tailscale: bool) {
+        let Some(pairing) = self.pairing.as_mut() else {
+            return;
+        };
+        pairing.tailscale |= tailscale;
     }
 
     pub fn claim(
@@ -266,6 +278,7 @@ impl Auth {
             usb: pair.usb,
             lan: pair.lan,
             tunnel: pair.tunnel,
+            tailscale: pair.tailscale || (!pair.usb && !pair.lan && !pair.tunnel),
             credential_hash: hash(&pair.credential),
         };
         self.saved.devices.push(device.clone());

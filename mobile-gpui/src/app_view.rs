@@ -8,23 +8,21 @@
 use crate::api::{
     BeadsRemoteView, ChatEntry, Client, DiagnosticItem, GitFileItem, GitStateView, MarketItem,
     MeInfo, ModelChoice, PendingInteraction, ProjectItem, ReplayData, RoutineItem, SelfImproveView,
-    SessionSummary, TerminalView,
+    SessionSummary, TerminalView, UsbBootstrapInfo, UsbPairBootstrap,
 };
 use crate::bridge;
 use crate::markdown;
 use crate::motion;
 use crate::storage::{
-    self, SavedConnection, DEFAULT_LAN_HINT, DEFAULT_TAILSCALE_HINT, DEFAULT_USB_URL,
+    self, DEFAULT_LAN_HINT, DEFAULT_TAILSCALE_HINT, DEFAULT_USB_URL, SavedConnection,
 };
 use crate::theme::{self as c, AppTheme};
 use crate::ui::{self, MONO};
 use gpui::prelude::*;
-use gpui::{
-    div, px, AnyElement, Context, FontWeight, Hsla, SharedString, Stateful, Window,
-};
-use serde_json::{json, Value};
+use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Stateful, Window, div, px};
+use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PROVIDERS: &[(&str, &str)] = &[
@@ -104,8 +102,12 @@ struct HandoffDraft {
 enum BgMsg {
     Connected(MeInfo),
     AuthFailed(String),
+    UsbDetected(Option<UsbBootstrapInfo>),
+    UsbPairBootstrapped(Result<UsbPairBootstrap, String>),
     PairClaimed {
         claim_id: String,
+        active_url: String,
+        used_fallback: bool,
     },
     PairFinished {
         token: String,
@@ -113,6 +115,10 @@ enum BgMsg {
     },
     PairStillPending,
     PairError(String),
+    TransportSwitched {
+        new_url: String,
+        info: MeInfo,
+    },
     SessionsLoaded(Result<Vec<SessionSummary>, String>),
     ProjectsLoaded(Result<Vec<ProjectItem>, String>),
     SessionCreated(Result<String, String>),
@@ -151,6 +157,10 @@ pub struct MobileApp {
     computer_name: String,
     device_name: String,
     client: Option<Client>,
+    tailscale_url: Option<String>,
+    usb_url: Option<String>,
+    usb_detected: Option<UsbBootstrapInfo>,
+    fallback_usb_url: Option<String>,
 
     // Pair screen state
     url_input: String,
@@ -505,51 +515,49 @@ fn compute_home_telemetry(beads_view: Option<&BeadsRemoteView>) -> HomeTelemetry
         .and_then(|cv| cv["workers"].as_array())
         .unwrap_or(&empty_arr);
 
-    let build_seat = |idx: usize,
-                      role: &'static str,
-                      callsign: &'static str,
-                      provider: String,
-                      accent: Hsla| {
-        let prov_norm = normalize_provider_key(&provider);
-        let live_worker = workers.iter().find(|w| {
-            let st = w["status"].as_str().unwrap_or("");
-            let w_role = w["role"].as_str().unwrap_or("");
-            let w_prov = normalize_provider_key(w["provider"].as_str().unwrap_or(""));
-            st == "running"
-                && (w_role.eq_ignore_ascii_case(role) || w_prov == prov_norm)
-        });
-        let hook = hooks.iter().find(|h| {
-            let h_role = h["role"].as_str().unwrap_or("");
-            let h_agent = normalize_provider_key(h["agent"].as_str().unwrap_or(""));
-            h_role.eq_ignore_ascii_case(role) || h_agent == prov_norm
-        });
+    let build_seat =
+        |idx: usize, role: &'static str, callsign: &'static str, provider: String, accent: Hsla| {
+            let prov_norm = normalize_provider_key(&provider);
+            let live_worker = workers.iter().find(|w| {
+                let st = w["status"].as_str().unwrap_or("");
+                let w_role = w["role"].as_str().unwrap_or("");
+                let w_prov = normalize_provider_key(w["provider"].as_str().unwrap_or(""));
+                st == "running" && (w_role.eq_ignore_ascii_case(role) || w_prov == prov_norm)
+            });
+            let hook = hooks.iter().find(|h| {
+                let h_role = h["role"].as_str().unwrap_or("");
+                let h_agent = normalize_provider_key(h["agent"].as_str().unwrap_or(""));
+                h_role.eq_ignore_ascii_case(role) || h_agent == prov_norm
+            });
 
-        if let Some(w) = live_worker {
-            TriadSeatCard {
-                role,
-                callsign,
-                provider,
-                accent,
-                active_bead: str_field(w, "beadId", "bead_id").map(str::to_owned),
-                phase: str_field(w, "phase", "phase").map(str::to_owned),
-                active_tool: str_field(w, "activeTool", "active_tool").map(str::to_owned),
-                is_live: true,
-                closed_count: seat_closed[idx],
+            if let Some(w) = live_worker {
+                TriadSeatCard {
+                    role,
+                    callsign,
+                    provider,
+                    accent,
+                    active_bead: str_field(w, "beadId", "bead_id").map(str::to_owned),
+                    phase: str_field(w, "phase", "phase").map(str::to_owned),
+                    active_tool: str_field(w, "activeTool", "active_tool").map(str::to_owned),
+                    is_live: true,
+                    closed_count: seat_closed[idx],
+                }
+            } else {
+                TriadSeatCard {
+                    role,
+                    callsign,
+                    provider,
+                    accent,
+                    active_bead: hook
+                        .and_then(|h| str_field(h, "beadId", "bead_id"))
+                        .map(str::to_owned),
+                    phase: None,
+                    active_tool: None,
+                    is_live: false,
+                    closed_count: seat_closed[idx],
+                }
             }
-        } else {
-            TriadSeatCard {
-                role,
-                callsign,
-                provider,
-                accent,
-                active_bead: hook.and_then(|h| str_field(h, "beadId", "bead_id")).map(str::to_owned),
-                phase: None,
-                active_tool: None,
-                is_live: false,
-                closed_count: seat_closed[idx],
-            }
-        }
-    };
+        };
 
     let triad = [
         build_seat(0, "Orchestrator", "MAYOR", orch_prov, c::purple()),
@@ -624,34 +632,46 @@ impl MobileApp {
 
         let default_device = bridge::device_model_name();
         let saved = storage::load_connection();
-        let (connected, client, url_input, device_name, computer_name, active_session_id) =
-            if let Some(conn) = saved {
-                if !conn.theme_id.trim().is_empty() {
-                    c::set(AppTheme::from_id(&conn.theme_id));
-                }
-                let cli = Client::new(conn.base_url.clone(), conn.token.clone());
-                (
-                    true,
-                    Some(cli),
-                    conn.base_url,
-                    if conn.device_name.is_empty() {
-                        default_device.clone()
-                    } else {
-                        conn.device_name
-                    },
-                    conn.computer_name,
-                    conn.last_session_id,
-                )
-            } else {
-                (
-                    false,
-                    None,
-                    DEFAULT_TAILSCALE_HINT.to_string(),
-                    default_device.clone(),
-                    String::new(),
-                    None,
-                )
-            };
+        let (
+            connected,
+            client,
+            url_input,
+            device_name,
+            computer_name,
+            active_session_id,
+            tailscale_url,
+            usb_url,
+        ) = if let Some(conn) = saved {
+            if !conn.theme_id.trim().is_empty() {
+                c::set(AppTheme::from_id(&conn.theme_id));
+            }
+            let cli = Client::new(conn.base_url.clone(), conn.token.clone());
+            (
+                true,
+                Some(cli),
+                conn.base_url,
+                if conn.device_name.is_empty() {
+                    default_device.clone()
+                } else {
+                    conn.device_name
+                },
+                conn.computer_name,
+                conn.last_session_id,
+                conn.tailscale_url,
+                conn.usb_url,
+            )
+        } else {
+            (
+                false,
+                None,
+                DEFAULT_TAILSCALE_HINT.to_string(),
+                default_device.clone(),
+                String::new(),
+                None,
+                None,
+                None,
+            )
+        };
 
         let pump = cx.spawn(async move |this, cx| {
             loop {
@@ -678,6 +698,10 @@ impl MobileApp {
             computer_name,
             device_name: device_name.clone(),
             client,
+            tailscale_url,
+            usb_url,
+            usb_detected: None,
+            fallback_usb_url: None,
             url_input,
             invite_input: String::new(),
             name_input: device_name,
@@ -724,6 +748,8 @@ impl MobileApp {
 
         if app.connected {
             app.verify_and_refresh();
+        } else {
+            app.probe_usb_desktop();
         }
         app
     }
@@ -737,8 +763,48 @@ impl MobileApp {
                 computer_name: self.computer_name.clone(),
                 last_session_id: self.active_session_id.clone(),
                 theme_id: c::current().id().to_string(),
+                tailscale_url: self.tailscale_url.clone(),
+                usb_url: self.usb_url.clone(),
             });
         }
+    }
+
+    fn probe_usb_desktop(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(BgMsg::UsbDetected(Client::probe_usb_bootstrap()));
+        });
+    }
+
+    fn start_usb_auto_connect(&mut self, cx: &mut Context<Self>) {
+        bridge::haptic_tap();
+        self.blur_keyboard(cx);
+        self.pair_status = "Detected USB cable — configuring Tailscale & pairing…".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(BgMsg::UsbPairBootstrapped(Client::request_usb_pair()));
+        });
+        cx.notify();
+    }
+
+    fn try_switch_transport(&mut self, target_url: String) {
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
+        let norm = storage::normalize_base_url(&target_url);
+        if norm.is_empty() || norm == cli.base_url {
+            return;
+        }
+        let next_cli = Client::new(norm.clone(), cli.token);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(info) = next_cli.me_info() {
+                let _ = tx.send(BgMsg::TransportSwitched {
+                    new_url: norm,
+                    info,
+                });
+            }
+        });
     }
 
     fn active_session(&self) -> Option<&SessionSummary> {
@@ -837,6 +903,8 @@ impl MobileApp {
                     },
                 }
             }
+        } else if self.tick_counter % 25 == 0 {
+            self.probe_usb_desktop();
         }
 
         if dirty {
@@ -845,27 +913,62 @@ impl MobileApp {
     }
 
     fn handle_deep_link(&mut self, raw: &str, cx: &mut Context<Self>) {
-        let (url, code) = storage::parse_invite_paste(raw);
-        if url.is_none() && code.is_none() {
+        let parsed = storage::parse_invite_full(raw);
+        if parsed.url.is_none() && parsed.code.is_none() {
             return;
         }
         bridge::haptic_tap();
+
+        // Remember Tailscale + USB endpoints from dual handoff links.
+        if let Some(u) = &parsed.url {
+            if u.contains(".ts.net") {
+                self.tailscale_url = Some(u.clone());
+            } else if u == DEFAULT_USB_URL {
+                self.usb_url = Some(u.clone());
+            }
+        }
+        if let Some(usb_fb) = &parsed.usb_fallback {
+            self.usb_url = Some(usb_fb.clone());
+        }
+
+        // If already connected to this desktop, keep the existing session alive and
+        // seamlessly upgrade USB -> Tailscale if Tailscale just became available!
         if self.connected {
+            if let Some(cli) = &self.client {
+                let same_target = parsed.url.as_deref() == Some(cli.base_url.as_str())
+                    || parsed.usb_fallback.as_deref() == Some(cli.base_url.as_str());
+                if same_target {
+                    self.persist_connection();
+                    if cli.base_url == DEFAULT_USB_URL {
+                        if let Some(ts) = self.tailscale_url.clone() {
+                            self.try_switch_transport(ts);
+                        }
+                    }
+                    self.toast = Some(("USB link synced with desktop.".into(), false));
+                    return;
+                }
+            }
             storage::clear_connection();
             self.connected = false;
             self.client = None;
         }
-        if let Some(u) = url {
+
+        self.fallback_usb_url = parsed.usb_fallback;
+        if let Some(u) = parsed.url {
             self.url_input = u;
         }
-        if let Some(c_code) = code {
+        if let Some(c_code) = parsed.code {
             self.invite_input = c_code;
         }
         if !self.url_input.trim().is_empty() && !self.invite_input.trim().is_empty() {
-            self.pair_status = "QR scanned — sending pairing request…".into();
+            self.pair_status = if self.url_input.contains(".ts.net") {
+                "USB handoff received — connecting via Tailscale…".into()
+            } else {
+                "Connecting to desktop…".into()
+            };
             self.start_pairing(cx);
         } else {
-            self.pair_status = "QR scanned — check fields and tap Pair with Desktop.".into();
+            self.pair_status = "Link loaded — check fields and tap Pair with Desktop.".into();
         }
     }
 
@@ -924,18 +1027,146 @@ impl MobileApp {
                 self.computer_name = me.computer;
                 self.device_name = me.device;
                 self.full_control = me.control;
+                if let Some(ts) = me.tailscale_url {
+                    self.tailscale_url = Some(ts);
+                }
+                if let Some(usb_u) = me.usb_url {
+                    self.usb_url = Some(usb_u);
+                }
                 self.busy_label = None;
                 self.persist_connection();
                 self.refresh_all();
             }
             BgMsg::AuthFailed(err) => {
                 self.busy_label = None;
+                // Seamless unplug failover: if USB cable dropped and Tailscale is known, switch!
+                let on_usb = self
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| c.base_url == DEFAULT_USB_URL);
+                if on_usb && err.starts_with("Network error:") {
+                    if let Some(ts) = self.tailscale_url.clone() {
+                        self.try_switch_transport(ts);
+                        return;
+                    }
+                }
                 self.toast = Some((err, true));
             }
-            BgMsg::PairClaimed { claim_id } => {
+            BgMsg::UsbDetected(info) => {
+                if let Some(ref det) = info {
+                    if let Some(ts) = &det.tailscale_url {
+                        self.tailscale_url = Some(ts.clone());
+                    }
+                    self.usb_url = Some(det.usb_url.clone());
+                    if self.url_input == DEFAULT_TAILSCALE_HINT || self.url_input.trim().is_empty()
+                    {
+                        self.url_input = det
+                            .tailscale_url
+                            .clone()
+                            .unwrap_or_else(|| det.usb_url.clone());
+                    }
+                }
+                self.usb_detected = info;
+            }
+            BgMsg::UsbPairBootstrapped(res) => match res {
+                Ok(boot) => {
+                    self.usb_url = Some(boot.usb_url.clone());
+                    if let Some(ts) = boot.tailscale_url.clone() {
+                        self.tailscale_url = Some(ts.clone());
+                        self.url_input = ts;
+                        self.fallback_usb_url = Some(boot.usb_url);
+                    } else {
+                        self.url_input = boot.usb_url;
+                        self.fallback_usb_url = None;
+                    }
+                    self.invite_input = boot.invitation;
+                    self.pair_status = if self.url_input.contains(".ts.net") {
+                        format!("Connecting to {} via Tailscale…", boot.computer)
+                    } else {
+                        format!("Connecting to {} via USB…", boot.computer)
+                    };
+                    let url = storage::normalize_base_url(&self.url_input);
+                    let fallback = self.fallback_usb_url.clone();
+                    let invite = self.invite_input.trim().to_string();
+                    let name = if self.name_input.trim().is_empty() {
+                        bridge::device_model_name()
+                    } else {
+                        self.name_input.trim().to_string()
+                    };
+                    let claim_id = gen_claim_id();
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let primary = Client::new(url.clone(), String::new());
+                        match primary.pair_claim(&invite, &claim_id, &name) {
+                            Ok(_) => {
+                                let _ = tx.send(BgMsg::PairClaimed {
+                                    claim_id,
+                                    active_url: url,
+                                    used_fallback: false,
+                                });
+                            }
+                            Err(primary_err) => {
+                                if let Some(fb) = fallback.filter(|f| f != &url) {
+                                    let usb_cli = Client::new(fb.clone(), String::new());
+                                    if usb_cli.pair_claim(&invite, &claim_id, &name).is_ok() {
+                                        let _ = tx.send(BgMsg::PairClaimed {
+                                            claim_id,
+                                            active_url: fb,
+                                            used_fallback: true,
+                                        });
+                                        return;
+                                    }
+                                }
+                                let _ = tx.send(BgMsg::PairError(primary_err));
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    self.pair_status = err.clone();
+                    self.toast = Some((err, true));
+                }
+            },
+            BgMsg::TransportSwitched { new_url, info } => {
+                if let Some(cli) = self.client.as_mut() {
+                    cli.base_url = new_url.clone();
+                }
+                self.url_input = new_url.clone();
+                self.computer_name = info.computer;
+                self.device_name = info.device;
+                self.full_control = info.control;
+                if let Some(ts) = info.tailscale_url {
+                    self.tailscale_url = Some(ts);
+                }
+                if let Some(u) = info.usb_url {
+                    self.usb_url = Some(u);
+                }
+                self.persist_connection();
+                self.toast = Some((
+                    if new_url.contains(".ts.net") {
+                        "Switched to Tailscale HTTPS!".into()
+                    } else {
+                        "Switched to direct USB tunnel!".into()
+                    },
+                    false,
+                ));
+                self.refresh_all();
+            }
+            BgMsg::PairClaimed {
+                claim_id,
+                active_url,
+                used_fallback,
+            } => {
+                self.url_input = active_url;
                 self.pairing_claim_id = Some(claim_id.clone());
-                self.pair_status =
-                    "Request sent! Approve this phone in VelumCode 2.0 on your desktop…".into();
+                self.pair_status = if used_fallback {
+                    "Tailscale unreachable on phone — paired via USB! Approve on desktop…".into()
+                } else if self.url_input.contains(".ts.net") {
+                    "Tailscale link ready! Approve this phone in VelumCode 2.0 on your desktop…"
+                        .into()
+                } else {
+                    "Request sent! Approve this phone in VelumCode 2.0 on your desktop…".into()
+                };
                 self.poll_pair_finish(claim_id);
             }
             BgMsg::PairFinished { token, device } => {
@@ -953,6 +1184,8 @@ impl MobileApp {
                     computer_name: String::new(),
                     last_session_id: None,
                     theme_id: c::current().id().to_string(),
+                    tailscale_url: self.tailscale_url.clone(),
+                    usb_url: self.usb_url.clone(),
                 });
                 self.toast = Some(("Paired with VelumCode 2.0 desktop!".into(), false));
                 self.tab = MobileTab::Home;
@@ -1140,7 +1373,10 @@ impl MobileApp {
         match bridge::trigger_qr_scan() {
             Ok(()) => {
                 self.pair_status = "Opening camera to scan VelumCode QR…".into();
-                self.toast = Some(("Point camera at Desktop Settings → Remote Access QR.".into(), false));
+                self.toast = Some((
+                    "Point camera at Desktop Settings → Remote Access QR.".into(),
+                    false,
+                ));
             }
             Err(err) => {
                 self.pair_status = err.clone();
@@ -1168,14 +1404,32 @@ impl MobileApp {
         };
         let claim_id = gen_claim_id();
         self.pair_status = "Sending pairing request to desktop…".into();
-        let cli = Client::new(url, String::new());
+        let fallback = self.fallback_usb_url.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || match cli.pair_claim(&invite, &claim_id, &name) {
-            Ok(_) => {
-                let _ = tx.send(BgMsg::PairClaimed { claim_id });
-            }
-            Err(e) => {
-                let _ = tx.send(BgMsg::PairError(e));
+        std::thread::spawn(move || {
+            let cli = Client::new(url.clone(), String::new());
+            match cli.pair_claim(&invite, &claim_id, &name) {
+                Ok(_) => {
+                    let _ = tx.send(BgMsg::PairClaimed {
+                        claim_id,
+                        active_url: url,
+                        used_fallback: false,
+                    });
+                }
+                Err(e) => {
+                    if let Some(fb) = fallback.filter(|f| f != &url) {
+                        let usb_cli = Client::new(fb.clone(), String::new());
+                        if usb_cli.pair_claim(&invite, &claim_id, &name).is_ok() {
+                            let _ = tx.send(BgMsg::PairClaimed {
+                                claim_id,
+                                active_url: fb,
+                                used_fallback: true,
+                            });
+                            return;
+                        }
+                    }
+                    let _ = tx.send(BgMsg::PairError(e));
+                }
             }
         });
         cx.notify();
@@ -1202,7 +1456,9 @@ impl MobileApp {
     }
 
     fn fetch_sessions(&self) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::SessionsLoaded(cli.sessions()));
@@ -1210,7 +1466,9 @@ impl MobileApp {
     }
 
     fn fetch_projects(&self) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::ProjectsLoaded(cli.projects()));
@@ -1218,7 +1476,9 @@ impl MobileApp {
     }
 
     fn fetch_replay(&self, session_id: String) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = cli.replay(&session_id);
@@ -1230,7 +1490,9 @@ impl MobileApp {
     }
 
     fn fetch_models(&self, provider: String) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = cli.provider_models(&provider);
@@ -1242,7 +1504,9 @@ impl MobileApp {
     }
 
     fn fetch_beads(&self) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let ws = self.active_workspace();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1339,7 +1603,9 @@ impl MobileApp {
     }
 
     fn fetch_routines(&self) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::RoutinesLoaded(cli.routines()));
@@ -1347,7 +1613,9 @@ impl MobileApp {
     }
 
     fn fetch_market(&self) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::MarketLoaded(cli.market()));
@@ -1355,7 +1623,9 @@ impl MobileApp {
     }
 
     fn fetch_self_improve(&self) {
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::SelfImproveLoaded(cli.self_improve()));
@@ -1387,7 +1657,8 @@ impl MobileApp {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = if steer {
-                cli.steer(&sid, &text).map(|_| "Steering note injected.".into())
+                cli.steer(&sid, &text)
+                    .map(|_| "Steering note injected.".into())
             } else {
                 cli.send(&sid, &text).map(|_| String::new())
             };
@@ -1424,9 +1695,16 @@ impl MobileApp {
         cx.notify();
     }
 
-    fn create_session_in(&mut self, workspace: String, provider: &'static str, cx: &mut Context<Self>) {
+    fn create_session_in(
+        &mut self,
+        workspace: String,
+        provider: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         self.busy_label = Some(format!("Starting {provider} session…"));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1453,7 +1731,9 @@ impl MobileApp {
 
     fn dispatch_beads_action(&mut self, body: Value, ok_msg: String, cx: &mut Context<Self>) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         self.busy_label = Some("Updating Beads…".into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1465,7 +1745,9 @@ impl MobileApp {
 
     fn dispatch_convoy_action(&mut self, body: Value, ok_msg: String, cx: &mut Context<Self>) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         self.busy_label = Some("Updating Convoy…".into());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1579,7 +1861,9 @@ impl MobileApp {
 
     fn run_routine(&mut self, id: String, cx: &mut Context<Self>) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::ActionResult(cli.run_routine(&id)));
@@ -1589,7 +1873,9 @@ impl MobileApp {
 
     fn stop_routine(&mut self, id: String, cx: &mut Context<Self>) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::ActionResult(cli.stop_routine(&id)));
@@ -1599,7 +1885,9 @@ impl MobileApp {
 
     fn install_market_item(&mut self, item_id: String, cx: &mut Context<Self>) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let ws = self.active_workspace().unwrap_or_default();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1610,7 +1898,9 @@ impl MobileApp {
 
     fn trigger_reflect(&mut self, cx: &mut Context<Self>) {
         bridge::haptic_tap();
-        let Some(cli) = self.client.clone() else { return };
+        let Some(cli) = self.client.clone() else {
+            return;
+        };
         let mut excerpt = String::new();
         for entry in self.replay.entries.iter().rev().take(12).rev() {
             match entry {
@@ -1627,13 +1917,16 @@ impl MobileApp {
                 _ => {}
             }
         }
-        let sid = self.active_session_id.clone().unwrap_or_else(|| "mobile".into());
+        let sid = self
+            .active_session_id
+            .clone()
+            .unwrap_or_else(|| "mobile".into());
         let ws = self.active_workspace().unwrap_or_default();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(BgMsg::ActionResult(cli.self_improve_reflect(
-                &sid, &ws, &excerpt,
-            )));
+            let _ = tx.send(BgMsg::ActionResult(
+                cli.self_improve_reflect(&sid, &ws, &excerpt),
+            ));
         });
         cx.notify();
     }
@@ -1711,38 +2004,36 @@ impl MobileApp {
     fn render_pair_screen(&self, cx: &Context<Self>) -> AnyElement {
         let pairing_live = self.pairing_claim_id.is_some();
 
-        let preset_pill = |id: &'static str,
-                           label: &'static str,
-                           url: &'static str,
-                           accent: Hsla| {
-            let selected = self.url_input.trim() == url;
-            div()
-                .id(id)
-                .flex_1()
-                .py(px(8.))
-                .px(px(6.))
-                .rounded(px(9.))
-                .bg(if selected {
-                    accent.opacity(0.18)
-                } else {
-                    c::editor_dark()
-                })
-                .border_1()
-                .border_color(if selected { accent } else { c::border_strong() })
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(MONO)
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if selected { accent } else { c::text_muted() })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    bridge::haptic_tap();
-                    this.url_input = url.to_string();
-                    cx.notify();
-                }))
-                .child(label)
-        };
+        let preset_pill =
+            |id: &'static str, label: &'static str, url: &'static str, accent: Hsla| {
+                let selected = self.url_input.trim() == url;
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(8.))
+                    .px(px(6.))
+                    .rounded(px(9.))
+                    .bg(if selected {
+                        accent.opacity(0.18)
+                    } else {
+                        c::editor_dark()
+                    })
+                    .border_1()
+                    .border_color(if selected { accent } else { c::border_strong() })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(MONO)
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if selected { accent } else { c::text_muted() })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        bridge::haptic_tap();
+                        this.url_input = url.to_string();
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
 
         div()
             .id("pair-scroll")
@@ -1756,6 +2047,85 @@ impl MobileApp {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
+                    // Instant USB Cable Auto-Detect Card (shown whenever plugged into Desktop)
+                    .when_some(self.usb_detected.clone(), |col, det| {
+                        let has_ts = det.tailscale_url.is_some();
+                        let btn_label = if has_ts {
+                            "Auto-Connect via Tailscale"
+                        } else {
+                            "Auto-Connect via USB"
+                        };
+                        let subtitle = if let Some(ts) = &det.tailscale_url {
+                            format!("Tailscale ready ({ts}) — connects wirelessly & stays paired after unplugging.")
+                        } else if det.tailscale_connected {
+                            "Desktop Tailscale is signed in — tap below to auto-start Tailscale Serve & pair.".to_string()
+                        } else {
+                            "Connected over USB cable — tap below to pair immediately (no QR needed).".to_string()
+                        };
+                        col.child(
+                            ui::hud_card(c::green(), true).child(
+                                div()
+                                    .p(px(14.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(9.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO)
+                                                            .text_size(px(10.))
+                                                            .text_color(c::green())
+                                                            .child("USB CABLE DETECTED"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(15.))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(c::text())
+                                                            .truncate()
+                                                            .child(det.computer),
+                                                    ),
+                                            )
+                                            .child(ui::hud_badge(
+                                                "usb-det-b",
+                                                if has_ts { "TAILSCALE" } else { "USB READY" },
+                                                c::green(),
+                                                true,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(c::text_muted())
+                                            .child(subtitle),
+                                    )
+                                    .child(
+                                        ui::pill_button(
+                                            "btn-usb-autoconnect",
+                                            btn_label,
+                                            c::green(),
+                                            true,
+                                        )
+                                        .w_full()
+                                        .py(px(11.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_usb_auto_connect(cx);
+                                        })),
+                                    ),
+                            ),
+                        )
+                    })
                     // Hero Stage Card
                     .child(motion::spring_stagger(
                         "pair-hero",
@@ -2101,7 +2471,10 @@ impl MobileApp {
                                                 .text_size(px(10.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(tel.tier.accent())
-                                                .child(format!("BEADS COMMAND · {}", tel.tier.roman())),
+                                                .child(format!(
+                                                    "BEADS COMMAND · {}",
+                                                    tel.tier.roman()
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -2135,7 +2508,10 @@ impl MobileApp {
                                                 .font_family(MONO)
                                                 .text_size(px(9.))
                                                 .text_color(c::text_subtle())
-                                                .child(format!("{}% COMPLIANT", tel.compliance_pct)),
+                                                .child(format!(
+                                                    "{}% COMPLIANT",
+                                                    tel.compliance_pct
+                                                )),
                                         ),
                                 ),
                         )
@@ -2152,11 +2528,7 @@ impl MobileApp {
                                     "{}/{} shipped · {} active · {} ready",
                                     tel.shipped, tel.total, tel.in_progress, tel.ready
                                 ))
-                                .child(
-                                    div()
-                                        .text_color(tel.tier.accent())
-                                        .child(xp_note),
-                                ),
+                                .child(div().text_color(tel.tier.accent()).child(xp_note)),
                         ),
                 ),
             ))
@@ -2173,12 +2545,20 @@ impl MobileApp {
                     .child(ui::stat_tile(
                         "ERRORS",
                         format!("{diag_errors}"),
-                        if diag_errors > 0 { c::red() } else { c::green() },
+                        if diag_errors > 0 {
+                            c::red()
+                        } else {
+                            c::green()
+                        },
                     ))
                     .child(ui::stat_tile(
                         "GIT",
                         format!("{git_dirty}"),
-                        if git_dirty > 0 { c::yellow() } else { c::green() },
+                        if git_dirty > 0 {
+                            c::yellow()
+                        } else {
+                            c::green()
+                        },
                     ))
                     .child(ui::stat_tile(
                         "THREADS",
@@ -2195,89 +2575,85 @@ impl MobileApp {
                     "Standby".into()
                 }),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(tel.triad.into_iter().enumerate().map(|(ix, seat)| {
-                        ui::hud_card(seat.accent, seat.is_live).child(
-                            div()
-                                .px(px(12.))
-                                .py(px(10.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(if seat.is_live {
-                                                    motion::pulse_dot(("triad-dot", ix), seat.accent)
-                                                } else {
-                                                    motion::dot(seat.accent.opacity(0.65))
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(c::text())
-                                                        .child(seat.role),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(c::editor_dark())
-                                                        .font_family(MONO)
-                                                        .text_size(px(9.))
-                                                        .text_color(seat.accent)
-                                                        .child(format!(
-                                                            "{} · {}",
-                                                            seat.callsign, seat.provider
-                                                        )),
+            .child(div().flex().flex_col().gap(px(8.)).children(
+                tel.triad.into_iter().enumerate().map(|(ix, seat)| {
+                    ui::hud_card(seat.accent, seat.is_live).child(
+                        div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(if seat.is_live {
+                                                motion::pulse_dot(("triad-dot", ix), seat.accent)
+                                            } else {
+                                                motion::dot(seat.accent.opacity(0.65))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(c::text())
+                                                    .child(seat.role),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(c::editor_dark())
+                                                    .font_family(MONO)
+                                                    .text_size(px(9.))
+                                                    .text_color(seat.accent)
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        seat.callsign, seat.provider
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(11.))
+                                            .text_color(c::text_muted())
+                                            .truncate()
+                                            .child(match (&seat.active_bead, &seat.active_tool) {
+                                                (Some(bid), Some(tool)) => {
+                                                    format!("{bid} · tool: {tool}")
+                                                }
+                                                (Some(bid), None) => format!("Hooked: {bid}"),
+                                                _ => format!(
+                                                    "{} shipped · Ready for dispatch",
+                                                    seat.closed_count
                                                 ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(MONO)
-                                                .text_size(px(11.))
-                                                .text_color(c::text_muted())
-                                                .truncate()
-                                                .child(match (&seat.active_bead, &seat.active_tool) {
-                                                    (Some(bid), Some(tool)) => {
-                                                        format!("{bid} · tool: {tool}")
-                                                    }
-                                                    (Some(bid), None) => format!("Hooked: {bid}"),
-                                                    _ => format!(
-                                                        "{} shipped · Ready for dispatch",
-                                                        seat.closed_count
-                                                    ),
-                                                }),
-                                        ),
-                                )
-                                .child(ui::hud_badge(
-                                    ("triad-st", ix),
-                                    seat.phase
-                                        .as_deref()
-                                        .map(|p| convoy_phase_badge(p).0)
-                                        .unwrap_or(if seat.is_live { "LIVE" } else { "IDLE" }),
-                                    seat.accent,
-                                    seat.is_live,
-                                )),
-                        )
-                    })),
-            )
+                                            }),
+                                    ),
+                            )
+                            .child(ui::hud_badge(
+                                ("triad-st", ix),
+                                seat.phase
+                                    .as_deref()
+                                    .map(|p| convoy_phase_badge(p).0)
+                                    .unwrap_or(if seat.is_live { "LIVE" } else { "IDLE" }),
+                                seat.accent,
+                                seat.is_live,
+                            )),
+                    )
+                }),
+            ))
             // 4. Convoy Quick Control Card
             .child(
                 ui::hud_card(
@@ -2348,22 +2724,24 @@ impl MobileApp {
                                             true,
                                         )
                                         .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ws) = this.active_workspace() {
-                                                this.dispatch_convoy_action(
-                                                    json!({
-                                                        "workspace": ws,
-                                                        "action": "start",
-                                                        "provider": "triad",
-                                                        "max_parallel": 3,
-                                                        "isolate_worktrees": true,
-                                                        "auto_close": true,
-                                                    }),
-                                                    "Convoy launched.".into(),
-                                                    cx,
-                                                );
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ws) = this.active_workspace() {
+                                                    this.dispatch_convoy_action(
+                                                        json!({
+                                                            "workspace": ws,
+                                                            "action": "start",
+                                                            "provider": "triad",
+                                                            "max_parallel": 3,
+                                                            "isolate_worktrees": true,
+                                                            "auto_close": true,
+                                                        }),
+                                                        "Convoy launched.".into(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
                                     )
                                 })
                                 .when(tel.convoy_running, |row| {
@@ -2375,15 +2753,17 @@ impl MobileApp {
                                             false,
                                         )
                                         .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ws) = this.active_workspace() {
-                                                this.dispatch_convoy_action(
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ws) = this.active_workspace() {
+                                                    this.dispatch_convoy_action(
                                                     json!({ "workspace": ws, "action": "pause" }),
                                                     "Convoy paused.".into(),
                                                     cx,
                                                 );
-                                            }
-                                        })),
+                                                }
+                                            }),
+                                        ),
                                     )
                                 })
                                 .when(tel.convoy_paused, |row| {
@@ -2395,15 +2775,17 @@ impl MobileApp {
                                             true,
                                         )
                                         .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ws) = this.active_workspace() {
-                                                this.dispatch_convoy_action(
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ws) = this.active_workspace() {
+                                                    this.dispatch_convoy_action(
                                                     json!({ "workspace": ws, "action": "resume" }),
                                                     "Convoy resumed.".into(),
                                                     cx,
                                                 );
-                                            }
-                                        })),
+                                                }
+                                            }),
+                                        ),
                                     )
                                 })
                                 .when(tel.convoy_running || tel.convoy_paused, |row| {
@@ -2414,15 +2796,17 @@ impl MobileApp {
                                             c::red(),
                                             false,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ws) = this.active_workspace() {
-                                                this.dispatch_convoy_action(
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ws) = this.active_workspace() {
+                                                    this.dispatch_convoy_action(
                                                     json!({ "workspace": ws, "action": "stop" }),
                                                     "Convoy stop requested.".into(),
                                                     cx,
                                                 );
-                                            }
-                                        })),
+                                                }
+                                            }),
+                                        ),
                                     )
                                 })
                                 .child(
@@ -2432,13 +2816,15 @@ impl MobileApp {
                                         c::purple(),
                                         false,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        bridge::haptic_tap();
-                                        this.tab = MobileTab::Beads;
-                                        this.beads_sub = BeadsSubTab::Convoy;
-                                        this.fetch_beads();
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            bridge::haptic_tap();
+                                            this.tab = MobileTab::Beads;
+                                            this.beads_sub = BeadsSubTab::Convoy;
+                                            this.fetch_beads();
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         ),
                 ),
@@ -2550,42 +2936,32 @@ impl MobileApp {
                             .flex()
                             .gap(px(6.))
                             .child(
-                                ui::pill_button(
-                                    ("hq-work", ix),
-                                    "Work in Chat",
-                                    c::accent(),
-                                    true,
-                                )
-                                .py(px(6.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.work_bead_in_chat(
-                                        bid_work.clone(),
-                                        title_work.clone(),
-                                        cx,
-                                    );
-                                })),
+                                ui::pill_button(("hq-work", ix), "Work in Chat", c::accent(), true)
+                                    .py(px(6.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.work_bead_in_chat(
+                                            bid_work.clone(),
+                                            title_work.clone(),
+                                            cx,
+                                        );
+                                    })),
                             )
                             .child(
-                                ui::pill_button(
-                                    ("hq-ho", ix),
-                                    "Handoff",
-                                    c::purple(),
-                                    false,
-                                )
-                                .py(px(6.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    bridge::haptic_tap();
-                                    this.handoff_draft = Some(HandoffDraft {
-                                        bead_id: bid_ho.clone(),
-                                        bead_title: title_ho.clone(),
-                                        to_agent: "codex".into(),
-                                        to_role: "specialist".into(),
-                                        note: String::new(),
-                                    });
-                                    this.tab = MobileTab::Beads;
-                                    this.beads_sub = BeadsSubTab::Queue;
-                                    cx.notify();
-                                })),
+                                ui::pill_button(("hq-ho", ix), "Handoff", c::purple(), false)
+                                    .py(px(6.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        bridge::haptic_tap();
+                                        this.handoff_draft = Some(HandoffDraft {
+                                            bead_id: bid_ho.clone(),
+                                            bead_title: title_ho.clone(),
+                                            to_agent: "codex".into(),
+                                            to_role: "specialist".into(),
+                                            note: String::new(),
+                                        });
+                                        this.tab = MobileTab::Beads;
+                                        this.beads_sub = BeadsSubTab::Queue;
+                                        cx.notify();
+                                    })),
                             ),
                     )
             }))
@@ -2755,7 +3131,12 @@ impl MobileApp {
                         .flex()
                         .gap(px(6.))
                         .child(div().text_color(c::accent()).child("$"))
-                        .child(div().flex_1().text_color(c::text()).child(target.to_string())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(c::text())
+                                .child(target.to_string()),
+                        ),
                 );
             }
 
@@ -2798,8 +3179,7 @@ impl MobileApp {
                         c::red()
                     } else if low_line.contains("warning:") {
                         c::yellow()
-                    } else if low_line.contains("test result: ok") || low_line.ends_with("... ok")
-                    {
+                    } else if low_line.contains("test result: ok") || low_line.ends_with("... ok") {
                         c::green()
                     } else {
                         c::text_muted()
@@ -2848,26 +3228,24 @@ impl MobileApp {
                                 .child(req.detail.clone()),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(req.choices.iter().enumerate().map(|(ci, (cid, lbl))| {
-                                let rid = req_id.clone();
-                                let cid = cid.clone();
-                                ui::pill_button(
-                                    ("m-choice", pi * 16 + ci),
-                                    lbl.clone(),
-                                    c::accent(),
-                                    ci == 0,
-                                )
-                                .py(px(7.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(
+                        req.choices.iter().enumerate().map(|(ci, (cid, lbl))| {
+                            let rid = req_id.clone();
+                            let cid = cid.clone();
+                            ui::pill_button(
+                                ("m-choice", pi * 16 + ci),
+                                lbl.clone(),
+                                c::accent(),
+                                ci == 0,
+                            )
+                            .py(px(7.))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.respond_interaction(rid.clone(), cid.clone(), cx);
-                                }))
-                            })),
-                    ),
+                                },
+                            ))
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -3154,31 +3532,28 @@ impl MobileApp {
                         },
                     )
                     .when(self.models_provider == provider, |col| {
-                        col.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(self.available_models.iter().enumerate().map(|(ix, m)| {
-                                    let mid = m.id.clone();
-                                    let active =
-                                        self.selected_model.as_deref() == Some(m.id.as_str());
-                                    ui::pill_button(
-                                        ("mdl-pick", ix),
-                                        if m.label.is_empty() {
-                                            m.id.clone()
-                                        } else {
-                                            m.label.clone()
-                                        },
-                                        c::accent(),
-                                        active,
-                                    )
-                                    .py(px(6.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                        col.child(div().flex().flex_wrap().gap(px(6.)).children(
+                            self.available_models.iter().enumerate().map(|(ix, m)| {
+                                let mid = m.id.clone();
+                                let active = self.selected_model.as_deref() == Some(m.id.as_str());
+                                ui::pill_button(
+                                    ("mdl-pick", ix),
+                                    if m.label.is_empty() {
+                                        m.id.clone()
+                                    } else {
+                                        m.label.clone()
+                                    },
+                                    c::accent(),
+                                    active,
+                                )
+                                .py(px(6.))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.select_model(mid.clone(), cx);
-                                    }))
-                                })),
-                        )
+                                    },
+                                ))
+                            }),
+                        ))
                     }),
             )
         } else {
@@ -3506,9 +3881,11 @@ impl MobileApp {
                                                 false,
                                             )
                                             .py(px(7.))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.send_or_steer(true, cx);
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.send_or_steer(true, cx);
+                                                }),
+                                            ),
                                         )
                                     })
                                     .child(
@@ -3559,12 +3936,13 @@ impl MobileApp {
             .flex()
             .gap(px(6.))
             .child(
-                ui::segment_pill("bsub-q", "Queue", self.beads_sub == BeadsSubTab::Queue)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                ui::segment_pill("bsub-q", "Queue", self.beads_sub == BeadsSubTab::Queue).on_click(
+                    cx.listener(|this, _, _, cx| {
                         bridge::haptic_tap();
                         this.beads_sub = BeadsSubTab::Queue;
                         cx.notify();
-                    })),
+                    }),
+                ),
             )
             .child(
                 ui::segment_pill("bsub-c", "Convoy", self.beads_sub == BeadsSubTab::Convoy)
@@ -3615,14 +3993,12 @@ impl MobileApp {
             .and_then(Value::as_array)
             .filter(|arr| !arr.is_empty());
 
-        let ready_count = explicit_ready
-            .map(|arr| arr.len())
-            .unwrap_or_else(|| {
-                all_beads
-                    .iter()
-                    .filter(|b| matches!(b["status"].as_str(), Some("open") | Some("ready")))
-                    .count()
-            });
+        let ready_count = explicit_ready.map(|arr| arr.len()).unwrap_or_else(|| {
+            all_beads
+                .iter()
+                .filter(|b| matches!(b["status"].as_str(), Some("open") | Some("ready")))
+                .count()
+        });
         let prog_count = all_beads
             .iter()
             .filter(|b| b["status"].as_str() == Some("in_progress"))
@@ -4420,7 +4796,10 @@ impl MobileApp {
                 let mid = m["id"].as_str().unwrap_or("").to_string();
                 let from = m["from"].as_str().unwrap_or("agent").to_string();
                 let to = m["to"].as_str().unwrap_or("agent").to_string();
-                let subject = m["subject"].as_str().unwrap_or("Handoff Notice").to_string();
+                let subject = m["subject"]
+                    .as_str()
+                    .unwrap_or("Handoff Notice")
+                    .to_string();
                 let body = m["body"].as_str().unwrap_or("").to_string();
                 let bead_id = str_field(m, "beadId", "bead_id").map(str::to_owned);
 
@@ -4736,9 +5115,11 @@ impl MobileApp {
                                         false,
                                     )
                                     .py(px(6.))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_git_action("unstage_all", None, None, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.run_git_action("unstage_all", None, None, cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     ui::pill_button("git-ref", "Refresh", c::blue(), false)
@@ -4984,9 +5365,9 @@ impl MobileApp {
                                 .text_size(px(11.))
                                 .when(lines.is_empty(), |box_el| {
                                     box_el.child(
-                                        div()
-                                            .text_color(c::text_subtle())
-                                            .child("$ Run a command below on your desktop workspace…"),
+                                        div().text_color(c::text_subtle()).child(
+                                            "$ Run a command below on your desktop workspace…",
+                                        ),
                                     )
                                 })
                                 .children(lines[start..].iter().map(|line| {
@@ -5221,83 +5602,75 @@ impl MobileApp {
                 "APPEARANCE · 5 DESKTOP THEMES",
                 Some(active_theme.label().to_string()),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .children(AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
-                        let selected = active_theme == theme;
-                        let swatches = theme.swatches();
-                        div()
-                            .id(("theme-pick", ix))
-                            .w_full()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded(px(11.))
-                            .bg(if selected {
-                                c::element_selected()
-                            } else {
-                                c::surface()
-                            })
-                            .border_1()
-                            .border_color(if selected { c::accent() } else { c::border() })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                bridge::haptic_tap();
-                                c::set(theme);
-                                this.persist_connection();
-                                this.toast =
-                                    Some((format!("Theme switched to {}.", theme.label()), false));
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
+            .child(div().flex().flex_col().gap(px(7.)).children(
+                AppTheme::ALL.iter().enumerate().map(|(ix, &theme)| {
+                    let selected = active_theme == theme;
+                    let swatches = theme.swatches();
+                    div()
+                        .id(("theme-pick", ix))
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(11.))
+                        .bg(if selected {
+                            c::element_selected()
+                        } else {
+                            c::surface()
+                        })
+                        .border_1()
+                        .border_color(if selected { c::accent() } else { c::border() })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            bridge::haptic_tap();
+                            c::set(theme);
+                            this.persist_connection();
+                            this.toast =
+                                Some((format!("Theme switched to {}.", theme.label()), false));
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().flex().items_center().gap(px(3.)).children(
+                                    swatches.into_iter().map(|col| {
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .children(swatches.into_iter().map(|col| {
-                                                div()
-                                                    .size(px(12.))
-                                                    .rounded(px(3.))
-                                                    .bg(col)
-                                                    .border_1()
-                                                    .border_color(c::border_strong())
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(if selected {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(c::text())
-                                            .child(theme.label()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO)
-                                    .text_size(px(11.))
-                                    .text_color(if selected {
-                                        c::accent()
-                                    } else {
-                                        c::text_subtle()
-                                    })
-                                    .child(if selected { "ACTIVE" } else { "Apply" }),
-                            )
-                    })),
-            )
+                                            .size(px(12.))
+                                            .rounded(px(3.))
+                                            .bg(col)
+                                            .border_1()
+                                            .border_color(c::border_strong())
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(if selected {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(c::text())
+                                        .child(theme.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(11.))
+                                .text_color(if selected {
+                                    c::accent()
+                                } else {
+                                    c::text_subtle()
+                                })
+                                .child(if selected { "ACTIVE" } else { "Apply" }),
+                        )
+                }),
+            ))
             // Connected Desktop Status Card
             .child(ui::section_header("CONNECTED DESKTOP", None))
             .child(
@@ -5364,20 +5737,59 @@ impl MobileApp {
                                 .text_color(c::accent())
                                 .child(base_url),
                         )
+                        .when(
+                            self.client
+                                .as_ref()
+                                .is_some_and(|c| c.base_url == DEFAULT_USB_URL)
+                                && self.tailscale_url.is_some(),
+                            |card| {
+                                let ts_target = self.tailscale_url.clone().unwrap_or_default();
+                                card.child(
+                                    ui::pill_button(
+                                        "set-switch-ts",
+                                        "Switch to Tailscale Wireless",
+                                        c::green(),
+                                        true,
+                                    )
+                                    .w_full()
+                                    .py(px(9.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            bridge::haptic_tap();
+                                            this.try_switch_transport(ts_target.clone());
+                                            this.toast = Some((
+                                                "Switching to Tailscale HTTPS…".into(),
+                                                false,
+                                            ));
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .flex()
                                 .gap(px(6.))
                                 .child(
-                                    ui::pill_button("set-refresh", "Refresh All", c::accent(), true)
-                                        .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    ui::pill_button(
+                                        "set-refresh",
+                                        "Refresh All",
+                                        c::accent(),
+                                        true,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             bridge::haptic_tap();
                                             this.refresh_all();
-                                            this.toast =
-                                                Some(("Syncing all views from desktop…".into(), false));
+                                            this.toast = Some((
+                                                "Syncing all views from desktop…".into(),
+                                                false,
+                                            ));
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
                                     ui::pill_button("set-copy-url", "Copy URL", c::blue(), false)
@@ -5456,116 +5868,128 @@ impl MobileApp {
                 let rid_act = r.id.clone();
                 let rid_note = r.id.clone();
 
-                ui::hud_card(if running { c::accent() } else { c::border_strong() }, running)
-                    .child(
-                        div()
-                            .p(px(12.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.))
-                                                    .child(if running {
-                                                        motion::pulse_dot(("rtn-dot", ix), c::accent())
+                ui::hud_card(
+                    if running {
+                        c::accent()
+                    } else {
+                        c::border_strong()
+                    },
+                    running,
+                )
+                .child(
+                    div()
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(if running {
+                                                    motion::pulse_dot(("rtn-dot", ix), c::accent())
+                                                } else {
+                                                    motion::dot(if r.enabled {
+                                                        c::green()
                                                     } else {
-                                                        motion::dot(if r.enabled {
-                                                            c::green()
-                                                        } else {
-                                                            c::text_subtle()
-                                                        })
+                                                        c::text_subtle()
                                                     })
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(14.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(c::text())
-                                                            .truncate()
-                                                            .child(r.name.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(MONO)
-                                                    .text_size(px(11.))
-                                                    .text_color(c::accent())
-                                                    .child(format!("{} · {} runs", r.cron, r.run_count)),
-                                            ),
-                                    )
-                                    .child(
-                                        ui::pill_button(
-                                            ("m-rtn-act", ix),
-                                            if running { "Stop" } else { "Run Now" },
-                                            if running { c::red() } else { c::accent() },
-                                            !running,
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(c::text())
+                                                        .truncate()
+                                                        .child(r.name.clone()),
+                                                ),
                                         )
-                                        .py(px(7.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_size(px(11.))
+                                                .text_color(c::accent())
+                                                .child(format!(
+                                                    "{} · {} runs",
+                                                    r.cron, r.run_count
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    ui::pill_button(
+                                        ("m-rtn-act", ix),
+                                        if running { "Stop" } else { "Run Now" },
+                                        if running { c::red() } else { c::accent() },
+                                        !running,
+                                    )
+                                    .py(px(7.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             if running {
                                                 this.stop_routine(rid_act.clone(), cx);
                                             } else {
                                                 this.run_routine(rid_act.clone(), cx);
                                             }
-                                        })),
-                                    ),
-                            )
-                            .when(!r.description.is_empty(), |card| {
-                                card.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(c::text_muted())
-                                        .child(r.description.clone()),
-                                )
-                            })
-                            .child(
+                                        },
+                                    )),
+                                ),
+                        )
+                        .when(!r.description.is_empty(), |card| {
+                            card.child(
                                 div()
-                                    .id(("m-rtn-note", ix))
                                     .text_size(px(12.))
-                                    .text_color(c::text_subtle())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.expanded_notepads.remove(&rid_note) {
-                                            this.expanded_notepads.insert(rid_note.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(if note_open {
-                                        "- Hide Persistent Notepad"
+                                    .text_color(c::text_muted())
+                                    .child(r.description.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("m-rtn-note", ix))
+                                .text_size(px(12.))
+                                .text_color(c::text_subtle())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_notepads.remove(&rid_note) {
+                                        this.expanded_notepads.insert(rid_note.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if note_open {
+                                    "- Hide Persistent Notepad"
+                                } else {
+                                    "+ View Persistent Notepad"
+                                }),
+                        )
+                        .when(note_open, |card| {
+                            card.child(
+                                div()
+                                    .p(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(c::editor_dark())
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(c::text_muted())
+                                    .child(if r.notepad.trim().is_empty() {
+                                        "Notepad empty — populated across runs.".to_string()
                                     } else {
-                                        "+ View Persistent Notepad"
+                                        r.notepad.clone()
                                     }),
                             )
-                            .when(note_open, |card| {
-                                card.child(
-                                    div()
-                                        .p(px(10.))
-                                        .rounded(px(8.))
-                                        .bg(c::editor_dark())
-                                        .font_family(MONO)
-                                        .text_size(px(11.))
-                                        .text_color(c::text_muted())
-                                        .child(if r.notepad.trim().is_empty() {
-                                            "Notepad empty — populated across runs.".to_string()
-                                        } else {
-                                            r.notepad.clone()
-                                        }),
-                                )
-                            }),
-                    )
+                        }),
+                )
             }))
             .into_any_element()
     }
@@ -5635,9 +6059,11 @@ impl MobileApp {
                                         true,
                                     )
                                     .py(px(6.))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_reflect(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.trigger_reflect(cx);
+                                        },
+                                    )),
                                 ),
                         )
                         .child(
@@ -5726,7 +6152,11 @@ impl MobileApp {
                                 .child(
                                     ui::pill_button(
                                         ("m-mkt-inst", ix),
-                                        if item.installed { "Installed" } else { "Install" },
+                                        if item.installed {
+                                            "Installed"
+                                        } else {
+                                            "Install"
+                                        },
                                         if item.installed {
                                             c::green()
                                         } else {
@@ -5735,9 +6165,11 @@ impl MobileApp {
                                         !item.installed,
                                     )
                                     .py(px(6.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.install_market_item(item_id.clone(), cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.install_market_item(item_id.clone(), cx);
+                                        },
+                                    )),
                                 ),
                         )
                         .child(
@@ -6335,12 +6767,7 @@ impl Render for MobileApp {
                                 MobileTab::Chat,
                                 self.replay.running,
                             ))
-                            .child(nav_btn(
-                                "nav-beads",
-                                "Beads",
-                                MobileTab::Beads,
-                                beads_alert,
-                            ))
+                            .child(nav_btn("nav-beads", "Beads", MobileTab::Beads, beads_alert))
                             .child(nav_btn(
                                 "nav-code",
                                 "Code",

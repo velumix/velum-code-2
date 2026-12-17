@@ -27,7 +27,18 @@ pub fn executable() -> Option<PathBuf> {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("Android/Sdk/platform-tools/adb.exe"));
+        let local_dir = PathBuf::from(&local);
+        candidates.push(local_dir.join("Android/Sdk/platform-tools/adb.exe"));
+        candidates.push(local_dir.join("Microsoft/WinGet/Links/adb.exe"));
+        let winget_pkgs = local_dir.join("Microsoft/WinGet/Packages");
+        if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("Google.PlatformTools") {
+                    candidates.push(entry.path().join("platform-tools/adb.exe"));
+                }
+            }
+        }
     }
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(
@@ -178,7 +189,12 @@ pub async fn connect(serial: &str) -> Result<(), String> {
     }
 }
 
+fn shell_quote_single(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 pub async fn open(serial: &str, package: &str, url: &str) -> Result<(), String> {
+    let quoted_url = shell_quote_single(url);
     let output = if package == "dev.velum.mobile" {
         let component = format!("{package}/dev.gpui.mobile.GpuiActivity");
         run(&[
@@ -193,10 +209,10 @@ pub async fn open(serial: &str, package: &str, url: &str) -> Result<(), String> 
             "-n",
             &component,
             "-d",
-            url,
+            &quoted_url,
             "--es",
             "muse_usb_url",
-            url,
+            &quoted_url,
         ])
         .await?
     } else {
@@ -212,7 +228,7 @@ pub async fn open(serial: &str, package: &str, url: &str) -> Result<(), String> 
             &component,
             "--es",
             "muse_usb_url",
-            url,
+            &quoted_url,
         ])
         .await?
     };

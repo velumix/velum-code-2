@@ -18,6 +18,17 @@ pub struct SavedConnection {
     pub last_session_id: Option<String>,
     #[serde(default)]
     pub theme_id: String,
+    #[serde(default)]
+    pub tailscale_url: Option<String>,
+    #[serde(default)]
+    pub usb_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedInvite {
+    pub url: Option<String>,
+    pub code: Option<String>,
+    pub usb_fallback: Option<String>,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -80,7 +91,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn extract_invite_code(raw: &str) -> Option<String> {
-    for part in raw.split(['?', '#', '&']) {
+    for part in raw.split(['?', '#', '&', ',']) {
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             if matches!(
@@ -91,6 +102,21 @@ fn extract_invite_code(raw: &str) -> Option<String> {
                 let cleaned = cleaned.trim().to_string();
                 if !cleaned.is_empty() {
                     return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_usb_fallback(raw: &str) -> Option<String> {
+    for part in raw.split(['?', '#', '&', ',']) {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("usb") {
+                let decoded = percent_decode(v.trim());
+                let normalized = normalize_base_url(&decoded);
+                if !normalized.is_empty() {
+                    return Some(normalized);
                 }
             }
         }
@@ -132,13 +158,13 @@ pub fn normalize_base_url(raw: &str) -> String {
     }
 }
 
-/// Extracts `(base_url, invitation_code)` from a VelumCode deep link
-/// (`velum://pair?url=...&pair=TOKEN`), a full invite URL
-/// (`https://host:8443/#pair=TOKEN` or `?invite=CODE`), or a plain URL / code.
-pub fn parse_invite_paste(raw: &str) -> (Option<String>, Option<String>) {
+/// Extracts primary `url`, `code`, and optional `usb_fallback` from a VelumCode
+/// deep link, Tailscale+USB handoff URL (`https://host:8443/#pair=TOK,usb=http://127.0.0.1:43827`),
+/// or plain URL/code.
+pub fn parse_invite_full(raw: &str) -> ParsedInvite {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (None, None);
+        return ParsedInvite::default();
     }
 
     if trimmed
@@ -147,7 +173,8 @@ pub fn parse_invite_paste(raw: &str) -> (Option<String>, Option<String>) {
     {
         let mut found_url: Option<String> = None;
         let mut found_code: Option<String> = None;
-        for part in trimmed.split(['?', '#', '&']).skip(1) {
+        let mut found_usb: Option<String> = None;
+        for part in trimmed.split(['?', '#', '&', ',']).skip(1) {
             if let Some((k, v)) = part.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
                 let decoded = percent_decode(v.trim());
@@ -157,14 +184,22 @@ pub fn parse_invite_paste(raw: &str) -> (Option<String>, Option<String>) {
                 }
                 if matches!(
                     key.as_str(),
-                    "url" | "origin" | "server" | "host" | "base_url"
+                    "url" | "origin" | "server" | "host" | "base_url" | "tailscale"
                 ) {
                     if found_code.is_none() {
                         found_code = extract_invite_code(decoded);
                     }
+                    if found_usb.is_none() {
+                        found_usb = extract_usb_fallback(decoded);
+                    }
                     let normalized = normalize_base_url(decoded);
                     if !normalized.is_empty() {
                         found_url = Some(normalized);
+                    }
+                } else if key == "usb" {
+                    let normalized = normalize_base_url(decoded);
+                    if !normalized.is_empty() {
+                        found_usb = Some(normalized);
                     }
                 } else if matches!(
                     key.as_str(),
@@ -175,16 +210,35 @@ pub fn parse_invite_paste(raw: &str) -> (Option<String>, Option<String>) {
                 }
             }
         }
-        return (found_url, found_code);
+        return ParsedInvite {
+            url: found_url,
+            code: found_code,
+            usb_fallback: found_usb,
+        };
     }
 
     let has_url = trimmed.contains("://") || trimmed.contains('.') || trimmed.contains(':');
     let found_code = extract_invite_code(trimmed);
+    let found_usb = extract_usb_fallback(trimmed);
     if has_url {
         let url = normalize_base_url(trimmed);
-        return (if url.is_empty() { None } else { Some(url) }, found_code);
+        return ParsedInvite {
+            url: if url.is_empty() { None } else { Some(url) },
+            code: found_code,
+            usb_fallback: found_usb,
+        };
     }
-    (None, Some(trimmed.to_string()))
+    ParsedInvite {
+        url: None,
+        code: Some(trimmed.to_string()),
+        usb_fallback: found_usb,
+    }
+}
+
+/// Extracts `(base_url, invitation_code)` from a VelumCode deep link or invite URL.
+pub fn parse_invite_paste(raw: &str) -> (Option<String>, Option<String>) {
+    let parsed = parse_invite_full(raw);
+    (parsed.url, parsed.code)
 }
 
 #[cfg(test)]
@@ -234,5 +288,22 @@ mod tests {
         assert_eq!(parsed.theme_id, "");
         assert_eq!(parsed.computer_name, "");
         assert_eq!(parsed.last_session_id, None);
+        assert_eq!(parsed.tailscale_url, None);
+    }
+
+    #[test]
+    fn parses_dual_tailscale_usb_handoff_url() {
+        let parsed = parse_invite_full(
+            "https://workstation.tail123.ts.net:8443/#pair=TOKEN99,usb=http://127.0.0.1:43827",
+        );
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://workstation.tail123.ts.net:8443")
+        );
+        assert_eq!(parsed.code.as_deref(), Some("TOKEN99"));
+        assert_eq!(
+            parsed.usb_fallback.as_deref(),
+            Some("http://127.0.0.1:43827")
+        );
     }
 }

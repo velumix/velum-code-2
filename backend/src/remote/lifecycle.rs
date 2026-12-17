@@ -50,105 +50,147 @@ pub(super) async fn maintain_usb(app: &AppHandle) {
     let Ok(_operation) = core.operation.try_lock() else {
         return;
     };
-    let (current, has_paired_usb, paused, tunnel_origin, already_pushed, has_paired_tunnel) = {
+    let (current, paused, mut tailscale_origin, tunnel_origin, already_pushed_usb) = {
         let inner = core
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = remote_auth::now();
-        let paired_usb = inner
-            .auth
-            .saved
-            .devices
-            .iter()
-            .any(|d| d.usb && d.expires_at > now);
-        let paired_tunnel = inner
-            .auth
-            .saved
-            .devices
-            .iter()
-            .any(|d| d.tunnel && d.expires_at > now);
         (
             inner.usb.as_ref().map(|link| link.device.clone()),
-            paired_usb,
             inner.usb_paused,
+            inner.origin.clone(),
             inner.tunnel.as_ref().map(|link| link.origin.clone()),
-            inner.pushed_tunnel.clone(),
-            paired_tunnel,
+            inner.pushed_usb.clone(),
         )
     };
-    if let Some(origin) = tunnel_origin {
-        if (has_paired_tunnel || has_paired_usb) && !paused && usb::executable().is_some() {
-            if let Ok(attached) = usb::devices().await {
-                for device in attached.into_iter().filter(|d| d.authorized) {
-                    if already_pushed
-                        .as_ref()
-                        .is_some_and(|(s, o)| s == &device.serial && o == &origin)
-                    {
-                        continue;
-                    }
-                    if let Ok(Some(package)) = usb::find_installed_package(&device.serial).await {
-                        let maybe_url = {
-                            let mut inner = core
-                                .inner
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let now = remote_auth::now();
-                            // Do not clobber an active unexpired QR pairing session.
-                            if inner
-                                .auth
-                                .pairing
-                                .as_ref()
-                                .is_some_and(|p| p.expires_at > now)
-                            {
-                                None
-                            } else {
-                                let (token, _) = inner.auth.invite(now);
-                                inner.auth.mark_pairing(false, false, true);
-                                inner.pushed_tunnel = Some((device.serial.clone(), origin.clone()));
-                                Some(format!("{origin}/#pair={token}"))
-                            }
-                        };
-                        if let Some(url) = maybe_url {
-                            if usb::open(&device.serial, package, &url).await.is_ok() {
-                                publish(app, &core);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+
+    if paused || usb::executable().is_none() {
+        return;
     }
-    if let Some(device) = current {
-        let Ok(attached) = usb::devices().await else {
-            return;
-        };
+
+    let Ok(attached) = usb::devices().await else {
+        return;
+    };
+
+    // If the currently linked USB device was unplugged, tear down cleanly and reset push memory.
+    if let Some(device) = current.as_ref() {
         let online = attached
             .iter()
             .any(|d| d.serial == device.serial && d.authorized);
         if !online {
             take_usb(&core);
+            let mut inner = core
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.pushed_usb = None;
+            inner.pushed_tunnel = None;
+            drop(inner);
             publish(app, &core);
+            return;
         } else if !usb::tunnel_active(&device.serial).await {
             let _ = usb::connect(&device.serial).await;
         }
-        return;
+    } else if already_pushed_usb.is_some()
+        && !attached.iter().any(|d| {
+            d.authorized
+                && already_pushed_usb
+                    .as_ref()
+                    .is_some_and(|(s, _)| s == &d.serial)
+        })
+    {
+        core.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pushed_usb = None;
     }
-    if !has_paired_usb || paused || usb::executable().is_none() {
-        return;
+
+    // Find the first authorized USB phone with VelumCode Mobile installed.
+    let mut target_phone: Option<(usb::Device, &'static str)> = None;
+    for device in attached.into_iter().filter(|d| d.authorized) {
+        if let Ok(Some(package)) = usb::find_installed_package(&device.serial).await {
+            target_phone = Some((device, package));
+            break;
+        }
     }
-    let Ok(attached) = usb::devices().await else {
+    let Some((device, package)) = target_phone else {
         return;
     };
-    for device in attached.into_iter().filter(|d| d.authorized) {
-        if matches!(
-            usb::find_installed_package(&device.serial).await,
-            Ok(Some(_))
-        ) && start_usb_listener(app, &core, device).await.is_ok()
+
+    // 1. Always ensure the loopback USB listener + `adb reverse tcp:43827` is active for this phone.
+    if current.is_none() && start_usb_listener(app, &core, device.clone()).await.is_ok() {
+        publish(app, &core);
+    }
+
+    // 2. Auto-detect Tailscale on Desktop and start Tailscale HTTPS Serve automatically if signed in!
+    if tailscale_origin.is_none() {
+        let ts_info = tailscale::status().await;
+        core.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tailscale = ts_info.clone();
+        if ts_info.connected && ts_info.hostname.is_some() {
+            if start(app, &core).await.is_ok() {
+                tailscale_origin = core
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .origin
+                    .clone();
+                publish(app, &core);
+            }
+        }
+    }
+
+    // 3. Determine the preferred origin (Tailscale HTTPS -> Tunnel HTTPS -> USB loopback)
+    //    and auto-push the handoff deep link once per (serial, preferred_origin) plug-in.
+    let preferred_origin = tailscale_origin
+        .clone()
+        .or_else(|| tunnel_origin.clone())
+        .unwrap_or_else(|| usb::ORIGIN.to_string());
+
+    let already_pushed = already_pushed_usb
+        .as_ref()
+        .is_some_and(|(s, o)| s == &device.serial && o == &preferred_origin);
+    if already_pushed {
+        return;
+    }
+
+    let maybe_url = {
+        let mut inner = core
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = remote_auth::now();
+        // Do not clobber an active unexpired QR pairing session.
+        if inner
+            .auth
+            .pairing
+            .as_ref()
+            .is_some_and(|p| p.expires_at > now)
         {
+            None
+        } else {
+            let (token, _) = inner.auth.invite(now);
+            let using_tailscale = tailscale_origin.is_some();
+            let using_tunnel = !using_tailscale && tunnel_origin.is_some();
+            inner.auth.mark_pairing(true, false, using_tunnel);
+            if using_tailscale {
+                inner.auth.mark_pairing_tailscale(true);
+            }
+            inner.pushed_usb = Some((device.serial.clone(), preferred_origin.clone()));
+            let handoff = if using_tailscale || using_tunnel {
+                format!("{preferred_origin}/#pair={token},usb={}", usb::ORIGIN)
+            } else {
+                format!("{}/#pair={token}", usb::ORIGIN)
+            };
+            Some(handoff)
+        }
+    };
+
+    if let Some(url) = maybe_url {
+        if usb::open(&device.serial, package, &url).await.is_ok() {
             publish(app, &core);
-            break;
         }
     }
 }
@@ -194,6 +236,29 @@ pub async fn remote_usb_connect(app: AppHandle, serial: String) -> Result<Status
     } else {
         usb::connect(&serial).await?;
     }
+    // Auto-start Tailscale Serve when Tailscale is connected on Desktop so USB
+    // immediately bootstraps wireless Tailscale access with USB fallback.
+    let mut tailscale_origin = core
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .origin
+        .clone();
+    if tailscale_origin.is_none() {
+        let ts_info = tailscale::status().await;
+        core.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tailscale = ts_info.clone();
+        if ts_info.connected && ts_info.hostname.is_some() && start(&app, &core).await.is_ok() {
+            tailscale_origin = core
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .origin
+                .clone();
+        }
+    }
     let url = {
         let mut inner = core
             .inner
@@ -201,7 +266,14 @@ pub async fn remote_usb_connect(app: AppHandle, serial: String) -> Result<Status
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (token, _) = inner.auth.invite(remote_auth::now());
         inner.auth.mark_pairing(true, false, false);
-        format!("{}/#pair={token}", usb::ORIGIN)
+        if let Some(ts) = tailscale_origin {
+            inner.auth.mark_pairing_tailscale(true);
+            inner.pushed_usb = Some((serial.clone(), ts.clone()));
+            format!("{ts}/#pair={token},usb={}", usb::ORIGIN)
+        } else {
+            inner.pushed_usb = Some((serial.clone(), usb::ORIGIN.to_string()));
+            format!("{}/#pair={token}", usb::ORIGIN)
+        }
     };
     if let Err(error) = usb::open(&serial, package, &url).await {
         take_usb(&core);

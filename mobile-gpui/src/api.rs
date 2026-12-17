@@ -1,6 +1,6 @@
 //! Pure-Rust HTTP client for VelumCode 2.0 Remote API (LAN, Tailscale, Tunnel, USB).
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
@@ -14,6 +14,27 @@ pub struct MeInfo {
     pub computer: String,
     pub device: String,
     pub control: bool,
+    pub tailscale_url: Option<String>,
+    pub usb_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UsbBootstrapInfo {
+    pub computer: String,
+    pub usb_url: String,
+    pub tailscale_url: Option<String>,
+    pub tailscale_ready: bool,
+    pub tailscale_connected: bool,
+    pub tailscale_message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UsbPairBootstrap {
+    pub computer: String,
+    pub usb_url: String,
+    pub tailscale_url: Option<String>,
+    pub invitation: String,
+    pub code: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -278,10 +299,90 @@ impl Client {
             .unwrap_or("Mobile")
             .to_string();
         let control = v["device"]["control"].as_bool().unwrap_or(false);
+        let tailscale_url = v["tailscale_url"]
+            .as_str()
+            .map(crate::storage::normalize_base_url)
+            .filter(|s| !s.is_empty());
+        let usb_url = v["usb_url"]
+            .as_str()
+            .map(crate::storage::normalize_base_url)
+            .filter(|s| !s.is_empty());
         Ok(MeInfo {
             computer,
             device,
             control,
+            tailscale_url,
+            usb_url,
+        })
+    }
+
+    /// Fast 1.5s probe over ADB USB loopback (`127.0.0.1:43827`) to detect a plugged-in Desktop.
+    pub fn probe_usb_bootstrap() -> Option<UsbBootstrapInfo> {
+        let base = crate::storage::DEFAULT_USB_URL;
+        let fast_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(900))
+            .timeout_read(Duration::from_millis(1400))
+            .build();
+        let url = format!("{base}/api/usb/bootstrap");
+        let resp = fast_agent.get(&url).set("Origin", base).call().ok()?;
+        let v = resp.into_json::<Value>().ok()?;
+        let computer = v["computer"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("VelumCode Desktop")
+            .to_string();
+        let usb_url = v["usb_url"]
+            .as_str()
+            .map(crate::storage::normalize_base_url)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base.to_string());
+        let tailscale_url = v["tailscale_url"]
+            .as_str()
+            .map(crate::storage::normalize_base_url)
+            .filter(|s| !s.is_empty());
+        Some(UsbBootstrapInfo {
+            computer,
+            usb_url,
+            tailscale_ready: v["tailscale_ready"]
+                .as_bool()
+                .unwrap_or(tailscale_url.is_some()),
+            tailscale_connected: v["tailscale_connected"].as_bool().unwrap_or(false),
+            tailscale_message: v["tailscale_message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            tailscale_url,
+        })
+    }
+
+    /// Requests a dual USB+Tailscale pairing invitation over the physical USB cable.
+    pub fn request_usb_pair() -> Result<UsbPairBootstrap, String> {
+        let cli = Client::new(crate::storage::DEFAULT_USB_URL.to_string(), String::new());
+        let v = cli.post_json("/api/usb/request-pair", json!({}))?;
+        let invitation = v["invitation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Desktop did not return a pairing invitation.".to_string())?
+            .to_string();
+        let usb_url = v["usb_url"]
+            .as_str()
+            .map(crate::storage::normalize_base_url)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::storage::DEFAULT_USB_URL.to_string());
+        let tailscale_url = v["tailscale_url"]
+            .as_str()
+            .map(crate::storage::normalize_base_url)
+            .filter(|s| !s.is_empty());
+        Ok(UsbPairBootstrap {
+            computer: v["computer"]
+                .as_str()
+                .unwrap_or("VelumCode Desktop")
+                .to_string(),
+            usb_url,
+            tailscale_url,
+            invitation,
+            code: v["code"].as_str().unwrap_or_default().to_string(),
         })
     }
 
@@ -290,7 +391,12 @@ impl Client {
         Ok((info.computer, info.device))
     }
 
-    pub fn pair_claim(&self, invitation: &str, claim_id: &str, name: &str) -> Result<Value, String> {
+    pub fn pair_claim(
+        &self,
+        invitation: &str,
+        claim_id: &str,
+        name: &str,
+    ) -> Result<Value, String> {
         self.post_json(
             "/api/pair/claim",
             json!({
