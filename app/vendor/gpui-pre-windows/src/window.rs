@@ -624,6 +624,9 @@ impl Drop for WindowsWindow {
             .executor
             .spawn(async move {
                 this.dialog_owner.when_idle().await;
+                // Drop the DX12 WgpuRenderer (wgpu::Surface + DXGI swapchain) before
+                // destroying the underlying Win32 HWND so the surface never outlives it.
+                this.state.renderer.borrow_mut().destroy();
                 let handle = this.hwnd;
                 unsafe {
                     RevokeDragDrop(handle).log_err();
@@ -1052,11 +1055,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
+        let presented = self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .unwrap_or(true);
+        if !presented && is_window_presentable(self.0.hwnd) {
+            self.schedule_frame();
+        }
     }
 
     #[cfg(feature = "test-support")]

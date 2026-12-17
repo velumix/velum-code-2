@@ -62,7 +62,8 @@ thread_local! {
 
 pub(crate) struct DirectXRenderer {
     hwnd: HWND,
-    wgpu: WgpuRenderer,
+    wgpu: Option<WgpuRenderer>,
+    sprite_atlas: Arc<dyn PlatformAtlas>,
     skip_draws: bool,
 }
 
@@ -116,23 +117,36 @@ impl DirectXRenderer {
         _disable_direct_composition: bool,
     ) -> Result<Self> {
         let wgpu = Self::create_wgpu(hwnd)?;
+        let sprite_atlas = wgpu.sprite_atlas().clone();
         Ok(Self {
             hwnd,
-            wgpu,
+            wgpu: Some(wgpu),
+            sprite_atlas,
             skip_draws: false,
         })
     }
 
+    pub(crate) fn destroy(&mut self) {
+        if let Some(mut wgpu) = self.wgpu.take() {
+            wgpu.destroy();
+        }
+    }
+
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.wgpu.sprite_atlas().clone()
+        self.wgpu
+            .as_ref()
+            .map(|wgpu| wgpu.sprite_atlas().clone())
+            .unwrap_or_else(|| self.sprite_atlas.clone())
     }
 
     pub(crate) fn handle_device_lost(&mut self, _directx_devices: &DirectXDevices) -> Result<()> {
-        self.wgpu.destroy();
+        self.destroy();
         SHARED_DX12_CONTEXT.with(|ctx| {
             *ctx.borrow_mut() = None;
         });
-        self.wgpu = Self::create_wgpu(self.hwnd)?;
+        let wgpu = Self::create_wgpu(self.hwnd)?;
+        self.sprite_atlas = wgpu.sprite_atlas().clone();
+        self.wgpu = Some(wgpu);
         self.skip_draws = true;
         Ok(())
     }
@@ -141,12 +155,14 @@ impl DirectXRenderer {
         &mut self,
         scene: &Scene,
         _background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.skip_draws {
-            return Ok(());
+            return Ok(true);
         }
-        let _ = self.wgpu.draw(scene);
-        Ok(())
+        let Some(wgpu) = self.wgpu.as_mut() else {
+            return Ok(true);
+        };
+        Ok(wgpu.draw(scene))
     }
 
     #[allow(dead_code)]
@@ -162,27 +178,50 @@ impl DirectXRenderer {
         if new_size.width.0 <= 0 || new_size.height.0 <= 0 {
             return Ok(());
         }
-        self.wgpu.update_drawable_size(new_size);
+        let Some(wgpu) = self.wgpu.as_mut() else {
+            return Ok(());
+        };
+        wgpu.update_drawable_size(new_size);
         Ok(())
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
-        self.wgpu
-            .gpu_specs()
+        let Some(wgpu) = self.wgpu.as_ref() else {
+            anyhow::bail!("DX12 WgpuRenderer has been destroyed");
+        };
+        wgpu.gpu_specs()
             .context("DX12 WgpuRenderer has no active adapter")
     }
 
     pub(crate) fn get_font_info() -> &'static FontInfo {
         static CACHED_FONT_INFO: OnceLock<FontInfo> = OnceLock::new();
-        CACHED_FONT_INFO.get_or_init(|| unsafe {
-            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-            let render_params: IDWriteRenderingParams1 =
-                factory.CreateRenderingParams().unwrap().cast().unwrap();
-            FontInfo {
-                gamma_ratios: gpui::get_gamma_correction_ratios(render_params.GetGamma()),
-                grayscale_enhanced_contrast: render_params.GetGrayscaleEnhancedContrast(),
-                subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
-                is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
+        CACHED_FONT_INFO.get_or_init(|| {
+            let init = || -> windows::core::Result<FontInfo> {
+                unsafe {
+                    let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+                    let render_params: IDWriteRenderingParams1 =
+                        factory.CreateRenderingParams()?.cast()?;
+                    Ok(FontInfo {
+                        gamma_ratios: gpui::get_gamma_correction_ratios(render_params.GetGamma()),
+                        grayscale_enhanced_contrast: render_params.GetGrayscaleEnhancedContrast(),
+                        subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
+                        is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
+                    })
+                }
+            };
+            match init() {
+                Ok(info) => info,
+                Err(err) => {
+                    log::warn!(
+                        "DirectWrite font info unavailable ({err}); using default rendering params"
+                    );
+                    FontInfo {
+                        gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
+                        grayscale_enhanced_contrast: 0.5,
+                        subpixel_enhanced_contrast: 0.5,
+                        is_bgr: false,
+                    }
+                }
             }
         })
     }
@@ -194,6 +233,6 @@ impl DirectXRenderer {
 
 impl Drop for DirectXRenderer {
     fn drop(&mut self) {
-        self.wgpu.destroy();
+        self.destroy();
     }
 }

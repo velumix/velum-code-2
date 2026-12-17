@@ -247,90 +247,101 @@ impl HostProcess {
             .name("velum-ext-host-read".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
+                let mut line_buf = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
+                    let line = match read_bounded_line(
+                        &mut reader,
+                        &mut line_buf,
+                        MAX_STDOUT_LINE_BYTES,
+                    ) {
+                        Ok(BoundedLine::Eof) | Err(_) => break,
+                        Ok(BoundedLine::TooLong) => {
+                            let _ = events_tx.unbounded_send(ExtHostEvent::Log {
+                                level: "warn".into(),
+                                channel: "ext-host".into(),
+                                message: format!(
+                                    "Dropped oversized extension host stdout line exceeding {} MiB.",
+                                    MAX_STDOUT_LINE_BYTES / (1024 * 1024)
+                                ),
+                            });
+                            continue;
+                        }
+                        Ok(BoundedLine::Line(line)) => line,
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        let id = msg.get("id").and_then(Value::as_u64);
+                        if method == "host/protectSecret" {
+                            if let Some(id) = id {
+                                let plaintext = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("plaintext"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let reply = match protect_secret(plaintext) {
+                                    Ok(ciphertext) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "ciphertext": ciphertext },
+                                    }),
+                                    Err(err) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": err },
+                                    }),
+                                };
+                                let _ = write_json_line(&reader_stdin, &reply);
                             }
-                            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                                continue;
-                            };
-                            if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                                let id = msg.get("id").and_then(Value::as_u64);
-                                if method == "host/protectSecret" {
-                                    if let Some(id) = id {
-                                        let plaintext = msg
-                                            .get("params")
-                                            .and_then(|p| p.get("plaintext"))
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default();
-                                        let reply = match protect_secret(plaintext) {
-                                            Ok(ciphertext) => json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "result": { "ciphertext": ciphertext },
-                                            }),
-                                            Err(err) => json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "error": { "code": -32000, "message": err },
-                                            }),
-                                        };
-                                        let _ = write_json_line(&reader_stdin, &reply);
-                                    }
-                                    continue;
-                                }
-                                if method == "host/unprotectSecret" {
-                                    if let Some(id) = id {
-                                        let ciphertext = msg
-                                            .get("params")
-                                            .and_then(|p| p.get("ciphertext"))
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default();
-                                        let reply = match unprotect_secret(ciphertext) {
-                                            Ok(plaintext) => json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "result": { "plaintext": plaintext },
-                                            }),
-                                            Err(err) => json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "error": { "code": -32000, "message": err },
-                                            }),
-                                        };
-                                        let _ = write_json_line(&reader_stdin, &reply);
-                                    }
-                                    continue;
-                                }
-                                if let Some(ev) = parse_host_event(method, id, msg.get("params")) {
-                                    let _ = events_tx.unbounded_send(ev);
-                                }
-                            } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                                if let Some(tx) = reader_pending
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut map| map.remove(&id))
-                                {
-                                    if let Some(err) = msg.get("error") {
-                                        let m = err
-                                            .get("message")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("Extension host error")
-                                            .to_owned();
-                                        let _ = tx.send(Err(m));
-                                    } else {
-                                        let _ = tx.send(Ok(msg
-                                            .get("result")
-                                            .cloned()
-                                            .unwrap_or(Value::Null)));
-                                    }
-                                }
+                            continue;
+                        }
+                        if method == "host/unprotectSecret" {
+                            if let Some(id) = id {
+                                let ciphertext = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("ciphertext"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let reply = match unprotect_secret(ciphertext) {
+                                    Ok(plaintext) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "plaintext": plaintext },
+                                    }),
+                                    Err(err) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": err },
+                                    }),
+                                };
+                                let _ = write_json_line(&reader_stdin, &reply);
+                            }
+                            continue;
+                        }
+                        if let Some(ev) = parse_host_event(method, id, msg.get("params")) {
+                            let _ = events_tx.unbounded_send(ev);
+                        }
+                    } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                        if let Some(tx) = reader_pending
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&id))
+                        {
+                            if let Some(err) = msg.get("error") {
+                                let m = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Extension host error")
+                                    .to_owned();
+                                let _ = tx.send(Err(m));
+                            } else {
+                                let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                                let _ = tx.send(Ok(result));
                             }
                         }
                     }
@@ -369,7 +380,11 @@ impl HostProcess {
             })
     }
 
-    fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
+    fn request_with_id(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> (u64, oneshot::Receiver<Result<Value, String>>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending.lock() {
@@ -388,7 +403,17 @@ impl HostProcess {
                 }
             }
         }
-        rx
+        (id, rx)
+    }
+
+    fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
+        self.request_with_id(method, params).1
+    }
+
+    fn cancel_pending(&self, id: u64) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&id);
+        }
     }
 
     fn reply(&self, id: u64, result: Value) {
@@ -683,7 +708,7 @@ impl ExtHostManager {
         timeout: std::time::Duration,
     ) -> Result<Value, String> {
         let proc = self.ensure_process()?;
-        let rx = proc.request(method, params);
+        let (id, rx) = proc.request_with_id(method, params);
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let res = futures::executor::block_on(rx)
@@ -692,11 +717,15 @@ impl ExtHostManager {
         });
         match done_rx.recv_timeout(timeout) {
             Ok(res) => res,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                "Extension host RPC '{method}' timed out after {}s.",
-                timeout.as_secs()
-            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                proc.cancel_pending(id);
+                Err(format!(
+                    "Extension host RPC '{method}' timed out after {}s.",
+                    timeout.as_secs()
+                ))
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                proc.cancel_pending(id);
                 Err("Extension host disconnected.".into())
             }
         }
@@ -1258,6 +1287,62 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    if buf.capacity() > 64 * 1024 {
+        buf.shrink_to(64 * 1024);
+    }
+    let mut exceeded = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(String::from_utf8_lossy(buf).into_owned()));
+        }
+        let (consume_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        if !exceeded {
+            if buf.len().saturating_add(consume_len) > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..consume_len]);
+            }
+        }
+        reader.consume(consume_len);
+        if found_newline {
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            return Ok(BoundedLine::Line(String::from_utf8_lossy(buf).into_owned()));
+        }
+    }
+}
+
 #[cfg(windows)]
 mod dpapi {
     use std::ffi::c_void;
@@ -1270,6 +1355,14 @@ mod dpapi {
     }
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const VELUM_DPAPI_ENTROPY: &[u8] = b"velum-code-ext-host-v1";
+
+    fn velum_entropy_blob() -> DataBlob {
+        DataBlob {
+            cb_data: VELUM_DPAPI_ENTROPY.len() as u32,
+            pb_data: VELUM_DPAPI_ENTROPY.as_ptr() as *mut u8,
+        }
+    }
 
     #[link(name = "crypt32")]
     extern "system" {
@@ -1299,7 +1392,7 @@ mod dpapi {
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
-    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    fn protect_with_entropy(plain: &[u8], entropy: Option<&DataBlob>) -> Result<Vec<u8>, String> {
         let len = u32::try_from(plain.len()).map_err(|_| "Secret too large".to_owned())?;
         let input = DataBlob {
             cb_data: len,
@@ -1309,11 +1402,12 @@ mod dpapi {
             cb_data: 0,
             pb_data: ptr::null_mut(),
         };
+        let entropy_ptr = entropy.map_or(ptr::null(), ptr::from_ref);
         let ok = unsafe {
             CryptProtectData(
                 &input,
                 ptr::null(),
-                ptr::null(),
+                entropy_ptr,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -1329,7 +1423,15 @@ mod dpapi {
         Ok(result)
     }
 
-    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let entropy = velum_entropy_blob();
+        protect_with_entropy(plain, Some(&entropy))
+    }
+
+    fn unprotect_with_entropy(
+        cipher: &[u8],
+        entropy: Option<&DataBlob>,
+    ) -> Result<Vec<u8>, String> {
         let len = u32::try_from(cipher.len()).map_err(|_| "Ciphertext too large".to_owned())?;
         let input = DataBlob {
             cb_data: len,
@@ -1339,11 +1441,12 @@ mod dpapi {
             cb_data: 0,
             pb_data: ptr::null_mut(),
         };
+        let entropy_ptr = entropy.map_or(ptr::null(), ptr::from_ref);
         let ok = unsafe {
             CryptUnprotectData(
                 &input,
                 ptr::null_mut(),
-                ptr::null(),
+                entropy_ptr,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -1357,6 +1460,24 @@ mod dpapi {
             unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
         unsafe { LocalFree(output.pb_data as *mut c_void) };
         Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let entropy = velum_entropy_blob();
+        // Try Velum-scoped entropy first; fall back once to legacy null entropy
+        // for transparent migration of previously stored Velum secrets.
+        unprotect_with_entropy(cipher, Some(&entropy))
+            .or_else(|_| unprotect_with_entropy(cipher, None))
+    }
+
+    #[cfg(test)]
+    pub fn protect_legacy_without_entropy(plain: &[u8]) -> Result<Vec<u8>, String> {
+        protect_with_entropy(plain, None)
+    }
+
+    #[cfg(test)]
+    pub fn unprotect_without_entropy(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        unprotect_with_entropy(cipher, None)
     }
 }
 
@@ -1446,6 +1567,42 @@ mod tests {
         assert_eq!(
             super::unprotect_secret(&empty).expect("unprotect empty"),
             ""
+        );
+
+        // New writes are bound to Velum entropy and cannot be decrypted with null entropy.
+        let raw_cipher = super::hex_decode(protected.strip_prefix("dpapi:").unwrap()).unwrap();
+        assert!(super::dpapi::unprotect_without_entropy(&raw_cipher).is_err());
+
+        // Legacy secrets encrypted with null entropy still decrypt transparently.
+        let legacy = super::dpapi::protect_legacy_without_entropy(b"legacy-secret")
+            .expect("legacy protect");
+        let legacy_hex = format!("dpapi:{}", super::hex_encode(&legacy));
+        assert_eq!(
+            super::unprotect_secret(&legacy_hex).expect("legacy unprotect"),
+            "legacy-secret"
+        );
+    }
+
+    #[test]
+    fn bounded_stdout_reader_drops_oversized_lines_and_recovers() {
+        let input = b"{\"ok\":1}\nxxxxxxxxxxxxxxxxxxxx\n{\"ok\":2}\n";
+        let mut reader = std::io::BufReader::new(&input[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            super::read_bounded_line(&mut reader, &mut buf, 16).unwrap(),
+            super::BoundedLine::Line("{\"ok\":1}\n".to_owned())
+        );
+        assert_eq!(
+            super::read_bounded_line(&mut reader, &mut buf, 16).unwrap(),
+            super::BoundedLine::TooLong
+        );
+        assert_eq!(
+            super::read_bounded_line(&mut reader, &mut buf, 16).unwrap(),
+            super::BoundedLine::Line("{\"ok\":2}\n".to_owned())
+        );
+        assert_eq!(
+            super::read_bounded_line(&mut reader, &mut buf, 16).unwrap(),
+            super::BoundedLine::Eof
         );
     }
 }

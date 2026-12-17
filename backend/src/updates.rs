@@ -231,9 +231,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Validates that an installer/manifest download URL uses HTTPS on trusted
-/// GitHub release hosts without userinfo or non-default ports.
+/// Validates that an initial installer/manifest download URL uses HTTPS
+/// directly under `https://github.com/velumix/velum-code-2/releases/` without
+/// userinfo or non-default ports.
 pub fn is_allowed_download_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    parsed.host_str() == Some("github.com")
+        && parsed.path().starts_with("/velumix/velum-code-2/releases/")
+}
+
+/// Validates redirect hops during update checks/downloads. Allows the initial
+/// GitHub Releases URLs, this repository's Releases API, and GitHub's signed
+/// release-asset CDN hosts (`*.githubusercontent.com`).
+pub fn is_allowed_redirect_url(raw: &str) -> bool {
+    if is_allowed_download_url(raw) {
+        return true;
+    }
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
@@ -248,7 +270,6 @@ pub fn is_allowed_download_url(raw: &str) -> bool {
         return false;
     };
     match host {
-        "github.com" => parsed.path().starts_with("/velumix/velum-code-2/releases/"),
         "api.github.com" => parsed
             .path()
             .starts_with("/repos/velumix/velum-code-2/releases"),
@@ -491,7 +512,7 @@ fn http_client(timeout: Duration, app_version: &str) -> Result<reqwest::blocking
         if attempt.previous().len() >= 5 {
             return attempt.error("Too many redirects while fetching update.");
         }
-        if !is_allowed_download_url(attempt.url().as_str()) {
+        if !is_allowed_redirect_url(attempt.url().as_str()) {
             return attempt.error("Refused update redirect to untrusted host.");
         }
         attempt.follow()
@@ -810,12 +831,22 @@ pub fn check_authenticode_identity(
     }
 }
 
-/// Verifies a Windows PE file's Authenticode signature via `WinVerifyTrust`
-/// with whole-chain revocation checking (`WTD_REVOKE_WHOLECHAIN` +
-/// `WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT`) and returns the verified signer's
-/// full certificate identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum AuthenticodeInspection {
+    Signed(AuthenticodeIdentity),
+    /// `TRUST_E_NOSIGNATURE`: file genuinely has no Authenticode signature.
+    Unsigned,
+    /// `WinVerifyTrust` returned a non-zero error other than `TRUST_E_NOSIGNATURE`
+    /// (for example offline/transient revocation failure or untrusted chain).
+    VerificationFailed(String),
+}
+
+/// Inspects a Windows PE file's Authenticode status via `WinVerifyTrust` with
+/// whole-chain revocation checking, distinguishing genuinely unsigned binaries
+/// (`TRUST_E_NOSIGNATURE`) from verification/revocation failures.
 #[cfg(windows)]
-pub fn inspect_authenticode_identity(path: &Path) -> Result<AuthenticodeIdentity, String> {
+fn inspect_authenticode_status(path: &Path) -> AuthenticodeInspection {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -867,15 +898,15 @@ pub fn inspect_authenticode_identity(path: &Path) -> Result<AuthenticodeIdentity
         )
     };
 
-    let result = if status == 0 {
-        extract_signer_identity(trust_data.hWVTStateData)
+    let inspection = if status == 0 {
+        match extract_signer_identity(trust_data.hWVTStateData) {
+            Ok(identity) => AuthenticodeInspection::Signed(identity),
+            Err(err) => AuthenticodeInspection::VerificationFailed(err),
+        }
     } else if status == TRUST_E_NOSIGNATURE {
-        Err(
-            "Update installer is not Authenticode-signed. Refusing to execute; download and verify manually from GitHub Releases."
-                .into(),
-        )
+        AuthenticodeInspection::Unsigned
     } else {
-        Err(format!(
+        AuthenticodeInspection::VerificationFailed(format!(
             "Update installer failed Windows Authenticode verification (status 0x{:08X}).",
             status as u32
         ))
@@ -891,7 +922,7 @@ pub fn inspect_authenticode_identity(path: &Path) -> Result<AuthenticodeIdentity
         );
     }
 
-    return result;
+    return inspection;
 
     unsafe fn read_cert_name(
         p_cert: *const CERT_CONTEXT,
@@ -968,6 +999,22 @@ pub fn inspect_authenticode_identity(path: &Path) -> Result<AuthenticodeIdentity
     }
 }
 
+/// Verifies a Windows PE file's Authenticode signature via `WinVerifyTrust`
+/// with whole-chain revocation checking (`WTD_REVOKE_WHOLECHAIN` +
+/// `WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT`) and returns the verified signer's
+/// full certificate identity.
+#[cfg(windows)]
+pub fn inspect_authenticode_identity(path: &Path) -> Result<AuthenticodeIdentity, String> {
+    match inspect_authenticode_status(path) {
+        AuthenticodeInspection::Signed(identity) => Ok(identity),
+        AuthenticodeInspection::Unsigned => Err(
+            "Update installer is not Authenticode-signed. Refusing to execute; download and verify manually from GitHub Releases."
+                .into(),
+        ),
+        AuthenticodeInspection::VerificationFailed(err) => Err(err),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn inspect_authenticode_identity(_path: &Path) -> Result<AuthenticodeIdentity, String> {
     Err("Windows Authenticode verification is only supported on Windows.".into())
@@ -999,24 +1046,17 @@ pub fn verify_authenticode_with_publisher(
     verify_authenticode_with_pin(path, &pin).map(|id| id.display_name)
 }
 
-/// Resolves the expected Authenticode pin in priority order:
-/// 1. Compile-time leaf certificate SHA-256 (`VELUM_AUTHENTICODE_CERT_SHA256`), if set.
-/// 2. Currently running executable's verified Authenticode identity (pins exact cert
-///    SHA-256 or identical full X.500 Subject + Issuer DN on renewal).
-/// 3. Compile-time full X.500 Subject DN (`VELUM_AUTHENTICODE_SUBJECT`), if set.
-/// 4. Fallback strict Organization + display name pin (`EXPECTED_AUTHENTICODE_PUBLISHER`).
-pub fn expected_authenticode_pin() -> AuthenticodePin {
+fn expected_authenticode_pin_with_running(
+    running_identity: Option<&AuthenticodeIdentity>,
+) -> AuthenticodePin {
     if let Some(sha) = option_env!("VELUM_AUTHENTICODE_CERT_SHA256")
         .map(str::trim)
         .filter(|s| is_valid_sha256(s))
     {
         return AuthenticodePin::CertSha256(sha.to_ascii_lowercase());
     }
-    #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
-        if let Ok(identity) = inspect_authenticode_identity(&exe) {
-            return AuthenticodePin::RunningExecutable(identity);
-        }
+    if let Some(identity) = running_identity {
+        return AuthenticodePin::RunningExecutable(identity.clone());
     }
     if let Some(subject) = option_env!("VELUM_AUTHENTICODE_SUBJECT")
         .map(str::trim)
@@ -1027,18 +1067,87 @@ pub fn expected_authenticode_pin() -> AuthenticodePin {
     AuthenticodePin::PublisherOrg(EXPECTED_AUTHENTICODE_PUBLISHER.to_owned())
 }
 
+/// Resolves the expected Authenticode pin in priority order:
+/// 1. Compile-time leaf certificate SHA-256 (`VELUM_AUTHENTICODE_CERT_SHA256`), if set.
+/// 2. Currently running executable's verified Authenticode identity (pins exact cert
+///    SHA-256 or identical full X.500 Subject + Issuer DN on renewal).
+/// 3. Compile-time full X.500 Subject DN (`VELUM_AUTHENTICODE_SUBJECT`), if set.
+/// 4. Fallback strict Organization + display name pin (`EXPECTED_AUTHENTICODE_PUBLISHER`).
+pub fn expected_authenticode_pin() -> AuthenticodePin {
+    #[cfg(windows)]
+    let running = std::env::current_exe()
+        .ok()
+        .and_then(|exe| match inspect_authenticode_status(&exe) {
+            AuthenticodeInspection::Signed(identity) => Some(identity),
+            AuthenticodeInspection::Unsigned | AuthenticodeInspection::VerificationFailed(_) => None,
+        });
+    #[cfg(not(windows))]
+    let running: Option<AuthenticodeIdentity> = None;
+    expected_authenticode_pin_with_running(running.as_ref())
+}
+
 /// Verifies a downloaded installer against the expected Authenticode pin.
 pub fn verify_authenticode_publisher(path: &Path) -> Result<String, String> {
     let pin = expected_authenticode_pin();
     verify_authenticode_with_pin(path, &pin).map(|id| id.display_name)
 }
 
+fn verify_installer_signature_with_running(
+    installer_path: &Path,
+    version: &str,
+    expected_sha256: &str,
+    ed25519_sig: Option<&str>,
+    running_status: AuthenticodeInspection,
+) -> Result<String, String> {
+    match running_status {
+        AuthenticodeInspection::Signed(running_identity) => {
+            // Reuse the already-verified running executable identity so
+            // WinVerifyTrust is not invoked on current_exe() a second time.
+            let pin = expected_authenticode_pin_with_running(Some(&running_identity));
+            let identity = verify_authenticode_with_pin(installer_path, &pin)?;
+            Ok(format!("Authenticode ({})", identity.display_name))
+        }
+        AuthenticodeInspection::VerificationFailed(err) => {
+            // Fail closed: the running executable is not genuinely unsigned
+            // (`TRUST_E_NOSIGNATURE`), e.g. offline/transient revocation check
+            // failed. Never silently downgrade to unsigned/Ed25519 verification.
+            Err(format!(
+                "Refusing to downgrade update verification because Authenticode verification of the running executable failed: {err}"
+            ))
+        }
+        AuthenticodeInspection::Unsigned => {
+            let pin = expected_authenticode_pin_with_running(None);
+            match verify_authenticode_with_pin(installer_path, &pin) {
+                Ok(identity) => Ok(format!("Authenticode ({})", identity.display_name)),
+                Err(auth_err) => {
+                    if let Some(sig) = ed25519_sig {
+                        verify_ed25519_release_signature(version, expected_sha256, sig).map_err(
+                            |ed_err| {
+                                format!(
+                                    "Update installer cryptographic verification failed: {ed_err} ({auth_err})"
+                                )
+                            },
+                        )?;
+                        Ok("Ed25519".to_owned())
+                    } else {
+                        Err(auth_err)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Verifies cryptographic release trust for a downloaded installer whose SHA-256
 /// digest has already been verified against `expected_sha256`:
 /// - If the currently running binary is itself validly Authenticode-signed,
 ///   enforces Authenticode pinning (never downgrades to an Authenticode-unsigned build).
-/// - Otherwise accepts either a valid pinned Windows Authenticode signature OR a
-///   valid Ed25519 release signature over `(version, expected_sha256)` under the
+/// - If `WinVerifyTrust` fails on the running binary with anything other than
+///   `TRUST_E_NOSIGNATURE` (such as offline revocation failures), fails closed
+///   instead of downgrading.
+/// - Only when the running binary is genuinely unsigned (`TRUST_E_NOSIGNATURE`)
+///   accepts either a valid pinned Windows Authenticode signature OR a valid
+///   Ed25519 release signature over `(version, expected_sha256)` under the
 ///   compiled-in public key.
 /// - Fails closed if neither cryptographic signature is valid.
 pub fn verify_installer_signature(
@@ -1048,35 +1157,22 @@ pub fn verify_installer_signature(
     ed25519_sig: Option<&str>,
 ) -> Result<String, String> {
     #[cfg(windows)]
-    let running_is_authenticode_signed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| inspect_authenticode_identity(&exe).ok())
-        .is_some();
+    let running_status = match std::env::current_exe() {
+        Ok(exe) => inspect_authenticode_status(&exe),
+        Err(err) => AuthenticodeInspection::VerificationFailed(format!(
+            "Could not resolve running executable path: {err}"
+        )),
+    };
     #[cfg(not(windows))]
-    let running_is_authenticode_signed = false;
+    let running_status = AuthenticodeInspection::Unsigned;
 
-    if running_is_authenticode_signed {
-        let publisher = verify_authenticode_publisher(installer_path)?;
-        return Ok(format!("Authenticode ({publisher})"));
-    }
-
-    match verify_authenticode_publisher(installer_path) {
-        Ok(publisher) => Ok(format!("Authenticode ({publisher})")),
-        Err(auth_err) => {
-            if let Some(sig) = ed25519_sig {
-                verify_ed25519_release_signature(version, expected_sha256, sig).map_err(
-                    |ed_err| {
-                        format!(
-                            "Update installer cryptographic verification failed: {ed_err} ({auth_err})"
-                        )
-                    },
-                )?;
-                Ok("Ed25519".to_owned())
-            } else {
-                Err(auth_err)
-            }
-        }
-    }
+    verify_installer_signature_with_running(
+        installer_path,
+        version,
+        expected_sha256,
+        ed25519_sig,
+        running_status,
+    )
 }
 
 fn sanitize_version_slug(version: &str) -> String {
@@ -1112,7 +1208,10 @@ pub fn download_and_verify_installer(
 
     let safe_version = sanitize_version_slug(&info.version);
     let final_path = dest_dir.join(format!("VelumCodeGPUI-Setup-{safe_version}.exe"));
-    let part_path = dest_dir.join(format!("VelumCodeGPUI-Setup-{safe_version}.exe.part"));
+    let unique_suffix = uuid::Uuid::new_v4().simple();
+    let part_path = dest_dir.join(format!(
+        "VelumCodeGPUI-Setup-{safe_version}-{unique_suffix}.exe.part"
+    ));
 
     let client = http_client(Duration::from_secs(300), app_version)?;
     let mut resp = client
@@ -1126,12 +1225,15 @@ pub fn download_and_verify_installer(
             resp.status().as_u16()
         ));
     }
-    if !is_allowed_download_url(resp.url().as_str()) {
+    if !is_allowed_redirect_url(resp.url().as_str()) {
         return Err("Refused update download after redirect to untrusted host.".into());
     }
 
     let total_hint = info.size_bytes.or(resp.content_length());
-    let mut out = File::create(&part_path)
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
         .map_err(|e| format!("Failed to create {}: {e}", part_path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1929,5 +2031,41 @@ mod tests {
         .is_err());
         // Pinned production public key constant is valid 64-hex.
         assert!(is_valid_sha256(expected_ed25519_public_key_hex()));
+    }
+
+    #[test]
+    fn download_url_restricts_initial_manifest_to_repo_releases_while_redirects_allow_cdn() {
+        let release_url =
+            "https://github.com/velumix/velum-code-2/releases/download/v2.27.0/VelumCodeGPUI-Setup.exe";
+        let cdn_url =
+            "https://objects.githubusercontent.com/github-production-release-asset-123/foo";
+        let api_url = "https://api.github.com/repos/velumix/velum-code-2/releases/latest";
+
+        assert!(is_allowed_download_url(release_url));
+        assert!(!is_allowed_download_url(cdn_url));
+        assert!(!is_allowed_download_url(api_url));
+
+        assert!(is_allowed_redirect_url(release_url));
+        assert!(is_allowed_redirect_url(cdn_url));
+        assert!(is_allowed_redirect_url(api_url));
+        assert!(!is_allowed_redirect_url("https://evil.example.com/Setup.exe"));
+    }
+
+    #[test]
+    fn offline_running_exe_verification_failure_never_downgrades_to_ed25519() {
+        let dummy = Path::new("nonexistent-installer.exe");
+        let fake_sig = "0".repeat(128);
+        let err = verify_installer_signature_with_running(
+            dummy,
+            "2.27.0",
+            VALID_SHA,
+            Some(&fake_sig),
+            AuthenticodeInspection::VerificationFailed(
+                "Update installer failed Windows Authenticode verification (status 0x80092013)."
+                    .into(),
+            ),
+        )
+        .expect_err("offline WinVerifyTrust failure on current_exe must fail closed");
+        assert!(err.contains("Refusing to downgrade"));
     }
 }

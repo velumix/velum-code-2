@@ -249,6 +249,7 @@ pub struct PreviewPane {
     audio: Rc<RefCell<Option<AudioPlayer>>>,
     audio_poll_task: Option<Task<()>>,
     last_snapshot_seq: u64,
+    snapshot_pending: bool,
     snapshot_for_critic: bool,
     /// Set by `Workspace` whenever GPUI overlays or another view covers the preview.
     obscured: bool,
@@ -288,6 +289,7 @@ impl PreviewPane {
             audio: Rc::new(RefCell::new(None)),
             audio_poll_task: None,
             last_snapshot_seq: 0,
+            snapshot_pending: false,
             snapshot_for_critic: false,
             obscured: true,
             _sub: sub,
@@ -304,6 +306,11 @@ impl PreviewPane {
         self.sync_webview_visibility(show_web);
         self.sync_gpu_visibility(show_gpu);
         self.sync_gpu_poll_loop(cx);
+        if !obscured && matches!(self.content, PreviewContent::Audio { .. }) {
+            self.refresh_audio_position();
+            cx.notify();
+        }
+        self.sync_audio_poll_loop(cx);
     }
 
     fn sync_webview_visibility(&self, visible: bool) {
@@ -321,9 +328,27 @@ impl PreviewPane {
         }
     }
 
+    fn should_poll_gpu(&self) -> bool {
+        if self.obscured {
+            return false;
+        }
+        match &self.content {
+            PreviewContent::Gpu {
+                mode,
+                paused,
+                auto_orbit,
+                ..
+            } => {
+                let animating_shader = *mode == GpuMode::Shader && !*paused;
+                let orbiting_model = *mode == GpuMode::Model && *auto_orbit;
+                animating_shader || orbiting_model || self.snapshot_pending
+            }
+            _ => false,
+        }
+    }
+
     fn sync_gpu_poll_loop(&mut self, cx: &mut Context<Self>) {
-        let active = !self.obscured && matches!(self.content, PreviewContent::Gpu { .. });
-        if !active {
+        if !self.should_poll_gpu() {
             self.gpu_poll_task = None;
             return;
         }
@@ -336,13 +361,16 @@ impl PreviewPane {
                 .await;
             let keep = this
                 .update(cx, |this, cx| {
-                    let still_active =
-                        !this.obscured && matches!(this.content, PreviewContent::Gpu { .. });
-                    if still_active {
+                    let is_gpu = matches!(this.content, PreviewContent::Gpu { .. });
+                    if !this.obscured && is_gpu {
                         this.check_gpu_snapshot_ready(cx);
                         cx.notify();
                     }
-                    still_active
+                    let active = this.should_poll_gpu();
+                    if !active {
+                        this.gpu_poll_task = None;
+                    }
+                    active
                 })
                 .unwrap_or(false);
             if !keep {
@@ -363,6 +391,7 @@ impl PreviewPane {
         let status = self.gpu_status();
         if status.snapshot_seq > self.last_snapshot_seq {
             self.last_snapshot_seq = status.snapshot_seq;
+            self.snapshot_pending = false;
             if let Some(Ok(path)) = status.last_snapshot {
                 let for_critic = self.snapshot_for_critic;
                 self.snapshot_for_critic = false;
@@ -388,6 +417,7 @@ impl PreviewPane {
         self.sync_webview_visibility(false);
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.snapshot_pending = false;
         self.teardown_audio();
         let title: SharedString = path
             .file_name()
@@ -411,6 +441,7 @@ impl PreviewPane {
         self.sync_webview_visibility(false);
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.snapshot_pending = false;
         self.teardown_audio();
         let title: SharedString = path
             .file_name()
@@ -446,8 +477,22 @@ impl PreviewPane {
         self.audio_poll_task = None;
     }
 
+    fn should_poll_audio(&self) -> bool {
+        if self.obscured {
+            return false;
+        }
+        let playing = matches!(self.content, PreviewContent::Audio { playing: true, .. });
+        if !playing {
+            return false;
+        }
+        self.audio
+            .borrow()
+            .as_ref()
+            .is_some_and(|player| !player.sink.empty())
+    }
+
     fn sync_audio_poll_loop(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.content, PreviewContent::Audio { .. }) {
+        if !self.should_poll_audio() {
             self.audio_poll_task = None;
             return;
         }
@@ -465,7 +510,11 @@ impl PreviewPane {
                         this.refresh_audio_position();
                         cx.notify();
                     }
-                    still_audio
+                    let active = this.should_poll_audio();
+                    if !active {
+                        this.audio_poll_task = None;
+                    }
+                    active
                 })
                 .unwrap_or(false);
             if !keep {
@@ -570,27 +619,71 @@ impl PreviewPane {
             }
             _ => return,
         };
-        if let Some(player) = self.audio.borrow().as_ref() {
-            let _ = player.sink.try_seek(target);
+        let sought = self
+            .audio
+            .borrow()
+            .as_ref()
+            .is_some_and(|player| player.sink.try_seek(target).is_ok());
+        if sought {
+            if let PreviewContent::Audio { position, .. } = &mut self.content {
+                *position = target;
+            }
+            cx.notify();
         }
-        if let PreviewContent::Audio { position, .. } = &mut self.content {
-            *position = target;
-        }
-        cx.notify();
     }
 
     fn restart_audio(&mut self, cx: &mut Context<Self>) {
-        if let Some(player) = self.audio.borrow().as_ref() {
-            let _ = player.sink.try_seek(Duration::ZERO);
-            player.sink.play();
+        let Some(path) = (match &self.content {
+            PreviewContent::Audio { path, .. } => Some(path.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let mut needs_recreate = self.audio.borrow().as_ref().is_none_or(|p| p.sink.empty());
+        if !needs_recreate {
+            if let Some(player) = self.audio.borrow().as_ref() {
+                if player.sink.try_seek(Duration::ZERO).is_ok() {
+                    player.sink.play();
+                    if let PreviewContent::Audio {
+                        position, playing, ..
+                    } = &mut self.content
+                    {
+                        *position = Duration::ZERO;
+                        *playing = true;
+                    }
+                } else {
+                    needs_recreate = true;
+                }
+            }
         }
-        if let PreviewContent::Audio {
-            position, playing, ..
-        } = &mut self.content
-        {
-            *position = Duration::ZERO;
-            *playing = true;
+        if needs_recreate {
+            match AudioPlayer::start(&path) {
+                Ok(player) => {
+                    *self.audio.borrow_mut() = Some(player);
+                    if let PreviewContent::Audio {
+                        position,
+                        playing,
+                        error,
+                        ..
+                    } = &mut self.content
+                    {
+                        *position = Duration::ZERO;
+                        *playing = true;
+                        *error = None;
+                    }
+                }
+                Err(err) => {
+                    if let PreviewContent::Audio {
+                        playing, error, ..
+                    } = &mut self.content
+                    {
+                        *playing = false;
+                        *error = Some(err);
+                    }
+                }
+            }
         }
+        self.sync_audio_poll_loop(cx);
         cx.notify();
     }
 
@@ -598,6 +691,7 @@ impl PreviewPane {
         self.sync_webview_visibility(false);
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.snapshot_pending = false;
         self.teardown_audio();
         let title: SharedString = path
             .file_name()
@@ -720,6 +814,7 @@ impl PreviewPane {
                         }
                     }
                 }
+                self.sync_gpu_poll_loop(cx);
                 cx.notify();
             }
         }
@@ -823,6 +918,7 @@ impl PreviewPane {
             if let Some(host) = self.gpu.borrow().as_ref() {
                 host.set_mode(next_mode);
             }
+            self.sync_gpu_poll_loop(cx);
             cx.notify();
         }
     }
@@ -833,6 +929,7 @@ impl PreviewPane {
             if let Some(host) = self.gpu.borrow().as_ref() {
                 host.set_paused(*paused);
             }
+            self.sync_gpu_poll_loop(cx);
             cx.notify();
         }
     }
@@ -872,6 +969,7 @@ impl PreviewPane {
             host.set_auto_orbit(false);
             host.set_camera_preset(preset);
         }
+        self.sync_gpu_poll_loop(cx);
         cx.notify();
     }
 
@@ -881,6 +979,7 @@ impl PreviewPane {
             if let Some(host) = self.gpu.borrow().as_ref() {
                 host.set_auto_orbit(*auto_orbit);
             }
+            self.sync_gpu_poll_loop(cx);
             cx.notify();
         }
     }
@@ -1027,8 +1126,10 @@ impl PreviewPane {
             .unwrap_or(0);
         let dest = dir.join(format!("webgpu-snapshot-{ts}.png"));
         if let Some(host) = self.gpu.borrow().as_ref() {
+            self.snapshot_pending = true;
             host.request_snapshot(dest);
         }
+        self.sync_gpu_poll_loop(cx);
         cx.notify();
     }
 
@@ -1055,6 +1156,7 @@ impl PreviewPane {
     pub fn open_web(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.snapshot_pending = false;
         self.teardown_audio();
         let url = normalize_url(&url);
         let viewport = match &self.content {
@@ -1080,23 +1182,17 @@ impl PreviewPane {
     /// Shows extension-provided HTML (e.g. a `createWebviewPanel` redirect
     /// page) in the native WebView2 preview via a `data:` URL.
     pub fn open_web_html(&mut self, html: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Prefer loading a local http(s) target directly (redirect pages)
-        // instead of navigating the WebView2 to a `data:` document.
-        for scheme in ["http://", "https://"] {
-            if let Some(start) = html.find(scheme) {
-                let rest = &html[start..];
-                let end = rest
-                    .find(|c: char| c == '"' || c == '\'' || c == ')' || c.is_whitespace())
-                    .unwrap_or(rest.len());
-                let target = rest[..end].to_string();
-                if target.len() > scheme.len() {
-                    self.open_web(target, window, cx);
-                    return;
-                }
-            }
+        // Only navigate directly when the document explicitly redirects to a
+        // loopback HTTP server (e.g. `<meta http-equiv="refresh" ...>` or
+        // `location.replace(...)` / `location.href = ...`). Arbitrary URLs in
+        // markup such as SVG `xmlns` or CDN links must never hijack navigation.
+        if let Some(target) = extract_loopback_redirect_url(&html) {
+            self.open_web(target, window, cx);
+            return;
         }
         self.sync_gpu_visibility(false);
         self.gpu_poll_task = None;
+        self.snapshot_pending = false;
         self.teardown_audio();
         let mut encoded = String::with_capacity(html.len() * 2);
         for byte in html.bytes() {
@@ -1740,6 +1836,7 @@ impl PreviewPane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sync_gpu_visibility(false);
                                         this.gpu_poll_task = None;
+                                        this.snapshot_pending = false;
                                         cx.emit(PreviewEvent::Close);
                                     })),
                             ),
@@ -2689,6 +2786,160 @@ fn sync_child_gpu_viewport(
     }
 }
 
+fn is_loopback_http_url(candidate: &str) -> bool {
+    if !candidate
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        return false;
+    }
+    let rest = &candidate[7..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        if after_bracket.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port) = after_bracket.strip_prefix(':') {
+            ("[::1]", Some(port))
+        } else {
+            return false;
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+    if !host_ok {
+        return false;
+    }
+    if let Some(port) = port_opt {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts an explicit loopback redirect target from extension HTML, matching
+/// `<meta http-equiv="refresh" content="...; url=http://127.0.0.1:...">` or
+/// JavaScript `location.replace(...)` / `location.assign(...)` / `location.href = ...`.
+/// Arbitrary URLs inside markup (such as SVG `xmlns` or CDN links) return `None`.
+fn extract_loopback_redirect_url(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+
+    // 1. `<meta http-equiv="refresh" content="0; url=http://127.0.0.1:...">`
+    let mut scan = 0usize;
+    while let Some(rel) = lower[scan..].find("<meta") {
+        let tag_start = scan + rel;
+        let after_meta = tag_start + 5;
+        let next_ch = lower.as_bytes().get(after_meta).copied();
+        if !matches!(next_ch, Some(b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            scan = after_meta;
+            continue;
+        }
+        let Some(rel_end) = lower[after_meta..].find('>') else {
+            break;
+        };
+        let tag_end = after_meta + rel_end;
+        let tag_lower = &lower[tag_start..tag_end];
+        let tag_orig = &html[tag_start..tag_end];
+
+        let is_refresh = tag_lower.find("http-equiv").is_some_and(|eq_pos| {
+            let after_key = tag_lower[eq_pos + "http-equiv".len()..].trim_start();
+            let Some(after_eq) = after_key.strip_prefix('=') else {
+                return false;
+            };
+            let val = after_eq
+                .trim_start()
+                .trim_start_matches(['"', '\''])
+                .trim_start();
+            val.starts_with("refresh")
+                && !val
+                    .as_bytes()
+                    .get("refresh".len())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        });
+
+        if is_refresh {
+            if let Some(url_pos) = tag_lower.find("url=") {
+                let raw_val = tag_orig[url_pos + 4..].trim_start();
+                let (quote, inner) = if let Some(rest) = raw_val.strip_prefix('\'') {
+                    (Some('\''), rest)
+                } else if let Some(rest) = raw_val.strip_prefix('"') {
+                    (Some('"'), rest)
+                } else {
+                    (None, raw_val)
+                };
+                let end = inner
+                    .find(|c: char| match quote {
+                        Some(q) => c == q || c.is_whitespace(),
+                        None => c == '"' || c == '\'' || c.is_whitespace(),
+                    })
+                    .unwrap_or(inner.len());
+                let candidate = inner[..end].trim();
+                if is_loopback_http_url(candidate) {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+        scan = tag_end + 1;
+    }
+
+    // 2. JavaScript `location.replace(...)`, `location.assign(...)`, `location.href = ...`
+    let mut js_scan = 0usize;
+    while let Some(rel) = lower[js_scan..].find("location.") {
+        let loc_pos = js_scan + rel;
+        js_scan = loc_pos + "location.".len();
+        if loc_pos > 0 {
+            let prev = lower.as_bytes()[loc_pos - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let after_lower = &lower[js_scan..];
+        let after_orig = &html[js_scan..];
+        let quoted = if let Some(rest) = after_lower
+            .strip_prefix("replace")
+            .or_else(|| after_lower.strip_prefix("assign"))
+        {
+            let consumed = after_lower.len() - rest.len();
+            let orig_rest = after_orig[consumed..].trim_start();
+            orig_rest.strip_prefix('(').map(str::trim_start)
+        } else if let Some(rest) = after_lower.strip_prefix("href") {
+            let consumed = after_lower.len() - rest.len();
+            let orig_rest = after_orig[consumed..].trim_start();
+            orig_rest.strip_prefix('=').map(str::trim_start)
+        } else {
+            None
+        };
+        if let Some(arg) = quoted {
+            let (quote, inner) = if let Some(rest) = arg.strip_prefix('"') {
+                ('"', rest)
+            } else if let Some(rest) = arg.strip_prefix('\'') {
+                ('\'', rest)
+            } else {
+                continue;
+            };
+            if let Some(end) = inner.find(quote) {
+                let candidate = inner[..end].trim();
+                if is_loopback_http_url(candidate) {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn webview_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -2718,7 +2969,9 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{format_audio_timestamp, is_audio_path, probe_audio_duration};
+    use super::{
+        extract_loopback_redirect_url, format_audio_timestamp, is_audio_path, probe_audio_duration,
+    };
 
     #[test]
     fn audio_paths_are_previewable_audio() {
@@ -2779,5 +3032,51 @@ mod tests {
         assert_eq!(format_audio_timestamp(Duration::from_secs(65)), "1:05");
         assert_eq!(format_audio_timestamp(Duration::from_secs(600)), "10:00");
         assert_eq!(format_audio_timestamp(Duration::from_secs(3661)), "1:01:01");
+    }
+
+    #[test]
+    fn web_html_does_not_redirect_on_svg_xmlns_or_external_links() {
+        let svg_doc =
+            r#"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg></body></html>"#;
+        assert_eq!(extract_loopback_redirect_url(svg_doc), None);
+
+        let cdn_doc =
+            r#"<html><head><link rel="stylesheet" href="https://cdn.example.com/app.css"></head><body><a href="http://127.0.0.1:8080/docs">Local</a></body></html>"#;
+        assert_eq!(extract_loopback_redirect_url(cdn_doc), None);
+
+        let external_meta =
+            r#"<meta http-equiv="refresh" content="0; url=https://evil.example.com/phish">"#;
+        assert_eq!(extract_loopback_redirect_url(external_meta), None);
+
+        let spoofed_loopback =
+            r#"<script>window.location.replace("http://localhost.evil.com:3000/");</script>"#;
+        assert_eq!(extract_loopback_redirect_url(spoofed_loopback), None);
+
+        let userinfo_loopback =
+            r#"<script>location.href = "http://127.0.0.1@evil.com/x";</script>"#;
+        assert_eq!(extract_loopback_redirect_url(userinfo_loopback), None);
+    }
+
+    #[test]
+    fn web_html_extracts_explicit_loopback_redirects() {
+        let meta_refresh =
+            r#"<!doctype html><html><head><meta http-equiv="refresh" content="0; url=http://127.0.0.1:4173/dashboard"></head></html>"#;
+        assert_eq!(
+            extract_loopback_redirect_url(meta_refresh).as_deref(),
+            Some("http://127.0.0.1:4173/dashboard")
+        );
+
+        let js_replace =
+            r#"<script>window.location.replace("http://localhost:3000/app?tab=1");</script>"#;
+        assert_eq!(
+            extract_loopback_redirect_url(js_replace).as_deref(),
+            Some("http://localhost:3000/app?tab=1")
+        );
+
+        let js_href = r#"<script>location.href = 'http://127.0.0.1:5173/';</script>"#;
+        assert_eq!(
+            extract_loopback_redirect_url(js_href).as_deref(),
+            Some("http://127.0.0.1:5173/")
+        );
     }
 }

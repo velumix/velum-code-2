@@ -1049,8 +1049,10 @@ pub fn load_3d_model(path: &Path) -> Result<LoadedModel, String> {
 }
 
 fn gltf_image_to_rgba(img: &gltf::image::Data) -> LoadedTexture {
-    let pixel_count = (img.width as usize) * (img.height as usize);
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let width = img.width.max(1);
+    let height = img.height.max(1);
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let mut rgba = Vec::with_capacity(pixel_count.saturating_mul(4));
     match img.format {
         gltf::image::Format::R8G8B8A8 => rgba.extend_from_slice(&img.pixels),
         gltf::image::Format::R8G8B8 => {
@@ -1120,8 +1122,8 @@ fn gltf_image_to_rgba(img: &gltf::image::Data) -> LoadedTexture {
         rgba.resize(pixel_count * 4, 255);
     }
     LoadedTexture {
-        width: img.width.max(1),
-        height: img.height.max(1),
+        width,
+        height,
         rgba,
     }
 }
@@ -1270,7 +1272,7 @@ fn collect_gltf_mesh(
         if prim.mode() != gltf::mesh::Mode::Triangles {
             continue;
         }
-        let reader = prim.reader(|buf| Some(&buffers[buf.index()]));
+        let reader = prim.reader(|buf| buffers.get(buf.index()).map(|b| &b.0[..]));
         let Some(pos_iter) = reader.read_positions() else {
             continue;
         };
@@ -2038,6 +2040,9 @@ impl GpuViewportHost {
                     run_gpu_thread(child_hwnd, thread_shared);
                 })
                 .map_err(|e| {
+                    if let Ok(mut reg) = HWND_REGISTRY.lock() {
+                        reg.remove(&child_hwnd);
+                    }
                     destroy_child_hwnd(child_hwnd);
                     format!("Failed to spawn wgpu render thread: {e}")
                 })?;
@@ -2546,6 +2551,8 @@ struct GpuEngine {
     // 3D PBR model viewer + reference ground grid + native reference ghost overlay
     model_uniform_buf: wgpu::Buffer,
     model_bg: wgpu::BindGroup,
+    model_wire_uniform_buf: wgpu::Buffer,
+    model_wire_bind_group: wgpu::BindGroup,
     material_bgl: wgpu::BindGroupLayout,
     material_sampler: wgpu::Sampler,
     fallback_white_view: wgpu::TextureView,
@@ -2710,6 +2717,20 @@ impl GpuEngine {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: model_uniform_buf.as_entire_binding(),
+            }],
+        });
+        let model_wire_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model-wire-uniforms"),
+            size: std::mem::size_of::<ModelUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let model_wire_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model-wire-bg"),
+            layout: &model_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: model_wire_uniform_buf.as_entire_binding(),
             }],
         });
         let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3221,6 +3242,8 @@ impl GpuEngine {
             shader_pipeline: None,
             model_uniform_buf,
             model_bg,
+            model_wire_uniform_buf,
+            model_wire_bind_group,
             material_bgl,
             material_sampler,
             fallback_white_view,
@@ -3662,7 +3685,7 @@ impl GpuEngine {
                         mode_and_pad: [shading.shader_index(), lighting.shader_index(), 1, 0],
                     };
                     self.queue.write_buffer(
-                        &self.model_uniform_buf,
+                        &self.model_wire_uniform_buf,
                         0,
                         bytemuck::bytes_of(&wire_uniforms),
                     );
@@ -3689,7 +3712,7 @@ impl GpuEngine {
                         timestamp_writes: None,
                         multiview_mask: None,
                     });
-                    wpass.set_bind_group(0, &self.model_bg, &[]);
+                    wpass.set_bind_group(0, &self.model_wire_bind_group, &[]);
                     wpass.set_pipeline(&self.model_wire_overlay_pipeline);
                     if let Some(mat) = self.model_materials.first() {
                         wpass.set_bind_group(1, &mat.bind_group, &[]);
@@ -4411,8 +4434,8 @@ unsafe extern "system" fn viewport_wnd_proc(
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_RBUTTONDOWN, WM_RBUTTONUP,
+        DefWindowProcW, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
 
     if msg == WM_ERASEBKGND {
@@ -4460,6 +4483,22 @@ unsafe extern "system" fn viewport_wnd_proc(
                 if let Ok(mut st) = shared.state.lock() {
                     st.mouse_right_down = false;
                     st.last_mouse = None;
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                let mut changed = false;
+                if let Ok(mut st) = shared.state.lock() {
+                    if st.mouse_down || st.mouse_right_down || st.last_mouse.is_some() {
+                        st.mouse_down = false;
+                        st.mouse_right_down = false;
+                        st.last_mouse = None;
+                        st.redraw_dirty = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    shared.notify();
                 }
                 return LRESULT(0);
             }
@@ -4759,5 +4798,19 @@ mod tests {
         assert!(cam.fov_deg > 35.0);
         cam.set_lens_mm(85.0);
         assert!(cam.fov_deg < 20.0);
+    }
+
+    #[test]
+    fn gltf_image_to_rgba_handles_zero_dimensions_without_underflow() {
+        let zero_img = gltf::image::Data {
+            pixels: Vec::new(),
+            format: gltf::image::Format::R8G8B8A8,
+            width: 0,
+            height: 0,
+        };
+        let tex = gltf_image_to_rgba(&zero_img);
+        assert_eq!(tex.width, 1);
+        assert_eq!(tex.height, 1);
+        assert_eq!(tex.rgba.len(), 4);
     }
 }
