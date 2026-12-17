@@ -462,6 +462,7 @@ pub fn hud_gauge_animated(
 }
 
 /// Structured two-column key/value telemetry row inside a `HudPanel`.
+#[allow(dead_code)]
 pub fn hud_metric_row(
     key: impl Into<SharedString>,
     value: impl Into<SharedString>,

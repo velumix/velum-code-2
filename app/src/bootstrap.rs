@@ -57,6 +57,36 @@ impl AssetSource for VelumAssets {
         match path {
             "velum/velum.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/velum.png")))),
             "velum/velum.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/velum.svg")))),
+            "velum/dashboard/rank_initiate.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/rank_initiate.png"
+            )))),
+            "velum/dashboard/rank_smith.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/rank_smith.png"
+            )))),
+            "velum/dashboard/rank_vanguard.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/rank_vanguard.png"
+            )))),
+            "velum/dashboard/rank_architect.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/rank_architect.png"
+            )))),
+            "velum/dashboard/rank_warden.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/rank_warden.png"
+            )))),
+            "velum/dashboard/rank_sovereign.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/rank_sovereign.png"
+            )))),
+            "velum/dashboard/triad_orchestrator.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/triad_orchestrator.png"
+            )))),
+            "velum/dashboard/triad_workhorse.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/triad_workhorse.png"
+            )))),
+            "velum/dashboard/triad_specialist.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/triad_specialist.png"
+            )))),
+            "velum/dashboard/streak_flame.png" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/dashboard/streak_flame.png"
+            )))),
             _ => gpui_kit_assets::Assets.load(path),
         }
     }

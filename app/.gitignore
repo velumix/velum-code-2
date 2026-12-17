@@ -3,3 +3,4 @@
 /installer/obj
 *.png
 !assets/velum.png
+!assets/dashboard/*.png
