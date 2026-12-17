@@ -177,9 +177,22 @@ impl ViewKind {
     /// active, the left sidebar automatically steps aside so the opened view
     /// gets clean space instead of leaving Explorer/Search/Threads dangling.
     pub(crate) fn is_studio_panel(self) -> bool {
-        !matches!(
+        !matches!(self, Self::Editor | Self::Notebook | Self::Chat)
+    }
+
+    /// Wide multi-column studio panels that need full horizontal breathing room
+    /// by default, so the right Agent Dock auto-tucks until explicitly toggled
+    /// open while viewing that studio.
+    pub(crate) fn auto_tucks_agent_dock(self) -> bool {
+        matches!(
             self,
-            Self::Editor | Self::Notebook | Self::Chat | Self::Dashboard
+            Self::Settings
+                | Self::Extensions
+                | Self::Email
+                | Self::Beads
+                | Self::GitHub
+                | Self::Dashboard
+                | Self::Team
         )
     }
 }
@@ -319,6 +332,9 @@ struct Workspace {
     sidebar_open: bool,
     sidebar_mode: SidebarMode,
     agent_dock_open: bool,
+    /// Tracks whether the user explicitly toggled the Agent Dock open while on
+    /// a wide multi-column studio panel (`auto_tucks_agent_dock()`).
+    studio_agent_dock_override: Option<ViewKind>,
     view: ViewKind,
     /// Monotonic generation bumped on every view transition so entrance tweens replay cleanly.
     view_gen: u64,
@@ -448,7 +464,6 @@ struct Workspace {
     /// Built-in standalone Gojo Roblox Studio sync state.
     gojo_installed: bool,
     has_gojo_place_file: bool,
-    gojo_menu_open: bool,
     gojo_busy: bool,
     gojo_notice: Option<(String, bool)>,
     /// Lightweight Velum Forge doctor telemetry for Dashboard (UI lives in the `velumix.velum-forge` extension).
@@ -601,10 +616,8 @@ struct Workspace {
     references_open: bool,
     references_loading: bool,
     references_items: Vec<lsp::ReferenceItem>,
-    /// Floating `Ctrl+Shift+M` Workspace Problems panel state.
-    problems_open: bool,
+    /// Docked bottom Problems Drawer severity filter.
     problems_filter: ProblemsFilter,
-    problems_query: Entity<TextareaState>,
     transcript: Entity<Transcript>,
     composer: Entity<TextareaState>,
     backend: Backend,
@@ -1082,22 +1095,6 @@ impl Workspace {
                 }
             },
         );
-        let problems_query = input("Filter problems by message or file…", 1, window, cx);
-        let problems_query_events = cx.subscribe_in(
-            &problems_query,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.modal_selected_index = 0;
-                    this.modal_scroll.scroll_to_item(0);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { shift: false, .. } => {
-                    this.problems_run_selected(window, cx);
-                }
-                _ => {}
-            },
-        );
         let inline_edit_input = input(
             "Describe the edit for this code — Enter sends to Velum Agent",
             4,
@@ -1432,9 +1429,7 @@ impl Workspace {
                 }
                 PreviewEvent::AttachSnapshotToAgent(path) => {
                     this.attach_context_path(path.display().to_string());
-                    if this.view != ViewKind::Chat {
-                        this.agent_dock_open = true;
-                    }
+                    this.reveal_agent_dock();
                     this.toast(
                         "Attached WebGPU snapshot to Agent context.",
                         workspace::ToastKind::Success,
@@ -1449,9 +1444,7 @@ impl Workspace {
                 } => {
                     let snap_str = snapshot_path.display().to_string();
                     this.attach_context_path(snap_str.clone());
-                    if this.view != ViewKind::Chat {
-                        this.agent_dock_open = true;
-                    }
+                    this.reveal_agent_dock();
                     let model_info = model_path
                         .as_ref()
                         .map(|p| format!("Model: `{}`", p.display()))
@@ -1496,12 +1489,7 @@ impl Workspace {
                     this.load_branch(cx);
                 }
                 DiffPanelEvent::DraftCommitWithAgent(prompt) => {
-                    if this.view != ViewKind::Chat {
-                        this.agent_dock_open = true;
-                    }
-                    this.composer
-                        .update(cx, |s, cx| s.set_value(prompt.clone(), window, cx));
-                    this.send(window, cx);
+                    this.send_automated_prompt(prompt.clone(), window, cx);
                 }
                 DiffPanelEvent::SwitchWorkspace(path) => {
                     let dir = path.to_string_lossy().into_owned();
@@ -1557,9 +1545,7 @@ impl Workspace {
                 }
                 ExplorerEvent::AttachToAgent(path) => {
                     this.attach_context_path(path.display().to_string());
-                    if this.view != ViewKind::Chat {
-                        this.agent_dock_open = true;
-                    }
+                    this.reveal_agent_dock();
                     cx.notify();
                 }
                 ExplorerEvent::OpenQuickFile => this.open_quick_file(window, cx),
@@ -1759,6 +1745,7 @@ impl Workspace {
             sidebar_open: true,
             sidebar_mode: SidebarMode::Files,
             agent_dock_open: true,
+            studio_agent_dock_override: None,
             view: ViewKind::Editor,
             view_gen: 0,
             bootstrap: bootstrap::BootstrapState::new(),
@@ -1855,7 +1842,6 @@ impl Workspace {
             toolchain_banner_dismissed: HashSet::new(),
             gojo_installed: crate::backend::gojo_plugin_installed(),
             has_gojo_place_file,
-            gojo_menu_open: false,
             gojo_busy: false,
             gojo_notice: None,
             forge_report: None,
@@ -1972,9 +1958,7 @@ impl Workspace {
             references_open: false,
             references_loading: false,
             references_items: Vec::new(),
-            problems_open: false,
             problems_filter: ProblemsFilter::All,
-            problems_query,
             transcript,
             composer,
             backend: Backend::Starting,
@@ -2087,7 +2071,6 @@ impl Workspace {
                 thread_search_events,
                 chat_title_events,
                 installed_ext_query_events,
-                problems_query_events,
                 inline_edit_events,
                 goto_line_events,
                 extensions_query_events,
@@ -2251,7 +2234,7 @@ impl Render for Workspace {
             .into_any_element()
         };
         let show_sidebar = self.sidebar_open && !self.view.is_studio_panel();
-        let show_agent_dock = self.agent_dock_open && self.view != ViewKind::Chat;
+        let show_agent_dock = self.is_agent_dock_visible();
         let bottom_visible = self.terminal_open
             && (self.bottom_drawer_tab == BottomDrawerTab::Problems || self.terminal.is_some());
         let bottom_drawer_el: AnyElement = if bottom_visible {
@@ -2342,8 +2325,8 @@ impl Render for Workspace {
                     this.open_goto_line(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &SwitchWorkspace, _, cx| {
-                this.toggle_workspace_menu(cx);
+            .on_action(cx.listener(|this, _: &SwitchWorkspace, window, cx| {
+                this.toggle_workspace_menu(window, cx);
             }))
             .on_action(cx.listener(|this, _: &GoToDocumentSymbol, window, cx| {
                 if this.symbol_picker_open && this.symbol_picker_mode == SymbolMode::Document {
@@ -2560,14 +2543,12 @@ impl Render for Workspace {
             .child(self.quick_open_panel(cx))
             .child(self.symbol_picker_panel(cx))
             .child(self.branch_menu_panel(cx))
-            .child(self.gojo_menu_panel(cx))
             .child(self.title_tools_menu_panel(cx))
             .child(self.activity_more_menu_panel(cx))
             .child(self.inline_edit_panel(cx))
             .child(self.goto_line_panel(cx))
             .child(self.quick_fix_panel(cx))
             .child(self.references_panel(cx))
-            .child(self.problems_panel(cx))
             .child(self.workspace_menu_panel(cx))
             .child(self.render_ext_host_overlays(cx))
             .child(self.palette_panel(cx))
@@ -2637,10 +2618,8 @@ impl Workspace {
                     }
                     "git" => self.show_view(ViewKind::Diff, cx),
                     "terminal" => {
-                        self.terminal_open = true;
-                        if let Some(term) = &self.terminal {
-                            term.update(cx, |t, cx| t.focus_active(window, cx));
-                        }
+                        self.bottom_drawer_tab = BottomDrawerTab::Terminal;
+                        self.set_terminal_open(true, window, cx);
                     }
                     "preview" => {
                         self.view = ViewKind::Editor;

@@ -24,6 +24,7 @@ impl Workspace {
         } else {
             kind
         };
+        self.studio_agent_dock_override = None;
         self.view_gen = self.view_gen.wrapping_add(1);
         self.panel_error = None;
         self.title_tools_menu_open = false;
@@ -353,19 +354,15 @@ impl Workspace {
 
     /// Starts a fresh chat (Ctrl+N or "New chat"), reveals the chat pane, and focuses the composer.
     pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.thread_picker_open = false;
-        self.more_menu = false;
-        self.model_menu = false;
-        self.skills_menu = false;
-        self.beads_hub.chat_drawer_open = false;
-        self.chat_title_editing = false;
+        self.close_all_overlays(window, cx);
+        self.queue_edit = None;
         if self.view.is_studio_panel() {
             self.view = ViewKind::Chat;
             self.sidebar_open = true;
             self.sidebar_mode = SidebarMode::Threads;
             self.save_shell_preferences();
         } else if self.view != ViewKind::Chat {
-            self.agent_dock_open = true;
+            self.reveal_agent_dock();
         }
         self.new_thread(cx);
         self.composer.update(cx, |s, cx| s.focus(window, cx));
@@ -521,6 +518,7 @@ impl Workspace {
             })
         });
         if let Some(text) = prompt {
+            self.queue_edit = None;
             self.composer
                 .update(cx, |s, cx| s.set_value(text, window, cx));
             self.send(window, cx);
@@ -754,36 +752,75 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.queue_edit = None;
         self.composer
             .update(cx, |state, cx| state.set_value(prompt, window, cx));
         self.send(window, cx);
     }
 
+    /// Sends an automated prompt (e.g. diagnostic fix, PR review, or commit
+    /// draft) without letting a stale/active `queue_edit` hijack it, while
+    /// preserving any unsent composer draft and in-progress queue edit.
+    pub(crate) fn send_automated_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_agent_dock();
+        let saved_draft = self.composer.read(cx).value().to_string();
+        let saved_queue_edit = self.queue_edit.take();
+        self.composer
+            .update(cx, |state, cx| state.set_value(prompt, window, cx));
+        self.send(window, cx);
+        if !saved_draft.trim().is_empty() || saved_queue_edit.is_some() {
+            self.composer
+                .update(cx, |state, cx| state.set_value(saved_draft, window, cx));
+        }
+        self.queue_edit = saved_queue_edit;
+    }
+
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
         // While editing a queued message, Enter updates it in place instead
-        // of starting a new turn.
+        // of starting a new turn — but only if that queued item still exists on
+        // the active thread (clearing stale `queue_edit` ids automatically).
         if let Some(message_id) = self.queue_edit.clone() {
-            if text.is_empty() {
+            let still_queued = self
+                .threads
+                .get(self.active)
+                .is_some_and(|t| t.queue.items.iter().any(|item| item.id == message_id));
+            if !still_queued {
+                self.queue_edit = None;
+            } else {
+                if text.is_empty() {
+                    return;
+                }
+                self.composer
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.queue_edit = None;
+                self.queue_action(
+                    backend::QueueRequest::Edit {
+                        message_id,
+                        prompt: text,
+                    },
+                    cx,
+                );
+                return;
+            }
+        }
+        if text.starts_with('/') {
+            // Clear the composer BEFORE dispatching so slash commands like
+            // `/next` that prefill the composer keep their populated prompt.
+            let raw_before = self.composer.read(cx).value().to_string();
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            if self.try_run_slash_command(&text, window, cx) {
+                cx.notify();
                 return;
             }
             self.composer
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            self.queue_edit = None;
-            self.queue_action(
-                backend::QueueRequest::Edit {
-                    message_id,
-                    prompt: text,
-                },
-                cx,
-            );
-            return;
-        }
-        if text.starts_with('/') && self.try_run_slash_command(&text, window, cx) {
-            self.composer
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            cx.notify();
-            return;
+                .update(cx, |state, cx| state.set_value(raw_before, window, cx));
         }
         let has_context = self
             .threads
@@ -2304,12 +2341,12 @@ impl Workspace {
         self.model_preview = None;
         self.todos_expanded = false;
         self.chat_title_editing = false;
-        if self.view == ViewKind::Editor {
-            // Keep the code editor open and surface the selected thread in the
-            // docked agent panel.
+        self.queue_edit = None;
+        if self.view != ViewKind::Chat && !self.view.auto_tucks_agent_dock() {
+            // Preserve the active center view (Editor, Notebook, Diff, Gojo,
+            // Colab, etc.) and surface the selected thread in the docked agent
+            // panel; wide studios preserve their view without forcing the dock.
             self.agent_dock_open = true;
-        } else {
-            self.view = ViewKind::Chat;
         }
         self.transcript
             .update(cx, |t, cx| t.set_entries(entries, cx));

@@ -21,57 +21,57 @@ use crate::{Backend, SidebarMode, ViewKind, Workspace};
 
 impl Workspace {
     pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = if self.view == ViewKind::Dashboard {
-            "Dashboard".into()
-        } else if self.view == ViewKind::Colab {
-            "Google Colab".into()
-        } else if self.view == ViewKind::Gojo {
-            "Gojo Studio".into()
-        } else if self.view == ViewKind::Beads {
-            "Velum Beads".into()
-        } else if self.view == ViewKind::Email {
-            "Email Inbox".into()
-        } else if self.view == ViewKind::GitHub {
-            "GitHub Hub".into()
-        } else if self.view == ViewKind::Automations {
-            "Automations".into()
-        } else if self.view == ViewKind::Team {
-            "Team Room".into()
-        } else if self.view == ViewKind::Notebook {
-            let nb = self.notebook.read(cx);
-            let name = nb
-                .current_path()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("Notebook");
-            if nb.is_dirty() {
-                format!("{name} •").into()
-            } else {
-                name.to_owned().into()
-            }
-        } else if self.view == ViewKind::Editor {
-            if let Some(status) = self.active_editor().read(cx).active_status(cx) {
-                let name = status
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Untitled");
-                if status.dirty {
-                    format!("{name} •").into()
-                } else {
-                    name.to_owned().into()
-                }
-            } else {
-                self.threads
-                    .get(self.active)
-                    .map(|thread| thread.title.clone())
-                    .unwrap_or_else(|| "Velum Code".into())
-            }
-        } else {
+        let active_thread_title = || {
             self.threads
                 .get(self.active)
                 .map(|thread| thread.title.clone())
                 .unwrap_or_else(|| "Velum Code".into())
+        };
+        let title: SharedString = match self.view {
+            ViewKind::Dashboard => "Dashboard".into(),
+            ViewKind::Colab => "Google Colab".into(),
+            ViewKind::Gojo => "Gojo Studio".into(),
+            ViewKind::Beads => "Velum Beads".into(),
+            ViewKind::Email => "Email Inbox".into(),
+            ViewKind::GitHub => "GitHub Hub".into(),
+            ViewKind::Diff => "Source Control".into(),
+            ViewKind::Kanban => "Kanban Board".into(),
+            ViewKind::Automations => "Automations".into(),
+            ViewKind::Bots => "Bots".into(),
+            ViewKind::Team => "Team Room".into(),
+            ViewKind::Memory => "Memory".into(),
+            ViewKind::Extensions => "Extensions".into(),
+            ViewKind::Settings => "Settings".into(),
+            ViewKind::Notebook => {
+                let nb = self.notebook.read(cx);
+                let name = nb
+                    .current_path()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Notebook");
+                if nb.is_dirty() {
+                    format!("{name} •").into()
+                } else {
+                    name.to_owned().into()
+                }
+            }
+            ViewKind::Editor => {
+                if let Some(status) = self.active_editor().read(cx).active_status(cx) {
+                    let name = status
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Untitled");
+                    if status.dirty {
+                        format!("{name} •").into()
+                    } else {
+                        name.to_owned().into()
+                    }
+                } else {
+                    active_thread_title()
+                }
+            }
+            ViewKind::Chat => active_thread_title(),
         };
         let project = self
             .workspace_path()
@@ -80,7 +80,6 @@ impl Workspace {
             .next()
             .unwrap_or_default()
             .to_owned();
-        let errors = self.notifications.iter().filter(|note| note.error).count();
         let maximized = window.is_maximized();
         let show_win_controls = !cfg!(target_os = "macos") && !cfg!(target_family = "wasm");
 
@@ -119,7 +118,9 @@ impl Workspace {
                     .child(
                         chip_button("project", project)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_workspace_menu(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_workspace_menu(window, cx);
+                            })),
                     )
                     .when(!self.branch.is_empty(), |d| {
                         d.child(
@@ -130,14 +131,9 @@ impl Workspace {
                                 c::text_muted(),
                             )
                             .cursor_pointer()
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.gojo_menu_open = false;
-                                    this.title_tools_menu_open = false;
-                                    this.activity_more_menu_open = false;
-                                    this.toggle_branch_menu(window, cx);
-                                },
-                            )),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_branch_menu(window, cx);
+                            })),
                         )
                     })
                     .children(self.update_chip(cx)),
@@ -193,7 +189,7 @@ impl Workspace {
                                 icon_button(
                                     "title-tools-menu",
                                     IconName::LayoutDashboard,
-                                    "Workspace, Layout & Tools",
+                                    "Layout & Workspace Actions",
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -203,18 +199,7 @@ impl Workspace {
                                         cx.notify();
                                     },
                                 )),
-                            )
-                            .when(errors > 0, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(2.))
-                                        .right(px(2.))
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(c::red()),
-                                )
-                            }),
+                            ),
                     ),
             );
 
@@ -389,7 +374,7 @@ impl Workspace {
             .child(
                 activity_item(
                     "activity-threads",
-                    IconName::Inbox,
+                    IconName::Bot,
                     "Chats",
                     sidebar_on(SidebarMode::Threads)
                         || (self.view == ViewKind::Chat && !self.sidebar_open),
@@ -467,7 +452,7 @@ impl Workspace {
             .child(
                 activity_item(
                     "activity-email",
-                    IconName::Bell,
+                    IconName::Inbox,
                     "Email Inbox",
                     self.view == ViewKind::Email,
                     self.email_badge(),
@@ -678,25 +663,52 @@ impl Workspace {
                     }))
             })
             .child(div().flex_1())
-            .when_some(self.remote_active_badge(), |d, label| {
-                d.child(
-                    h_flex()
-                        .id("status-remote-active")
-                        .gap_1()
-                        .px_1p5()
-                        .h(px(20.))
-                        .rounded_sm()
-                        .bg(c::element())
-                        .cursor_pointer()
-                        .text_color(c::green())
-                        .hover(|s| s.bg(c::element_hover()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_category = crate::SettingsCategory::RemoteAccess;
-                            this.open_view(ViewKind::Settings, cx);
-                        }))
-                        .child(dot(c::green()))
-                        .child(label),
-                )
+            .child({
+                let active_label = self.remote_active_badge();
+                let is_active = active_label.is_some();
+                let label = active_label.unwrap_or_else(|| "Remote / QR".to_string());
+                h_flex()
+                    .id("status-remote-active")
+                    .gap_1()
+                    .px_1p5()
+                    .h(px(20.))
+                    .rounded_sm()
+                    .bg(if is_active {
+                        c::element()
+                    } else {
+                        c::status_bar_fg().opacity(0.08)
+                    })
+                    .cursor_pointer()
+                    .text_color(if is_active {
+                        c::on_status_bar(c::green())
+                    } else {
+                        c::status_bar_fg().opacity(0.75)
+                    })
+                    .hover(move |s| {
+                        s.bg(if is_active {
+                            c::element_hover()
+                        } else {
+                            c::status_bar_fg().opacity(0.16)
+                        })
+                        .opacity(1.)
+                    })
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            "Remote Access & Tailscale QR Connect",
+                        )
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_category = crate::SettingsCategory::RemoteAccess;
+                        this.show_view(ViewKind::Settings, cx);
+                        this.refresh_remote_status(cx);
+                    }))
+                    .child(dot(if is_active {
+                        c::on_status_bar(c::green())
+                    } else {
+                        c::text_subtle()
+                    }))
+                    .child(label)
             })
             .when_some(
                 self.colab_mcp.telemetry_snapshot().active_phase,
@@ -713,7 +725,7 @@ impl Workspace {
                             .text_color(c::on_status_bar(c::accent()))
                             .hover(|s| s.bg(c::element_hover()))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_view(ViewKind::Colab, cx);
+                                this.show_view(ViewKind::Colab, cx);
                             }))
                             .child(pulse_dot("colab-eph-dot", c::on_status_bar(c::accent())))
                             .child(div().max_w(px(220.)).truncate().child(phase)),
@@ -740,7 +752,7 @@ impl Workspace {
                         .text_color(c::text())
                         .hover(|s| s.bg(c::element_hover()))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_view(ViewKind::Colab, cx);
+                            this.show_view(ViewKind::Colab, cx);
                         }))
                         .child(dot(color))
                         .child(div().max_w(px(180.)).truncate().child(label)),
@@ -857,9 +869,7 @@ impl Workspace {
                                 if this.active != ix {
                                     this.select(ix, cx);
                                 }
-                                if this.view != ViewKind::Chat {
-                                    this.agent_dock_open = true;
-                                }
+                                this.reveal_agent_dock();
                                 cx.notify();
                             }))
                             .child(phase_indicator("status-bar-model-spin", phase))
