@@ -239,6 +239,31 @@ pub fn appear_stagger<E: Styled + IntoElement + 'static>(
     )
 }
 
+/// Tactile spring-settled staggered entrance for hero & bento cards: trails by
+/// `step_ms` and settles with damped harmonic spring physics, stopping cleanly
+/// at `t = 1.0` (0% idle GPU).
+pub fn spring_stagger<E: Styled + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    index: usize,
+    step_ms: u64,
+    lift_px: f32,
+    element: E,
+) -> AnimationElement<E> {
+    let delay_ms = (index as u64).saturating_mul(step_ms).min(280);
+    let base_ms = 320u64;
+    let total_ms = base_ms + delay_ms;
+    let delay_frac = delay_ms as f32 / total_ms as f32;
+    element.with_animation(
+        id,
+        Animation::new(Duration::from_millis(total_ms))
+            .with_easing(staggered_curve(delay_frac, spring_settle(0.84, 11.2))),
+        move |el, t| {
+            let alpha = clamp01(t * 1.18);
+            el.opacity(alpha).mt(px(lerp(lift_px, 0.0, t)))
+        },
+    )
+}
+
 /// Floating glass modal / Command Palette entrance: crisp spring drop + fade.
 pub fn sheet_enter<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,

@@ -4,6 +4,7 @@
 //! analytical motion tweens (`crate::motion`), and live `.beads/` telemetry.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration as StdDuration;
 
 use chrono::{Datelike as _, Duration, NaiveDate, Utc};
 use gpui::{prelude::FluentBuilder as _, *};
@@ -22,7 +23,7 @@ use crate::status_monitor::{format_elapsed_live, ModelPhase};
 use crate::ui::UiStyled as _;
 use crate::workspace::beads::format_elapsed_rfc3339;
 use crate::workspace::{dot, pulse_dot};
-use crate::{palette as c, ViewKind, Workspace, MONO};
+use crate::{palette as c, SettingsCategory, ViewKind, Workspace, MONO};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Gamified Velum Beads Progression Engine (Pure & Unit-Tested)
@@ -1019,20 +1020,28 @@ fn compute_beads_progression(
 enum DashTarget {
     View(ViewKind),
     ForgeExtension,
+    RemoteSettings,
 }
 
 impl DashTarget {
     fn open(self, ws: &mut Workspace, cx: &mut Context<Workspace>) {
         match self {
-            Self::View(kind) => ws.open_view(kind, cx),
+            Self::View(kind) => ws.show_view(kind, cx),
             Self::ForgeExtension => ws.open_forge_extension(cx),
+            Self::RemoteSettings => {
+                ws.settings_category = SettingsCategory::RemoteAccess;
+                ws.show_view(ViewKind::Settings, cx);
+                ws.refresh_remote_status(cx);
+            }
         }
     }
 }
 
-/// Bespoke Rank Emblem PNG nested inside a GPU-tweened DX11/12 radial XP ring.
+/// Bespoke Rank Emblem PNG nested inside a GPU-tweened DX11/12 radial XP ring
+/// with a synchronized spring-settle inner emblem entrance.
 fn emblem_ring_dial(
     id: impl Into<ElementId>,
+    emblem_id: impl Into<ElementId>,
     diameter: Pixels,
     emblem_size: Pixels,
     ratio: f32,
@@ -1042,27 +1051,35 @@ fn emblem_ring_dial(
     let surface = c::surface();
     let target = ratio.clamp(0.04, 1.0);
     let inner_size = diameter - px(20.);
+    let inner_badge = div()
+        .size(inner_size)
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(accent.opacity(0.42))
+        .bg(c::editor_dark().opacity(0.92))
+        .child(
+            img(asset_path)
+                .size(emblem_size)
+                .object_fit(ObjectFit::Contain),
+        )
+        .with_animation(
+            emblem_id,
+            Animation::new(StdDuration::from_millis(420))
+                .with_easing(motion::spring_settle(0.78, 11.0)),
+            |el, t| {
+                el.opacity(motion::clamp01(t * 1.25))
+                    .mt(px(motion::lerp(6.0, 0.0, t)))
+            },
+        );
     v_flex()
         .size(diameter)
         .flex_none()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .size(inner_size)
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(accent.opacity(0.34))
-                .bg(c::editor_dark().opacity(0.92))
-                .child(
-                    img(asset_path)
-                        .size(emblem_size)
-                        .object_fit(ObjectFit::Contain),
-                ),
-        )
+        .child(inner_badge)
         .with_animation(
             id,
             Animation::new(motion::HERO_SWEEP).with_easing(motion::ease_out_expo),
@@ -1076,6 +1093,7 @@ fn emblem_ring_dial(
 
 struct MiniRingSpec {
     id: &'static str,
+    index: usize,
     title: &'static str,
     sub: String,
     ring_value: String,
@@ -1090,27 +1108,31 @@ fn mini_ring_stat(spec: MiniRingSpec, cx: &mut Context<Workspace>) -> AnyElement
     let accent = spec.accent;
     let target = spec.target;
     let anim_id = (spec.id, spec.gen);
-    h_flex()
+    let enter_id = (
+        "dash-ring-tile",
+        spec.gen.wrapping_mul(16).wrapping_add(spec.index as u64),
+    );
+    let tile = h_flex()
         .id(spec.id)
         .flex_1()
-        .min_w(px(150.))
+        .min_w(px(156.))
         .items_center()
-        .gap_2()
-        .px_2p5()
-        .py_2()
+        .gap_2p5()
+        .px_3()
+        .py_2p5()
         .chamfer_tile()
         .border_1()
         .border_color(c::border().opacity(0.55))
-        .bg(HudMaterial::tile(surf, accent, 0.0, 0.0))
+        .bg(HudMaterial::tile(surf, accent, 0.06, 0.0))
         .cursor_pointer()
         .hover(move |s| {
-            s.border_color(accent.opacity(0.75))
-                .bg(HudMaterial::tile(surf, accent, 0.75, 0.0))
+            s.border_color(accent.opacity(0.82))
+                .bg(HudMaterial::tile(surf, accent, 0.85, 0.18))
         })
         .on_click(cx.listener(move |this, _, _, cx| target.open(this, cx)))
         .child(hud_ring_dial_animated(
             anim_id,
-            px(42.),
+            px(44.),
             spec.ratio,
             0.14,
             spec.ring_value,
@@ -1136,8 +1158,8 @@ fn mini_ring_stat(spec: MiniRingSpec, cx: &mut Context<Workspace>) -> AnyElement
                         .truncate()
                         .child(spec.sub),
                 ),
-        )
-        .into_any_element()
+        );
+    motion::spring_stagger(enter_id, spec.index, 45, 7.0, tile).into_any_element()
 }
 
 fn triad_roster_card(
@@ -1211,27 +1233,62 @@ fn triad_roster_card(
     };
 
     let share_pct = (seat.share_ratio * 100.0).round() as u32;
+    let enter_id = (
+        "dash-triad-in",
+        gen.wrapping_mul(8).wrapping_add(idx as u64),
+    );
+    let rail_id = (
+        "dash-triad-rail",
+        gen.wrapping_mul(8).wrapping_add(idx as u64),
+    );
 
-    v_flex()
+    let card = v_flex()
         .id(SharedString::from(format!("dash-triad-card-{idx}")))
         .flex_1()
-        .min_w(px(210.))
+        .min_w(px(220.))
         .p_3()
         .gap_2()
         .chamfer_panel()
         .border_1()
         .border_color(if is_live || is_pinned {
-            accent.opacity(0.55)
+            accent.opacity(0.58)
         } else {
-            c::border().opacity(0.60)
+            c::border().opacity(0.58)
         })
-        .bg(HudMaterial::panel(surf, accent, 0.42, 0.8))
+        .bg(HudMaterial::panel(surf, accent, 0.44, 0.85))
         .cursor_pointer()
         .hover(move |s| {
-            s.border_color(accent.opacity(0.85))
-                .bg(HudMaterial::panel(surf, accent, 0.72, 1.0))
+            s.border_color(accent.opacity(0.90))
+                .bg(HudMaterial::panel(surf, accent, 0.80, 1.1))
         })
-        .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx)))
+        .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Beads, cx)))
+        .child(
+            div()
+                .w_full()
+                .h(px(2.))
+                .rounded_full()
+                .bg(accent.opacity(0.14))
+                .overflow_hidden()
+                .child(div().h_full().rounded_full().bg(accent).with_animation(
+                    rail_id,
+                    Animation::new(StdDuration::from_millis(480)).with_easing(
+                        motion::staggered_curve(
+                            (idx as f32) * 0.14,
+                            motion::ease_out_expo,
+                        ),
+                    ),
+                    move |bar, t| {
+                        let target_w = if is_live {
+                            1.0
+                        } else if is_pinned {
+                            0.68
+                        } else {
+                            0.36
+                        };
+                        bar.w(relative(target_w * motion::clamp01(t)))
+                    },
+                )),
+        )
         // Header: Custom Triad Sigil + Role + Provider + Live Badge
         .child(
             h_flex()
@@ -1383,13 +1440,14 @@ fn triad_roster_card(
             seat.share_ratio,
             14,
             accent,
-        ))
-        .into_any_element()
+        ));
+    motion::spring_stagger(enter_id, idx, 55, 10.0, card).into_any_element()
 }
 
 fn quest_row_card(
     quest: &QuestCardItem,
     index: usize,
+    gen: u64,
     live_exec: Option<&QuestLiveExec>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -1406,8 +1464,12 @@ fn quest_row_card(
     let handoff_from = quest.assignee.clone();
     let is_active = quest.status == "in_progress";
     let is_closed = quest.status == "closed";
+    let enter_id = (
+        "dash-quest-in",
+        gen.wrapping_mul(32).wrapping_add(index as u64),
+    );
 
-    h_flex()
+    let row = h_flex()
         .id(("dash-quest-row", index))
         .w_full()
         .items_center()
@@ -1425,9 +1487,13 @@ fn quest_row_card(
         .bg(HudMaterial::tile(
             surf,
             accent,
-            if quest.is_hooked { 0.28 } else { 0.0 },
+            if quest.is_hooked { 0.28 } else { 0.04 },
             0.0,
         ))
+        .hover(move |s| {
+            s.border_color(accent.opacity(0.80))
+                .bg(HudMaterial::tile(surf, accent, 0.56, 0.08))
+        })
         .child(
             v_flex()
                 .flex_1()
@@ -1602,15 +1668,15 @@ fn quest_row_card(
                     .compact()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if is_active {
-                            this.open_view(ViewKind::Beads, cx);
+                            this.show_view(ViewKind::Beads, cx);
                         } else {
                             this.beads_work_in_chat(qid.clone(), qtitle.clone(), window, cx);
                         }
                     }))
                     .build(),
                 ),
-        )
-        .into_any_element()
+        );
+    motion::appear_stagger(enter_id, index, 32, 6.0, row).into_any_element()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1750,75 +1816,147 @@ impl Workspace {
                 .build()
         };
 
-        let command_strip = h_flex()
+        let remote_badge = self.remote_active_badge();
+        let remote_active = remote_badge.is_some();
+        let command_strip = v_flex()
             .w_full()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_3p5()
-            .py_2p5()
+            .overflow_hidden()
             .chamfer_panel()
             .border_1()
-            .border_color(c::border().opacity(0.65))
+            .border_color(if live.is_actively_working() {
+                (if live.convoy_running {
+                    c::purple()
+                } else {
+                    primary
+                })
+                .opacity(0.55)
+            } else {
+                c::border().opacity(0.65)
+            })
             .bg(HudMaterial::panel(c::surface(), primary, 0.35, 0.0))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3p5()
+                    .py_2p5()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_semibold()
+                                            .text_color(c::text())
+                                            .truncate()
+                                            .child(workspace_name.clone()),
+                                    )
+                                    .child(status_badge)
+                                    .child(enf_badge)
+                                    .when(live.unread_mail > 0, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .id("dash-cmd-mail")
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .h(px(20.))
+                                                .chamfer_badge()
+                                                .border_1()
+                                                .border_color(c::yellow().opacity(0.50))
+                                                .bg(c::yellow().opacity(0.14))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(c::yellow().opacity(0.24)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_view(ViewKind::Beads, cx);
+                                                }))
+                                                .child(dot(c::yellow()))
+                                                .child(
+                                                    div()
+                                                        .text_caption()
+                                                        .font_semibold()
+                                                        .text_color(c::yellow())
+                                                        .child(format!("{} mail", live.unread_mail)),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .text_color(c::text_subtle())
+                                    .truncate()
+                                    .child(workspace_path),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_2()
-                            .min_w_0()
+                            .flex_none()
+                            .child(primary_cta)
                             .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_semibold()
-                                    .text_color(c::text())
-                                    .truncate()
-                                    .child(workspace_name.clone()),
+                                HudButton::new(
+                                    "dash-hero-remote",
+                                    if remote_active {
+                                        "Remote Live"
+                                    } else {
+                                        "Tailscale QR"
+                                    },
+                                )
+                                .icon(IconName::Globe)
+                                .accent(if remote_active { c::green() } else { primary })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_category = SettingsCategory::RemoteAccess;
+                                    this.show_view(ViewKind::Settings, cx);
+                                    this.refresh_remote_status(cx);
+                                }))
+                                .build(),
                             )
-                            .child(status_badge)
-                            .child(enf_badge),
-                    )
-                    .child(
-                        div()
-                            .text_caption()
-                            .text_color(c::text_subtle())
-                            .truncate()
-                            .child(workspace_path),
+                            .child(
+                                HudButton::new("dash-hero-editor", "Editor")
+                                    .icon(IconName::FileText)
+                                    .accent(primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_view(ViewKind::Editor, cx)
+                                    }))
+                                    .build(),
+                            )
+                            .child(
+                                HudButton::new("dash-refresh", "Sync")
+                                    .icon(IconName::RefreshCw)
+                                    .accent(primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_forge_status(cx);
+                                        this.refresh_beads_hub(cx);
+                                        this.load_velum_skills(cx);
+                                        cx.notify();
+                                    }))
+                                    .build(),
+                            ),
                     ),
             )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(primary_cta)
-                    .child(
-                        HudButton::new("dash-hero-editor", "Editor")
-                            .icon(IconName::FileText)
-                            .accent(primary)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.open_view(ViewKind::Editor, cx)),
-                            )
-                            .build(),
-                    )
-                    .child(
-                        HudButton::new("dash-refresh", "Sync")
-                            .icon(IconName::RefreshCw)
-                            .accent(primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_forge_status(cx);
-                                this.refresh_beads_hub(cx);
-                                this.load_velum_skills(cx);
-                                cx.notify();
-                            }))
-                            .build(),
-                    ),
-            );
+            .child(motion::busy_line(
+                "dash-cmd-busy",
+                live.is_actively_working(),
+                if live.convoy_running {
+                    c::purple()
+                } else {
+                    primary
+                },
+            ));
 
         // ── Row 1: Gamified Progression Hero Stage + Streak/Combo Card ────
         let next_rank_note = match prog.next_tier_title {
@@ -1833,29 +1971,33 @@ impl Workspace {
                 .w_full()
                 .flex_wrap()
                 .gap_1p5()
-                .children(prog.achievements.iter().map(|ach| {
+                .children(prog.achievements.iter().enumerate().map(|(ix, ach)| {
                     let col = if ach.unlocked {
                         tier_accent
                     } else {
                         c::text_placeholder()
                     };
-                    h_flex()
+                    let hint = ach.hint;
+                    let pill = h_flex()
                         .id(ach.id)
                         .items_center()
                         .gap_1()
                         .px_2()
-                        .py(px(2.))
+                        .py(px(3.))
                         .chamfer_badge()
                         .border_1()
                         .border_color(if ach.unlocked {
-                            col.opacity(0.55)
+                            col.opacity(0.60)
                         } else {
-                            c::border().opacity(0.40)
+                            c::border().opacity(0.38)
                         })
                         .bg(if ach.unlocked {
-                            col.opacity(0.14)
+                            col.opacity(0.16)
                         } else {
-                            c::editor_dark().opacity(0.55)
+                            c::editor_dark().opacity(0.45)
+                        })
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
                         })
                         .child(
                             Icon::new(if ach.unlocked {
@@ -1876,35 +2018,37 @@ impl Workspace {
                                     c::text_subtle()
                                 })
                                 .child(ach.title),
-                        )
-                        .child(
-                            div()
-                                .text_caption()
-                                .text_color(c::text_subtle())
-                                .child(format!("· {}", ach.hint)),
-                        )
+                        );
+                    motion::appear_stagger(
+                        ("dash-ach-in", gen.wrapping_mul(16).wrapping_add(ix as u64)),
+                        ix,
+                        35,
+                        4.0,
+                        pill,
+                    )
                 }));
 
+        let hero_surface = c::surface();
         let rank_hero_card = v_flex()
             .flex_grow_1()
-            .flex_basis(px(420.))
+            .flex_basis(px(440.))
             .min_w(px(280.))
-            .p_3p5()
+            .p_4()
             .gap_3()
             .justify_between()
             .chamfer_stage()
             .border_1()
-            .border_color(tier_accent.opacity(0.45))
-            .bg(HudMaterial::stage(c::surface(), tier_accent, 0.55, 0.24))
+            .border_color(tier_accent.opacity(0.48))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap_3p5()
+                    .gap_4()
                     .child(emblem_ring_dial(
                         ("dash-rank-ring", gen),
-                        px(96.),
-                        px(60.),
+                        ("dash-rank-emblem", gen),
+                        px(98.),
+                        px(62.),
                         prog.tier_progress_ratio,
                         prog.tier.emblem_asset(),
                         tier_accent,
@@ -1949,8 +2093,8 @@ impl Workspace {
                             )
                             .child(
                                 div()
-                                    .text_size(px(22.))
-                                    .line_height(px(26.))
+                                    .text_size(px(24.))
+                                    .line_height(px(28.))
                                     .font_semibold()
                                     .text_color(c::text())
                                     .truncate()
@@ -1975,7 +2119,7 @@ impl Workspace {
             .child(
                 v_flex()
                     .w_full()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         h_flex()
                             .w_full()
@@ -2006,7 +2150,21 @@ impl Workspace {
                         px(7.),
                     )),
             )
-            .child(achievements_strip);
+            .child(achievements_strip)
+            .with_animation(
+                ("dash-hero-beam", gen),
+                Animation::new(StdDuration::from_millis(760)).with_easing(motion::ease_out_expo),
+                move |el, t| {
+                    let beam_x = motion::lerp(0.08, 0.28, motion::clamp01(t));
+                    let grid_amp = motion::lerp(0.25, 0.58, motion::clamp01(t));
+                    el.bg(HudMaterial::stage(
+                        hero_surface,
+                        tier_accent,
+                        grid_amp,
+                        beam_x,
+                    ))
+                },
+            );
 
         // Right Momentum Card: Streak Flame + Combo Multiplier + 7-Day Activity Strip
         let flame_accent = c::yellow();
@@ -2164,26 +2322,61 @@ impl Workspace {
                             )
                     })),
             )
-            // 7-Day Activity Pip Strip
-            .child(
+            // 7-Day Animated Vertical Velocity Spark-Column Strip
+            .child({
+                let max_day = prog
+                    .week_pips
+                    .iter()
+                    .map(|p| p.completions)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                let week_total: u64 = prog.week_pips.iter().map(|p| p.completions).sum();
                 v_flex()
                     .w_full()
                     .gap_1()
                     .child(
-                        div()
-                            .text_caption()
-                            .font_semibold()
-                            .text_color(c::text_subtle())
-                            .child("7-Day Velocity"),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .font_semibold()
+                                    .text_color(c::text_subtle())
+                                    .child("7-Day Velocity"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_caption()
+                                    .text_color(if week_total > 0 {
+                                        flame_accent
+                                    } else {
+                                        c::text_subtle()
+                                    })
+                                    .child(format!("{week_total} shipped")),
+                            ),
                     )
                     .child(
                         h_flex()
                             .w_full()
                             .gap_1()
-                            .children(prog.week_pips.iter().map(|pip| {
+                            .items_end()
+                            .children(prog.week_pips.iter().enumerate().map(|(ix, pip)| {
                                 let lit = pip.completions > 0;
-                                let intensity = (0.35 + (pip.completions.min(5) as f32) * 0.13)
-                                    .clamp(0.35, 1.0);
+                                let norm = (pip.completions as f32 / max_day).clamp(0.0, 1.0);
+                                let target_h = if lit {
+                                    (12.0 + norm * 20.0).clamp(12.0, 32.0)
+                                } else {
+                                    6.0
+                                };
+                                let intensity = (0.38 + norm * 0.52).clamp(0.38, 0.95);
+                                let bar_id = (
+                                    "dash-vel-bar",
+                                    gen.wrapping_mul(16).wrapping_add(ix as u64),
+                                );
                                 v_flex()
                                     .flex_1()
                                     .items_center()
@@ -2191,44 +2384,65 @@ impl Workspace {
                                     .child(
                                         div()
                                             .w_full()
-                                            .h(px(16.))
-                                            .rounded(px(4.))
+                                            .h(px(34.))
                                             .flex()
-                                            .items_center()
+                                            .items_end()
                                             .justify_center()
-                                            .border_1()
-                                            .border_color(if pip.is_today {
-                                                flame_accent.opacity(0.75)
-                                            } else if lit {
-                                                flame_accent.opacity(0.45)
-                                            } else {
-                                                c::border().opacity(0.40)
-                                            })
-                                            .bg(if lit {
-                                                flame_accent.opacity(intensity * 0.35)
-                                            } else {
-                                                c::editor_dark().opacity(0.65)
-                                            })
                                             .child(
                                                 div()
-                                                    .font_family(MONO)
-                                                    .text_caption()
-                                                    .font_semibold()
-                                                    .text_color(if lit {
-                                                        c::text()
+                                                    .w_full()
+                                                    .rounded(px(4.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .border_1()
+                                                    .border_color(if pip.is_today {
+                                                        flame_accent.opacity(0.85)
+                                                    } else if lit {
+                                                        flame_accent.opacity(0.48)
                                                     } else {
-                                                        c::text_placeholder()
+                                                        c::border().opacity(0.35)
                                                     })
-                                                    .child(if lit {
-                                                        pip.completions.to_string()
+                                                    .bg(if lit {
+                                                        flame_accent.opacity(intensity * 0.36)
                                                     } else {
-                                                        "·".into()
-                                                    }),
+                                                        c::editor_dark().opacity(0.60)
+                                                    })
+                                                    .when(lit, |b| {
+                                                        b.child(
+                                                            div()
+                                                                .font_family(MONO)
+                                                                .text_caption()
+                                                                .font_semibold()
+                                                                .text_color(c::text())
+                                                                .child(pip.completions.to_string()),
+                                                        )
+                                                    })
+                                                    .with_animation(
+                                                        bar_id,
+                                                        Animation::new(StdDuration::from_millis(
+                                                            420 + (ix as u64) * 38,
+                                                        ))
+                                                        .with_easing(motion::staggered_curve(
+                                                            ((ix as f32) * 0.08).min(0.5),
+                                                            motion::ease_out_expo,
+                                                        )),
+                                                        move |bar, t| {
+                                                            let cur = motion::lerp(
+                                                                3.0,
+                                                                target_h,
+                                                                motion::clamp01(t),
+                                                            );
+                                                            bar.h(px(cur))
+                                                                .opacity(motion::clamp01(0.25 + t * 0.75))
+                                                        },
+                                                    ),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_caption()
+                                            .font_semibold()
                                             .text_color(if pip.is_today {
                                                 flame_accent
                                             } else {
@@ -2237,8 +2451,8 @@ impl Workspace {
                                             .child(pip.short_day),
                                     )
                             })),
-                    ),
-            );
+                    )
+            });
 
         let hero_row = h_flex()
             .w_full()
@@ -2351,7 +2565,7 @@ impl Workspace {
                 } else {
                     None
                 };
-                quest_list = quest_list.child(quest_row_card(q, idx, live_exec.as_ref(), cx));
+                quest_list = quest_list.child(quest_row_card(q, idx, gen, live_exec.as_ref(), cx));
             }
         }
 
@@ -2377,7 +2591,7 @@ impl Workspace {
                     .icon(IconName::ArrowRight)
                     .accent(primary)
                     .compact()
-                    .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Beads, cx)))
                     .build(),
             )
             .build();
@@ -2667,7 +2881,7 @@ impl Workspace {
                     .icon(IconName::ArrowRight)
                     .accent(c::purple())
                     .compact()
-                    .on_click(cx.listener(|this, _, _, cx| this.open_view(ViewKind::Beads, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_view(ViewKind::Beads, cx)))
                     .build(),
             )
             .build();
@@ -2676,19 +2890,61 @@ impl Workspace {
             .w_full()
             .flex_wrap()
             .items_stretch()
-            .gap_2p5()
+            .gap_3()
             .child(quest_board)
             .child(convoy_deck);
 
         // ── Row 4: Compact Subsystems Ring Strip ──────────────────────────
         let beads_pct = (prog.completion_ratio * 100.0).round() as u32;
+        let show_forge_ring = forge_ready || forge_assets_count > 0;
+        let second_ring = if show_forge_ring {
+            MiniRingSpec {
+                id: "dash-kpi-qa",
+                index: 1,
+                title: "Velum Forge",
+                sub: if forge_known {
+                    format!("{forge_qa_pass}/{forge_assets_count} QA pass")
+                } else {
+                    "Scanning…".into()
+                },
+                ring_value: if forge_known {
+                    format!("{forge_qa_pct}%")
+                } else {
+                    "—".into()
+                },
+                ratio: forge_qa_ratio,
+                accent: primary,
+                target: DashTarget::ForgeExtension,
+                gen,
+            }
+        } else {
+            MiniRingSpec {
+                id: "dash-kpi-remote",
+                index: 1,
+                title: "Tailscale & QR",
+                sub: remote_badge
+                    .clone()
+                    .unwrap_or_else(|| "1-click phone pairing".into()),
+                ring_value: if remote_active {
+                    "ON".into()
+                } else {
+                    "QR".into()
+                },
+                ratio: if remote_active { 1.0 } else { 0.35 },
+                accent: if remote_active { c::green() } else { primary },
+                target: DashTarget::RemoteSettings,
+                gen,
+            }
+        };
+
         let subsystems_strip = h_flex()
             .w_full()
             .flex_wrap()
-            .gap_2()
+            .gap_2p5()
             .child(mini_ring_stat(
                 MiniRingSpec {
                     id: "dash-kpi-beads",
+                    index: 0,
                     title: "Beads Graph",
                     sub: format!("{}/{} closed", prog.closed_beads, prog.total_beads),
                     ring_value: format!("{beads_pct}%"),
@@ -2699,30 +2955,11 @@ impl Workspace {
                 },
                 cx,
             ))
-            .child(mini_ring_stat(
-                MiniRingSpec {
-                    id: "dash-kpi-qa",
-                    title: "Velum Forge",
-                    sub: if forge_known {
-                        format!("{forge_qa_pass}/{forge_assets_count} QA pass")
-                    } else {
-                        "Scanning…".into()
-                    },
-                    ring_value: if forge_known {
-                        format!("{forge_qa_pct}%")
-                    } else {
-                        "—".into()
-                    },
-                    ratio: forge_qa_ratio,
-                    accent: primary,
-                    target: DashTarget::ForgeExtension,
-                    gen,
-                },
-                cx,
-            ))
+            .child(mini_ring_stat(second_ring, cx))
             .child(mini_ring_stat(
                 MiniRingSpec {
                     id: "dash-kpi-health",
+                    index: 2,
                     title: "Diagnostics",
                     sub: if self.lsp_errors == 0 {
                         format!("Clean · {} warn", self.lsp_warnings)
@@ -2740,6 +2977,7 @@ impl Workspace {
             .child(mini_ring_stat(
                 MiniRingSpec {
                     id: "dash-kpi-agent",
+                    index: 3,
                     title: "AI Runtime",
                     sub: format!(
                         "{} threads · {} mem",
@@ -2755,14 +2993,11 @@ impl Workspace {
                 cx,
             ));
 
-        let content = v_flex()
-            .id("dashboard-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .bg(HudMaterial::stage(c::editor_dark(), primary, 0.35, 0.25))
-            .p_3()
-            .gap_2p5()
+        let deck = v_flex()
+            .w_full()
+            .max_w(px(1440.))
+            .mx_auto()
+            .gap_3()
             .child(motion::appear_stagger(
                 ("dash-stagger-0", gen),
                 0,
@@ -2770,35 +3005,38 @@ impl Workspace {
                 6.0,
                 command_strip,
             ))
-            .child(motion::appear_stagger(
+            .child(motion::spring_stagger(
                 ("dash-stagger-1", gen),
                 1,
-                35,
-                8.0,
+                40,
+                9.0,
                 hero_row,
             ))
+            .child(triad_row)
             .child(motion::appear_stagger(
-                ("dash-stagger-2", gen),
-                2,
-                35,
+                ("dash-stagger-dispatch", gen),
+                3,
+                40,
                 8.0,
-                triad_row,
+                div().w_full().child(self.dispatch_panel(cx)),
             ))
-            .child(self.dispatch_panel(cx))
             .child(motion::appear_stagger(
                 ("dash-stagger-3", gen),
-                3,
-                35,
+                4,
+                40,
                 8.0,
                 operations_row,
             ))
-            .child(motion::appear_stagger(
-                ("dash-stagger-4", gen),
-                4,
-                35,
-                8.0,
-                subsystems_strip,
-            ))
+            .child(subsystems_strip);
+
+        let content = v_flex()
+            .id("dashboard-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(HudMaterial::stage(c::editor_dark(), primary, 0.35, 0.25))
+            .p_4()
+            .child(deck)
             .into_any_element();
 
         self.panel_frame("Dashboard", content, cx)
