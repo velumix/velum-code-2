@@ -5,7 +5,7 @@ use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Textarea, TextareaState},
+    input::{InputEvent, Textarea, TextareaState},
     v_flex, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 
@@ -50,7 +50,11 @@ impl EmailHubState {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let single_line =
             |placeholder: &'static str, window: &mut Window, cx: &mut Context<Workspace>| {
-                cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder))
+                cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(1, 1)
+                        .placeholder(placeholder)
+                })
             };
         let multi_line =
             |placeholder: &'static str, window: &mut Window, cx: &mut Context<Workspace>| {
@@ -60,15 +64,59 @@ impl EmailHubState {
                         .placeholder(placeholder)
                 })
             };
+        let search_input = single_line(
+            "Search mail (e.g. from:github, is:unread, invoice)…",
+            window,
+            cx,
+        );
+        let compose_to = single_line("To (recipient@example.com)", window, cx);
+        let compose_cc = single_line("CC (optional)", window, cx);
+        let compose_subject = single_line("Subject", window, cx);
+        let compose_body = multi_line("Write your email…", window, cx);
+
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    let raw = state.read(cx).value().to_string();
+                    if raw.contains(['\r', '\n']) {
+                        let clean = raw.replace(['\r', '\n'], "");
+                        state.update(cx, |s, cx| s.set_value(clean, window, cx));
+                    }
+                    this.load_email_inbox(false, cx);
+                }
+            },
+        )
+        .detach();
+
+        for (field, next_field) in [
+            (&compose_to, compose_cc.clone()),
+            (&compose_cc, compose_subject.clone()),
+            (&compose_subject, compose_body.clone()),
+        ] {
+            cx.subscribe_in(
+                field,
+                window,
+                move |_this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                        let raw = state.read(cx).value().to_string();
+                        if raw.contains(['\r', '\n']) {
+                            let clean = raw.replace(['\r', '\n'], "");
+                            state.update(cx, |s, cx| s.set_value(clean, window, cx));
+                        }
+                        next_field.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                },
+            )
+            .detach();
+        }
+
         Self {
             accounts: Vec::new(),
             active_gateway_id: None,
             folder: EmailFolder::Inbox,
-            search_input: single_line(
-                "Search mail (e.g. from:github, is:unread, invoice)…",
-                window,
-                cx,
-            ),
+            search_input,
             messages: Vec::new(),
             next_page_token: None,
             result_size_estimate: None,
@@ -86,10 +134,10 @@ impl EmailHubState {
             compose_open: false,
             reply_to_id: None,
             reply_thread_id: None,
-            compose_to: single_line("To (recipient@example.com)", window, cx),
-            compose_cc: single_line("CC (optional)", window, cx),
-            compose_subject: single_line("Subject", window, cx),
-            compose_body: multi_line("Write your email…", window, cx),
+            compose_to,
+            compose_cc,
+            compose_subject,
+            compose_body,
             load_gen: 0,
             read_gen: 0,
         }
@@ -671,8 +719,8 @@ impl Workspace {
                     .icon(IconName::Settings)
                     .label("Accounts")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_category = SettingsCategory::ToolsMcp;
-                        this.open_view(ViewKind::Settings, cx);
+                        this.settings_category = SettingsCategory::Gateways;
+                        this.show_view(ViewKind::Settings, cx);
                     })),
             );
 
@@ -702,7 +750,7 @@ impl Workspace {
                                 .text_center()
                                 .text_meta()
                                 .text_color(c::text_muted())
-                                .child("Sign in with Gmail or Outlook in Settings → Tools & MCP → Gateways to browse, search, triage, and reply to emails right inside VelumCode (and let AI agents read your inbox via MCP)."),
+                                .child("Sign in with Gmail or Outlook in Settings -> Gateways & Webhooks to browse, search, triage, and reply to emails right inside VelumCode (and let AI agents read your inbox via MCP)."),
                         )
                         .child(
                             Button::new("email-connect-cta")
@@ -711,9 +759,9 @@ impl Workspace {
                                 .icon(IconName::Settings)
                                 .label("Connect Gmail / Outlook in Settings")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_category = SettingsCategory::ToolsMcp;
+                                    this.settings_category = SettingsCategory::Gateways;
                                     this.gw_kind = backend::GatewayKind::Email;
-                                    this.open_view(ViewKind::Settings, cx);
+                                    this.show_view(ViewKind::Settings, cx);
                                 })),
                         ),
                 )
