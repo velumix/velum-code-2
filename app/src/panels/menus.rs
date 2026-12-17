@@ -306,8 +306,6 @@ impl Workspace {
         }
 
         div()
-            .flex_none()
-            .bg(c::bg())
             .px_3()
             .pt_1p5()
             .flex()

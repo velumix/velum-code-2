@@ -116,9 +116,7 @@ impl Workspace {
                     .label("Change model")
                     .icon(IconName::ChevronDown)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.view != ViewKind::Chat {
-                            this.agent_dock_open = true;
-                        }
+                        this.reveal_agent_dock();
                         this.toggle_model_picker(cx);
                     })),
             )

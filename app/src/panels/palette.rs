@@ -238,6 +238,11 @@ impl Workspace {
             "Remote",
             PaletteItem::OpenSettingsCategory(crate::SettingsCategory::RemoteAccess),
         );
+        push(
+            "Gateways & Webhooks".into(),
+            "Settings",
+            PaletteItem::OpenSettingsCategory(crate::SettingsCategory::Gateways),
+        );
         if can_save {
             push(
                 "Save Active File (Ctrl+S)".into(),
@@ -706,6 +711,8 @@ impl Workspace {
                 self.show_view(ViewKind::Settings, cx);
                 if cat == crate::SettingsCategory::RemoteAccess {
                     self.refresh_remote_status(cx);
+                } else if cat == crate::SettingsCategory::Gateways {
+                    self.sync_remote_snapshot(cx);
                 }
             }
             PaletteItem::SwitchBranch => self.toggle_branch_menu(window, cx),

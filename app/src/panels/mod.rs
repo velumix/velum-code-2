@@ -55,6 +55,7 @@ impl Workspace {
     pub(crate) fn show_view(&mut self, kind: ViewKind, cx: &mut Context<Self>) {
         if self.view != kind {
             self.view = kind;
+            self.studio_agent_dock_override = None;
             self.view_gen = self.view_gen.wrapping_add(1);
             self.panel_error = None;
             match kind {

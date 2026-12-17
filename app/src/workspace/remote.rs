@@ -1789,7 +1789,7 @@ impl Workspace {
                         div().text_meta().text_color(c::text_subtle()).child(
                             s.url
                                 .clone()
-                                .or(s.error.clone())
+                                .or_else(|| s.error.clone())
                                 .unwrap_or_else(|| s.tailscale.message.clone()),
                         ),
                     ),
@@ -1859,7 +1859,7 @@ impl Workspace {
                         div().text_meta().text_color(c::text_subtle()).child(
                             s.lan_url
                                 .clone()
-                                .or(s.lan_error.clone())
+                                .or_else(|| s.lan_error.clone())
                                 .unwrap_or_else(|| s.lan.message.clone()),
                         ),
                     ),
@@ -1931,7 +1931,7 @@ impl Workspace {
                         div().text_meta().text_color(c::text_subtle()).child(
                             s.tunnel_url
                                 .clone()
-                                .or(s.tunnel_error.clone())
+                                .or_else(|| s.tunnel_error.clone())
                                 .unwrap_or_else(|| s.tunnel.message.clone()),
                         ),
                     ),

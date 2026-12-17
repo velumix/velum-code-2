@@ -375,9 +375,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view != ViewKind::Chat {
-            self.agent_dock_open = true;
-        }
+        self.reveal_agent_dock();
         self.composer.update(cx, |s, cx| {
             s.set_value(prompt, window, cx);
             s.focus(window, cx);

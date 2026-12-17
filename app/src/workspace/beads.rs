@@ -760,9 +760,7 @@ impl Workspace {
             return;
         };
         self.beads_hub.chat_drawer_open = false;
-        if self.view != ViewKind::Chat {
-            self.agent_dock_open = true;
-        }
+        self.reveal_agent_dock();
         let prompt = format!(
             "Execute Velum Bead `{id}`: {title}\n\n\
              Inspect it via `beads_ready(action=\"show\", id=\"{id}\")`, complete the work, \

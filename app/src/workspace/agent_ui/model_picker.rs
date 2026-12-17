@@ -543,8 +543,7 @@ impl Workspace {
         }
 
         div()
-            .flex_none()
-            .bg(c::bg())
+            .w_full()
             .px_3()
             .pb_2()
             .flex()

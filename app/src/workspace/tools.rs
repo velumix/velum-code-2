@@ -339,9 +339,7 @@ impl Workspace {
                         .into(),
                     false,
                 ));
-                if self.view != ViewKind::Chat {
-                    self.agent_dock_open = true;
-                }
+                self.reveal_agent_dock();
             }
             Err(err) => {
                 self.tools_notice = Some((err, true));
