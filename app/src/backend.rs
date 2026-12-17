@@ -49,6 +49,8 @@ pub enum Event {
     /// An Autonomous Beads Convoy run or worker changed state.
     ConvoyView(Box<ConvoyRunView>),
     BeadsConvoyChanged,
+    /// Workspace `.beads/` store mutated (normalized workspace path).
+    BeadsChanged(String),
     /// Bot profiles were saved or deleted.
     BotsChanged,
 }
@@ -119,6 +121,10 @@ pub fn start() -> (oneshot::Receiver<AppHandle>, mpsc::UnboundedReceiver<Event>)
                 let policy_events = event_tx.clone();
                 headless::on_beads_policy_changed(&app, move || {
                     let _ = policy_events.unbounded_send(Event::BeadsConvoyChanged);
+                });
+                let beads_events = event_tx.clone();
+                headless::on_beads_changed(&app, move |ws| {
+                    let _ = beads_events.unbounded_send(Event::BeadsChanged(ws));
                 });
                 let bots_events = event_tx.clone();
                 headless::on_bots_changed(&app, move || {
@@ -1166,9 +1172,84 @@ pub fn beads_assign(
     headless::beads_assign(workspace, bead_id, assignee)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn beads_handoff(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    from_agent: Option<&str>,
+    to_agent: &str,
+    to_role: Option<&str>,
+    handoff_note: &str,
+    reason: &str,
+    pin_target: bool,
+    send_mail: bool,
+) -> Result<Value, String> {
+    headless::beads_handoff(
+        app,
+        workspace,
+        id,
+        from_agent,
+        to_agent,
+        to_role,
+        handoff_note,
+        reason,
+        pin_target,
+        send_mail,
+    )
+}
+
+pub fn beads_release(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    agent: &str,
+) -> Result<Value, String> {
+    headless::beads_release(app, workspace, id, agent)
+}
+
+pub fn beads_escalate(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    from_agent: Option<&str>,
+    note: &str,
+) -> Result<Value, String> {
+    headless::beads_escalate(app, workspace, id, from_agent, note)
+}
+
+pub fn beads_ack_mail(
+    app: &AppHandle,
+    workspace: &str,
+    mail_id: &str,
+) -> Result<Value, String> {
+    headless::beads_ack_mail(app, workspace, mail_id)
+}
+
+pub fn beads_send_mail(
+    app: &AppHandle,
+    workspace: &str,
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+    bead_id: Option<&str>,
+) -> Result<Value, String> {
+    headless::beads_send_mail(app, workspace, from, to, subject, body, bead_id)
+}
+
+pub fn beads_add_note(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    note: &str,
+) -> Result<Value, String> {
+    headless::beads_add_note(app, workspace, id, note)
+}
+
 pub use headless::{
     BeadsEnforcementMode, BeadsPolicySnapshot, BeadsTriadConfig, ConvoyRunView, ConvoyStartRequest,
-    DagWaveView,
+    ConvoyWorkerView, DagWaveView,
 };
 
 pub fn beads_policy_snapshot(app: &AppHandle) -> BeadsPolicySnapshot {

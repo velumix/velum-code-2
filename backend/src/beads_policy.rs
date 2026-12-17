@@ -249,10 +249,20 @@ fn normalize_provider_id(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn known_provider_id(raw: &str) -> Option<&'static str> {
+fn strip_worker_suffix(raw: &str) -> &str {
+    if let Some((prefix, suffix)) = raw.rsplit_once("-w") {
+        if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    raw
+}
+
+pub(crate) fn canonical_provider_from_agent(raw: &str) -> Option<&'static str> {
     let base = raw.trim().to_ascii_lowercase();
     let head = base.split(':').next().unwrap_or(&base);
-    match head {
+    let stripped = strip_worker_suffix(head);
+    match stripped {
         "muse" => Some("muse"),
         "codex" => Some("codex"),
         "claude" => Some("claude"),
@@ -267,6 +277,20 @@ fn known_provider_id(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn canonical_or_raw(raw: &str) -> String {
+    canonical_provider_from_agent(raw)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let base = raw.trim().to_ascii_lowercase();
+            let head = base.split(':').next().unwrap_or(&base);
+            strip_worker_suffix(head).to_owned()
+        })
+}
+
+fn known_provider_id(raw: &str) -> Option<&'static str> {
+    canonical_provider_from_agent(raw)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedBeadRoute {
@@ -278,16 +302,10 @@ pub struct ResolvedBeadRoute {
 
 /// Determine which Triad role a given canonical agent ID belongs to.
 pub fn role_for_agent(agent: &str, cfg: &BeadsTriadConfig) -> TriadRole {
-    let base = agent
-        .trim()
-        .to_ascii_lowercase()
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_owned();
-    if base == cfg.orchestrator_provider.to_ascii_lowercase() {
+    let base = canonical_or_raw(agent);
+    if base == canonical_or_raw(&cfg.orchestrator_provider) {
         TriadRole::Orchestrator
-    } else if base == cfg.specialist_provider.to_ascii_lowercase() {
+    } else if base == canonical_or_raw(&cfg.specialist_provider) {
         TriadRole::Specialist
     } else {
         TriadRole::Workhorse
@@ -304,11 +322,11 @@ pub fn resolve_bead_route(
     // 1. Explicit provider assignee on the bead always wins.
     if let Some(assignee) = bead.assignee.as_deref() {
         if let Some(provider_id) = known_provider_id(assignee) {
-            let (role, options) = if provider_id == cfg.orchestrator_provider {
+            let (role, options) = if provider_id == canonical_or_raw(&cfg.orchestrator_provider) {
                 (TriadRole::Orchestrator, cfg.orchestrator_options.clone())
-            } else if provider_id == cfg.specialist_provider {
+            } else if provider_id == canonical_or_raw(&cfg.specialist_provider) {
                 (TriadRole::Specialist, cfg.specialist_options.clone())
-            } else if provider_id == cfg.workhorse_provider {
+            } else if provider_id == canonical_or_raw(&cfg.workhorse_provider) {
                 (TriadRole::Workhorse, cfg.workhorse_options.clone())
             } else {
                 (TriadRole::Workhorse, fallback_options.clone())
@@ -675,6 +693,10 @@ pub fn observe_completed_turn(app: &AppHandle, check: TurnComplianceCheck) -> Op
     let has_active_hook = beads::check_hook(&check.workspace, &check.agent_id)
         .ok()
         .and_then(|v| {
+            let has_work = v.get("has_work").and_then(Value::as_bool).unwrap_or(false);
+            if !has_work {
+                return Some(false);
+            }
             v.get("hook")
                 .and_then(|h| h.get("bead_id"))
                 .and_then(Value::as_str)
@@ -823,6 +845,10 @@ pub fn enforce_strict_tool_gate(
     let has_hook = beads::check_hook(workspace, agent_id)
         .ok()
         .and_then(|v| {
+            let has_work = v.get("has_work").and_then(Value::as_bool).unwrap_or(false);
+            if !has_work {
+                return Some(false);
+            }
             v.get("hook")
                 .and_then(|h| h.get("bead_id"))
                 .and_then(Value::as_str)
@@ -865,6 +891,7 @@ mod tests {
             labels: labels.iter().map(|s| (*s).to_owned()).collect(),
             deps: vec![],
             notes: vec![],
+            handoffs: vec![],
             close_summary: None,
             compacted: false,
             created_at: String::new(),
@@ -916,8 +943,45 @@ mod tests {
             role_for_agent("muse:planner", &cfg),
             TriadRole::Orchestrator
         );
+        assert_eq!(role_for_agent("muse-w1", &cfg), TriadRole::Orchestrator);
         assert_eq!(role_for_agent("antigravity", &cfg), TriadRole::Workhorse);
+        assert_eq!(role_for_agent("antigravity-w3", &cfg), TriadRole::Workhorse);
+        assert_eq!(role_for_agent("agy", &cfg), TriadRole::Workhorse);
+        assert_eq!(role_for_agent("agy-w12", &cfg), TriadRole::Workhorse);
         assert_eq!(role_for_agent("codex", &cfg), TriadRole::Specialist);
+        assert_eq!(role_for_agent("codex-w2", &cfg), TriadRole::Specialist);
+        assert_eq!(role_for_agent("CODEX-W99", &cfg), TriadRole::Specialist);
+
+        // Aliases with custom Triad config
+        let custom = BeadsTriadConfig {
+            orchestrator_provider: "bonsai".into(),
+            specialist_provider: "antigravity".into(),
+            ..Default::default()
+        };
+        assert_eq!(role_for_agent("bonsai-fast", &custom), TriadRole::Orchestrator);
+        assert_eq!(
+            role_for_agent("bonsai-fast-w4", &custom),
+            TriadRole::Orchestrator
+        );
+        assert_eq!(role_for_agent("agy-w2", &custom), TriadRole::Specialist);
+    }
+
+    #[test]
+    fn known_provider_id_strips_worker_suffix_and_resolves_aliases() {
+        assert_eq!(known_provider_id("codex-w2"), Some("codex"));
+        assert_eq!(known_provider_id("muse-w1"), Some("muse"));
+        assert_eq!(known_provider_id("agy-w10"), Some("antigravity"));
+        assert_eq!(known_provider_id("bonsai-fast-w3"), Some("bonsai"));
+        assert_eq!(known_provider_id("bonsai-fast:quick"), Some("bonsai"));
+        assert_eq!(known_provider_id("codex-worker"), None);
+
+        // Worker-suffixed assignee still routes to the right provider & Triad role
+        let cfg = BeadsTriadConfig::default();
+        let assigned_worker = sample_bead(BeadKind::Task, 2, &[], Some("codex-w2"));
+        let route = resolve_bead_route(&assigned_worker, &cfg, "claude", &RunOptions::default());
+        assert_eq!(route.provider, "codex");
+        assert_eq!(route.role, TriadRole::Specialist);
+        assert_eq!(route.reason, "assigned:codex");
     }
 
     #[test]

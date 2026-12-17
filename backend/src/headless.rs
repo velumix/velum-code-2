@@ -123,6 +123,15 @@ pub fn on_beads_policy_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'st
     app.listen_any("beads-policy-changed", move |_| f());
 }
 
+/// Calls `f` with the normalized workspace path whenever `.beads/` data mutates (`beads-changed`).
+pub fn on_beads_changed(app: &AppHandle, f: impl Fn(String) + Send + Sync + 'static) {
+    app.listen_any("beads-changed", move |event| {
+        let ws = serde_json::from_str::<String>(event.payload())
+            .unwrap_or_else(|_| event.payload().to_owned());
+        f(ws);
+    });
+}
+
 /// Calls `f` whenever bot profiles are saved or deleted (`bots-changed` event).
 pub fn on_bots_changed(app: &AppHandle, f: impl Fn() + Send + Sync + 'static) {
     app.listen_any("bots-changed", move |_| f());
@@ -1580,23 +1589,7 @@ pub fn forge_sync_skills(app: &AppHandle, workspace: &str) -> Result<serde_json:
 }
 
 pub fn beads_snapshot(workspace: &str) -> Result<serde_json::Value, String> {
-    let ws = std::path::Path::new(workspace);
-    let prime = crate::beads::prime(ws, None)?;
-    let beads = crate::beads::list_beads(ws, None, None, None)?;
-    let ready = crate::beads::ready_beads(ws, 50)?;
-    let hooks = crate::beads::list_hooks(ws)?;
-    let mail = crate::beads::read_mail(ws, None, false)?;
-    let agents = crate::beads::list_agents(ws)?;
-    let memories = crate::beads::recall(ws, None)?;
-    Ok(serde_json::json!({
-        "prime": prime,
-        "beads": beads,
-        "ready": ready,
-        "hooks": hooks,
-        "mail": mail,
-        "agents": agents,
-        "memories": memories,
-    }))
+    crate::beads::snapshot(std::path::Path::new(workspace))
 }
 
 pub fn beads_init(workspace: &str, prefix: Option<&str>) -> Result<serde_json::Value, String> {
@@ -1697,6 +1690,148 @@ pub fn beads_assign(
     assignee: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let bead = crate::beads::assign_bead(std::path::Path::new(workspace), bead_id, assignee)?;
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn beads_handoff(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    from_agent: Option<&str>,
+    to_agent: &str,
+    to_role: Option<&str>,
+    handoff_note: &str,
+    reason: &str,
+    pin_target: bool,
+    send_mail: bool,
+) -> Result<serde_json::Value, String> {
+    let bead = crate::beads::handoff_bead(
+        std::path::Path::new(workspace),
+        id,
+        from_agent,
+        to_agent,
+        to_role,
+        handoff_note,
+        reason,
+        pin_target,
+        send_mail,
+    )?;
+    crate::convoy_runner::emit_beads_changed(app, workspace);
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub fn beads_release(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    agent: &str,
+) -> Result<serde_json::Value, String> {
+    let ws = std::path::Path::new(workspace);
+    let bead = crate::beads::release_bead(ws, id)?;
+    let clean_agent = agent.trim();
+    if !clean_agent.is_empty() {
+        let _ = crate::beads::clear_hook(ws, clean_agent);
+    }
+    crate::convoy_runner::emit_beads_changed(app, workspace);
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub fn beads_escalate(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    from_agent: Option<&str>,
+    note: &str,
+) -> Result<serde_json::Value, String> {
+    let ws = std::path::Path::new(workspace);
+    let cfg = crate::beads_policy::current_config(app);
+    let specialist = cfg.specialist_provider.clone();
+    let effective_note = if note.trim().is_empty() {
+        format!("Escalated to specialist `{specialist}`.")
+    } else {
+        note.trim().to_owned()
+    };
+    let _ = crate::beads::handoff_bead(
+        ws,
+        id,
+        from_agent,
+        &specialist,
+        Some(TriadRole::Specialist.gas_town_role()),
+        &effective_note,
+        "manual_escalation",
+        false,
+        true,
+    )?;
+    let bead = crate::beads::add_label(ws, id, "escalated")?;
+    if !cfg
+        .orchestrator_provider
+        .eq_ignore_ascii_case(&specialist)
+    {
+        let from_label = from_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user");
+        let _ = crate::beads::send_mail(
+            ws,
+            from_label,
+            &cfg.orchestrator_provider,
+            &format!("Escalated {id} to {specialist}"),
+            &effective_note,
+            Some(id),
+        );
+    }
+    if let Some(policy_state) = app.try_state::<crate::beads_policy::BeadsPolicyState>() {
+        policy_state.record_escalation(
+            app,
+            id,
+            from_agent.unwrap_or("user"),
+            &specialist,
+        );
+    }
+    crate::convoy_runner::emit_beads_changed(app, workspace);
+    serde_json::to_value(bead).map_err(|e| e.to_string())
+}
+
+pub fn beads_ack_mail(
+    app: &AppHandle,
+    workspace: &str,
+    mail_id: &str,
+) -> Result<serde_json::Value, String> {
+    let acked = crate::beads::ack_mail(std::path::Path::new(workspace), mail_id)?;
+    crate::convoy_runner::emit_beads_changed(app, workspace);
+    Ok(serde_json::json!({ "ok": true, "id": mail_id, "acked": acked }))
+}
+
+pub fn beads_send_mail(
+    app: &AppHandle,
+    workspace: &str,
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+    bead_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let msg = crate::beads::send_mail(
+        std::path::Path::new(workspace),
+        from,
+        to,
+        subject,
+        body,
+        bead_id,
+    )?;
+    crate::convoy_runner::emit_beads_changed(app, workspace);
+    serde_json::to_value(msg).map_err(|e| e.to_string())
+}
+
+pub fn beads_add_note(
+    app: &AppHandle,
+    workspace: &str,
+    id: &str,
+    note: &str,
+) -> Result<serde_json::Value, String> {
+    let bead = crate::beads::add_note(std::path::Path::new(workspace), id, note)?;
+    crate::convoy_runner::emit_beads_changed(app, workspace);
     serde_json::to_value(bead).map_err(|e| e.to_string())
 }
 

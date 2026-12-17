@@ -18,10 +18,22 @@ pub(super) fn is_peer(b: &Bead) -> bool {
     b.labels.iter().any(|l| l == "convoy-peer")
 }
 
-fn peer_depth(b: &Bead) -> usize {
+pub(super) fn peer_depth(b: &Bead) -> usize {
     tag(b, "peer-turn:")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
+}
+
+pub(super) fn peer_from(b: &Bead) -> Option<&str> {
+    tag(b, "peer-from:")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AcceptOutcome {
+    pub summary: String,
+    pub staged_count: usize,
+    pub handed_off_to: Option<String>,
+    pub waiting_peer: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,12 +92,28 @@ fn peer_task(
     ))
 }
 
-fn role_provider<'a>(cfg: &'a BeadsTriadConfig, role: &str) -> Result<&'a str, String> {
-    match role {
-        "workhorse" => Ok(&cfg.workhorse_provider),
-        "specialist" => Ok(&cfg.specialist_provider),
-        "orchestrator" => Ok(&cfg.orchestrator_provider),
-        _ => Err("Unknown convoy recipient".into()),
+fn role_provider(cfg: &BeadsTriadConfig, raw: &str) -> Result<(String, String), String> {
+    let clean = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    match clean.as_str() {
+        "workhorse" | "polecat" => Ok(("workhorse".into(), cfg.workhorse_provider.clone())),
+        "specialist" | "architect" => Ok(("specialist".into(), cfg.specialist_provider.clone())),
+        "orchestrator" | "mayor" => Ok(("orchestrator".into(), cfg.orchestrator_provider.clone())),
+        _ => {
+            if let Some(provider) = beads_policy::canonical_provider_from_agent(&clean) {
+                let role = beads_policy::role_for_agent(provider, cfg);
+                Ok((role.as_str().to_owned(), provider.to_owned()))
+            } else {
+                Err(format!("Unknown convoy recipient `{raw}`"))
+            }
+        }
+    }
+}
+
+fn strip_last_nonempty_line(output: &str) -> &str {
+    let trimmed = output.trim_end();
+    match trimmed.rsplit_once('\n') {
+        Some((head, _)) => head.trim(),
+        None => "",
     }
 }
 
@@ -156,16 +184,25 @@ pub fn enqueue(
         .next()
         .and_then(|s| s.strip_prefix('@'))
     {
-        if let Some(worker) = active
-            .as_ref()
-            .and_then(|rt| rt.view.workers.iter().find(|w| w.agent_id == target))
-        {
+        if let Some(worker) = active.as_ref().and_then(|rt| {
+            rt.view
+                .workers
+                .iter()
+                .rev()
+                .find(|w| w.agent_id.eq_ignore_ascii_case(target))
+        }) {
+            let cfg = beads_policy::current_config(app);
+            let accurate_role = match worker.role.as_str() {
+                "orchestrator" | "workhorse" | "specialist" => worker.role.as_str(),
+                _ => beads_policy::role_for_agent(&worker.agent_id, &cfg).as_str(),
+            };
             labels.push(format!("reply-to:{}", worker.bead_id));
             labels.push(format!("reply-provider:{}", worker.provider));
-        } else if target.contains("-w")
-            && target
-                .rsplit_once("-w")
-                .is_some_and(|(_, n)| n.parse::<usize>().is_ok())
+            labels.push(format!("reply-role:{accurate_role}"));
+        } else if target
+            .to_ascii_lowercase()
+            .rsplit_once("-w")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         {
             return Err("This worker is no longer in the convoy. Select a role instead.".into());
         }
@@ -199,7 +236,12 @@ pub fn enqueue(
     };
     let previous = beads::list_beads(ws, None, None, None)?
         .into_iter()
-        .filter(|b| is_chat(b) && b.parent_id == parent && b.status != BeadStatus::Closed)
+        .filter(|b| {
+            is_chat(b)
+                && b.parent_id == parent
+                && b.status != BeadStatus::Closed
+                && !b.labels.iter().any(|l| l == "convoy-failed")
+        })
         .map(|b| b.id)
         .collect();
     let queued = beads::create_bead(
@@ -214,6 +256,7 @@ pub fn enqueue(
             blocked_by: previous,
         },
     )?;
+    emit_beads_changed(app, &req.workspace);
     if let Some(rt) = active {
         rt.inbox_revision += 1;
         rt.view.waves =
@@ -320,20 +363,25 @@ pub(super) fn accept(
     cfg: &BeadsTriadConfig,
     agent: &str,
     provider: &str,
-) -> Result<String, String> {
-    let output = text.trim();
+) -> Result<AcceptOutcome, String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let output = normalized.trim();
     if is_peer(b) {
         let depth = peer_depth(b);
         let followup = output
             .lines()
-            .last()
-            .and_then(|line| line.strip_prefix("CONVOY_REPLY "));
-        let answer = output
-            .replace("\nCONVOY_REPLY ", "\n")
-            .trim_start_matches("CONVOY_REPLY ")
-            .chars()
-            .take(2400)
-            .collect::<String>();
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| line.trim().strip_prefix("CONVOY_REPLY "));
+        let cleaned_lines: Vec<&str> = output
+            .lines()
+            .map(|line| {
+                line.trim_start()
+                    .strip_prefix("CONVOY_REPLY ")
+                    .unwrap_or(line)
+            })
+            .collect();
+        let answer: String = cleaned_lines.join("\n").trim().chars().take(2400).collect();
         if answer.trim().is_empty() {
             return Err("Empty peer reply".into());
         }
@@ -343,36 +391,80 @@ pub(super) fn accept(
             let recipient = tag(b, "peer-return:").ok_or("Missing return provider")?;
             let task = peer_task(b, agent, provider, to, recipient, &answer)?;
             beads::stage_handoffs(ws, &b.id, vec![task])?;
+            return Ok(AcceptOutcome {
+                summary: answer,
+                staged_count: 1,
+                handed_off_to: Some(to.to_owned()),
+                waiting_peer: true,
+            });
         }
-        return Ok(answer);
+        return Ok(AcceptOutcome {
+            summary: answer,
+            staged_count: 0,
+            handed_off_to: None,
+            waiting_peer: false,
+        });
     }
     if !is_chat(b) {
         let mut summary = output;
+        let mut staged_count = 0usize;
+        let mut handed_off_to = None;
+        let mut waiting_peer = false;
         if let Some(raw) = output
             .lines()
-            .last()
-            .and_then(|l| l.strip_prefix("CONVOY_ASK "))
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .and_then(|l| l.trim().strip_prefix("CONVOY_ASK "))
         {
-            let question: Question =
-                serde_json::from_str(raw).map_err(|e| format!("Invalid peer question: {e}"))?;
-            let recipient = role_provider(cfg, &question.to)?;
-            let task = peer_task(
-                b,
-                agent,
-                provider,
-                &question.to,
-                recipient,
-                &question.message,
-            )?;
-            beads::stage_handoffs(ws, &b.id, vec![task])?;
-            summary = output
-                .rsplit_once('\n')
-                .map_or("Question posted to convoy.", |(body, _)| body.trim());
+            let stage_result: Result<String, String> = (|| {
+                let question: Question = serde_json::from_str(raw.trim())
+                    .map_err(|e| format!("Invalid peer question: {e}"))?;
+                let (canon_role, recipient) = role_provider(cfg, &question.to)?;
+                let task = peer_task(
+                    b,
+                    agent,
+                    provider,
+                    &canon_role,
+                    &recipient,
+                    &question.message,
+                )?;
+                beads::stage_handoffs(ws, &b.id, vec![task])?;
+                Ok(recipient)
+            })();
+            match stage_result {
+                Ok(recipient) => {
+                    staged_count = 1;
+                    handed_off_to = Some(recipient);
+                    waiting_peer = true;
+                    let stripped = strip_last_nonempty_line(output);
+                    summary = if stripped.is_empty() {
+                        "Question posted to convoy."
+                    } else {
+                        stripped
+                    };
+                }
+                Err(err) => {
+                    // Never fail an already-completed coding bead due to a malformed trailing CONVOY_ASK.
+                    let _ = beads::add_note(
+                        ws,
+                        &b.id,
+                        &format!("Ignored malformed trailing CONVOY_ASK: {err}"),
+                    );
+                    let stripped = strip_last_nonempty_line(output);
+                    if !stripped.is_empty() {
+                        summary = stripped;
+                    }
+                }
+            }
         }
-        return Ok(summary.chars().take(2400).collect());
+        return Ok(AcceptOutcome {
+            summary: summary.chars().take(2400).collect(),
+            staged_count,
+            handed_off_to,
+            waiting_peer,
+        });
     }
-    let raw = text
-        .trim()
+    let raw = output
         .trim_start_matches("\x60\x60\x60json")
         .trim_matches('\x60')
         .trim();
@@ -382,25 +474,40 @@ pub(super) fn accept(
         return Err("Expected a reply and at most 8 tasks".into());
     }
     // The model can recommend assignments, but explicit recipients belong to the sender.
-    let address = b.description.split_whitespace().next().unwrap_or_default();
+    let address = b
+        .description
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let reply_to = b.labels.iter().find_map(|l| l.strip_prefix("reply-to:"));
     let pinned = b
         .labels
         .iter()
         .find_map(|l| l.strip_prefix("reply-provider:"));
-    let roles: &[&str] = match address {
-        "@all" => &["workhorse", "specialist"],
-        "@workhorse" => &["workhorse"],
-        "@specialist" => &["specialist"],
-        _ if pinned.is_some() => &["workhorse"],
-        _ => &[],
+    let reply_role = b
+        .labels
+        .iter()
+        .find_map(|l| l.strip_prefix("reply-role:"));
+    let roles: Vec<&str> = match address.as_str() {
+        "@all" => vec!["workhorse", "specialist"],
+        "@workhorse" => vec!["workhorse"],
+        "@specialist" => vec!["specialist"],
+        "@orchestrator" => vec![],
+        _ if pinned.is_some() => {
+            let inferred = reply_role.unwrap_or_else(|| {
+                pinned.map_or("workhorse", |p| beads_policy::role_for_agent(p, cfg).as_str())
+            });
+            vec![inferred]
+        }
+        _ => vec![],
     };
     if !roles.is_empty() {
         plan.tasks = roles
             .iter()
             .map(|role| Task {
                 title: format!("Reply · {}", b.title.chars().take(130).collect::<String>()),
-                role: role.to_string(),
+                role: (*role).to_string(),
                 instructions: format!(
                     "{}\nUser message: {}",
                     if address == "@all" {
@@ -415,14 +522,19 @@ pub(super) fn accept(
             .collect();
     }
     let mut tasks = Vec::new();
+    let mut recipients: Vec<String> = Vec::new();
     for t in plan.tasks {
-        let provider = role_provider(cfg, &t.role)?;
+        let (canon_role, resolved_provider) = role_provider(cfg, &t.role)?;
         if t.instructions.trim().is_empty() {
             return Err("Empty handoff instructions".into());
         }
         let mut blocked_by = vec![b.id.clone()];
         if let Some(id) = reply_to {
             blocked_by.push(id.to_owned());
+        }
+        let target_provider = pinned.map_or(resolved_provider, str::to_owned);
+        if !recipients.contains(&target_provider) {
+            recipients.push(target_provider.clone());
         }
         tasks.push((
             CreateBeadInput {
@@ -431,29 +543,48 @@ pub(super) fn accept(
                 kind: BeadKind::Task,
                 priority: 2,
                 parent_id: Some(b.id.clone()),
-                labels: vec!["convoy-handoff".into(), t.role],
+                labels: vec!["convoy-handoff".into(), canon_role],
                 blocked_by,
             },
-            pinned.unwrap_or(provider).to_owned(),
+            target_provider,
             t.after,
         ));
     }
+    let mut waiting_peer = false;
     if roles.is_empty() {
         if let Some(q) = plan.ask {
+            let (canon_role, ask_provider) = role_provider(cfg, &q.to)?;
+            if !recipients.contains(&ask_provider) {
+                recipients.push(ask_provider.clone());
+            }
+            if tasks.is_empty() {
+                waiting_peer = true;
+            }
             tasks.push(peer_task(
                 b,
                 agent,
                 provider,
-                &q.to,
-                role_provider(cfg, &q.to)?,
+                &canon_role,
+                &ask_provider,
                 &q.message,
             )?);
         }
     }
+    let staged_count = tasks.len();
     if !tasks.is_empty() {
         beads::stage_handoffs(ws, &b.id, tasks)?;
     }
-    Ok(plan.reply)
+    let handed_off_to = if recipients.is_empty() {
+        None
+    } else {
+        Some(recipients.join(", "))
+    };
+    Ok(AcceptOutcome {
+        summary: plan.reply,
+        staged_count,
+        handed_off_to,
+        waiting_peer,
+    })
 }
 
 #[cfg(test)]
@@ -483,6 +614,7 @@ mod tests {
                     stop: Arc::new(AtomicBool::new(false)),
                     inbox_revision: 0,
                     worker_cancels: HashMap::new(),
+                    escalated_beads: HashMap::new(),
                 },
             );
         (ws, app, req)
@@ -531,7 +663,9 @@ mod tests {
         let plan = r#"{"reply":"On it","tasks":[{"role":"workhorse","title":"Build","instructions":"implement"},{"role":"specialist","title":"Verify","instructions":"test","after":[0]}]}"#;
         assert!(accept(&ws, b, plan.replace("[0]", "[1]"), &cfg, "muse-w1", "muse").is_err());
         assert_eq!(beads::list_beads(&ws, None, None, None).unwrap().len(), 2);
-        let reply = accept(&ws, b, plan.into(), &cfg, "muse-w1", "muse").unwrap();
+        let reply = accept(&ws, b, plan.into(), &cfg, "muse-w1", "muse")
+            .unwrap()
+            .summary;
         assert!(accept(&ws, b, plan.into(), &cfg, "muse-w1", "muse").is_err());
         assert_eq!(beads::ready_beads(&ws, 0).unwrap().len(), 1);
         beads::close_bead(&ws, &b.id, Some(&reply), false).unwrap();
@@ -618,7 +752,9 @@ mod tests {
                 }
             }
             beads::claim_bead(&ws, &b.id, agent).unwrap();
-            let reply = accept(&ws, b, output.into(), &cfg, agent, provider).unwrap();
+            let reply = accept(&ws, b, output.into(), &cfg, agent, provider)
+                .unwrap()
+                .summary;
             assert!(beads::ready_beads(&ws, 0).unwrap().is_empty());
             beads::close_bead(&ws, &b.id, Some(&reply), false).unwrap();
         }
@@ -645,7 +781,9 @@ mod tests {
         let cfg = BeadsTriadConfig::default();
         let output =
             "Tests passed.\nCONVOY_ASK {\"to\":\"orchestrator\",\"message\":\"What next?\"}";
-        let summary = accept(&ws, &b, output.to_owned(), &cfg, "codex-w2", "codex").unwrap();
+        let summary = accept(&ws, &b, output.to_owned(), &cfg, "codex-w2", "codex")
+            .unwrap()
+            .summary;
         assert_eq!(summary, "Tests passed.");
         beads::close_bead(&ws, &b.id, Some(&summary), false).unwrap();
         let ready = beads::ready_beads(&ws, 0).unwrap();
@@ -703,5 +841,180 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(result, Ok("received".into()));
+    }
+
+    #[test]
+    fn malformed_convoy_ask_does_not_fail_coding_bead_and_crlf_and_providers_work() {
+        let (ws, _, _) = paused_inbox();
+        let cfg = BeadsTriadConfig::default();
+
+        // 1. Malformed CONVOY_ASK must NOT fail a completed coding bead
+        let b1 = beads::create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Implement parser".into(),
+                description: "Fix edge case".into(),
+                kind: BeadKind::Task,
+                priority: 2,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+        let malformed = "Implemented parser and tests pass.\r\nCONVOY_ASK {broken json";
+        let out = accept(&ws, &b1, malformed.into(), &cfg, "antigravity-w1", "antigravity")
+            .expect("coding bead must succeed even if CONVOY_ASK is malformed");
+        assert_eq!(out.summary, "Implemented parser and tests pass.");
+        assert_eq!(out.staged_count, 0);
+
+        // 2. CRLF + case-insensitive provider name ("CODEX") in CONVOY_ASK succeeds
+        let b2 = beads::create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Refactor shader".into(),
+                description: "Update pipeline".into(),
+                kind: BeadKind::Task,
+                priority: 2,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+        let crlf_ask =
+            "Shader updated.\r\nCONVOY_ASK {\"to\":\"CODEX\",\"message\":\"Review WGSL layout?\"}\r\n";
+        let out2 = accept(&ws, &b2, crlf_ask.into(), &cfg, "antigravity-w2", "antigravity")
+            .expect("CRLF + provider name should succeed");
+        assert_eq!(out2.summary, "Shader updated.");
+        assert_eq!(out2.staged_count, 1);
+        assert_eq!(out2.handed_off_to.as_deref(), Some("codex"));
+        assert!(out2.waiting_peer);
+        beads::close_bead(&ws, &b2.id, Some(&out2.summary), false).unwrap();
+        let ready = beads::ready_beads(&ws, 0).unwrap();
+        let peer_bead = ready.iter().find(|x| x.description == "Review WGSL layout?").unwrap();
+        assert_eq!(peer_bead.assignee.as_deref(), Some("codex"));
+
+        // 3. Case-insensitive @ALL & @worker reply preserves accurate specialist role
+        let (ws2, app2, req2) = paused_inbox();
+        {
+            let state = app2.state::<ConvoyRunnerState>();
+            let mut map = state.runs.lock().unwrap();
+            let rt = map.get_mut(&ws_key(&req2.workspace)).unwrap();
+            rt.view.workers.push(ConvoyWorkerView {
+                bead_id: "vb-spec".into(),
+                title: "Design".into(),
+                agent_id: "codex-w2".into(),
+                provider: "codex".into(),
+                role: "escalated".into(),
+                branch: None,
+                worktree_path: None,
+                status: "running".into(),
+                started_at: String::new(),
+                finished_at: None,
+                last_line: String::new(),
+                summary: None,
+                error: None,
+                phase: "thinking".into(),
+                last_activity_at: String::new(),
+                is_silent: false,
+                active_tool: None,
+                active_tool_detail: None,
+                route_reason: "escalated".into(),
+                parent_bead_id: None,
+                handoff_kind: Some("escalation".into()),
+                handed_off_from: Some("antigravity-w1".into()),
+                handed_off_to: None,
+            });
+        }
+        let spec_parent = beads::create_bead(
+            &ws2,
+            CreateBeadInput {
+                title: "Design".into(),
+                description: String::new(),
+                kind: BeadKind::Task,
+                priority: 1,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+        {
+            let state = app2.state::<ConvoyRunnerState>();
+            let mut map = state.runs.lock().unwrap();
+            let rt = map.get_mut(&ws_key(&req2.workspace)).unwrap();
+            rt.view.workers[0].bead_id = spec_parent.id.clone();
+        }
+        enqueue(&app2, req2.clone(), "@CODEX-W2 Check lock ordering").unwrap();
+        let msg = beads::list_beads(&ws2, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|b| is_chat(b))
+            .unwrap();
+        assert!(msg.labels.iter().any(|l| l == "reply-role:specialist"));
+        accept(
+            &ws2,
+            &msg,
+            r#"{"reply":"Forwarding to codex-w2","tasks":[]}"#.into(),
+            &cfg,
+            "muse-w1",
+            "muse",
+        )
+        .unwrap();
+        let reply_child = beads::list_beads(&ws2, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|b| is_handoff(b))
+            .unwrap();
+        assert!(reply_child.labels.iter().any(|l| l == "specialist"));
+        assert_eq!(reply_child.assignee.as_deref(), Some("codex"));
+
+        // Case-insensitive @ALL
+        let all_msg = beads::create_bead(
+            &ws2,
+            CreateBeadInput {
+                title: "Roundtable".into(),
+                description: "@ALL What do you think?".into(),
+                kind: BeadKind::Task,
+                priority: 1,
+                parent_id: None,
+                labels: vec!["convoy-message".into()],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+        let all_out = accept(
+            &ws2,
+            &all_msg,
+            r#"{"reply":"Opening roundtable","tasks":[]}"#.into(),
+            &cfg,
+            "muse-w1",
+            "muse",
+        )
+        .unwrap();
+        assert_eq!(all_out.staged_count, 2);
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&ws2);
+    }
+
+    #[test]
+    fn normalize_workspace_key_strips_extended_prefix_and_normalizes_slashes() {
+        let a = normalize_workspace_key(r"\\?\C:\Users\Dev\Repo\");
+        let b = normalize_workspace_key("//?/c:/Users/Dev/Repo");
+        let c = normalize_workspace_key("C:/Users/Dev/Repo/");
+        #[cfg(windows)]
+        {
+            assert_eq!(a, "c:/users/dev/repo");
+            assert_eq!(a, b);
+            assert_eq!(b, c);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(a, "C:/Users/Dev/Repo");
+            assert_eq!(b, "c:/Users/Dev/Repo");
+            assert_eq!(c, "C:/Users/Dev/Repo");
+        }
     }
 }

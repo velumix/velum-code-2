@@ -190,6 +190,21 @@ pub struct Dependency {
     pub kind: DepKind,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffRecord {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub from_role: String,
+    #[serde(default)]
+    pub to_role: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub note: String,
+    pub at: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Bead {
     pub id: String,
@@ -210,6 +225,8 @@ pub struct Bead {
     pub deps: Vec<Dependency>,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub handoffs: Vec<HandoffRecord>,
     #[serde(default)]
     pub close_summary: Option<String>,
     #[serde(default)]
@@ -241,6 +258,8 @@ pub struct AgentHook {
     pub worktree: Option<String>,
     #[serde(default)]
     pub handoff_note: String,
+    #[serde(default)]
+    pub handed_off_from: Option<String>,
     pub pinned_at: String,
 }
 
@@ -1021,6 +1040,7 @@ fn append_bead(
         labels,
         deps,
         notes: Vec::new(),
+        handoffs: Vec::new(),
         close_summary: None,
         compacted: false,
         created_at: now.clone(),
@@ -1385,66 +1405,364 @@ pub fn show_bead(workspace: &Path, bead_id: &str) -> Result<Value, String> {
     }))
 }
 
+fn is_container_kind(kind: &BeadKind) -> bool {
+    matches!(
+        kind,
+        BeadKind::Convoy | BeadKind::Epic | BeadKind::Molecule
+    )
+}
+
+fn derive_gas_town_role(agent: &str) -> String {
+    let norm = agent.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "mayor" | "orchestrator" => "mayor".into(),
+        "architect" | "specialist" => "architect".into(),
+        "witness" => "witness".into(),
+        "refinery" => "refinery".into(),
+        "polecat" | "workhorse" => "polecat".into(),
+        _ => crate::beads_policy::role_for_agent(
+            &norm,
+            &crate::beads_policy::BeadsTriadConfig::default(),
+        )
+        .gas_town_role()
+        .to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handoff_bead_inner(
+    workspace: &Path,
+    id: &str,
+    from_agent: Option<&str>,
+    to_agent: &str,
+    to_role: Option<&str>,
+    handoff_note: &str,
+    reason: &str,
+    pin_target: bool,
+    send_mail: bool,
+    preserve_unclaimed: bool,
+    require_from_hook: bool,
+    reject_target_conflict: bool,
+) -> Result<Bead, String> {
+    let to_norm = to_agent.trim().to_ascii_lowercase();
+    if to_norm.is_empty() {
+        return Err("Target agent identity is required for handoff.".into());
+    }
+    let from_opt = from_agent
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if require_from_hook && from_opt.is_none() {
+        return Err("Missing agent identity.".into());
+    }
+
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_initialized_unlocked(workspace, None)?;
+
+    let mut hooks = read_hooks_unlocked(workspace)?;
+    let mut beads = read_beads_unlocked(workspace)?;
+    let agents = read_agents_unlocked(workspace)?;
+
+    if require_from_hook {
+        let from_req = from_opt.as_deref().unwrap_or("");
+        let has_matching_hook = hooks
+            .iter()
+            .any(|(k, h)| k.eq_ignore_ascii_case(from_req) && h.bead_id == id);
+        if !has_matching_hook {
+            return Err(format!(
+                "The pin for {from_req} changed. Refresh Beads first."
+            ));
+        }
+    }
+
+    if reject_target_conflict {
+        if let Some((_, other)) = hooks
+            .iter()
+            .find(|(k, h)| k.eq_ignore_ascii_case(&to_norm) && h.bead_id != id)
+        {
+            return Err(format!(
+                "{to_norm} is already pinned to {}. Unpin it before switching.",
+                other.bead_id
+            ));
+        }
+    }
+
+    let bead_idx = beads
+        .iter()
+        .position(|b| b.id == id)
+        .ok_or_else(|| format!("Bead `{id}` not found."))?;
+    if beads[bead_idx].status == BeadStatus::Closed {
+        return Err(format!("Cannot hand off closed bead `{id}`."));
+    }
+
+    if require_from_hook {
+        let from_req = from_opt.as_deref().unwrap_or("");
+        if let Some(owner) = beads[bead_idx].assignee.as_deref() {
+            if !owner.eq_ignore_ascii_case(from_req) && !owner.eq_ignore_ascii_case(&to_norm) {
+                return Err(format!("{id} belongs to {owner}."));
+            }
+        }
+        if from_req == to_norm {
+            return Ok(beads[bead_idx].clone());
+        }
+    }
+
+    let prev_assignee = beads[bead_idx]
+        .assignee
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let prev_hook_from_agent = from_opt.as_deref().and_then(|f| {
+        hooks
+            .iter()
+            .find(|(k, h)| k.eq_ignore_ascii_case(f) && h.bead_id == id)
+            .map(|(_, h)| h.clone())
+    });
+    let prev_hook_any = prev_hook_from_agent.or_else(|| {
+        hooks
+            .values()
+            .find(|h| h.bead_id == id)
+            .cloned()
+    });
+
+    let from_norm = from_opt
+        .or_else(|| prev_assignee.clone())
+        .or_else(|| prev_hook_any.as_ref().map(|h| h.agent.trim().to_ascii_lowercase()))
+        .unwrap_or_else(|| "user".to_string());
+
+    let from_role = prev_hook_any
+        .as_ref()
+        .map(|h| h.role.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            agents
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&from_norm))
+                .map(|(_, a)| a.role.trim().to_string())
+                .filter(|r| !r.is_empty())
+        })
+        .unwrap_or_else(|| {
+            if from_norm == "user" {
+                "user".to_string()
+            } else {
+                derive_gas_town_role(&from_norm)
+            }
+        });
+
+    let derived_to_role = to_role
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| derive_gas_town_role(&to_norm));
+
+    let clean_note = handoff_note.trim();
+    let effective_note = if !clean_note.is_empty() {
+        clean_note.to_string()
+    } else {
+        prev_hook_any
+            .as_ref()
+            .map(|h| h.handoff_note.trim().to_string())
+            .unwrap_or_default()
+    };
+    let clean_reason = reason.trim().to_string();
+    let now = now_iso();
+
+    let original_hooks = hooks.clone();
+    let mut removed_hook_agents: Vec<String> = hooks
+        .iter()
+        .filter(|(_, h)| h.bead_id == id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    hooks.retain(|_, h| h.bead_id != id);
+
+    if pin_target {
+        // Remove any prior differently-cased key for `to_norm`
+        hooks.retain(|k, _| !k.eq_ignore_ascii_case(&to_norm));
+        hooks.insert(
+            to_norm.clone(),
+            AgentHook {
+                agent: to_norm.clone(),
+                bead_id: id.to_string(),
+                role: derived_to_role.clone(),
+                branch: prev_hook_any.as_ref().and_then(|h| h.branch.clone()),
+                worktree: prev_hook_any.as_ref().and_then(|h| h.worktree.clone()),
+                handoff_note: effective_note.clone(),
+                handed_off_from: Some(from_norm.clone()),
+                pinned_at: now.clone(),
+            },
+        );
+    }
+
+    let bead_title = beads[bead_idx].title.clone();
+    let updated_bead = {
+        let bead = &mut beads[bead_idx];
+        let should_assign = !preserve_unclaimed || bead.assignee.is_some();
+        if should_assign {
+            bead.assignee = Some(to_norm.clone());
+            bead.status = if pin_target {
+                BeadStatus::InProgress
+            } else {
+                BeadStatus::Open
+            };
+        }
+        bead.handoffs.push(HandoffRecord {
+            from: from_norm.clone(),
+            to: to_norm.clone(),
+            from_role,
+            to_role: derived_to_role.clone(),
+            reason: clean_reason.clone(),
+            note: effective_note.clone(),
+            at: now.clone(),
+        });
+        let audit_note = if !effective_note.is_empty() {
+            format!("[{now}] Handoff {from_norm} -> {to_norm}: {effective_note}")
+        } else if !clean_reason.is_empty() {
+            format!("[{now}] Handoff {from_norm} -> {to_norm} ({clean_reason})")
+        } else {
+            format!("[{now}] Handoff {from_norm} -> {to_norm}")
+        };
+        bead.notes.push(audit_note);
+        bead.updated_at = now.clone();
+        bead.clone()
+    };
+
+    write_hooks_unlocked(workspace, &hooks)?;
+    if let Err(err) = write_beads_unlocked(workspace, &mut beads) {
+        write_hooks_unlocked(workspace, &original_hooks)
+            .map_err(|rollback| format!("{err}. Hook rollback failed: {rollback}"))?;
+        return Err(err);
+    }
+
+    if send_mail {
+        let mut msgs = read_mail_unlocked(workspace)?;
+        let id_hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let body = if !effective_note.is_empty() {
+            effective_note.clone()
+        } else if !clean_reason.is_empty() {
+            format!("Handed off `{id}` ({bead_title}) [{clean_reason}].")
+        } else {
+            format!("Handed off `{id}` ({bead_title}).")
+        };
+        msgs.push(MailMessage {
+            id: format!("mail-{id_hex}"),
+            from: from_norm.clone(),
+            to: to_norm.clone(),
+            subject: format!("Handoff: {id}"),
+            body,
+            bead_id: Some(id.to_string()),
+            acked: false,
+            created_at: now.clone(),
+        });
+        let _ = write_mail_unlocked(workspace, &mut msgs);
+    }
+
+    if from_norm != to_norm && from_norm != "user" {
+        removed_hook_agents.push(from_norm.clone());
+    }
+    if let Some(pa) = prev_assignee.filter(|pa| pa != &to_norm) {
+        removed_hook_agents.push(pa);
+    }
+    clear_agents_for_bead_unlocked(workspace, id, None, &removed_hook_agents);
+    if pin_target {
+        touch_agent_unlocked(
+            workspace,
+            &to_norm,
+            Some(&derived_to_role),
+            "working",
+            Some(Some(id.to_string())),
+            false,
+        );
+    } else if let Ok(mut next_agents) = read_agents_unlocked(workspace) {
+        // Ensure target agent exists in roster without clobbering unrelated active work.
+        let entry = next_agents
+            .entry(to_norm.clone())
+            .or_insert_with(|| AgentIdentity {
+                name: to_norm.clone(),
+                role: derived_to_role.clone(),
+                status: "idle".to_string(),
+                active_bead: None,
+                completed_count: 0,
+                last_seen_at: now.clone(),
+            });
+        entry.role = derived_to_role;
+        if entry.active_bead.as_deref() == Some(id) {
+            entry.active_bead = None;
+            entry.status = "idle".to_string();
+        }
+        entry.last_seen_at = now;
+        let _ = write_agents_unlocked(workspace, &next_agents);
+    }
+
+    Ok(updated_bead)
+}
+
+/// First-class atomic Gas Town / Beads handoff primitive.
+/// Transfers ownership, records structured handoff lineage & audit note, updates GUPP hooks,
+/// optionally sends Gas Town mail to the receiving agent, updates the roster, and rebuilds cache.
+#[allow(clippy::too_many_arguments)]
+pub fn handoff_bead(
+    workspace: &Path,
+    id: &str,
+    from_agent: Option<&str>,
+    to_agent: &str,
+    to_role: Option<&str>,
+    handoff_note: &str,
+    reason: &str,
+    pin_target: bool,
+    send_mail: bool,
+) -> Result<Bead, String> {
+    handoff_bead_inner(
+        workspace,
+        id,
+        from_agent,
+        to_agent,
+        to_role,
+        handoff_note,
+        reason,
+        pin_target,
+        send_mail,
+        false,
+        false,
+        false,
+    )
+}
+
 /// Transfer only the pin that the caller saw, without stealing a different
 /// task from the destination agent. A pin without a claim stays unclaimed.
 pub fn handoff_chat_bead(workspace: &Path, id: &str, from: &str, to: &str) -> Result<(), String> {
+    handoff_chat_bead_with_note(workspace, id, from, to, "")
+}
+
+/// Transfer a chat-pinned bead with an optional handoff note, preserving conflict checks
+/// and unclaimed pin semantics while recording full handoff lineage.
+pub fn handoff_chat_bead_with_note(
+    workspace: &Path,
+    id: &str,
+    from: &str,
+    to: &str,
+    note: &str,
+) -> Result<(), String> {
     if from.trim().is_empty() || to.trim().is_empty() {
         return Err("Missing agent identity.".into());
     }
-    let _guard = store_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut hooks = read_hooks_unlocked(workspace)?;
-    let mut hook = hooks
-        .get(from)
-        .filter(|h| h.bead_id == id)
-        .cloned()
-        .ok_or_else(|| format!("The pin for {from} changed. Refresh Beads first."))?;
-    if let Some(other) = hooks.get(to).filter(|h| h.bead_id != id) {
-        return Err(format!(
-            "{to} is already pinned to {}. Unpin it before switching.",
-            other.bead_id
-        ));
-    }
-    let mut beads = read_beads_unlocked(workspace)?;
-    let bead = beads
-        .iter_mut()
-        .find(|b| b.id == id)
-        .ok_or_else(|| format!("Missing bead {id}."))?;
-    if bead.status == BeadStatus::Closed {
-        return Err(format!("{id} is closed."));
-    }
-    if let Some(owner) = bead.assignee.as_deref() {
-        if owner != from && owner != to {
-            return Err(format!("{id} belongs to {owner}."));
-        }
-    }
-    if from == to {
-        return Ok(());
-    }
-    let original = hooks.clone();
-    hook.agent = to.to_owned();
-    hook.pinned_at = now_iso();
-    hooks.remove(from);
-    hooks.insert(to.to_owned(), hook.clone());
-    write_hooks_unlocked(workspace, &hooks)?;
-    if bead.assignee.as_deref() == Some(from) {
-        bead.assignee = Some(to.to_owned());
-        bead.updated_at = now_iso();
-        if let Err(err) = write_beads_unlocked(workspace, &mut beads) {
-            write_hooks_unlocked(workspace, &original)
-                .map_err(|rollback| format!("{err}. Hook rollback failed: {rollback}"))?;
-            return Err(err);
-        }
-    }
-    touch_agent_unlocked(workspace, from, None, "idle", Some(None), false);
-    touch_agent_unlocked(
+    let send_mail = !note.trim().is_empty();
+    handoff_bead_inner(
         workspace,
+        id,
+        Some(from),
         to,
-        Some(&hook.role),
-        "working",
-        Some(Some(id.to_owned())),
-        false,
-    );
-    Ok(())
+        None,
+        note,
+        "chat_handoff",
+        true,
+        send_mail,
+        true,
+        true,
+        true,
+    )
+    .map(|_| ())
 }
 
 /// Gas Town GUPP Hook: pin a bead + optional branch/worktree/handoff note to an agent identity.
@@ -1466,14 +1784,36 @@ pub fn pin_hook(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     ensure_initialized_unlocked(workspace, None)?;
     let beads = read_beads_unlocked(workspace)?;
-    if !beads.iter().any(|b| b.id == bead_id) {
-        return Err(format!("Cannot pin hook: bead `{bead_id}` not found."));
+    let bead = beads
+        .iter()
+        .find(|b| b.id == bead_id)
+        .ok_or_else(|| format!("Cannot pin hook: bead `{bead_id}` not found."))?;
+    if bead.status == BeadStatus::Closed {
+        return Err(format!(
+            "Cannot pin hook: bead `{bead_id}` is already closed."
+        ));
+    }
+    if bead.status == BeadStatus::InProgress
+        && bead
+            .assignee
+            .as_deref()
+            .is_some_and(|owner| !owner.eq_ignore_ascii_case(agent))
+    {
+        return Err(format!(
+            "Cannot pin hook: bead `{bead_id}` is already claimed by `{}`.",
+            bead.assignee.as_deref().unwrap_or("unknown")
+        ));
     }
     let mut hooks = read_hooks_unlocked(workspace)?;
+    let resolved_role = role
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_gas_town_role(agent));
     let hook = AgentHook {
         agent: agent.to_string(),
         bead_id: bead_id.to_string(),
-        role: role.unwrap_or("polecat").trim().to_string(),
+        role: resolved_role,
         branch: branch
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1483,6 +1823,7 @@ pub fn pin_hook(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         handoff_note: handoff_note.unwrap_or("").trim().to_string(),
+        handed_off_from: None,
         pinned_at: now_iso(),
     };
     hooks.insert(agent.to_string(), hook.clone());
@@ -1498,15 +1839,33 @@ pub fn pin_hook(
     Ok(hook)
 }
 
-/// Check an agent's Gas Town GUPP hook (returns the hook + pinned bead if present).
+/// Check an agent's Gas Town GUPP hook (returns the hook + pinned bead if present and active;
+/// flags stale hooks pointing to missing or closed beads).
 pub fn check_hook(workspace: &Path, agent: &str) -> Result<Value, String> {
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let hooks = read_hooks_unlocked(workspace)?;
     let beads = read_beads_unlocked(workspace)?;
-    if let Some(hook) = hooks.get(agent.trim()) {
+    let clean = agent.trim();
+    let hook_opt = hooks.get(clean).or_else(|| {
+        hooks
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(clean))
+            .map(|(_, v)| v)
+    });
+    if let Some(hook) = hook_opt {
         let bead = beads.iter().find(|b| b.id == hook.bead_id);
+        let is_stale = bead.is_none() || bead.is_some_and(|b| b.status == BeadStatus::Closed);
+        if is_stale {
+            return Ok(json!({
+                "has_work": false,
+                "stale": true,
+                "agent": clean,
+                "stale_hook": hook,
+                "bead": bead,
+            }));
+        }
         Ok(json!({
             "has_work": true,
             "gupp_directive": "GUPP: Work is pinned on your hook — resume and execute it before taking new tasks.",
@@ -1516,7 +1875,7 @@ pub fn check_hook(workspace: &Path, agent: &str) -> Result<Value, String> {
     } else {
         Ok(json!({
             "has_work": false,
-            "agent": agent.trim(),
+            "agent": clean,
         }))
     }
 }
@@ -1869,42 +2228,39 @@ pub fn compact_closed(workspace: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Generate a compact (~250-400 token) session-start briefing (`bd prime`) for a waking AI agent:
-/// active GUPP hook (highest priority!), top ready queue, active convoys/epics, and durable memories.
-pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
-    let _guard = store_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let beads = read_beads_unlocked(workspace)?;
-    ensure_cache_hydrated(workspace, &beads);
-    let hooks = read_hooks_unlocked(workspace)?;
-    let memories = read_memories_unlocked(workspace)?;
-    let mail = read_mail_unlocked(workspace)?;
-
+fn build_prime_from_loaded(
+    workspace: &Path,
+    agent: Option<&str>,
+    beads: &[Bead],
+    hooks: &BTreeMap<String, AgentHook>,
+    memories: &[MemoryEntry],
+    mail: &[MailMessage],
+) -> Value {
     let by_id: HashMap<&str, &Bead> = beads.iter().map(|b| (b.id.as_str(), b)).collect();
     let mut open_count = 0usize;
     let mut in_progress_count = 0usize;
+    let mut blocked_count = 0usize;
     let mut closed_count = 0usize;
     let mut ready_list: Vec<&Bead> = Vec::new();
     let mut convoys: Vec<Value> = Vec::new();
 
-    for b in &beads {
+    for b in beads {
         match b.status {
             BeadStatus::Open => {
                 open_count += 1;
                 if active_blockers(b, &by_id).is_empty() {
-                    ready_list.push(b);
+                    if !is_container_kind(&b.kind) {
+                        ready_list.push(b);
+                    }
+                } else {
+                    blocked_count += 1;
                 }
             }
             BeadStatus::InProgress => in_progress_count += 1,
             BeadStatus::Closed => closed_count += 1,
-            BeadStatus::Blocked => {}
+            BeadStatus::Blocked => blocked_count += 1,
         }
-        if matches!(
-            b.kind,
-            BeadKind::Convoy | BeadKind::Epic | BeadKind::Molecule
-        ) && b.status != BeadStatus::Closed
-        {
+        if is_container_kind(&b.kind) && b.status != BeadStatus::Closed {
             let kids: Vec<&Bead> = beads
                 .iter()
                 .filter(|c| c.parent_id.as_deref() == Some(b.id.as_str()))
@@ -1928,6 +2284,7 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
             .cmp(&b.priority)
             .then_with(|| a.created_at.cmp(&b.created_at))
     });
+    let ready_total = ready_list.len();
     let top_ready: Vec<Value> = ready_list
         .into_iter()
         .take(8)
@@ -1942,10 +2299,24 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
         })
         .collect();
 
+    let is_live_hook = |h: &AgentHook| {
+        by_id
+            .get(h.bead_id.as_str())
+            .is_some_and(|b| b.status != BeadStatus::Closed)
+    };
+
     let active_hook = agent
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .and_then(|a| hooks.get(a))
+        .and_then(|a| {
+            hooks.get(a).or_else(|| {
+                hooks
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(a))
+                    .map(|(_, v)| v)
+            })
+        })
+        .filter(|h| is_live_hook(h))
         .map(|h| {
             let pinned_bead = by_id.get(h.bead_id.as_str()).copied();
             json!({
@@ -1962,7 +2333,8 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
             })
         });
 
-    let all_hooks: Vec<&AgentHook> = hooks.values().collect();
+    let live_hooks: Vec<&AgentHook> = hooks.values().filter(|h| is_live_hook(h)).collect();
+    let stale_hooks_count = hooks.len().saturating_sub(live_hooks.len());
     let mem_compact: Vec<Value> = memories
         .iter()
         .take(12)
@@ -1970,7 +2342,7 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
         .collect();
 
     let mut labels = BTreeSet::new();
-    for b in &beads {
+    for b in beads {
         for l in &b.labels {
             labels.insert(l.clone());
         }
@@ -1999,7 +2371,7 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
         })
         .collect();
 
-    Ok(json!({
+    json!({
         "ok": true,
         "initialized": beads_dir(workspace).is_dir(),
         "agent": agent_clean,
@@ -2007,20 +2379,118 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
             "total": beads.len(),
             "open": open_count,
             "in_progress": in_progress_count,
+            "blocked": blocked_count,
             "closed": closed_count,
-            "ready": top_ready.len(),
-            "hooks": all_hooks.len(),
+            "ready": ready_total,
+            "hooks": live_hooks.len(),
+            "stale_hooks": stale_hooks_count,
             "memories": memories.len(),
             "unread_mail": unread_mail_count,
         },
         "active_hook": active_hook,
-        "hooks": all_hooks,
+        "hooks": live_hooks,
         "unread_mail": compact_unread_mail,
         "ready": top_ready,
         "convoys": convoys,
         "memories": mem_compact,
         "labels": labels,
+    })
+}
+
+/// Generate a compact (~250-400 token) session-start briefing (`bd prime`) for a waking AI agent:
+/// active GUPP hook (highest priority!), top ready queue, active convoys/epics, and durable memories.
+pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let beads = read_beads_unlocked(workspace)?;
+    ensure_cache_hydrated(workspace, &beads);
+    let hooks = read_hooks_unlocked(workspace)?;
+    let memories = read_memories_unlocked(workspace)?;
+    let mail = read_mail_unlocked(workspace)?;
+    Ok(build_prime_from_loaded(
+        workspace, agent, &beads, &hooks, &memories, &mail,
+    ))
+}
+
+/// Single-lock snapshot returning `{ prime, beads, ready, hooks, mail, agents, memories }`
+/// in ONE disk read per store file.
+pub fn snapshot(workspace: &Path) -> Result<Value, String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let beads = read_beads_unlocked(workspace)?;
+    ensure_cache_hydrated(workspace, &beads);
+    let hooks = read_hooks_unlocked(workspace)?;
+    let mail = read_mail_unlocked(workspace)?;
+    let agents = read_agents_unlocked(workspace)?;
+    let memories = read_memories_unlocked(workspace)?;
+
+    let prime_val = build_prime_from_loaded(workspace, None, &beads, &hooks, &memories, &mail);
+
+    let mut beads_sorted = beads.clone();
+    beads_sorted.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+
+    let by_id: HashMap<&str, &Bead> = beads.iter().map(|b| (b.id.as_str(), b)).collect();
+    let mut ready: Vec<Bead> = beads
+        .iter()
+        .filter(|b| b.status == BeadStatus::Open)
+        .filter(|b| active_blockers(b, &by_id).is_empty())
+        .cloned()
+        .collect();
+    ready.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+    if ready.len() > 50 {
+        ready.truncate(50);
+    }
+
+    let hooks_vec: Vec<AgentHook> = hooks.into_values().collect();
+    let agents_vec: Vec<AgentIdentity> = agents.into_values().collect();
+
+    Ok(json!({
+        "prime": prime_val,
+        "beads": beads_sorted,
+        "ready": ready,
+        "hooks": hooks_vec,
+        "mail": mail,
+        "agents": agents_vec,
+        "memories": memories,
     }))
+}
+
+/// Atomically add a single normalized label to a bead if not already present.
+pub(crate) fn add_label(workspace: &Path, bead_id: &str, label: &str) -> Result<Bead, String> {
+    let norm = label.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err("Label cannot be empty.".into());
+    }
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut beads = read_beads_unlocked(workspace)?;
+    let now = now_iso();
+    let updated = {
+        let bead = beads
+            .iter_mut()
+            .find(|b| b.id == bead_id)
+            .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+        if !bead.labels.contains(&norm) {
+            bead.labels.push(norm);
+            bead.labels.sort();
+            bead.labels.dedup();
+            bead.updated_at = now;
+        }
+        bead.clone()
+    };
+    write_beads_unlocked(workspace, &mut beads)?;
+    Ok(updated)
 }
 
 /// Update editable fields on an existing bead.
@@ -2044,11 +2514,14 @@ pub fn update_bead(
         }
     }
     let now = now_iso();
-    let updated = {
+    let (updated, prev_assignee, transitioned_to_closed) = {
         let bead = beads
             .iter_mut()
             .find(|b| b.id == bead_id)
             .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
+        let was_closed = bead.status == BeadStatus::Closed;
+        let prev_assignee = bead.assignee.clone();
+        let mut transitioned_to_closed = false;
         if let Some(title) = input.title {
             let trimmed = title.trim().to_string();
             if trimmed.is_empty() || trimmed.chars().count() > 200 {
@@ -2060,6 +2533,16 @@ pub fn update_bead(
             bead.description = desc.trim().to_string();
         }
         if let Some(status) = input.status {
+            if status == BeadStatus::Closed {
+                if !was_closed {
+                    transitioned_to_closed = true;
+                }
+                if bead.closed_at.is_none() {
+                    bead.closed_at = Some(now.clone());
+                }
+            } else if was_closed {
+                bead.closed_at = None;
+            }
             bead.status = status;
         }
         if let Some(prio) = input.priority {
@@ -2083,14 +2566,35 @@ pub fn update_bead(
             }
         }
         bead.updated_at = now;
-        bead.clone()
+        (bead.clone(), prev_assignee, transitioned_to_closed)
     };
     write_beads_unlocked(workspace, &mut beads)?;
+
+    if transitioned_to_closed {
+        let mut hooks = read_hooks_unlocked(workspace)?;
+        let removed_hook_agents: Vec<String> = hooks
+            .iter()
+            .filter(|(_, h)| h.bead_id == bead_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !removed_hook_agents.is_empty() {
+            hooks.retain(|_, h| h.bead_id != bead_id);
+            let _ = write_hooks_unlocked(workspace, &hooks);
+        }
+        clear_agents_for_bead_unlocked(
+            workspace,
+            bead_id,
+            prev_assignee.as_deref(),
+            &removed_hook_agents,
+        );
+    }
+
     Ok(updated)
 }
 
 /// Set or clear a bead's target `assignee` without changing its `status`
 /// (e.g. Muse pre-assigning an open bead to `antigravity` or `codex`).
+/// Clears stale old-owner GUPP hooks if reassigning an `InProgress` bead.
 pub fn assign_bead(
     workspace: &Path,
     bead_id: &str,
@@ -2101,19 +2605,70 @@ pub fn assign_bead(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut beads = read_beads_unlocked(workspace)?;
     let now = now_iso();
-    let updated = {
+    let next_assignee = assignee
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let (updated, clear_old_hook_owner) = {
         let bead = beads
             .iter_mut()
             .find(|b| b.id == bead_id)
             .ok_or_else(|| format!("Bead `{bead_id}` not found."))?;
-        bead.assignee = assignee
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
+        let was_in_progress = bead.status == BeadStatus::InProgress;
+        let prev_assignee = bead.assignee.clone();
+        let owner_changed = prev_assignee
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            != next_assignee;
+        bead.assignee = next_assignee.clone();
         bead.updated_at = now;
-        bead.clone()
+        (
+            bead.clone(),
+            if was_in_progress && owner_changed {
+                prev_assignee
+            } else {
+                None
+            },
+        )
     };
     write_beads_unlocked(workspace, &mut beads)?;
+
+    if clear_old_hook_owner.is_some()
+        || (updated.status == BeadStatus::InProgress && next_assignee.is_none())
+    {
+        let mut hooks = read_hooks_unlocked(workspace)?;
+        let mut removed_hook_agents: Vec<String> = hooks
+            .iter()
+            .filter(|(k, h)| {
+                h.bead_id == bead_id
+                    && next_assignee
+                        .as_deref()
+                        .is_none_or(|next| !k.eq_ignore_ascii_case(next))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !removed_hook_agents.is_empty() {
+            hooks.retain(|k, h| {
+                !(h.bead_id == bead_id
+                    && next_assignee
+                        .as_deref()
+                        .is_none_or(|next| !k.eq_ignore_ascii_case(next)))
+            });
+            let _ = write_hooks_unlocked(workspace, &hooks);
+        }
+        if let Some(old_owner) = clear_old_hook_owner {
+            if !removed_hook_agents
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&old_owner))
+            {
+                removed_hook_agents.push(old_owner);
+            }
+        }
+        if !removed_hook_agents.is_empty() {
+            clear_agents_for_bead_unlocked(workspace, bead_id, None, &removed_hook_agents);
+        }
+    }
+
     Ok(updated)
 }
 
@@ -2393,6 +2948,11 @@ pub fn reconcile_jsonl(workspace: &Path) -> Result<Value, String> {
                 for note in loser.notes {
                     if !winner.notes.contains(&note) {
                         winner.notes.push(note);
+                    }
+                }
+                for handoff in loser.handoffs {
+                    if !winner.handoffs.contains(&handoff) {
+                        winner.handoffs.push(handoff);
                     }
                 }
                 *existing = winner;
@@ -3153,6 +3713,251 @@ mod tests {
             .as_array()
             .expect("empty array")
             .is_empty());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn handoff_bead_records_lineage_derives_role_sends_mail_and_syncs_hooks() {
+        let ws = temp_workspace("handoff_full");
+        init(&ws, Some("vb")).unwrap();
+        let b = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Refactor auth pipeline".into(),
+                description: "Move token validation".into(),
+                kind: BeadKind::Task,
+                priority: 1,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+
+        claim_bead(&ws, &b.id, "muse").unwrap();
+        pin_hook(
+            &ws,
+            "muse",
+            &b.id,
+            Some("mayor"),
+            Some("feat/auth"),
+            Some("/tmp/wt-auth"),
+            Some("Initial spec"),
+        )
+        .unwrap();
+
+        // Handoff from muse (mayor) -> codex (should derive "architect", NOT copy "mayor")
+        let handed = handoff_bead(
+            &ws,
+            &b.id,
+            Some("Muse"),
+            "Codex",
+            None,
+            "Needs security review on JWT rotation",
+            "specialist_review",
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(handed.assignee.as_deref(), Some("codex"));
+        assert_eq!(handed.status, BeadStatus::InProgress);
+        assert_eq!(handed.handoffs.len(), 1);
+        assert_eq!(handed.handoffs[0].from, "muse");
+        assert_eq!(handed.handoffs[0].to, "codex");
+        assert_eq!(handed.handoffs[0].from_role, "mayor");
+        assert_eq!(handed.handoffs[0].to_role, "architect");
+        assert_eq!(handed.handoffs[0].reason, "specialist_review");
+        assert_eq!(
+            handed.handoffs[0].note,
+            "Needs security review on JWT rotation"
+        );
+        assert!(handed
+            .notes
+            .iter()
+            .any(|n| n.contains("Handoff muse -> codex: Needs security review on JWT rotation")));
+
+        // Muse hook cleared, codex hook pinned with handed_off_from + preserved branch/worktree + derived role
+        assert_eq!(check_hook(&ws, "muse").unwrap()["has_work"], false);
+        let codex_hook = check_hook(&ws, "codex").unwrap();
+        assert_eq!(codex_hook["has_work"], true);
+        assert_eq!(codex_hook["hook"]["role"], "architect");
+        assert_eq!(codex_hook["hook"]["handed_off_from"], "muse");
+        assert_eq!(codex_hook["hook"]["branch"], "feat/auth");
+        assert_eq!(codex_hook["hook"]["worktree"], "/tmp/wt-auth");
+
+        // Mail delivered to codex
+        let inbox = read_mail(&ws, Some("codex"), true).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].subject, format!("Handoff: {}", b.id));
+        assert_eq!(inbox[0].from, "muse");
+
+        // Handoff to queue (pin_target = false) sets status Open and clears hook
+        let queued = handoff_bead(
+            &ws,
+            &b.id,
+            Some("codex"),
+            "antigravity",
+            None,
+            "Ready for implementation",
+            "queue_handoff",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(queued.status, BeadStatus::Open);
+        assert_eq!(queued.assignee.as_deref(), Some("antigravity"));
+        assert_eq!(queued.handoffs.len(), 2);
+        assert_eq!(queued.handoffs[1].to_role, "polecat");
+        assert_eq!(check_hook(&ws, "codex").unwrap()["has_work"], false);
+        assert_eq!(check_hook(&ws, "antigravity").unwrap()["has_work"], false);
+
+        // Closed bead cannot be handed off
+        close_bead(&ws, &b.id, Some("Done"), false).unwrap();
+        assert!(handoff_bead(
+            &ws,
+            &b.id,
+            Some("antigravity"),
+            "muse",
+            None,
+            "nope",
+            "test",
+            true,
+            false,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hardening_pin_check_update_assign_prime_counts_and_snapshot() {
+        let ws = temp_workspace("hardening");
+        init(&ws, Some("vb")).unwrap();
+
+        // Container beads should not inflate prime ready_list
+        let epic = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Big Epic".into(),
+                description: String::new(),
+                kind: BeadKind::Epic,
+                priority: 1,
+                parent_id: None,
+                labels: vec![],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+
+        // Create 10 ready tasks so ready_total (10) > top_ready (8)
+        let mut task_ids = Vec::new();
+        for i in 0..10 {
+            let t = create_bead(
+                &ws,
+                CreateBeadInput {
+                    title: format!("Task {i}"),
+                    description: String::new(),
+                    kind: BeadKind::Task,
+                    priority: 2,
+                    parent_id: Some(epic.id.clone()),
+                    labels: vec![],
+                    blocked_by: vec![],
+                },
+            )
+            .unwrap();
+            task_ids.push(t.id);
+        }
+
+        // Create 1 blocked task (blocked by task_ids[0])
+        let blocked = create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Blocked downstream".into(),
+                description: String::new(),
+                kind: BeadKind::Task,
+                priority: 2,
+                parent_id: Some(epic.id.clone()),
+                labels: vec![],
+                blocked_by: vec![task_ids[0].clone()],
+            },
+        )
+        .unwrap();
+
+        let p = prime(&ws, None).unwrap();
+        assert_eq!(p["counts"]["ready"], 10);
+        assert_eq!(p["ready"].as_array().unwrap().len(), 8);
+        assert_eq!(p["counts"]["blocked"], 1);
+        assert!(p["ready"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] != epic.id));
+
+        // Claim task 0 by antigravity -> codex cannot pin_hook on it
+        claim_bead(&ws, &task_ids[0], "antigravity").unwrap();
+        assert!(pin_hook(&ws, "codex", &task_ids[0], None, None, None, None).is_err());
+        pin_hook(&ws, "antigravity", &task_ids[0], None, None, None, None).unwrap();
+
+        // Reassigning InProgress bead clears stale old-owner hook
+        assign_bead(&ws, &task_ids[0], Some("codex")).unwrap();
+        assert_eq!(check_hook(&ws, "antigravity").unwrap()["has_work"], false);
+
+        // Pin codex and close via update_bead -> sets closed_at and clears hooks
+        pin_hook(&ws, "codex", &task_ids[0], None, None, None, None).unwrap();
+        let closed = update_bead(
+            &ws,
+            &task_ids[0],
+            UpdateBeadInput {
+                status: Some(BeadStatus::Closed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(closed.closed_at.is_some());
+        assert_eq!(check_hook(&ws, "codex").unwrap()["has_work"], false);
+
+        // Cannot pin_hook on closed bead
+        assert!(pin_hook(&ws, "codex", &task_ids[0], None, None, None, None).is_err());
+
+        // Manually inject a stale hook pointing to a closed bead -> check_hook & prime ignore it
+        let mut raw_hooks = BTreeMap::new();
+        raw_hooks.insert(
+            "ghost".to_string(),
+            AgentHook {
+                agent: "ghost".to_string(),
+                bead_id: task_ids[0].clone(),
+                role: "polecat".to_string(),
+                branch: None,
+                worktree: None,
+                handoff_note: String::new(),
+                handed_off_from: None,
+                pinned_at: now_iso(),
+            },
+        );
+        write_hooks_unlocked(&ws, &raw_hooks).unwrap();
+        let chk = check_hook(&ws, "ghost").unwrap();
+        assert_eq!(chk["has_work"], false);
+        assert_eq!(chk["stale"], true);
+        let p_ghost = prime(&ws, Some("ghost")).unwrap();
+        assert!(p_ghost["active_hook"].is_null());
+        assert_eq!(p_ghost["counts"]["hooks"], 0);
+        assert_eq!(p_ghost["counts"]["stale_hooks"], 1);
+
+        // Single-lock snapshot returns all expected keys
+        let snap = snapshot(&ws).unwrap();
+        assert!(snap["prime"].is_object());
+        assert!(snap["beads"].is_array());
+        assert!(snap["ready"].is_array());
+        assert!(snap["hooks"].is_array());
+        assert!(snap["mail"].is_array());
+        assert!(snap["agents"].is_array());
+        assert!(snap["memories"].is_array());
+        assert!(snap["beads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == blocked.id));
 
         let _ = fs::remove_dir_all(&ws);
     }

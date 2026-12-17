@@ -92,6 +92,26 @@ pub struct ConvoyWorkerView {
     pub last_line: String,
     pub summary: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub last_activity_at: String,
+    #[serde(default)]
+    pub is_silent: bool,
+    #[serde(default)]
+    pub active_tool: Option<String>,
+    #[serde(default)]
+    pub active_tool_detail: Option<String>,
+    #[serde(default)]
+    pub route_reason: String,
+    #[serde(default)]
+    pub parent_bead_id: Option<String>,
+    #[serde(default)]
+    pub handoff_kind: Option<String>,
+    #[serde(default)]
+    pub handed_off_from: Option<String>,
+    #[serde(default)]
+    pub handed_off_to: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,8 +134,38 @@ pub struct ConvoyRunView {
     pub completed_count: usize,
     pub failed_count: usize,
     pub active_count: usize,
+    #[serde(default)]
+    pub escalated_count: usize,
+    #[serde(default)]
+    pub handed_off_count: usize,
+    #[serde(default)]
+    pub last_activity_at: String,
     pub workers: Vec<ConvoyWorkerView>,
     pub waves: Vec<DagWaveView>,
+}
+
+#[derive(Clone, Debug)]
+struct EscalationContext {
+    from_agent: String,
+    from_provider: String,
+    prior_error: Option<String>,
+}
+
+struct WorkerDone {
+    bead_id: String,
+    agent_id: String,
+    ok: bool,
+    escalated: bool,
+}
+
+#[derive(Default)]
+struct WorkerActivityUpdate<'a> {
+    phase: Option<&'a str>,
+    last_line: Option<&'a str>,
+    is_silent: Option<bool>,
+    active_tool: Option<Option<&'a str>>,
+    active_tool_detail: Option<Option<&'a str>>,
+    immediate: bool,
 }
 
 struct RunRuntime {
@@ -124,6 +174,7 @@ struct RunRuntime {
     stop: Arc<AtomicBool>,
     inbox_revision: u64,
     worker_cancels: HashMap<String, Arc<AtomicBool>>,
+    escalated_beads: HashMap<String, EscalationContext>,
 }
 
 #[derive(Default)]
@@ -294,12 +345,41 @@ pub fn dag_waves_for_workspace_with_app(
     Ok(compute_dag_waves_with_policy(&all, convoy_id, &cfg))
 }
 
+fn clean_workspace_path(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
+        normalized = format!("//{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_owned();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+/// Canonical workspace key for convoy lookup and cross-event workspace matching.
+/// Strips Windows extended-length prefixes (`\\?\` / `//?/`), normalizes slashes,
+/// trims trailing slashes, and lowercases on Windows.
+pub fn normalize_workspace_key(path: &str) -> String {
+    let cleaned = clean_workspace_path(path);
+    #[cfg(windows)]
+    {
+        cleaned.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        cleaned
+    }
+}
+
 fn ws_key(workspace: &str) -> String {
-    workspace
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    normalize_workspace_key(workspace)
+}
+
+pub(crate) fn emit_beads_changed(app: &AppHandle, workspace: &str) {
+    let norm = normalize_workspace_key(workspace);
+    let _ = app.emit("beads-changed", norm);
 }
 
 fn emit_convoy_update(app: &AppHandle, view: &ConvoyRunView) {
@@ -469,9 +549,10 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
 
     let waves = dag_waves_for_workspace_with_app(app, &ws, req.convoy_id.as_deref())?;
     let run_id = format!("convoy-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let started_at = Utc::now().to_rfc3339();
     let view = ConvoyRunView {
         run_id: run_id.clone(),
-        workspace: req.workspace.clone(),
+        workspace: clean_workspace_path(&req.workspace),
         convoy_id: req.convoy_id.clone().filter(|s| !s.trim().is_empty()),
         provider: provider_id,
         options: req.options,
@@ -480,11 +561,14 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
         isolate_worktrees: req.isolate_worktrees,
         auto_close: req.auto_close,
         status: "running".into(),
-        started_at: Utc::now().to_rfc3339(),
+        started_at: started_at.clone(),
         finished_at: None,
         completed_count: 0,
         failed_count: 0,
         active_count: 0,
+        escalated_count: 0,
+        handed_off_count: 0,
+        last_activity_at: started_at,
         waves,
         workers: Vec::new(),
     };
@@ -507,6 +591,7 @@ pub fn start(app: &AppHandle, req: ConvoyStartRequest) -> Result<ConvoyRunView, 
                 stop: Arc::clone(&stop),
                 inbox_revision: 0,
                 worker_cancels: HashMap::new(),
+                escalated_beads: HashMap::new(),
             },
         );
     }
@@ -552,68 +637,25 @@ fn run_scheduler_loop(
 ) {
     let mut active_beads: HashSet<String> = HashSet::new();
     let mut attempted_failed: HashSet<String> = HashSet::new();
-    let mut escalated_beads: HashSet<String> = HashSet::new();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<(String, bool, String, Option<String>)>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<WorkerDone>();
     let mut slot_seq = 0usize;
 
     loop {
         // Drain completed worker notifications first.
-        while let Ok((bead_id, ok, provider_used, _summary)) = done_rx.try_recv() {
-            active_beads.remove(&bead_id);
-            if !ok {
-                let cfg = beads_policy::current_config(&app);
-                let triad_on = runs
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&key).map(|rt| rt.view.triad_routing))
-                    .unwrap_or(false);
-                let can_escalate = !stop.load(Ordering::Relaxed)
-                    && triad_on
-                    && cfg.auto_escalate_to_specialist
-                    && !escalated_beads.contains(&bead_id)
-                    && provider_used != cfg.specialist_provider
-                    && parse_provider(&cfg.specialist_provider)
-                        .ok()
-                        .and_then(|p| p.resolve())
-                        .is_some();
-                if can_escalate {
-                    escalated_beads.insert(bead_id.clone());
-                    let _ = beads::assign_bead(&root_ws, &bead_id, Some(&cfg.specialist_provider));
-                    let _ = beads::add_note(
-                        &root_ws,
-                        &bead_id,
-                        &format!(
-                            "Auto-escalated from `{provider_used}` to specialist `{}`.",
-                            cfg.specialist_provider
-                        ),
-                    );
-                    let _ = beads::send_mail(
-                        &root_ws,
-                        "convoy-runner",
-                        &cfg.orchestrator_provider,
-                        &format!("Escalated {bead_id} to {}", cfg.specialist_provider),
-                        &format!(
-                            "Workhorse `{provider_used}` failed on bead `{bead_id}`. Automatically reassigned to specialist `{}` for retry.",
-                            cfg.specialist_provider
-                        ),
-                        Some(&bead_id),
-                    );
-                    if let Some(policy_state) = app.try_state::<BeadsPolicyState>() {
-                        policy_state.record_escalation(
-                            &app,
-                            &bead_id,
-                            &provider_used,
-                            &cfg.specialist_provider,
-                        );
-                    }
-                } else {
-                    attempted_failed.insert(bead_id.clone());
-                }
+        while let Ok(done) = done_rx.try_recv() {
+            active_beads.remove(&done.bead_id);
+            if !done.ok && !done.escalated {
+                attempted_failed.insert(done.bead_id.clone());
             }
             if let Ok(mut map) = runs.lock() {
                 if let Some(rt) = map.get_mut(&key) {
-                    rt.worker_cancels.remove(&bead_id);
-                    rt.view.active_count = active_beads.len();
+                    rt.worker_cancels.remove(&done.agent_id);
+                    rt.view.active_count = rt
+                        .view
+                        .workers
+                        .iter()
+                        .filter(|w| w.status == "running")
+                        .count();
                     if let Ok(waves) =
                         dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref())
                     {
@@ -634,7 +676,13 @@ fn run_scheduler_loop(
         }
 
         if !paused.load(Ordering::Relaxed) && active_beads.len() < max_parallel {
-            let revision = runs.lock().unwrap()[&key].inbox_revision;
+            let Some(revision) = runs
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).map(|rt| rt.inbox_revision))
+            else {
+                return;
+            };
             let (Ok(all_beads), Ok(ready)) = (
                 beads::list_beads(&root_ws, None, None, None),
                 beads::ready_beads(&root_ws, 0),
@@ -664,8 +712,12 @@ fn run_scheduler_loop(
 
             if candidates.is_empty() && active_beads.is_empty() {
                 // Serialize the final empty check with dashboard enqueue.
-                let mut map = runs.lock().unwrap();
-                let rt = map.get_mut(&key).unwrap();
+                let Ok(mut map) = runs.lock() else {
+                    return;
+                };
+                let Some(rt) = map.get_mut(&key) else {
+                    return;
+                };
                 if rt.inbox_revision != revision
                     || stop.load(Ordering::Relaxed)
                     || paused.load(Ordering::Relaxed)
@@ -702,8 +754,10 @@ fn run_scheduler_loop(
                         status = "queue error";
                     }
                 }
+                let now = Utc::now().to_rfc3339();
                 rt.view.status = status.into();
-                rt.view.finished_at = Some(Utc::now().to_rfc3339());
+                rt.view.finished_at = Some(now.clone());
+                rt.view.last_activity_at = now;
                 emit_convoy_update(&app, &rt.view);
                 return;
             }
@@ -717,19 +771,21 @@ fn run_scheduler_loop(
                 }
                 // Snapshot the route once per dispatch. Running workers keep
                 // their own provider and options even if the user switches.
-                let Some((triad_on, fallback_provider_id, fallback_options)) =
+                let Some((triad_on, fallback_provider_id, fallback_options, escalation_ctx)) =
                     runs.lock().ok().and_then(|map| {
                         map.get(&key).map(|rt| {
                             (
                                 rt.view.triad_routing,
                                 rt.view.provider.clone(),
                                 rt.view.options.clone(),
+                                rt.escalated_beads.get(&bead.id).cloned(),
                             )
                         })
                     })
                 else {
                     break;
                 };
+                let is_escalated = escalation_ctx.is_some();
                 let cfg = beads_policy::current_config(&app);
                 let (provider_id, options, role, route_reason) = if triad_on
                     || dispatch::is_chat(&bead)
@@ -741,7 +797,7 @@ fn run_scheduler_loop(
                         &fallback_provider_id,
                         &fallback_options,
                     );
-                    if dispatch::is_chat(&bead) && !escalated_beads.contains(&bead.id) {
+                    if dispatch::is_chat(&bead) && !is_escalated {
                         resolved.provider = cfg.orchestrator_provider.clone();
                         resolved.options = cfg.orchestrator_options.clone();
                         resolved.role = TriadRole::Orchestrator;
@@ -787,7 +843,6 @@ fn run_scheduler_loop(
                     attempted_failed.insert(bead.id.clone());
                     continue;
                 };
-                let is_escalated = escalated_beads.contains(&bead.id);
                 slot_seq += 1;
                 let agent_id = format!("{provider_id}-w{slot_seq}");
                 if let Err(e) = beads::claim_bead(&root_ws, &bead.id, &agent_id) {
@@ -816,7 +871,10 @@ fn run_scheduler_loop(
                             Some(p.to_string_lossy().into_owned()),
                         ),
                         Err(e) => {
-                            setup_error=Some(format!("Could not isolate {}: {e}. Check Git or change Worktrees in Beads Hub.",bead.id));
+                            setup_error = Some(format!(
+                                "Could not isolate {}: {e}. Check Git or change Worktrees in Beads Hub.",
+                                bead.id
+                            ));
                             (root_ws.clone(), None, None)
                         }
                     }
@@ -845,6 +903,35 @@ fn run_scheduler_loop(
                 } else {
                     role.as_str().to_owned()
                 };
+                let handoff_kind = if is_escalated {
+                    Some("escalation".to_owned())
+                } else if dispatch::is_peer(&bead) {
+                    if dispatch::peer_depth(&bead) <= 1 {
+                        Some("peer_ask".to_owned())
+                    } else {
+                        Some("peer_reply".to_owned())
+                    }
+                } else if dispatch::is_handoff(&bead) {
+                    if bead.title.starts_with("Reply ·") {
+                        Some("direct_reply".to_owned())
+                    } else {
+                        Some("delegation".to_owned())
+                    }
+                } else {
+                    None
+                };
+                let handed_off_from = if let Some(ref esc) = escalation_ctx {
+                    Some(esc.from_agent.clone())
+                } else if dispatch::is_peer(&bead) {
+                    dispatch::peer_from(&bead).map(str::to_owned)
+                } else if let Some(last_ho) = bead.handoffs.last() {
+                    Some(last_ho.from.clone())
+                } else if dispatch::is_handoff(&bead) {
+                    Some(cfg.orchestrator_provider.clone())
+                } else {
+                    None
+                };
+                let now = Utc::now().to_rfc3339();
                 let worker_view = ConvoyWorkerView {
                     bead_id: bead.id.clone(),
                     title: bead.title.clone(),
@@ -854,11 +941,21 @@ fn run_scheduler_loop(
                     branch: branch_opt.clone(),
                     worktree_path: wt_opt.clone(),
                     status: "running".into(),
-                    started_at: Utc::now().to_rfc3339(),
+                    started_at: now.clone(),
                     finished_at: None,
                     last_line: format!("Starting {} ({}) worker…", provider.label(), role.label()),
                     summary: None,
                     error: None,
+                    phase: "preparing".into(),
+                    last_activity_at: now.clone(),
+                    is_silent: false,
+                    active_tool: None,
+                    active_tool_detail: None,
+                    route_reason: route_reason.clone(),
+                    parent_bead_id: bead.parent_id.clone(),
+                    handoff_kind,
+                    handed_off_from,
+                    handed_off_to: None,
                 };
                 if let Ok(mut map) = runs.lock() {
                     if let Some(rt) = map.get_mut(&key) {
@@ -866,9 +963,15 @@ fn run_scheduler_loop(
                             cancel.store(true, Ordering::Relaxed);
                         }
                         rt.worker_cancels
-                            .insert(bead.id.clone(), Arc::clone(&cancel));
+                            .insert(agent_id.clone(), Arc::clone(&cancel));
                         rt.view.workers.push(worker_view);
-                        rt.view.active_count = active_beads.len();
+                        rt.view.active_count = rt
+                            .view
+                            .workers
+                            .iter()
+                            .filter(|w| w.status == "running")
+                            .count();
+                        rt.view.last_activity_at = now;
                         if let Ok(waves) =
                             dag_waves_for_workspace_with_app(&app, &root_ws, convoy_id.as_deref())
                         {
@@ -879,27 +982,25 @@ fn run_scheduler_loop(
                 }
 
                 if let Some(error) = setup_error {
-                    complete_worker(
+                    let _ = complete_worker(
                         &app,
                         &runs,
                         &key,
                         &root_ws,
                         &bead.id,
+                        &agent_id,
+                        &provider_id,
+                        dispatch::is_chat(&bead),
                         false,
                         None,
                         Some(error),
                         false,
+                        false,
+                        None,
                     );
                     // A provider switch cannot fix a missing worktree.
                     attempted_failed.insert(bead.id.clone());
                     active_beads.remove(&bead.id);
-                    if let Ok(mut map) = runs.lock() {
-                        if let Some(rt) = map.get_mut(&key) {
-                            rt.worker_cancels.remove(&bead.id);
-                            rt.view.active_count = active_beads.len();
-                            emit_convoy_update(&app, &rt.view);
-                        }
-                    }
                     continue;
                 }
                 let app_w = app.clone();
@@ -920,7 +1021,7 @@ fn run_scheduler_loop(
                         provider,
                         provider_id,
                         role,
-                        is_escalated,
+                        escalation_ctx,
                         orch_id,
                         options,
                         auto_close,
@@ -945,9 +1046,11 @@ fn finish_run(
 ) {
     if let Ok(mut map) = runs.lock() {
         if let Some(rt) = map.get_mut(key) {
+            let now = Utc::now().to_rfc3339();
             rt.view.status = status.to_owned();
             rt.view.active_count = 0;
-            rt.view.finished_at = Some(Utc::now().to_rfc3339());
+            rt.view.finished_at = Some(now.clone());
+            rt.view.last_activity_at = now;
             if let Ok(waves) = dag_waves_for_workspace_with_app(app, root_ws, convoy_id) {
                 rt.view.waves = waves;
             }
@@ -968,13 +1071,16 @@ fn run_convoy_worker(
     provider: Provider,
     provider_id: String,
     role: TriadRole,
-    is_escalated: bool,
+    escalation_ctx: Option<EscalationContext>,
     orchestrator_id: String,
     options: RunOptions,
     auto_close: bool,
     cancel: Arc<AtomicBool>,
-    done_tx: std::sync::mpsc::Sender<(String, bool, String, Option<String>)>,
+    done_tx: std::sync::mpsc::Sender<WorkerDone>,
 ) {
+    let is_escalated = escalation_ctx.is_some();
+    let is_chat = dispatch::is_chat(&bead);
+    let is_peer = dispatch::is_peer(&bead);
     let role_banner = match (role, is_escalated) {
         (TriadRole::Specialist, true) => {
             "ESCALATED SPECIALIST (Hard Choices / Asset Creation — previous workhorse attempt failed; resolve root cause decisively)"
@@ -999,8 +1105,30 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         exec_ws.display()
     );
 
+    if let Some(ref esc) = escalation_ctx {
+        prompt_text.push_str(&format!(
+            "\n\n<escalation-context>\nPrevious attempt by `{}` ({}) failed.",
+            esc.from_agent, esc.from_provider
+        ));
+        if let Some(ref err) = esc.prior_error {
+            let trimmed: String = err.trim().chars().take(600).collect();
+            if !trimmed.is_empty() {
+                prompt_text.push_str(&format!("\nPrior error: {trimmed}"));
+            }
+        }
+        if !bead.notes.is_empty() {
+            prompt_text.push_str("\nRecent bead notes:");
+            let start = bead.notes.len().saturating_sub(6);
+            for note in &bead.notes[start..] {
+                let snippet: String = note.chars().take(320).collect();
+                prompt_text.push_str(&format!("\n- {snippet}"));
+            }
+        }
+        prompt_text.push_str("\n</escalation-context>");
+    }
+
     dispatch::prepare(&root_ws, &bead, &mut prompt_text);
-    if dispatch::is_chat(&bead) {
+    if is_chat {
         if let Ok(map) = runs.lock() {
             if let Some(rt) = map.get(&key) {
                 prompt_text.push_str("\n\nWorker status at dispatch (context only):");
@@ -1025,18 +1153,28 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
     }
     let Some(exe) = provider.resolve() else {
         let err = provider.missing();
-        complete_worker(
+        let (ok, escalated) = complete_worker(
             &app,
             &runs,
             &key,
             &root_ws,
             &bead.id,
+            &agent_id,
+            &provider_id,
+            is_chat,
             false,
             None,
             Some(err),
             false,
+            true,
+            None,
         );
-        let _ = done_tx.send((bead.id, false, provider_id, None));
+        let _ = done_tx.send(WorkerDone {
+            bead_id: bead.id,
+            agent_id,
+            ok,
+            escalated,
+        });
         return;
     };
 
@@ -1046,18 +1184,28 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         uuid::Uuid::new_v4().simple()
     ));
     if let Err(e) = std::fs::write(&prompt_file, provider.input(&prompt_text)) {
-        complete_worker(
+        let (ok, escalated) = complete_worker(
             &app,
             &runs,
             &key,
             &root_ws,
             &bead.id,
+            &agent_id,
+            &provider_id,
+            is_chat,
             false,
             None,
             Some(format!("Failed writing worker prompt: {e}")),
             false,
+            true,
+            None,
         );
-        let _ = done_tx.send((bead.id, false, provider_id, None));
+        let _ = done_tx.send(WorkerDone {
+            bead_id: bead.id,
+            agent_id,
+            ok,
+            escalated,
+        });
         return;
     }
 
@@ -1073,18 +1221,28 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&prompt_file);
-            complete_worker(
+            let (ok, escalated) = complete_worker(
                 &app,
                 &runs,
                 &key,
                 &root_ws,
                 &bead.id,
+                &agent_id,
+                &provider_id,
+                is_chat,
                 false,
                 None,
                 Some(e),
                 false,
+                true,
+                None,
             );
-            let _ = done_tx.send((bead.id, false, provider_id, None));
+            let _ = done_tx.send(WorkerDone {
+                bead_id: bead.id,
+                agent_id,
+                ok,
+                escalated,
+            });
             return;
         }
     };
@@ -1095,18 +1253,28 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&prompt_file);
-            complete_worker(
+            let (ok, escalated) = complete_worker(
                 &app,
                 &runs,
                 &key,
                 &root_ws,
                 &bead.id,
+                &agent_id,
+                &provider_id,
+                is_chat,
                 false,
                 None,
                 Some(format!("Failed spawning worker: {e}")),
                 false,
+                true,
+                None,
             );
-            let _ = done_tx.send((bead.id, false, provider_id, None));
+            let _ = done_tx.send(WorkerDone {
+                bead_id: bead.id,
+                agent_id,
+                ok,
+                escalated,
+            });
             return;
         }
     };
@@ -1119,7 +1287,7 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         &prompt_text,
         options,
         &cancel,
-        |line, last| update_worker_line(&app, &runs, &key, &bead.id, line, last),
+        |update, last| update_worker_activity(&app, &runs, &key, &agent_id, update, last),
     );
     if matches!(child.try_wait(), Ok(None)) {
         #[cfg(windows)]
@@ -1134,6 +1302,24 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         result
     };
     let result = result.and_then(|text| {
+        if is_chat || is_peer {
+            let mut now_emit = Instant::now() - Duration::from_secs(1);
+            update_worker_activity(
+                &app,
+                &runs,
+                &key,
+                &agent_id,
+                WorkerActivityUpdate {
+                    phase: Some("staging_handoff"),
+                    last_line: Some("Staging handoffs…"),
+                    is_silent: Some(false),
+                    active_tool: Some(None),
+                    active_tool_detail: Some(None),
+                    immediate: true,
+                },
+                &mut now_emit,
+            );
+        }
         dispatch::accept(
             &root_ws,
             &bead,
@@ -1143,24 +1329,33 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
             &provider_id,
         )
     });
-    let ok = result.is_ok();
-    let (summary_text, err_msg) = match result {
-        Ok(text) => (Some(text), None),
-        Err(error) => (None, Some(error)),
+    let (ok, summary_text, err_msg, outcome) = match result {
+        Ok(out) => (true, Some(out.summary.clone()), None, Some(out)),
+        Err(error) => (false, None, Some(error), None),
     };
 
-    let ok = complete_worker(
+    let (ok, escalated) = complete_worker(
         &app,
         &runs,
         &key,
         &root_ws,
         &bead.id,
+        &agent_id,
+        &provider_id,
+        is_chat,
         ok,
-        summary_text.clone(),
+        summary_text,
         err_msg,
-        auto_close || dispatch::is_chat(&bead) || dispatch::is_peer(&bead),
+        auto_close || is_chat || is_peer,
+        true,
+        outcome.as_ref(),
     );
-    let _ = done_tx.send((bead.id, ok, provider_id, summary_text));
+    let _ = done_tx.send(WorkerDone {
+        bead_id: bead.id,
+        agent_id,
+        ok,
+        escalated,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1172,7 +1367,7 @@ fn supervise(
     prompt: &str,
     options: RunOptions,
     cancel: &AtomicBool,
-    mut report: impl FnMut(&str, &mut Instant),
+    mut report: impl FnMut(WorkerActivityUpdate<'_>, &mut Instant),
 ) -> Result<String, String> {
     use crate::provider_control::Client;
     let (tx, rx) = std::sync::mpsc::sync_channel(256);
@@ -1248,6 +1443,8 @@ fn supervise(
     let mut warned = false;
     let mut ended = false;
     let mut exited = None;
+    let mut current_phase: &'static str = "preparing";
+    let mut current_tool: Option<String> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("Stopped by user.".into());
@@ -1257,8 +1454,16 @@ fn supervise(
             return Err(format!("No worker output for 10 minutes. {diagnostic}"));
         }
         if !warned && silence == crate::runner::Silence::Warn {
+            current_phase = "silent_warn";
             report(
-                "Waiting for provider • silent for 2 minutes",
+                WorkerActivityUpdate {
+                    phase: Some("silent_warn"),
+                    last_line: Some("Waiting for provider • silent for 2 minutes"),
+                    is_silent: Some(true),
+                    active_tool: None,
+                    active_tool_detail: None,
+                    immediate: true,
+                },
                 &mut last_emit,
             );
             warned = true;
@@ -1298,25 +1503,146 @@ fn supervise(
             continue;
         }
         activity = Instant::now();
+        let recovered_from_silence = warned;
         warned = false;
         let events = match control.as_mut() {
             Some(client) => client.observe_line(&line)?,
             None => stream.fold_line(&line),
         };
+        let mut emitted_recovery = false;
         for ev in events {
             match ev {
                 AgentEvent::AssistantDelta { text } => {
                     if answer.len() < 65536 {
                         answer.push_str(&text);
                     }
-                    if let Some(line) = text.lines().last().filter(|s| !s.trim().is_empty()) {
-                        report(line, &mut last_emit);
+                    let phase_changed = current_phase != "streaming";
+                    let cleared_tool = current_tool.take().is_some();
+                    current_phase = "streaming";
+                    let snippet = text.lines().last().map(str::trim).filter(|s| !s.is_empty());
+                    if phase_changed || cleared_tool || recovered_from_silence || snippet.is_some()
+                    {
+                        report(
+                            WorkerActivityUpdate {
+                                phase: Some("streaming"),
+                                last_line: snippet,
+                                is_silent: Some(false),
+                                active_tool: cleared_tool.then_some(None),
+                                active_tool_detail: cleared_tool.then_some(None),
+                                immediate: phase_changed || cleared_tool || recovered_from_silence,
+                            },
+                            &mut last_emit,
+                        );
+                        emitted_recovery = true;
                     }
                 }
-                AgentEvent::ToolStart { name, .. } => {
-                    report(&format!("Using {name}"), &mut last_emit)
+                AgentEvent::Reasoning { text, .. } => {
+                    let phase_changed = current_phase != "thinking";
+                    let cleared_tool = current_tool.take().is_some();
+                    current_phase = "thinking";
+                    let snippet = text
+                        .lines()
+                        .last()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Thinking…");
+                    report(
+                        WorkerActivityUpdate {
+                            phase: Some("thinking"),
+                            last_line: Some(snippet),
+                            is_silent: Some(false),
+                            active_tool: cleared_tool.then_some(None),
+                            active_tool_detail: cleared_tool.then_some(None),
+                            immediate: phase_changed || cleared_tool || recovered_from_silence,
+                        },
+                        &mut last_emit,
+                    );
+                    emitted_recovery = true;
                 }
-                AgentEvent::Activity { text } => report(&text, &mut last_emit),
+                AgentEvent::ToolStart { name, detail, .. } => {
+                    current_phase = "tool_running";
+                    current_tool = Some(name.clone());
+                    let detail_clean = detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let summary_line = match detail_clean {
+                        Some(d) => format!("Using {name}: {d}"),
+                        None => format!("Using {name}"),
+                    };
+                    report(
+                        WorkerActivityUpdate {
+                            phase: Some("tool_running"),
+                            last_line: Some(&summary_line),
+                            is_silent: Some(false),
+                            active_tool: Some(Some(&name)),
+                            active_tool_detail: Some(detail_clean),
+                            immediate: true,
+                        },
+                        &mut last_emit,
+                    );
+                    emitted_recovery = true;
+                }
+                AgentEvent::ToolEnd { status, .. } => {
+                    current_phase = "thinking";
+                    current_tool = None;
+                    let summary_line = format!("Tool finished ({status})");
+                    report(
+                        WorkerActivityUpdate {
+                            phase: Some("thinking"),
+                            last_line: Some(&summary_line),
+                            is_silent: Some(false),
+                            active_tool: Some(None),
+                            active_tool_detail: Some(None),
+                            immediate: true,
+                        },
+                        &mut last_emit,
+                    );
+                    emitted_recovery = true;
+                }
+                AgentEvent::ProviderProgress { progress } => {
+                    let msg = progress.message();
+                    let next_phase = match progress.phase {
+                        crate::provider_progress::Phase::Connecting
+                        | crate::provider_progress::Phase::Retrying => "preparing",
+                        crate::provider_progress::Phase::Connected => "thinking",
+                    };
+                    let phase_changed = current_phase != next_phase;
+                    current_phase = next_phase;
+                    report(
+                        WorkerActivityUpdate {
+                            phase: Some(next_phase),
+                            last_line: Some(&msg),
+                            is_silent: Some(false),
+                            active_tool: None,
+                            active_tool_detail: None,
+                            immediate: phase_changed || recovered_from_silence,
+                        },
+                        &mut last_emit,
+                    );
+                    emitted_recovery = true;
+                }
+                AgentEvent::Activity { text } => {
+                    let next_phase = if current_phase == "tool_running" {
+                        "tool_running"
+                    } else {
+                        "thinking"
+                    };
+                    let phase_changed = current_phase != next_phase;
+                    current_phase = next_phase;
+                    report(
+                        WorkerActivityUpdate {
+                            phase: Some(next_phase),
+                            last_line: Some(&text),
+                            is_silent: Some(false),
+                            active_tool: None,
+                            active_tool_detail: None,
+                            immediate: phase_changed || recovered_from_silence,
+                        },
+                        &mut last_emit,
+                    );
+                    emitted_recovery = true;
+                }
                 AgentEvent::TurnEnd {
                     status,
                     text,
@@ -1339,32 +1665,69 @@ fn supervise(
                 _ => {}
             }
         }
+        if recovered_from_silence && !emitted_recovery {
+            let next_phase = if current_tool.is_some() {
+                "tool_running"
+            } else {
+                "thinking"
+            };
+            current_phase = next_phase;
+            report(
+                WorkerActivityUpdate {
+                    phase: Some(next_phase),
+                    last_line: None,
+                    is_silent: Some(false),
+                    active_tool: None,
+                    active_tool_detail: None,
+                    immediate: true,
+                },
+                &mut last_emit,
+            );
+        }
     }
 }
 
-fn update_worker_line(
+fn update_worker_activity(
     app: &AppHandle,
     runs: &Arc<Mutex<HashMap<String, RunRuntime>>>,
     key: &str,
-    bead_id: &str,
-    snippet: &str,
+    agent_id: &str,
+    update: WorkerActivityUpdate<'_>,
     last_emit: &mut Instant,
 ) {
-    if last_emit.elapsed() < Duration::from_millis(250) {
+    if !update.immediate && last_emit.elapsed() < Duration::from_millis(250) {
         return;
     }
     *last_emit = Instant::now();
     if let Ok(mut map) = runs.lock() {
         if let Some(rt) = map.get_mut(key) {
+            let now = Utc::now().to_rfc3339();
             if let Some(w) = rt
                 .view
                 .workers
                 .iter_mut()
                 .rev()
-                .find(|w| w.bead_id == bead_id)
+                .find(|w| w.agent_id == agent_id)
             {
-                w.last_line = snippet.chars().take(120).collect();
+                if let Some(phase) = update.phase {
+                    w.phase = phase.to_owned();
+                }
+                if let Some(snippet) = update.last_line {
+                    w.last_line = snippet.chars().take(120).collect();
+                }
+                if let Some(is_silent) = update.is_silent {
+                    w.is_silent = is_silent;
+                }
+                if let Some(tool_opt) = update.active_tool {
+                    w.active_tool = tool_opt.map(str::to_owned);
+                }
+                if let Some(detail_opt) = update.active_tool_detail {
+                    w.active_tool_detail =
+                        detail_opt.map(|d| d.chars().take(120).collect());
+                }
+                w.last_activity_at = now.clone();
             }
+            rt.view.last_activity_at = now;
             emit_convoy_update(app, &rt.view);
         }
     }
@@ -1377,12 +1740,21 @@ fn complete_worker(
     key: &str,
     root_ws: &Path,
     bead_id: &str,
+    agent_id: &str,
+    provider_used: &str,
+    is_chat: bool,
     ok: bool,
     summary: Option<String>,
     mut error: Option<String>,
     auto_close: bool,
-) -> bool {
+    allow_escalate: bool,
+    handoff_outcome: Option<&dispatch::AcceptOutcome>,
+) -> (bool, bool) {
     let mut ok = ok;
+    let ws_str = root_ws.to_string_lossy().into_owned();
+    let mut escalated = false;
+    let mut escalation_target: Option<String> = None;
+
     if ok {
         if let Some(s) = summary.as_deref() {
             let _ = beads::add_note(root_ws, bead_id, s);
@@ -1399,19 +1771,129 @@ fn complete_worker(
                 ok = false;
                 error = Some(format!("Could not close {bead_id}: {e}"));
             }
+        } else {
+            // Release worker hook & roster working status while keeping bead InProgress for review.
+            let _ = beads::clear_hook(root_ws, agent_id);
         }
-    } else {
+    }
+
+    if !ok {
         if let Some(e) = error.as_deref() {
             let _ = beads::add_note(root_ws, bead_id, &format!("Convoy worker error: {e}"));
         }
-        let _ = beads::release_bead(root_ws, bead_id);
+        let cfg = beads_policy::current_config(app);
+        let can_escalate = allow_escalate
+            && cfg.auto_escalate_to_specialist
+            && provider_used != cfg.specialist_provider
+            && parse_provider(&cfg.specialist_provider)
+                .ok()
+                .and_then(|p| p.resolve())
+                .is_some()
+            && runs.lock().ok().is_some_and(|mut map| {
+                map.get_mut(key).is_some_and(|rt| {
+                    if !rt.stop.load(Ordering::Relaxed)
+                        && rt.view.triad_routing
+                        && !rt.escalated_beads.contains_key(bead_id)
+                    {
+                        rt.escalated_beads.insert(
+                            bead_id.to_owned(),
+                            EscalationContext {
+                                from_agent: agent_id.to_owned(),
+                                from_provider: provider_used.to_owned(),
+                                prior_error: error.clone(),
+                            },
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+
+        if can_escalate {
+            escalated = true;
+            escalation_target = Some(cfg.specialist_provider.clone());
+            let esc_note = match error.as_deref() {
+                Some(e) if !e.trim().is_empty() => format!(
+                    "Auto-escalated from `{agent_id}` ({provider_used}) to specialist `{}` after error: {}",
+                    cfg.specialist_provider,
+                    e.trim().chars().take(400).collect::<String>()
+                ),
+                _ => format!(
+                    "Auto-escalated from `{agent_id}` ({provider_used}) to specialist `{}`.",
+                    cfg.specialist_provider
+                ),
+            };
+            let _ = beads::handoff_bead(
+                root_ws,
+                bead_id,
+                Some(agent_id),
+                &cfg.specialist_provider,
+                Some(TriadRole::Specialist.gas_town_role()),
+                &esc_note,
+                "auto_escalation",
+                false,
+                true,
+            );
+            let _ = beads::add_label(root_ws, bead_id, "escalated");
+            if !cfg
+                .orchestrator_provider
+                .eq_ignore_ascii_case(&cfg.specialist_provider)
+            {
+                let _ = beads::send_mail(
+                    root_ws,
+                    "convoy-runner",
+                    &cfg.orchestrator_provider,
+                    &format!("Escalated {bead_id} to {}", cfg.specialist_provider),
+                    &esc_note,
+                    Some(bead_id),
+                );
+            }
+            if let Some(policy_state) = app.try_state::<BeadsPolicyState>() {
+                policy_state.record_escalation(
+                    app,
+                    bead_id,
+                    provider_used,
+                    &cfg.specialist_provider,
+                );
+            }
+        } else {
+            let stopped_now = runs
+                .lock()
+                .ok()
+                .and_then(|map| map.get(key).map(|rt| rt.stop.load(Ordering::Relaxed)))
+                .unwrap_or(false);
+            let _ = beads::release_bead(root_ws, bead_id);
+            if !stopped_now && is_chat {
+                let _ = beads::add_label(root_ws, bead_id, "convoy-failed");
+                let fail_summary = format!(
+                    "Failed: {}",
+                    error
+                        .as_deref()
+                        .unwrap_or("Orchestrator worker failed.")
+                        .chars()
+                        .take(400)
+                        .collect::<String>()
+                );
+                let _ = beads::close_bead(root_ws, bead_id, Some(&fail_summary), false);
+            }
+        }
     }
+
+    emit_beads_changed(app, &ws_str);
 
     if let Ok(mut map) = runs.lock() {
         if let Some(rt) = map.get_mut(key) {
+            let now = Utc::now().to_rfc3339();
             let stopped = !ok && rt.stop.load(Ordering::Relaxed);
+            rt.worker_cancels.remove(agent_id);
             if ok {
                 rt.view.completed_count += 1;
+                if let Some(out) = handoff_outcome {
+                    rt.view.handed_off_count += out.staged_count;
+                }
+            } else if escalated {
+                rt.view.escalated_count += 1;
             } else if !stopped {
                 rt.view.failed_count += 1;
             }
@@ -1420,7 +1902,7 @@ fn complete_worker(
                 .workers
                 .iter_mut()
                 .rev()
-                .find(|w| w.bead_id == bead_id)
+                .find(|w| w.agent_id == agent_id)
             {
                 w.status = if stopped {
                     "stopped".into()
@@ -1429,19 +1911,57 @@ fn complete_worker(
                 } else {
                     "failed".into()
                 };
-                w.finished_at = Some(Utc::now().to_rfc3339());
+                w.phase = if stopped {
+                    "stopped".into()
+                } else if escalated {
+                    "escalated".into()
+                } else if ok {
+                    if let Some(out) = handoff_outcome.filter(|o| o.staged_count > 0) {
+                        if out.waiting_peer {
+                            "waiting_peer".into()
+                        } else {
+                            "handed_off".into()
+                        }
+                    } else {
+                        "done".into()
+                    }
+                } else {
+                    "failed".into()
+                };
+                if escalated {
+                    w.handed_off_to = escalation_target.clone();
+                } else if let Some(out) = handoff_outcome.filter(|o| o.staged_count > 0) {
+                    w.handed_off_to = out.handed_off_to.clone();
+                }
+                w.finished_at = Some(now.clone());
+                w.last_activity_at = now.clone();
+                w.is_silent = false;
+                w.active_tool = None;
+                w.active_tool_detail = None;
                 w.summary = summary;
                 w.error = error.clone();
                 w.last_line = if ok {
                     "Completed cleanly.".into()
+                } else if escalated {
+                    format!(
+                        "Escalated to {}.",
+                        escalation_target.as_deref().unwrap_or("specialist")
+                    )
                 } else {
                     error.unwrap_or_else(|| "Failed.".into())
                 };
             }
+            rt.view.active_count = rt
+                .view
+                .workers
+                .iter()
+                .filter(|w| w.status == "running")
+                .count();
+            rt.view.last_activity_at = now;
             emit_convoy_update(app, &rt.view);
         }
     }
-    ok
+    (ok, escalated)
 }
 
 #[cfg(test)]
@@ -1467,6 +1987,9 @@ mod tests {
             completed_count: 0,
             failed_count: 0,
             active_count: 0,
+            escalated_count: 0,
+            handed_off_count: 0,
+            last_activity_at: String::new(),
             workers: vec![],
             waves: vec![],
         };
@@ -1509,6 +2032,7 @@ mod tests {
                 })
                 .collect(),
             notes: Vec::new(),
+            handoffs: Vec::new(),
             close_summary: None,
             compacted: false,
             created_at: "2026-12-15T00:00:00Z".into(),
