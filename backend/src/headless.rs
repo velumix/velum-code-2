@@ -967,6 +967,10 @@ pub fn remote_lan_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
     crate::remote::remote_lan_pair(app.clone())
 }
 
+pub fn remote_lan_connect(app: &AppHandle) -> Result<(RemoteStatus, RemoteInvitation), String> {
+    crate::async_runtime::block_on(crate::remote::remote_lan_connect(app.clone()))
+}
+
 pub fn remote_check_tailscale(app: &AppHandle) -> RemoteStatus {
     crate::async_runtime::block_on(crate::remote::remote_check_tailscale(app.clone()))
 }
@@ -979,12 +983,22 @@ pub fn remote_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
     crate::remote::remote_pair(app.clone())
 }
 
+pub fn remote_tailscale_connect(
+    app: &AppHandle,
+) -> Result<(RemoteStatus, RemoteInvitation), String> {
+    crate::async_runtime::block_on(crate::remote::remote_tailscale_connect(app.clone()))
+}
+
 pub fn remote_tunnel_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
     crate::async_runtime::block_on(crate::remote::remote_tunnel_enable(app.clone(), enabled))
 }
 
 pub fn remote_tunnel_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
     crate::remote::remote_tunnel_pair(app.clone())
+}
+
+pub fn remote_tunnel_connect(app: &AppHandle) -> Result<(RemoteStatus, RemoteInvitation), String> {
+    crate::async_runtime::block_on(crate::remote::remote_tunnel_connect(app.clone()))
 }
 
 pub fn remote_usb_devices() -> Result<Vec<UsbDevice>, String> {

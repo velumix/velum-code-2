@@ -27,6 +27,7 @@ pub(crate) use colab::{open_external_url, ExtInputBoxState, ExtMessageState, Ext
 pub(crate) use email::EmailHubState;
 pub(crate) use github::{GitHubHubTab, GitHubStateFilter};
 pub(crate) use gojo::GojoHubState;
+pub(crate) use remote::RemoteUiState;
 pub(crate) use team::TeamFilter;
 
 use std::collections::{HashMap, HashSet};

@@ -412,23 +412,21 @@ pub fn remote_lan_pair(app: AppHandle) -> Result<Invitation, String> {
         .as_ref()
         .map(|link| link.origin.clone())
         .ok_or("Enable local Wi-Fi access first.")?;
-    let (token, code) = inner.auth.invite(remote_auth::now());
+    let now = remote_auth::now();
+    let (token, code) = inner.auth.invite(now);
     inner.auth.mark_pairing(false, true, false);
     let url = format!("{origin}/#pair={token}");
-    let qr = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
-    let svg = qr
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(256, 256)
-        .build();
-    let invitation = Invitation {
-        url,
-        svg,
-        code,
-        expires_at: remote_auth::now() + remote_auth::PAIR_SECONDS,
-    };
+    let invitation = build_invitation(url, code, now + remote_auth::PAIR_SECONDS)?;
     drop(inner);
     publish(&app, core);
     Ok(invitation)
+}
+
+pub async fn remote_lan_connect(app: AppHandle) -> Result<(Status, Invitation), String> {
+    remote_lan_enable(app.clone(), true).await?;
+    let invitation = remote_lan_pair(app.clone())?;
+    let core = &app.state::<RemoteState>().0;
+    Ok((status(core), invitation))
 }
 
 pub(super) async fn ensure_tunnel_locked(
@@ -549,23 +547,21 @@ pub fn remote_tunnel_pair(app: AppHandle) -> Result<Invitation, String> {
         .as_ref()
         .map(|link| link.origin.clone())
         .ok_or("Enable Anywhere access first.")?;
-    let (token, code) = inner.auth.invite(remote_auth::now());
+    let now = remote_auth::now();
+    let (token, code) = inner.auth.invite(now);
     inner.auth.mark_pairing(false, false, true);
     let url = format!("{origin}/#pair={token}");
-    let qr = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
-    let svg = qr
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(256, 256)
-        .build();
-    let invitation = Invitation {
-        url,
-        svg,
-        code,
-        expires_at: remote_auth::now() + remote_auth::PAIR_SECONDS,
-    };
+    let invitation = build_invitation(url, code, now + remote_auth::PAIR_SECONDS)?;
     drop(inner);
     publish(&app, core);
     Ok(invitation)
+}
+
+pub async fn remote_tunnel_connect(app: AppHandle) -> Result<(Status, Invitation), String> {
+    remote_tunnel_enable(app.clone(), true).await?;
+    let invitation = remote_tunnel_pair(app.clone())?;
+    let core = &app.state::<RemoteState>().0;
+    Ok((status(core), invitation))
 }
 
 pub fn remote_status(state: crate::State<RemoteState>) -> Status {
@@ -617,6 +613,13 @@ pub async fn remote_enable(app: AppHandle, enabled: bool) -> Result<Status, Stri
     }
     publish(&app, &core);
     result.map(|()| status(&core))
+}
+
+pub async fn remote_tailscale_connect(app: AppHandle) -> Result<(Status, Invitation), String> {
+    remote_enable(app.clone(), true).await?;
+    let invitation = remote_pair(app.clone())?;
+    let core = &app.state::<RemoteState>().0;
+    Ok((status(core), invitation))
 }
 
 pub(super) async fn start(app: &AppHandle, core: &Arc<Core>) -> Result<(), String> {

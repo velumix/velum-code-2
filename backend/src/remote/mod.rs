@@ -467,6 +467,34 @@ pub struct Invitation {
     pub svg: String,
     pub code: String,
     pub expires_at: u64,
+    pub qr_size: usize,
+    pub qr_modules: Vec<bool>,
+}
+
+pub(super) fn build_invitation(
+    url: String,
+    code: String,
+    expires_at: u64,
+) -> Result<Invitation, String> {
+    let qr = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
+    let qr_size = qr.width();
+    let qr_modules: Vec<bool> = qr
+        .to_colors()
+        .into_iter()
+        .map(|color| color == qrcode::Color::Dark)
+        .collect();
+    let svg = qr
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(256, 256)
+        .build();
+    Ok(Invitation {
+        url,
+        svg,
+        code,
+        expires_at,
+        qr_size,
+        qr_modules,
+    })
 }
 
 pub fn remote_pair(app: AppHandle) -> Result<Invitation, String> {
@@ -476,19 +504,10 @@ pub fn remote_pair(app: AppHandle) -> Result<Invitation, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let origin = inner.origin.clone().ok_or("Enable remote access first.")?;
-    let (token, code) = inner.auth.invite(remote_auth::now());
+    let now = remote_auth::now();
+    let (token, code) = inner.auth.invite(now);
     let url = format!("{origin}/#pair={token}");
-    let qr = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
-    let svg = qr
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(256, 256)
-        .build();
-    let invitation = Invitation {
-        url,
-        svg,
-        code,
-        expires_at: remote_auth::now() + remote_auth::PAIR_SECONDS,
-    };
+    let invitation = build_invitation(url, code, now + remote_auth::PAIR_SECONDS)?;
     drop(inner);
     publish(&app, core);
     Ok(invitation)
@@ -901,3 +920,25 @@ pub use lifecycle::*;
 use paths::*;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod qr_matrix_tests {
+    use super::build_invitation;
+
+    #[test]
+    fn invitation_contains_consistent_qr_matrix_and_svg() {
+        let inv = build_invitation(
+            "https://workstation.tail1234.ts.net:8443/#pair=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            "482910".into(),
+            1_900_000_000,
+        )
+        .expect("build QR invitation");
+        assert!(inv.qr_size >= 21);
+        assert_eq!(inv.qr_modules.len(), inv.qr_size * inv.qr_size);
+        assert!(inv.qr_modules.iter().any(|&m| m));
+        assert!(inv.qr_modules.iter().any(|&m| !m));
+        assert!(inv.svg.contains("<svg"));
+        assert_eq!(inv.code, "482910");
+        assert_eq!(inv.expires_at, 1_900_000_000);
+    }
+}

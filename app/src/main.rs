@@ -514,6 +514,7 @@ struct Workspace {
     remote_invite: Option<backend::RemoteInvitation>,
     remote_busy: bool,
     remote_notice: Option<(String, bool)>,
+    remote_ui: workspace::RemoteUiState,
     /// Automations & Scheduled Agent Jobs state.
     automation_view: Option<backend::AutomationView>,
     auto_loading: bool,
@@ -1904,6 +1905,7 @@ impl Workspace {
             remote_invite: None,
             remote_busy: false,
             remote_notice: None,
+            remote_ui: Default::default(),
             automation_view: None,
             auto_loading: false,
             auto_busy: false,

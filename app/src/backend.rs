@@ -434,6 +434,10 @@ pub fn remote_lan_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
     headless::remote_lan_pair(app)
 }
 
+pub fn remote_lan_connect(app: &AppHandle) -> Result<(RemoteStatus, RemoteInvitation), String> {
+    headless::remote_lan_connect(app)
+}
+
 pub fn remote_check_tailscale(app: &AppHandle) -> RemoteStatus {
     headless::remote_check_tailscale(app)
 }
@@ -446,12 +450,22 @@ pub fn remote_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
     headless::remote_pair(app)
 }
 
+pub fn remote_tailscale_connect(
+    app: &AppHandle,
+) -> Result<(RemoteStatus, RemoteInvitation), String> {
+    headless::remote_tailscale_connect(app)
+}
+
 pub fn remote_tunnel_enable(app: &AppHandle, enabled: bool) -> Result<RemoteStatus, String> {
     headless::remote_tunnel_enable(app, enabled)
 }
 
 pub fn remote_tunnel_pair(app: &AppHandle) -> Result<RemoteInvitation, String> {
     headless::remote_tunnel_pair(app)
+}
+
+pub fn remote_tunnel_connect(app: &AppHandle) -> Result<(RemoteStatus, RemoteInvitation), String> {
+    headless::remote_tunnel_connect(app)
 }
 
 pub fn remote_usb_devices() -> Result<Vec<UsbDevice>, String> {
