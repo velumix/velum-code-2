@@ -296,10 +296,43 @@ impl Workspace {
         }
     }
 
+    /// Whether the right Agent Dock is currently visible on screen. Wide
+    /// multi-column studio panels auto-tuck the dock until explicitly toggled
+    /// open while viewing that studio.
+    pub(crate) fn is_agent_dock_visible(&self) -> bool {
+        if self.view == ViewKind::Chat {
+            return false;
+        }
+        if self.view.auto_tucks_agent_dock() {
+            self.studio_agent_dock_override == Some(self.view)
+        } else {
+            self.agent_dock_open
+        }
+    }
+
+    /// Ensures the right Agent Dock is visible alongside the current non-Chat view,
+    /// including wide multi-column studio panels that normally auto-tuck it.
+    pub(crate) fn reveal_agent_dock(&mut self) {
+        if self.view != ViewKind::Chat {
+            self.agent_dock_open = true;
+            if self.view.auto_tucks_agent_dock() {
+                self.studio_agent_dock_override = Some(self.view);
+            }
+        }
+    }
+
     pub(crate) fn toggle_agent_dock(&mut self, cx: &mut Context<Self>) {
         if self.view == ViewKind::Chat {
             self.view = ViewKind::Editor;
             self.agent_dock_open = true;
+            self.studio_agent_dock_override = None;
+        } else if self.view.auto_tucks_agent_dock() {
+            if self.studio_agent_dock_override == Some(self.view) {
+                self.studio_agent_dock_override = None;
+            } else {
+                self.studio_agent_dock_override = Some(self.view);
+                self.agent_dock_open = true;
+            }
         } else {
             self.agent_dock_open = !self.agent_dock_open;
         }
@@ -348,19 +381,10 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn toggle_workspace_menu(&mut self, cx: &mut Context<Self>) {
-        self.workspace_menu_open = !self.workspace_menu_open;
-        if self.workspace_menu_open {
-            self.branch_menu_open = false;
-            self.gojo_menu_open = false;
-            self.title_tools_menu_open = false;
-            self.activity_more_menu_open = false;
-            self.palette_open = false;
-            self.quick_open_open = false;
-            self.symbol_picker_open = false;
-            self.inline_edit_open = false;
-            self.goto_line_open = false;
-        }
+    pub(crate) fn toggle_workspace_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = !self.workspace_menu_open;
+        self.close_all_overlays(window, cx);
+        self.workspace_menu_open = opening;
         cx.notify();
     }
 
@@ -453,9 +477,7 @@ impl Workspace {
             || self.goto_line_open
             || self.quick_fix_open
             || self.references_open
-            || self.problems_open
             || self.branch_menu_open
-            || self.gojo_menu_open
             || self.title_tools_menu_open
             || self.activity_more_menu_open
             || self.workspace_menu_open
@@ -466,6 +488,7 @@ impl Workspace {
             || self.model_menu
             || self.usage_menu
             || self.skills_menu
+            || self.beads_hub.chat_drawer_open
             || self.kernel_picker_open
             || self.ext_quick_pick.is_some()
             || self.ext_input_box.is_some()
@@ -483,9 +506,7 @@ impl Workspace {
         self.goto_line_open = false;
         self.quick_fix_open = false;
         self.references_open = false;
-        self.problems_open = false;
         self.branch_menu_open = false;
-        self.gojo_menu_open = false;
         self.title_tools_menu_open = false;
         self.activity_more_menu_open = false;
         self.workspace_menu_open = false;
@@ -497,6 +518,7 @@ impl Workspace {
         self.model_menu = false;
         self.usage_menu = false;
         self.skills_menu = false;
+        self.beads_hub.chat_drawer_open = false;
         self.modal_selected_index = 0;
         self.editor.update(cx, |e, cx| e.close_tab_context_menu(cx));
         self.editor_split
@@ -509,8 +531,6 @@ impl Workspace {
         self.palette_query
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.goto_line_query
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.problems_query
             .update(cx, |s, cx| s.set_value("", window, cx));
         if was_open {
             self.restore_primary_focus(window, cx);
@@ -570,11 +590,6 @@ impl Workspace {
                 self.jump_reference(ix, window, cx);
                 cx.stop_propagation();
             }
-            return;
-        }
-        if key == "enter" && self.problems_open {
-            self.problems_run_selected(window, cx);
-            cx.stop_propagation();
             return;
         }
         if key == "space"
@@ -672,8 +687,6 @@ impl Workspace {
             self.quick_fix_items.len()
         } else if self.references_open {
             self.references_items.len()
-        } else if self.problems_open {
-            self.collect_problems(cx).len()
         } else if let Some(qp) = &self.ext_quick_pick {
             qp.items.iter().filter(|item| !item.separator).count()
         } else {

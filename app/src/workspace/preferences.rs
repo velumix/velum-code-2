@@ -457,6 +457,7 @@ impl Workspace {
         .detach();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn run_gojo_extra(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         if self.gojo_busy {
             return;

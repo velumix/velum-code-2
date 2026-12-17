@@ -52,6 +52,7 @@ enum PaletteItem {
     ToggleAgentDock,
     NewThread,
     Show(ViewKind),
+    OpenSettingsCategory(crate::SettingsCategory),
     SwitchBranch,
     ToggleSidebar,
     Stop,
@@ -94,21 +95,25 @@ impl Workspace {
                 scored.push((score, idx, label, hint.into(), item));
             }
         };
+        let in_editor = self.view == ViewKind::Editor;
+        let can_save = matches!(self.view, ViewKind::Editor | ViewKind::Notebook);
         push(
             "Quick Open File… (Ctrl+P)".into(),
             "Editor",
             PaletteItem::QuickOpen,
         );
-        push(
-            "Go to Line:Column… (Ctrl+G)".into(),
-            "Editor",
-            PaletteItem::GoToLine,
-        );
-        push(
-            "Go to Symbol in File… (Ctrl+Shift+O)".into(),
-            "Symbols",
-            PaletteItem::GoToDocumentSymbol,
-        );
+        if in_editor {
+            push(
+                "Go to Line:Column… (Ctrl+G)".into(),
+                "Editor",
+                PaletteItem::GoToLine,
+            );
+            push(
+                "Go to Symbol in File… (Ctrl+Shift+O)".into(),
+                "Symbols",
+                PaletteItem::GoToDocumentSymbol,
+            );
+        }
         push(
             "Go to Symbol in Workspace… (Ctrl+T)".into(),
             "Symbols",
@@ -166,36 +171,38 @@ impl Workspace {
             "Editor",
             PaletteItem::ToggleSoftWrap,
         );
-        push(
-            "Add Selection / Active File to Agent (Ctrl+L)".into(),
-            "Agent",
-            PaletteItem::SendSelectionToAgent,
-        );
-        push(
-            "Inline AI Edit on Selection / File (Ctrl+K)".into(),
-            "Agent",
-            PaletteItem::OpenInlineEdit,
-        );
-        push(
-            "Format Document via LSP (Shift+Alt+F)".into(),
-            "LSP",
-            PaletteItem::FormatDocument,
-        );
-        push(
-            "Rename Symbol via LSP (F2)".into(),
-            "LSP",
-            PaletteItem::RenameSymbol,
-        );
-        push(
-            "Find All References via LSP (Shift+F12)".into(),
-            "LSP",
-            PaletteItem::FindReferences,
-        );
-        push(
-            "Trigger Signature Help via LSP (Ctrl+Shift+Space)".into(),
-            "LSP",
-            PaletteItem::TriggerSignatureHelp,
-        );
+        if in_editor {
+            push(
+                "Add Selection / Active File to Agent (Ctrl+L)".into(),
+                "Agent",
+                PaletteItem::SendSelectionToAgent,
+            );
+            push(
+                "Inline AI Edit on Selection / File (Ctrl+K)".into(),
+                "Agent",
+                PaletteItem::OpenInlineEdit,
+            );
+            push(
+                "Format Document via LSP (Shift+Alt+F)".into(),
+                "LSP",
+                PaletteItem::FormatDocument,
+            );
+            push(
+                "Rename Symbol via LSP (F2)".into(),
+                "LSP",
+                PaletteItem::RenameSymbol,
+            );
+            push(
+                "Find All References via LSP (Shift+F12)".into(),
+                "LSP",
+                PaletteItem::FindReferences,
+            );
+            push(
+                "Trigger Signature Help via LSP (Ctrl+Shift+Space)".into(),
+                "LSP",
+                PaletteItem::TriggerSignatureHelp,
+            );
+        }
         push(
             "Open Problems Panel (Ctrl+Shift+M)".into(),
             "LSP",
@@ -212,40 +219,59 @@ impl Workspace {
             PaletteItem::SwitchBranch,
         );
         push(
+            "Open Dashboard".into(),
+            "View",
+            PaletteItem::Show(ViewKind::Dashboard),
+        );
+        push(
+            "Open Velum Beads".into(),
+            "View",
+            PaletteItem::Show(ViewKind::Beads),
+        );
+        push(
             "Open Code Editor".into(),
             "View",
             PaletteItem::Show(ViewKind::Editor),
         );
         push(
-            "Save Active File (Ctrl+S)".into(),
-            "Editor",
-            PaletteItem::SaveFile,
+            "Connect Phone / Tailscale QR".into(),
+            "Remote",
+            PaletteItem::OpenSettingsCategory(crate::SettingsCategory::RemoteAccess),
         );
+        if can_save {
+            push(
+                "Save Active File (Ctrl+S)".into(),
+                "Editor",
+                PaletteItem::SaveFile,
+            );
+        }
         push(
             "Reopen Closed Tab (Ctrl+Shift+T)".into(),
             "Editor",
             PaletteItem::ReopenClosedTab,
         );
-        push(
-            "Close Other Saved Tabs".into(),
-            "Editor",
-            PaletteItem::CloseOtherTabs,
-        );
-        push(
-            "Close All Saved Tabs".into(),
-            "Editor",
-            PaletteItem::CloseSavedTabs,
-        );
-        push(
-            "Copy Active File Relative Path".into(),
-            "Editor",
-            PaletteItem::CopyActivePath,
-        );
-        push(
-            "Git Blame Current Line".into(),
-            "Git",
-            PaletteItem::BlameActiveLine,
-        );
+        if in_editor {
+            push(
+                "Close Other Saved Tabs".into(),
+                "Editor",
+                PaletteItem::CloseOtherTabs,
+            );
+            push(
+                "Close All Saved Tabs".into(),
+                "Editor",
+                PaletteItem::CloseSavedTabs,
+            );
+            push(
+                "Copy Active File Relative Path".into(),
+                "Editor",
+                PaletteItem::CopyActivePath,
+            );
+            push(
+                "Git Blame Current Line".into(),
+                "Git",
+                PaletteItem::BlameActiveLine,
+            );
+        }
         push(
             "Open Project Folder…".into(),
             "Workspace",
@@ -329,58 +355,60 @@ impl Workspace {
         push(
             "Manage Languages & LSP Toolchains".into(),
             "Toolchains",
-            PaletteItem::Show(ViewKind::Settings),
+            PaletteItem::OpenSettingsCategory(crate::SettingsCategory::Toolchains),
         );
-        push(
-            "Quick Fix / LSP Code Actions (Ctrl+.)".into(),
-            "Editor",
-            PaletteItem::QuickFix,
-        );
-        push(
-            "Toggle Line Comment (Ctrl+/)".into(),
-            "Editor",
-            PaletteItem::ToggleLineComment,
-        );
-        push(
-            "Move Line Up (Alt+Up)".into(),
-            "Editor",
-            PaletteItem::MoveLineUp,
-        );
-        push(
-            "Move Line Down (Alt+Down)".into(),
-            "Editor",
-            PaletteItem::MoveLineDown,
-        );
-        push(
-            "Duplicate Line Down (Shift+Alt+Down)".into(),
-            "Editor",
-            PaletteItem::DuplicateLine,
-        );
-        push(
-            "Delete Line (Ctrl+Shift+K)".into(),
-            "Editor",
-            PaletteItem::DeleteLine,
-        );
-        push(
-            "Select Next Occurrence (Ctrl+D)".into(),
-            "Editor",
-            PaletteItem::SelectNextOccurrence,
-        );
-        push(
-            "Next Git Hunk (Alt+F5)".into(),
-            "Git",
-            PaletteItem::NextHunk,
-        );
-        push(
-            "Previous Git Hunk (Shift+Alt+F5)".into(),
-            "Git",
-            PaletteItem::PrevHunk,
-        );
-        push(
-            "Revert Current Git Hunk".into(),
-            "Git",
-            PaletteItem::RevertHunk,
-        );
+        if in_editor {
+            push(
+                "Quick Fix / LSP Code Actions (Ctrl+.)".into(),
+                "Editor",
+                PaletteItem::QuickFix,
+            );
+            push(
+                "Toggle Line Comment (Ctrl+/)".into(),
+                "Editor",
+                PaletteItem::ToggleLineComment,
+            );
+            push(
+                "Move Line Up (Alt+Up)".into(),
+                "Editor",
+                PaletteItem::MoveLineUp,
+            );
+            push(
+                "Move Line Down (Alt+Down)".into(),
+                "Editor",
+                PaletteItem::MoveLineDown,
+            );
+            push(
+                "Duplicate Line Down (Shift+Alt+Down)".into(),
+                "Editor",
+                PaletteItem::DuplicateLine,
+            );
+            push(
+                "Delete Line (Ctrl+Shift+K)".into(),
+                "Editor",
+                PaletteItem::DeleteLine,
+            );
+            push(
+                "Select Next Occurrence (Ctrl+D)".into(),
+                "Editor",
+                PaletteItem::SelectNextOccurrence,
+            );
+            push(
+                "Next Git Hunk (Alt+F5)".into(),
+                "Git",
+                PaletteItem::NextHunk,
+            );
+            push(
+                "Previous Git Hunk (Shift+Alt+F5)".into(),
+                "Git",
+                PaletteItem::PrevHunk,
+            );
+            push(
+                "Revert Current Git Hunk".into(),
+                "Git",
+                PaletteItem::RevertHunk,
+            );
+        }
         if self.checkpoints.latest().is_some() {
             push(
                 "Restore Last Agent Checkpoint".into(),
@@ -529,9 +557,15 @@ impl Workspace {
             .update(cx, |state, cx| state.set_value("", window, cx));
         match item {
             PaletteItem::QuickOpen => self.open_quick_file(window, cx),
-            PaletteItem::GoToLine => self.open_goto_line(window, cx),
+            PaletteItem::GoToLine => {
+                if self.view == ViewKind::Editor {
+                    self.open_goto_line(window, cx);
+                }
+            }
             PaletteItem::GoToDocumentSymbol => {
-                self.open_symbol_picker(SymbolMode::Document, window, cx)
+                if self.view == ViewKind::Editor {
+                    self.open_symbol_picker(SymbolMode::Document, window, cx);
+                }
             }
             PaletteItem::GoToWorkspaceSymbol => {
                 self.open_symbol_picker(SymbolMode::Workspace, window, cx)
@@ -544,63 +578,136 @@ impl Workspace {
             PaletteItem::OpenGpuPlayground => self.open_gpu_playground(cx),
             PaletteItem::ToggleSplitEditor => self.toggle_split_editor(window, cx),
             PaletteItem::ToggleSoftWrap => self.toggle_soft_wrap(window, cx),
-            PaletteItem::SendSelectionToAgent => self.send_selection_to_agent(window, cx),
-            PaletteItem::OpenInlineEdit => self.open_inline_edit(window, cx),
-            PaletteItem::FormatDocument => self.format_active_file(window, cx),
-            PaletteItem::RenameSymbol => self.rename_symbol(window, cx),
-            PaletteItem::QuickFix => self.open_quick_fix(window, cx),
-            PaletteItem::FindReferences => self.open_references(window, cx),
-            PaletteItem::TriggerSignatureHelp => self
-                .active_editor()
-                .update(cx, |e, cx| e.trigger_signature_help(cx)),
+            PaletteItem::SendSelectionToAgent => {
+                if self.view == ViewKind::Editor {
+                    self.send_selection_to_agent(window, cx);
+                }
+            }
+            PaletteItem::OpenInlineEdit => {
+                if self.view == ViewKind::Editor {
+                    self.open_inline_edit(window, cx);
+                }
+            }
+            PaletteItem::FormatDocument => {
+                if self.view == ViewKind::Editor {
+                    self.format_active_file(window, cx);
+                }
+            }
+            PaletteItem::RenameSymbol => {
+                if self.view == ViewKind::Editor {
+                    self.rename_symbol(window, cx);
+                }
+            }
+            PaletteItem::QuickFix => {
+                if self.view == ViewKind::Editor {
+                    self.open_quick_fix(window, cx);
+                }
+            }
+            PaletteItem::FindReferences => {
+                if self.view == ViewKind::Editor {
+                    self.open_references(window, cx);
+                }
+            }
+            PaletteItem::TriggerSignatureHelp => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.trigger_signature_help(cx));
+                }
+            }
             PaletteItem::OpenProblems => self.toggle_problems_panel(window, cx),
-            PaletteItem::ToggleLineComment => self
-                .active_editor()
-                .update(cx, |e, cx| e.toggle_line_comment(window, cx)),
-            PaletteItem::MoveLineUp => self
-                .active_editor()
-                .update(cx, |e, cx| e.move_lines_active(true, window, cx)),
-            PaletteItem::MoveLineDown => self
-                .active_editor()
-                .update(cx, |e, cx| e.move_lines_active(false, window, cx)),
-            PaletteItem::DeleteLine => self
-                .active_editor()
-                .update(cx, |e, cx| e.delete_lines_active(window, cx)),
-            PaletteItem::DuplicateLine => self
-                .active_editor()
-                .update(cx, |e, cx| e.duplicate_lines_active(window, cx)),
-            PaletteItem::SelectNextOccurrence => self
-                .active_editor()
-                .update(cx, |e, cx| e.select_next_occurrence(window, cx)),
-            PaletteItem::NextHunk => self
-                .active_editor()
-                .update(cx, |e, cx| e.jump_hunk(true, window, cx)),
-            PaletteItem::PrevHunk => self
-                .active_editor()
-                .update(cx, |e, cx| e.jump_hunk(false, window, cx)),
-            PaletteItem::RevertHunk => self
-                .active_editor()
-                .update(cx, |e, cx| e.revert_active_hunk(window, cx)),
+            PaletteItem::ToggleLineComment => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.toggle_line_comment(window, cx));
+                }
+            }
+            PaletteItem::MoveLineUp => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.move_lines_active(true, window, cx));
+                }
+            }
+            PaletteItem::MoveLineDown => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.move_lines_active(false, window, cx));
+                }
+            }
+            PaletteItem::DeleteLine => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.delete_lines_active(window, cx));
+                }
+            }
+            PaletteItem::DuplicateLine => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.duplicate_lines_active(window, cx));
+                }
+            }
+            PaletteItem::SelectNextOccurrence => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.select_next_occurrence(window, cx));
+                }
+            }
+            PaletteItem::NextHunk => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.jump_hunk(true, window, cx));
+                }
+            }
+            PaletteItem::PrevHunk => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.jump_hunk(false, window, cx));
+                }
+            }
+            PaletteItem::RevertHunk => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.revert_active_hunk(window, cx));
+                }
+            }
             PaletteItem::RestoreLastCheckpoint => self.restore_last_checkpoint(Some(window), cx),
             PaletteItem::SaveFile => self.save_active_file(window, cx),
             PaletteItem::ReopenClosedTab => self.reopen_closed_tab(window, cx),
-            PaletteItem::CloseOtherTabs => self
-                .active_editor()
-                .update(cx, |e, cx| e.close_other_tabs(window, cx)),
-            PaletteItem::CloseSavedTabs => self
-                .active_editor()
-                .update(cx, |e, cx| e.close_saved_tabs(window, cx)),
-            PaletteItem::CopyActivePath => self
-                .active_editor()
-                .update(cx, |e, cx| e.copy_active_relative_path(cx)),
-            PaletteItem::BlameActiveLine => self
-                .active_editor()
-                .update(cx, |e, cx| e.blame_active_line(cx)),
+            PaletteItem::CloseOtherTabs => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.close_other_tabs(window, cx));
+                }
+            }
+            PaletteItem::CloseSavedTabs => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.close_saved_tabs(window, cx));
+                }
+            }
+            PaletteItem::CopyActivePath => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.copy_active_relative_path(cx));
+                }
+            }
+            PaletteItem::BlameActiveLine => {
+                if self.view == ViewKind::Editor {
+                    self.active_editor()
+                        .update(cx, |e, cx| e.blame_active_line(cx));
+                }
+            }
             PaletteItem::OpenFolder => self.choose_workspace_folder(cx),
-            PaletteItem::SwitchRecentWorkspace => self.toggle_workspace_menu(cx),
+            PaletteItem::SwitchRecentWorkspace => self.toggle_workspace_menu(window, cx),
             PaletteItem::ToggleAgentDock => self.toggle_agent_dock(cx),
-            PaletteItem::NewThread => self.new_thread(cx),
+            PaletteItem::NewThread => self.start_new_chat(window, cx),
             PaletteItem::Show(kind) => self.show_view(kind, cx),
+            PaletteItem::OpenSettingsCategory(cat) => {
+                self.settings_category = cat;
+                self.show_view(ViewKind::Settings, cx);
+                if cat == crate::SettingsCategory::RemoteAccess {
+                    self.refresh_remote_status(cx);
+                }
+            }
             PaletteItem::SwitchBranch => self.toggle_branch_menu(window, cx),
             PaletteItem::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteItem::Stop => self.stop(cx),
@@ -612,8 +719,16 @@ impl Workspace {
             PaletteItem::CheckForUpdates => self.check_for_updates(true, cx),
             PaletteItem::InstallUpdate => self.open_update(cx),
             PaletteItem::Theme(theme) => self.set_theme(theme, cx),
-            PaletteItem::Thread(ix) => self.select(ix, cx),
-            PaletteItem::History(tab) => self.resume(tab, cx),
+            PaletteItem::Thread(ix) => {
+                self.select(ix, cx);
+                self.reveal_agent_dock();
+                cx.notify();
+            }
+            PaletteItem::History(tab) => {
+                self.resume(tab, cx);
+                self.reveal_agent_dock();
+                cx.notify();
+            }
             PaletteItem::Provider(provider) => self.choose_provider(provider, cx),
             PaletteItem::SelectKernel => self.open_kernel_picker(window, cx),
             PaletteItem::NewColabNotebook => self.create_new_colab_notebook(window, cx),

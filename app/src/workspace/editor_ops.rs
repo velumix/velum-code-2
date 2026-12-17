@@ -1054,7 +1054,6 @@ impl Workspace {
     pub(crate) fn toggle_problems_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal_open && self.bottom_drawer_tab == crate::BottomDrawerTab::Problems {
             self.terminal_open = false;
-            self.problems_open = false;
             self.save_shell_preferences();
             self.restore_primary_focus(window, cx);
             cx.notify();
@@ -1085,15 +1084,9 @@ impl Workspace {
         all
     }
 
-    /// Collects deduplicated workspace diagnostics filtered by `problems_filter` and `problems_query`.
+    /// Collects deduplicated workspace diagnostics filtered by `problems_filter`.
     pub(crate) fn collect_problems(&self, cx: &App) -> Vec<editor::ProblemItem> {
         let all = self.all_workspace_problems(cx);
-        let q = self
-            .problems_query
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
         all.into_iter()
             .filter(|p| match self.problems_filter {
                 crate::ProblemsFilter::All => true,
@@ -1104,24 +1097,7 @@ impl Workspace {
                     p.severity == gpui_component::highlighter::DiagnosticSeverity::Warning
                 }
             })
-            .filter(|p| {
-                q.is_empty()
-                    || p.rel.to_ascii_lowercase().contains(&q)
-                    || p.message.to_ascii_lowercase().contains(&q)
-            })
             .collect()
-    }
-
-    pub(crate) fn problems_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.collect_problems(cx);
-        if items.is_empty() {
-            return;
-        }
-        let ix = self.modal_selected_index.min(items.len() - 1);
-        let prob = items[ix].clone();
-        self.problems_open = false;
-        self.modal_selected_index = 0;
-        self.open_in_editor(prob.path, Some(prob.line), Some(prob.column), window, cx);
     }
 
     /// Sends a targeted diagnostic-fix request to the Velum Agent in one click
@@ -1133,9 +1109,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.close_all_overlays(window, cx);
-        if self.view != ViewKind::Chat {
-            self.agent_dock_open = true;
-        }
         let sev = match prob.severity {
             gpui_component::highlighter::DiagnosticSeverity::Error => "error",
             gpui_component::highlighter::DiagnosticSeverity::Warning => "warning",
@@ -1145,14 +1118,7 @@ impl Workspace {
             "@{}:L{}\n\nFix this {sev} at `{}:{}:{}`:\n> {}\n\nInspect surrounding code and apply a minimal, clean fix.",
             prob.rel, prob.line, prob.rel, prob.line, prob.column, prob.message
         );
-        let saved_draft = self.composer.read(cx).value().to_string();
-        self.composer
-            .update(cx, |s, cx| s.set_value(prompt, window, cx));
-        self.send(window, cx);
-        if !saved_draft.trim().is_empty() {
-            self.composer
-                .update(cx, |s, cx| s.set_value(saved_draft, window, cx));
-        }
+        self.send_automated_prompt(prompt, window, cx);
     }
 
     /// Sends all current workspace LSP errors to the Velum Agent in one batch
@@ -1171,9 +1137,6 @@ impl Workspace {
         if errors.is_empty() {
             return;
         }
-        if self.view != ViewKind::Chat {
-            self.agent_dock_open = true;
-        }
         let mut prompt = format!(
             "Fix these {} workspace compiler/LSP error(s) cleanly:\n",
             errors.len()
@@ -1185,14 +1148,7 @@ impl Workspace {
             ));
         }
         prompt.push_str("\nVerify each fix compiles cleanly.");
-        let saved_draft = self.composer.read(cx).value().to_string();
-        self.composer
-            .update(cx, |s, cx| s.set_value(prompt, window, cx));
-        self.send(window, cx);
-        if !saved_draft.trim().is_empty() {
-            self.composer
-                .update(cx, |s, cx| s.set_value(saved_draft, window, cx));
-        }
+        self.send_automated_prompt(prompt, window, cx);
     }
 
     /// Renders the persistent docked bottom drawer (`Terminal | Problems (E / W)`).

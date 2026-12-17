@@ -771,9 +771,11 @@ impl Workspace {
     }
 
     pub(crate) fn cancel_ext_host_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Cancel only the top-most visible extension modal (matching
-        // `render_ext_host_overlays` priority) so queued/hidden extension
-        // prompts are not silently rejected.
+        // Always dismiss the notebook kernel picker alongside the top-most
+        // visible extension modal (matching `render_ext_host_overlays`
+        // priority) so queued/hidden extension prompts are not silently
+        // rejected while `kernel_picker_open` never gets stuck open.
+        self.kernel_picker_open = false;
         if let Some(qp) = self.ext_quick_pick.take() {
             self.ext_host.reply_ui(qp.id, json!({ "cancelled": true }));
         } else if let Some(ib) = self.ext_input_box.take() {
@@ -783,8 +785,6 @@ impl Workspace {
         } else if let Some(msg) = self.ext_message.take() {
             self.ext_host
                 .reply_ui(msg.id, json!({ "actionIndex": null }));
-        } else {
-            self.kernel_picker_open = false;
         }
         cx.notify();
     }

@@ -223,17 +223,7 @@ impl Workspace {
                 let _ = this.update(cx, |this, cx| match res {
                     Ok(diff) => {
                         let prompt = format_pr_ai_review_prompt(&pr_owned, &diff);
-                        let saved_draft = this.composer.read(cx).value().to_string();
-                        if this.view != ViewKind::Chat {
-                            this.agent_dock_open = true;
-                        }
-                        this.composer
-                            .update(cx, |s, cx| s.set_value(prompt, window, cx));
-                        this.send(window, cx);
-                        if !saved_draft.trim().is_empty() {
-                            this.composer
-                                .update(cx, |s, cx| s.set_value(saved_draft, window, cx));
-                        }
+                        this.send_automated_prompt(prompt, window, cx);
                         this.github_notice = Some((
                             format!("Dispatched AI code review for PR #{pr_num}."),
                             false,
@@ -483,7 +473,7 @@ impl Workspace {
                     .tooltip("Configure GitHub OAuth or PAT in Settings")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_category = SettingsCategory::ProvidersAuth;
-                        this.open_view(ViewKind::Settings, cx);
+                        this.show_view(ViewKind::Settings, cx);
                     })),
             );
 
