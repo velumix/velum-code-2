@@ -129,16 +129,14 @@ pub(super) async fn maintain_usb(app: &AppHandle) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .tailscale = ts_info.clone();
-        if ts_info.connected && ts_info.hostname.is_some() {
-            if start(app, &core).await.is_ok() {
-                tailscale_origin = core
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .origin
-                    .clone();
-                publish(app, &core);
-            }
+        if ts_info.connected && ts_info.hostname.is_some() && start(app, &core).await.is_ok() {
+            tailscale_origin = core
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .origin
+                .clone();
+            publish(app, &core);
         }
     }
 
