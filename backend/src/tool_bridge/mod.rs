@@ -1601,7 +1601,7 @@ fn call(
         "beads_convoy" => {
             let ws_str = scope.workspace.display().to_string();
             match string("action") {
-                "start" => {
+                "start" | "dispatch" => {
                     let req = crate::convoy_runner::ConvoyStartRequest {
                         workspace: ws_str,
                         convoy_id: args["convoy_id"]
@@ -1610,12 +1610,30 @@ fn call(
                             .map(str::to_string),
                         provider: string("provider").to_string(),
                         options: Default::default(),
-                        max_parallel: args["max_parallel"].as_u64().unwrap_or(2) as usize,
+                        max_parallel: args["max_parallel"].as_u64().unwrap_or(4) as usize,
                         isolate_worktrees: args["isolate_worktrees"].as_bool().unwrap_or(true),
                         auto_close: args["auto_close"].as_bool().unwrap_or(true),
                         triad_routing: Some(args["triad_routing"].as_bool().unwrap_or(true)),
                     };
-                    let view = crate::convoy_runner::start(&inner.app, req)?;
+                    let bead_ids: Vec<String> = args["bead_ids"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let view = if string("action") == "dispatch" || !bead_ids.is_empty() {
+                        crate::convoy_runner::dispatch_beads(&inner.app, req, bead_ids)?
+                    } else {
+                        crate::convoy_runner::start(&inner.app, req)?
+                    };
+                    serde_json::to_value(view).map_err(|e| e.to_string())
+                }
+                "set_parallel" => {
+                    let max_par = args["max_parallel"].as_u64().unwrap_or(4) as usize;
+                    let view =
+                        crate::convoy_runner::set_max_parallel(&inner.app, &ws_str, max_par)?;
                     serde_json::to_value(view).map_err(|e| e.to_string())
                 }
                 "status" => match crate::convoy_runner::status(&inner.app, &ws_str) {

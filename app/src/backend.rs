@@ -1267,6 +1267,22 @@ pub fn beads_convoy_start(
     headless::beads_convoy_start(app, req)
 }
 
+pub fn beads_convoy_dispatch(
+    app: &AppHandle,
+    req: ConvoyStartRequest,
+    bead_ids: Vec<String>,
+) -> Result<ConvoyRunView, String> {
+    headless::beads_convoy_dispatch(app, req, bead_ids)
+}
+
+pub fn beads_convoy_set_parallel(
+    app: &AppHandle,
+    workspace: &str,
+    max_parallel: usize,
+) -> Result<ConvoyRunView, String> {
+    headless::beads_convoy_set_parallel(app, workspace, max_parallel)
+}
+
 pub fn beads_convoy_pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
     headless::beads_convoy_pause(app, workspace)
 }

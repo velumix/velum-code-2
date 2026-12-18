@@ -1868,6 +1868,22 @@ pub fn beads_convoy_start(
     crate::convoy_runner::start(app, req)
 }
 
+pub fn beads_convoy_dispatch(
+    app: &AppHandle,
+    req: ConvoyStartRequest,
+    bead_ids: Vec<String>,
+) -> Result<ConvoyRunView, String> {
+    crate::convoy_runner::dispatch_beads(app, req, bead_ids)
+}
+
+pub fn beads_convoy_set_parallel(
+    app: &AppHandle,
+    workspace: &str,
+    max_parallel: usize,
+) -> Result<ConvoyRunView, String> {
+    crate::convoy_runner::set_max_parallel(app, workspace, max_parallel)
+}
+
 pub fn beads_convoy_pause(app: &AppHandle, workspace: &str) -> Result<ConvoyRunView, String> {
     crate::convoy_runner::pause(app, workspace)
 }

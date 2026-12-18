@@ -163,7 +163,7 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
     let mut posts = Vec::new();
     for &b in messages {
         let id = b["id"].as_str().unwrap_or_default();
-        let user = has_label(b, "convoy-message");
+        let user = has_label(b, "convoy-message") || has_label(b, "convoy-direct");
         let parent = b["parent_id"].as_str().unwrap_or_default();
         let sender = if user {
             "You"
@@ -539,10 +539,12 @@ impl Workspace {
             )
             .child(targets)
             .child(div().text_xs().text_color(c::text_muted()).child(match hub.dispatch_target.as_deref(){
-                Some("all")=>"Ask all three roles for feedback. No edits requested.",
-                Some(id) if id.contains("-w")=>"Queues a follow-up with this provider after its task finishes.",
+                Some("all")=>"Runs Orchestrator, Workhorse & Specialist simultaneously in parallel (read-only roundtable).",
+                Some("workhorse")=>"Dispatches directly to Workhorse right now — skips the orchestrator queue.",
+                Some("specialist")=>"Dispatches directly to Specialist right now — skips the orchestrator queue.",
+                Some(id) if id.contains("-w")=>"Queues a direct follow-up with this worker's provider.",
                 _ if status=="paused"=>"Messages stay queued until you resume.",
-                _=>"Enter to send · Shift+Enter for a new line · Delegated tasks can edit files."
+                _=>"Enter to send · Orchestrator fans out independent tasks in parallel across workers."
             }))
             .child(
                 h_flex()
@@ -564,6 +566,58 @@ impl Workspace {
                             .build(),
                     ),
             );
+        let par_display = run
+            .filter(|_| live || status == "paused")
+            .map(|r| r.max_parallel)
+            .unwrap_or(hub.convoy_parallel);
+        panel = panel
+            .footer_action(
+                HudButton::new("dispatch-par-cycle", format!("{par_display}× Parallel"))
+                    .compact()
+                    .accent(c::accent())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cycle_convoy_parallel(cx);
+                    }))
+                    .build(),
+            )
+            .footer_action(
+                HudButton::new(
+                    "dispatch-wt-toggle",
+                    if hub.convoy_isolate_worktrees {
+                        "Worktrees: ON"
+                    } else {
+                        "Worktrees: OFF"
+                    },
+                )
+                .compact()
+                .accent(if hub.convoy_isolate_worktrees {
+                    c::green()
+                } else {
+                    c::text_muted()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.beads_hub.convoy_isolate_worktrees =
+                        !this.beads_hub.convoy_isolate_worktrees;
+                    cx.notify();
+                }))
+                .build(),
+            );
+        let ready_count = hub
+            .snapshot
+            .as_ref()
+            .and_then(|s| s["prime"]["counts"]["ready"].as_u64())
+            .unwrap_or(0);
+        if ready_count > 0 {
+            panel = panel.footer_action(
+                HudButton::new("dispatch-run-ready", "Run Ready Queue")
+                    .compact()
+                    .accent(c::green())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch_beads_to_convoy(Vec::new(), cx);
+                    }))
+                    .build(),
+            );
+        }
         if live || status == "paused" {
             for action in [if live { "Pause" } else { "Resume" }, "Stop"] {
                 panel = panel.footer_action(

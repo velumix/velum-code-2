@@ -109,6 +109,8 @@ pub struct FileExplorer {
     context_menu: Option<(PathBuf, bool)>,
     /// Live workspace git status badges keyed by forward-slash relative path.
     git_status: HashMap<String, char>,
+    git_status_in_flight: bool,
+    git_status_dirty: bool,
     root_generation: u64,
     error: Option<String>,
     _sub: Subscription,
@@ -164,6 +166,8 @@ impl FileExplorer {
             outline_open: true,
             context_menu: None,
             git_status: HashMap::new(),
+            git_status_in_flight: false,
+            git_status_dirty: false,
             root_generation: 0,
             error: None,
             _sub: sub,
@@ -567,22 +571,29 @@ impl FileExplorer {
     }
 
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        if self.git_status_in_flight {
+            self.git_status_dirty = true;
+            return;
+        }
+        self.git_status_in_flight = true;
+        self.git_status_dirty = false;
         let root = self.root.display().to_string();
         let gen = self.root_generation;
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::diff_view::workspace_git_status_map(&root));
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::diff_view::workspace_git_status_map(&root) });
         cx.spawn(async move |this, cx| {
-            let Ok(map) = rx.await else {
-                return;
-            };
+            let map = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.root_generation != gen {
-                    return;
+                this.git_status_in_flight = false;
+                if this.root_generation == gen {
+                    this.git_status = map;
+                    cx.notify();
                 }
-                this.git_status = map;
-                cx.notify();
+                if this.git_status_dirty {
+                    this.git_status_dirty = false;
+                    this.refresh_git_status(cx);
+                }
             });
         })
         .detach();
@@ -612,8 +623,8 @@ impl FileExplorer {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         dirs.push(self.root.clone());
-        self.cache.clear();
-        self.loading.clear();
+        // Keep `self.loading` intact so concurrent watcher bursts do not spawn
+        // duplicate directory reads while a load is already in flight.
         for dir in dirs {
             self.load_dir(dir, cx);
         }
@@ -638,19 +649,16 @@ impl FileExplorer {
         let gen = self.root_generation;
         let root = self.root.clone();
         let target = dir.clone();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(read_dir_sorted(&root, &target));
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { read_dir_sorted(&root, &target) });
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.loading.remove(&dir);
                 if this.root_generation != gen {
                     return;
                 }
-                this.loading.remove(&dir);
                 match result {
                     Ok(entries) => {
                         this.cache.insert(dir, entries);
@@ -1820,7 +1828,10 @@ pub fn index_workspace_files(root: &Path) -> Vec<IndexedFile> {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if is_ignored_entry(&name, is_dir) || rules.is_ignored(&rel, is_dir) {
+            if is_ignored_entry(&name, is_dir)
+                || (is_dir && name.eq_ignore_ascii_case(".beads"))
+                || rules.is_ignored(&rel, is_dir)
+            {
                 continue;
             }
             if is_dir {

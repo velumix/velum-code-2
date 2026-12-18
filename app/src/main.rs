@@ -405,6 +405,10 @@ struct Workspace {
     quick_open_open: bool,
     quick_open_query: Entity<TextareaState>,
     quick_open_loading: bool,
+    file_index_in_flight: bool,
+    file_index_dirty: bool,
+    branch_load_in_flight: bool,
+    branch_load_dirty: bool,
     workspace_files: Vec<IndexedFile>,
     /// Go-to-Symbol (`Ctrl+Shift+O` / `Ctrl+T`) overlay state.
     symbol_picker_open: bool,
@@ -1694,7 +1698,9 @@ impl Workspace {
                                         this.beads_hub.convoy_run.as_ref().is_some_and(|prev| {
                                             convoy_view_is_output_only_delta(prev, &view)
                                         });
-                                    this.beads_hub.dag_waves = view.waves.clone();
+                                    if !view.waves.is_empty() {
+                                        this.beads_hub.dag_waves = view.waves.clone();
+                                    }
                                     this.beads_hub.convoy_run = Some(*view);
                                     if output_only {
                                         this.sync_beads_elapsed_ticker(cx);
@@ -1801,6 +1807,10 @@ impl Workspace {
             quick_open_open: false,
             quick_open_query,
             quick_open_loading: false,
+            file_index_in_flight: false,
+            file_index_dirty: false,
+            branch_load_in_flight: false,
+            branch_load_dirty: false,
             workspace_files: Vec::new(),
             symbol_picker_open: false,
             symbol_picker_mode: SymbolMode::Document,
@@ -4259,6 +4269,7 @@ fn convoy_view_is_output_only_delta(
         && prev.active_count == next.active_count
         && prev.completed_count == next.completed_count
         && prev.failed_count == next.failed_count
+        && prev.max_parallel == next.max_parallel
         && prev.escalated_count == next.escalated_count
         && prev.handed_off_count == next.handed_off_count
         && prev.workers.len() == next.workers.len()

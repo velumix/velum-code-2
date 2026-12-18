@@ -8,8 +8,12 @@ pub(super) fn is_chat(b: &Bead) -> bool {
 pub(super) fn is_handoff(b: &Bead) -> bool {
     b.labels.iter().any(|l| l == "convoy-handoff")
 }
+pub(super) fn is_readonly_broadcast(b: &Bead) -> bool {
+    b.labels.iter().any(|l| l == "convoy-broadcast")
+}
 
 const MAX_PEER_TURNS: usize = 4;
+const MAX_DELEGATED_TASKS: usize = 12;
 
 fn tag<'a>(b: &'a Bead, key: &str) -> Option<&'a str> {
     b.labels.iter().find_map(|l| l.strip_prefix(key))
@@ -152,6 +156,82 @@ fn prepare_peer(b: &Bead, all: &[Bead], prompt: &mut String) {
     *prompt=format!("You are taking part in a public convoy conversation. Do not edit files, run commands or change the queue. Give only your public reply (up to 2400 characters). {action}\nConversation, oldest first:\n{}",history.join("\n"));
 }
 
+enum DirectTarget {
+    /// Plan/swarm through the Orchestrator (`@orchestrator` or unaddressed).
+    Orchestrator(String),
+    /// Dispatch immediately to a specific Triad role without an orchestrator round-trip.
+    Role { role: &'static str, body: String },
+    /// Dispatch immediately to all 3 Triad roles simultaneously in parallel.
+    All(String),
+    /// Queue a direct follow-up to a specific convoy worker's provider.
+    Worker {
+        provider: String,
+        role: String,
+        bead_id: String,
+        still_running: bool,
+        body: String,
+    },
+}
+
+fn parse_direct_target(
+    message: &str,
+    workers: &[ConvoyWorkerView],
+    cfg: &BeadsTriadConfig,
+) -> Result<DirectTarget, String> {
+    let trimmed = message.trim();
+    let Some(first) = trimmed.split_whitespace().next() else {
+        return Ok(DirectTarget::Orchestrator(String::new()));
+    };
+    let Some(raw_target) = first.strip_prefix('@') else {
+        return Ok(DirectTarget::Orchestrator(trimmed.to_owned()));
+    };
+    let rest = trimmed[first.len()..].trim();
+    let body = if rest.is_empty() {
+        trimmed.to_owned()
+    } else {
+        rest.to_owned()
+    };
+    match raw_target.to_ascii_lowercase().as_str() {
+        "orchestrator" | "mayor" => Ok(DirectTarget::Orchestrator(body)),
+        "workhorse" | "polecat" => Ok(DirectTarget::Role {
+            role: "workhorse",
+            body,
+        }),
+        "specialist" | "architect" => Ok(DirectTarget::Role {
+            role: "specialist",
+            body,
+        }),
+        "all" | "swarm" | "team" => Ok(DirectTarget::All(body)),
+        _ => {
+            if let Some(worker) = workers
+                .iter()
+                .rev()
+                .find(|w| w.agent_id.eq_ignore_ascii_case(raw_target))
+            {
+                let accurate_role = match worker.role.as_str() {
+                    "orchestrator" | "workhorse" | "specialist" => worker.role.as_str(),
+                    _ => beads_policy::role_for_agent(&worker.agent_id, cfg).as_str(),
+                };
+                Ok(DirectTarget::Worker {
+                    provider: worker.provider.clone(),
+                    role: accurate_role.to_owned(),
+                    bead_id: worker.bead_id.clone(),
+                    still_running: worker.status == "running",
+                    body,
+                })
+            } else if raw_target
+                .to_ascii_lowercase()
+                .rsplit_once("-w")
+                .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Err("This worker is no longer in the convoy. Select a role instead.".into())
+            } else {
+                Ok(DirectTarget::Orchestrator(trimmed.to_owned()))
+            }
+        }
+    }
+}
+
 /// A successful enqueue always means the message is durable. A launch failure
 /// is separate so the composer can clear without inviting duplicate sends.
 pub fn enqueue(
@@ -167,48 +247,42 @@ pub fn enqueue(
     if !ws.is_dir() {
         return Err("Select a workspace first.".into());
     }
+    let cfg = beads_policy::current_config(app);
     let state = app.state::<ConvoyRunnerState>();
-    let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
-    let active = map
-        .get_mut(&ws_key(&req.workspace))
-        .filter(|rt| matches!(rt.view.status.as_str(), "running" | "paused" | "stopping"));
-    if active
+    let key = ws_key(&req.workspace);
+
+    // Snapshot active convoy metadata briefly — never hold `runs.lock()` across disk I/O.
+    let active_snapshot = {
+        let map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        map.get(&key)
+            .filter(|rt| matches!(rt.view.status.as_str(), "running" | "paused" | "stopping"))
+            .map(|rt| {
+                (
+                    rt.view.status.clone(),
+                    rt.view.convoy_id.clone(),
+                    rt.view.workers.clone(),
+                    rt.include_all_ready,
+                )
+            })
+    };
+    if active_snapshot
         .as_ref()
-        .is_some_and(|rt| rt.view.status == "stopping")
+        .is_some_and(|(status, _, _, _)| status == "stopping")
     {
         return Err("Convoy is stopping. Send again once stopped.".into());
     }
-    let mut labels = vec!["convoy-message".to_owned(), "orchestrator".to_owned()];
-    if let Some(target) = message
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.strip_prefix('@'))
+    let active_workers = active_snapshot
+        .as_ref()
+        .map(|(_, _, workers, _)| workers.as_slice())
+        .unwrap_or(&[]);
+    let target = parse_direct_target(message, active_workers, &cfg)?;
+
+    let parent = match active_snapshot
+        .as_ref()
+        .and_then(|(_, cid, _, _)| cid.clone())
     {
-        if let Some(worker) = active.as_ref().and_then(|rt| {
-            rt.view
-                .workers
-                .iter()
-                .rev()
-                .find(|w| w.agent_id.eq_ignore_ascii_case(target))
-        }) {
-            let cfg = beads_policy::current_config(app);
-            let accurate_role = match worker.role.as_str() {
-                "orchestrator" | "workhorse" | "specialist" => worker.role.as_str(),
-                _ => beads_policy::role_for_agent(&worker.agent_id, &cfg).as_str(),
-            };
-            labels.push(format!("reply-to:{}", worker.bead_id));
-            labels.push(format!("reply-provider:{}", worker.provider));
-            labels.push(format!("reply-role:{accurate_role}"));
-        } else if target
-            .to_ascii_lowercase()
-            .rsplit_once("-w")
-            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err("This worker is no longer in the convoy. Select a role instead.".into());
-        }
-    }
-    let parent = match active.as_ref() {
-        Some(rt) => rt.view.convoy_id.clone(),
+        Some(existing) => Some(existing),
+        None if active_snapshot.is_some() => None,
         None => Some(
             beads::create_bead(
                 ws,
@@ -234,47 +308,205 @@ pub fn enqueue(
             .id,
         ),
     };
-    let previous = beads::list_beads(ws, None, None, None)?
-        .into_iter()
-        .filter(|b| {
-            is_chat(b)
-                && b.parent_id == parent
-                && b.status != BeadStatus::Closed
-                && !b.labels.iter().any(|l| l == "convoy-failed")
-        })
-        .map(|b| b.id)
-        .collect();
-    let queued = beads::create_bead(
-        ws,
-        CreateBeadInput {
-            title: message.lines().next().unwrap().chars().take(160).collect(),
-            description: message.into(),
-            kind: BeadKind::Task,
-            priority: 1,
-            parent_id: parent.clone(),
-            labels,
-            blocked_by: previous,
-        },
-    )?;
-    let active_view = if let Some(rt) = active {
-        rt.inbox_revision += 1;
-        rt.view.waves =
-            dag_waves_for_workspace_with_app(app, ws, parent.as_deref()).unwrap_or_default();
-        Some(rt.view.clone())
-    } else {
-        None
+
+    let mut created_ids: Vec<String> = Vec::new();
+    let mut min_parallel = 0usize;
+
+    match target {
+        DirectTarget::Role { role, body } => {
+            let (_, provider) = role_provider(&cfg, role)?;
+            let bead = beads::create_bead(
+                ws,
+                CreateBeadInput {
+                    title: format!(
+                        "{role} · {}",
+                        body.lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(140)
+                            .collect::<String>()
+                    ),
+                    description: body,
+                    kind: BeadKind::Task,
+                    priority: 1,
+                    parent_id: parent.clone(),
+                    labels: vec!["convoy-handoff".into(), "convoy-direct".into(), role.into()],
+                    blocked_by: vec![],
+                },
+            )?;
+            let _ = beads::assign_bead(ws, &bead.id, Some(&provider));
+            created_ids.push(bead.id);
+        }
+        DirectTarget::All(body) => {
+            min_parallel = 3;
+            let headline: String = body
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(130)
+                .collect();
+            for role in ["orchestrator", "workhorse", "specialist"] {
+                let (_, provider) = role_provider(&cfg, role)?;
+                let bead = beads::create_bead(
+                    ws,
+                    CreateBeadInput {
+                        title: format!("{role} · {headline}"),
+                        description: format!(
+                            "Give your perspective as {role} in this parallel roundtable. Do not edit files.\n\nUser message: {body}"
+                        ),
+                        kind: BeadKind::Task,
+                        priority: 1,
+                        parent_id: parent.clone(),
+                        labels: vec![
+                            "convoy-handoff".into(),
+                            "convoy-direct".into(),
+                            "convoy-broadcast".into(),
+                            role.into(),
+                        ],
+                        blocked_by: vec![],
+                    },
+                )?;
+                let _ = beads::assign_bead(ws, &bead.id, Some(&provider));
+                created_ids.push(bead.id);
+            }
+        }
+        DirectTarget::Worker {
+            provider,
+            role,
+            bead_id,
+            still_running,
+            body,
+        } => {
+            let blocked_by = if still_running {
+                vec![bead_id.clone()]
+            } else {
+                vec![]
+            };
+            let bead = beads::create_bead(
+                ws,
+                CreateBeadInput {
+                    title: format!(
+                        "Follow-up · {}",
+                        body.lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(135)
+                            .collect::<String>()
+                    ),
+                    description: body,
+                    kind: BeadKind::Task,
+                    priority: 1,
+                    parent_id: parent.clone(),
+                    labels: vec![
+                        "convoy-handoff".into(),
+                        "convoy-direct".into(),
+                        role.clone(),
+                        format!("reply-to:{bead_id}"),
+                        format!("reply-provider:{provider}"),
+                        format!("reply-role:{role}"),
+                    ],
+                    blocked_by,
+                },
+            )?;
+            let _ = beads::assign_bead(ws, &bead.id, Some(&provider));
+            created_ids.push(bead.id);
+        }
+        DirectTarget::Orchestrator(body) => {
+            // Only serialize against an actively open/in-progress orchestrator planning
+            // message in the same convoy — never block behind direct tasks or failed turns.
+            let previous: Vec<String> = beads::list_beads(ws, None, None, None)?
+                .into_iter()
+                .filter(|b| {
+                    is_chat(b)
+                        && b.parent_id == parent
+                        && b.status != BeadStatus::Closed
+                        && !b.labels.iter().any(|l| l == "convoy-failed")
+                })
+                .map(|b| b.id)
+                .collect();
+            let queued = beads::create_bead(
+                ws,
+                CreateBeadInput {
+                    title: body
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(160)
+                        .collect(),
+                    description: body,
+                    kind: BeadKind::Task,
+                    priority: 1,
+                    parent_id: parent.clone(),
+                    labels: vec!["convoy-message".into(), "orchestrator".into()],
+                    blocked_by: previous,
+                },
+            )?;
+            created_ids.push(queued.id);
+        }
+    }
+
+    // If a convoy is currently active, adopt the newly created bead(s) and wake immediately.
+    let adopted = {
+        let mut map = state.runs.lock().map_err(|_| "Convoy lock poisoned")?;
+        if let Some(rt) = map
+            .get_mut(&key)
+            .filter(|rt| matches!(rt.view.status.as_str(), "running" | "paused"))
+        {
+            for id in &created_ids {
+                rt.extra_beads.insert(id.clone());
+            }
+            if min_parallel > rt.max_parallel.load(Ordering::Relaxed) {
+                let next_par = min_parallel.min(MAX_PARALLEL_WORKERS);
+                rt.max_parallel.store(next_par, Ordering::Relaxed);
+                rt.view.max_parallel = next_par;
+            }
+            rt.inbox_revision = rt.inbox_revision.wrapping_add(1);
+            Some((
+                rt.view.clone(),
+                Arc::clone(&rt.wake),
+                rt.include_all_ready,
+                rt.view.convoy_id.clone(),
+            ))
+        } else {
+            None
+        }
     };
-    drop(map);
     emit_beads_changed(app, &req.workspace);
-    if let Some(view) = active_view {
+    if let Some((mut view, wake, include_all, scope_id)) = adopted {
+        let wave_scope = if include_all {
+            None
+        } else {
+            scope_id.as_deref()
+        };
+        if let Ok(waves) = dag_waves_for_workspace_with_app(app, ws, wave_scope) {
+            view.waves = waves.clone();
+            if let Ok(mut map) = state.runs.lock() {
+                if let Some(rt) = map.get_mut(&key) {
+                    rt.view.waves = waves;
+                }
+            }
+        }
+        notify_wake(&wake);
         emit_convoy_update(app, &view);
         return Ok(None);
     }
+
     req.convoy_id = parent;
     req.triad_routing = Some(true);
+    if req.max_parallel == 0 {
+        req.max_parallel = DEFAULT_PARALLEL_WORKERS;
+    }
+    if min_parallel > req.max_parallel {
+        req.max_parallel = min_parallel;
+    }
+    let first_id = created_ids.first().cloned().unwrap_or_default();
     Ok(start(app, req)
         .err()
-        .map(|e| format!("Message saved as {}. Could not start: {e}", queued.id)))
+        .map(|e| format!("Message saved as {first_id}. Could not start: {e}")))
 }
 
 pub(super) fn prepare(ws: &Path, b: &Bead, prompt: &mut String) {
@@ -315,7 +547,16 @@ pub(super) fn prepare(ws: &Path, b: &Bead, prompt: &mut String) {
             .collect::<Vec<_>>()
             .join("\n");
         *prompt = format!(
-            r#"You are the convoy orchestrator. Answer the latest user message or delegate actionable work. Do not edit files, execute tasks, or modify the queue yourself. Return only a JSON object like {{"reply":"Your answer or plan","tasks":[{{"role":"workhorse","title":"Short title","instructions":"Detailed scope and checks","after":[]}}]}}. For conversation use an empty tasks array. To request advice from one teammate you may also include an optional "ask":{{"to":"specialist","message":"your specific question"}}. Their reply returns to you in the public channel. Up to 8 tasks. Roles: workhorse, specialist, orchestrator. For @workhorse, @specialist, @all and named workers, acknowledge with no tasks. The queue forwards the request automatically. @all is a read-only roundtable, give your own answer too. after contains zero-based indices of earlier tasks to wait for. Include all necessary context for each fresh worker. Do not duplicate existing work.
+            r#"You are the parallel convoy orchestrator. Answer the user's message or decompose actionable work into CONCURRENT independent tasks so multiple workers execute in parallel. Do not edit files, run commands, or modify the queue yourself.
+Return ONLY a JSON object like:
+{{"reply":"Your concise plan","tasks":[{{"role":"workhorse","title":"Backend API","instructions":"Self-contained scope, files to own, and checks","after":[]}},{{"role":"specialist","title":"UI & assets","instructions":"Self-contained scope, files to own, and checks","after":[]}},{{"role":"workhorse","title":"Integration verify","instructions":"Verify both streams together","after":[0,1]}}]}}
+Rules:
+- MAXIMIZE PARALLELISM: whenever subtasks can run concurrently (different modules, backend vs UI, tests vs docs, research vs architecture), give them `"after": []` so they run simultaneously across parallel workers. Only put an index in `"after"` for a strict data/file dependency.
+- Give each parallel task disjoint file ownership when possible to avoid merge conflicts.
+- For pure conversation or status questions, return `"tasks": []`.
+- Up to {MAX_DELEGATED_TASKS} tasks. Roles: `workhorse` (implementation/UI/tests), `specialist` (architecture/assets/3D/hard bugs/security), `orchestrator` (planning/synthesis).
+- Optional `"ask":{{"to":"specialist","message":"specific question"}}` starts a public teammate Q&A.
+- Include all necessary context for each fresh worker and do not duplicate active work.
 Recent workspace activity (context only):
 {context}
 Latest user message:
@@ -345,9 +586,60 @@ If another teammate's advice would help after this task is complete, append one 
     }
 }
 
+fn extract_plan_json(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return Some(trimmed);
+    }
+    // Check inside ```json ... ``` or ``` ... ``` fences anywhere in the response.
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_fence = &trimmed[fence_start + 3..];
+        let body = after_fence
+            .strip_prefix("json")
+            .or_else(|| after_fence.strip_prefix("JSON"))
+            .unwrap_or(after_fence);
+        if let Some(fence_end) = body.find("```") {
+            let candidate = body[..fence_end].trim();
+            if candidate.starts_with('{') && candidate.ends_with('}') {
+                return Some(candidate);
+            }
+        }
+    }
+    // Fall back to the first balanced JSON object `{ ... }` in the text.
+    let start = trimmed.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in trimmed[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&trimmed[start..start + offset + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[derive(Deserialize)]
 struct Plan {
     reply: String,
+    #[serde(default)]
     tasks: Vec<Task>,
     #[serde(default)]
     ask: Option<Question>,
@@ -469,14 +761,20 @@ pub(super) fn accept(
             waiting_peer,
         });
     }
-    let raw = output
-        .trim_start_matches("\x60\x60\x60json")
-        .trim_matches('\x60')
-        .trim();
-    let mut plan: Plan = serde_json::from_str(raw)
-        .map_err(|e| format!("Invalid orchestrator response: {e}. No work delegated."))?;
-    if plan.reply.trim().is_empty() || plan.tasks.len() > 8 {
-        return Err("Expected a reply and at most 8 tasks".into());
+    let mut plan: Plan = match extract_plan_json(output) {
+        Some(candidate) => serde_json::from_str(candidate)
+            .map_err(|e| format!("Invalid orchestrator response: {e}. No work delegated."))?,
+        None if !output.is_empty() => Plan {
+            reply: output.chars().take(2400).collect(),
+            tasks: Vec::new(),
+            ask: None,
+        },
+        None => return Err("Empty orchestrator response. No work delegated.".into()),
+    };
+    if plan.reply.trim().is_empty() || plan.tasks.len() > MAX_DELEGATED_TASKS {
+        return Err(format!(
+            "Expected a reply and at most {MAX_DELEGATED_TASKS} tasks"
+        ));
     }
     // The model can recommend assignments, but explicit recipients belong to the sender.
     let address = b
@@ -616,7 +914,11 @@ mod tests {
                     view,
                     paused: Arc::new(AtomicBool::new(true)),
                     stop: Arc::new(AtomicBool::new(false)),
+                    max_parallel: Arc::new(AtomicUsize::new(4)),
+                    wake: Arc::new((Mutex::new(0), Condvar::new())),
                     inbox_revision: 0,
+                    extra_beads: HashSet::new(),
+                    include_all_ready: true,
                     worker_cancels: HashMap::new(),
                     active_pids: HashMap::new(),
                     temp_prompt_files: HashMap::new(),
@@ -634,9 +936,15 @@ mod tests {
         beads::claim_bead(&ws, &bead.id, "external").unwrap();
         let state = app.state::<ConvoyRunnerState>();
         let key = ws_key(&req.workspace);
-        let (paused, stop) = {
+        let (paused, stop, max_par, wake) = {
             let map = state.runs.lock().unwrap();
-            (map[&key].paused.clone(), map[&key].stop.clone())
+            let rt = &map[&key];
+            (
+                rt.paused.clone(),
+                rt.stop.clone(),
+                rt.max_parallel.clone(),
+                rt.wake.clone(),
+            )
         };
         resume(&app, &req.workspace).unwrap();
         run_scheduler_loop(
@@ -645,11 +953,12 @@ mod tests {
             key,
             ws.clone(),
             None,
-            1,
+            max_par,
             false,
             true,
             paused,
             stop,
+            wake,
         );
         assert_eq!(status(&app, &req.workspace).unwrap().status, "blocked");
         std::fs::remove_dir_all(&ws).unwrap();
@@ -970,26 +1279,15 @@ mod tests {
             rt.view.workers[0].bead_id = spec_parent.id.clone();
         }
         enqueue(&app2, req2.clone(), "@CODEX-W2 Check lock ordering").unwrap();
-        let msg = beads::list_beads(&ws2, None, None, None)
-            .unwrap()
-            .into_iter()
-            .find(is_chat)
-            .unwrap();
-        assert!(msg.labels.iter().any(|l| l == "reply-role:specialist"));
-        accept(
-            &ws2,
-            &msg,
-            r#"{"reply":"Forwarding to codex-w2","tasks":[]}"#.into(),
-            &cfg,
-            "muse-w1",
-            "muse",
-        )
-        .unwrap();
         let reply_child = beads::list_beads(&ws2, None, None, None)
             .unwrap()
             .into_iter()
             .find(is_handoff)
             .unwrap();
+        assert!(reply_child
+            .labels
+            .iter()
+            .any(|l| l == "reply-role:specialist"));
         assert!(reply_child.labels.iter().any(|l| l == "specialist"));
         assert_eq!(reply_child.assignee.as_deref(), Some("codex"));
 
@@ -1039,5 +1337,64 @@ mod tests {
             assert_eq!(b, "c:/Users/Dev/Repo");
             assert_eq!(c, "C:/Users/Dev/Repo");
         }
+    }
+
+    #[test]
+    fn direct_role_and_all_dispatch_bypass_orchestrator_and_run_in_parallel() {
+        let (ws, app, req) = paused_inbox();
+        enqueue(&app, req.clone(), "@workhorse Implement API endpoint").unwrap();
+        enqueue(&app, req.clone(), "@specialist Design HUD shader").unwrap();
+        enqueue(&app, req.clone(), "@all Review architecture").unwrap();
+
+        let ready = beads::ready_beads(&ws, 0).unwrap();
+        // 1 workhorse + 1 specialist + 3 parallel @all roles = 5 immediately ready beads!
+        assert_eq!(ready.len(), 5);
+        assert!(ready.iter().all(|b| !is_chat(b)));
+        let cfg = BeadsTriadConfig::default();
+        assert!(ready
+            .iter()
+            .any(|b| b.assignee.as_deref() == Some(cfg.workhorse_provider.as_str())));
+        assert!(ready
+            .iter()
+            .any(|b| b.assignee.as_deref() == Some(cfg.specialist_provider.as_str())));
+        assert!(ready
+            .iter()
+            .any(|b| b.assignee.as_deref() == Some(cfg.orchestrator_provider.as_str())));
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn orchestrator_plan_extracts_fenced_and_prose_wrapped_parallel_json() {
+        let ws = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&ws).unwrap();
+        let msg = beads::create_bead(
+            &ws,
+            CreateBeadInput {
+                title: "Build feature".into(),
+                description: "Build backend and UI".into(),
+                kind: BeadKind::Task,
+                priority: 1,
+                parent_id: None,
+                labels: vec!["convoy-message".into()],
+                blocked_by: vec![],
+            },
+        )
+        .unwrap();
+        let wrapped = "Here is the parallel plan:\n```json\n{\"reply\":\"Launching 2 parallel streams\",\"tasks\":[{\"role\":\"workhorse\",\"title\":\"Backend\",\"instructions\":\"build api\",\"after\":[]},{\"role\":\"specialist\",\"title\":\"UI\",\"instructions\":\"build ui\",\"after\":[]}]}\n```\nGood luck!";
+        let out = accept(
+            &ws,
+            &msg,
+            wrapped.into(),
+            &BeadsTriadConfig::default(),
+            "muse-w1",
+            "muse",
+        )
+        .unwrap();
+        assert_eq!(out.summary, "Launching 2 parallel streams");
+        assert_eq!(out.staged_count, 2);
+        beads::close_bead(&ws, &msg.id, Some(&out.summary), false).unwrap();
+        let ready = beads::ready_beads(&ws, 0).unwrap();
+        assert_eq!(ready.len(), 2);
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 }

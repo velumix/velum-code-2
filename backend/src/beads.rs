@@ -375,15 +375,19 @@ fn beads_dir(workspace: &Path) -> PathBuf {
     if let Some(root) = std::env::var_os("VELUM_BEADS_ROOT").filter(|v| !v.is_empty()) {
         return PathBuf::from(root).join(BEADS_DIR);
     }
-    if let Some(common_root) = crate::worktrees::resolve_git_common_root(workspace) {
-        let same_root = match (fs::canonicalize(&common_root), fs::canonicalize(workspace)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => common_root == workspace,
-        };
-        if !same_root {
-            let common_beads = common_root.join(BEADS_DIR);
-            if common_beads.exists() {
-                return common_beads;
+    // Only linked git worktrees have `.git` as a file pointing to the main repo;
+    // avoid spawning `git rev-parse` on every beads operation for normal repos.
+    if workspace.join(".git").is_file() {
+        if let Some(common_root) = crate::worktrees::resolve_git_common_root(workspace) {
+            let same_root = match (fs::canonicalize(&common_root), fs::canonicalize(workspace)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => common_root == workspace,
+            };
+            if !same_root {
+                let common_beads = common_root.join(BEADS_DIR);
+                if common_beads.exists() {
+                    return common_beads;
+                }
             }
         }
     }
@@ -468,9 +472,9 @@ fn write_beads_unlocked(workspace: &Path, beads: &mut [Bead]) -> Result<(), Stri
         buf.push_str(&line);
         buf.push('\n');
     }
-    crate::storage::write_bytes(&beads_jsonl_path(workspace), buf.as_bytes())?;
-    let _ = rebuild_sqlite_cache(workspace, beads);
-    Ok(())
+    // SQLite FTS cache (`cache.db`) is hydrated lazily by `search_fts` (and explicit
+    // `init`/`reconcile_jsonl`), avoiding synchronous SQLite WAL churn on every mutation.
+    crate::storage::write_bytes(&beads_jsonl_path(workspace), buf.as_bytes())
 }
 
 fn read_memories_unlocked(workspace: &Path) -> Result<Vec<MemoryEntry>, String> {
@@ -1324,7 +1328,6 @@ pub fn list_beads(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let beads = read_beads_unlocked(workspace)?;
-    ensure_cache_hydrated(workspace, &beads);
     let q = query
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -1357,7 +1360,6 @@ pub fn ready_beads(workspace: &Path, limit: usize) -> Result<Vec<Bead>, String> 
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let beads = read_beads_unlocked(workspace)?;
-    ensure_cache_hydrated(workspace, &beads);
     let by_id: HashMap<&str, &Bead> = beads.iter().map(|b| (b.id.as_str(), b)).collect();
 
     let mut ready: Vec<Bead> = beads
@@ -1383,7 +1385,6 @@ pub fn show_bead(workspace: &Path, bead_id: &str) -> Result<Value, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let beads = read_beads_unlocked(workspace)?;
-    ensure_cache_hydrated(workspace, &beads);
     let by_id: HashMap<&str, &Bead> = beads.iter().map(|b| (b.id.as_str(), b)).collect();
     let bead = by_id
         .get(bead_id)
@@ -2139,6 +2140,52 @@ pub fn builtin_molecule(name: &str) -> Option<MoleculeTemplate> {
                 },
             ],
         }),
+        "parallel-swarm" | "parallel" | "swarm" => Some(MoleculeTemplate {
+            name: "parallel-swarm".into(),
+            description: "Parallel fan-out workflow: contract -> concurrent backend + UI + tests -> verification".into(),
+            steps: vec![
+                MoleculeStepSpec {
+                    key: "spec".into(),
+                    title: "Define interfaces & parallel task boundaries".into(),
+                    description: "Lock shared types, file ownership, and acceptance checks so parallel workers do not collide.".into(),
+                    kind: BeadKind::Task,
+                    priority: 1,
+                    after: vec![],
+                },
+                MoleculeStepSpec {
+                    key: "backend".into(),
+                    title: "Implement core backend & data logic".into(),
+                    description: "Build core logic and APIs in parallel with UI and test harnesses.".into(),
+                    kind: BeadKind::Feature,
+                    priority: 1,
+                    after: vec!["spec".into()],
+                },
+                MoleculeStepSpec {
+                    key: "frontend".into(),
+                    title: "Build UI & interactive controls".into(),
+                    description: "Implement UI views and user interactions concurrently with backend work.".into(),
+                    kind: BeadKind::Feature,
+                    priority: 1,
+                    after: vec!["spec".into()],
+                },
+                MoleculeStepSpec {
+                    key: "tests".into(),
+                    title: "Author unit & integration test coverage".into(),
+                    description: "Write automated tests covering happy paths, edge cases, and regressions.".into(),
+                    kind: BeadKind::Task,
+                    priority: 1,
+                    after: vec!["spec".into()],
+                },
+                MoleculeStepSpec {
+                    key: "verify".into(),
+                    title: "Integrate, lint & verify full suite".into(),
+                    description: "Confirm all parallel streams integrate cleanly with passing build, clippy, and tests.".into(),
+                    kind: BeadKind::Wisp,
+                    priority: 2,
+                    after: vec!["backend".into(), "frontend".into(), "tests".into()],
+                },
+            ],
+        }),
         _ => None,
     }
 }
@@ -2464,7 +2511,6 @@ pub fn prime(workspace: &Path, agent: Option<&str>) -> Result<Value, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let beads = read_beads_unlocked(workspace)?;
-    ensure_cache_hydrated(workspace, &beads);
     let hooks = read_hooks_unlocked(workspace)?;
     let memories = read_memories_unlocked(workspace)?;
     let mail = read_mail_unlocked(workspace)?;
@@ -2480,7 +2526,6 @@ pub fn snapshot(workspace: &Path) -> Result<Value, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let beads = read_beads_unlocked(workspace)?;
-    ensure_cache_hydrated(workspace, &beads);
     let hooks = read_hooks_unlocked(workspace)?;
     let mail = read_mail_unlocked(workspace)?;
     let agents = read_agents_unlocked(workspace)?;

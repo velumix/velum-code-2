@@ -153,6 +153,9 @@ pub(crate) struct BeadsHubState {
     pub convoy_preview: Option<backend::Provider>,
     pub convoy_parallel: usize,
     pub convoy_isolate_worktrees: bool,
+    pub refresh_in_flight: bool,
+    pub refresh_pending: bool,
+    pub refresh_gen: u64,
 }
 
 impl BeadsHubState {
@@ -326,8 +329,11 @@ impl BeadsHubState {
             convoy_provider: "antigravity",
             convoy_options: backend::RunOptions::default(),
             convoy_preview: None,
-            convoy_parallel: 2,
+            convoy_parallel: 4,
             convoy_isolate_worktrees: true,
+            refresh_in_flight: false,
+            refresh_pending: false,
+            refresh_gen: 0,
         }
     }
 }
@@ -348,37 +354,94 @@ impl Workspace {
     }
 
     pub(crate) fn refresh_beads_hub(&mut self, cx: &mut Context<Self>) {
+        if self.beads_hub.refresh_in_flight {
+            self.beads_hub.refresh_pending = true;
+            return;
+        }
+        self.beads_hub.refresh_in_flight = true;
+        self.beads_hub.refresh_pending = false;
+        self.beads_hub.refresh_gen = self.beads_hub.refresh_gen.wrapping_add(1);
+        let gen = self.beads_hub.refresh_gen;
         let ws = self.workspace_path();
-        match backend::beads_snapshot(&ws) {
-            Ok(snap) => {
-                self.beads_hub.snapshot = Some(snap);
-                self.beads_hub.last_error = None;
-                self.sync_active_bead_with_snapshot();
-            }
-            Err(err) => {
-                self.beads_hub.last_error = Some(err);
-            }
-        }
+        let app = self.app_handle();
+        let task = cx.background_executor().spawn(async move {
+            let snap = backend::beads_snapshot(&ws);
+            let app_data = app.map(|app| {
+                let policy = backend::beads_policy_snapshot(&app);
+                let waves = backend::beads_dag_waves(&app, &ws, None).unwrap_or_default();
+                let run = backend::beads_convoy_status(&app, &ws);
+                (policy, waves, run)
+            });
+            (ws, snap, app_data)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ws, snap, app_data) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.beads_hub.refresh_in_flight = false;
+                if this.beads_hub.refresh_gen == gen && this.workspace_path() == ws {
+                    match snap {
+                        Ok(snap) => {
+                            this.beads_hub.snapshot = Some(snap);
+                            this.beads_hub.last_error = None;
+                            this.sync_active_bead_with_snapshot();
+                        }
+                        Err(err) => {
+                            this.beads_hub.last_error = Some(err);
+                        }
+                    }
+                    if let Some((policy, waves, run)) = app_data {
+                        this.beads_hub.policy = policy;
+                        this.beads_hub.dag_waves = waves;
+                        this.beads_hub.convoy_run = run;
+                        if this.beads_hub.dispatch_target.as_ref().is_some_and(|id| {
+                            id.contains("-w")
+                                && !this.beads_hub.convoy_run.as_ref().is_some_and(|r| {
+                                    r.workers
+                                        .iter()
+                                        .any(|w| &w.agent_id == id && w.status == "running")
+                                })
+                        }) {
+                            this.beads_hub.dispatch_target = None;
+                        }
+                    }
+                    this.sync_beads_elapsed_ticker(cx);
+                    let beads_detail =
+                        crate::bootstrap::format_beads_summary(this.beads_hub.snapshot.as_ref());
+                    this.bootstrap
+                        .complete_stage(crate::bootstrap::BootStage::Beads, beads_detail);
+                    cx.notify();
+                }
+                if this.beads_hub.refresh_pending {
+                    this.beads_hub.refresh_pending = false;
+                    this.refresh_beads_hub(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cycle_convoy_parallel(&mut self, cx: &mut Context<Self>) {
+        let next = match self.beads_hub.convoy_parallel {
+            1 => 2,
+            2 => 4,
+            4 => 6,
+            6 => 8,
+            _ => 1,
+        };
+        self.beads_hub.convoy_parallel = next;
         if let Some(app) = self.app_handle() {
-            self.beads_hub.policy = backend::beads_policy_snapshot(&app);
-            self.beads_hub.dag_waves =
-                backend::beads_dag_waves(&app, &ws, None).unwrap_or_default();
-            self.beads_hub.convoy_run = backend::beads_convoy_status(&app, &ws);
-            if self.beads_hub.dispatch_target.as_ref().is_some_and(|id| {
-                id.contains("-w")
-                    && !self.beads_hub.convoy_run.as_ref().is_some_and(|r| {
-                        r.workers
-                            .iter()
-                            .any(|w| &w.agent_id == id && w.status == "running")
-                    })
-            }) {
-                self.beads_hub.dispatch_target = None;
+            let active = self
+                .beads_hub
+                .convoy_run
+                .as_ref()
+                .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused"));
+            if active {
+                let ws = self.workspace_path();
+                if let Ok(view) = backend::beads_convoy_set_parallel(&app, &ws, next) {
+                    self.beads_hub.convoy_run = Some(view);
+                }
             }
         }
-        self.sync_beads_elapsed_ticker(cx);
-        let beads_detail = crate::bootstrap::format_beads_summary(self.beads_hub.snapshot.as_ref());
-        self.bootstrap
-            .complete_stage(crate::bootstrap::BootStage::Beads, beads_detail);
         cx.notify();
     }
 
@@ -590,19 +653,71 @@ impl Workspace {
             Some(target) => format!("@{target} {text}"),
             None => text,
         };
-        match backend::beads_convoy_enqueue(&app, self.convoy_request(None), &message) {
-            Ok(launch_error) => {
-                self.beads_hub.dispatch_target = None;
-                self.beads_hub
-                    .dispatch_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.refresh_beads_hub(cx);
-                if let Some(e) = launch_error {
-                    self.beads_notify(e, true, cx);
+        let req = self.convoy_request(None);
+        // Clear immediately for responsive UX; surface any error via toast/notice.
+        self.beads_hub.dispatch_target = None;
+        self.beads_hub
+            .dispatch_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let task = cx
+            .background_executor()
+            .spawn(async move { backend::beads_convoy_enqueue(&app, req, &message) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(launch_error) => {
+                    this.refresh_beads_hub(cx);
+                    if let Some(e) = launch_error {
+                        this.beads_notify(e, true, cx);
+                    }
                 }
-            }
-            Err(e) => self.beads_notify(e, true, cx),
-        }
+                Err(e) => this.beads_notify(e, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Dispatches one or more specific beads (or the full ready queue when empty)
+    /// into the parallel Convoy Runner — adopting into a running convoy live if
+    /// one is already active instead of rejecting with "Convoy is already active".
+    pub(crate) fn dispatch_beads_to_convoy(
+        &mut self,
+        bead_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        let req = self.convoy_request(None);
+        let parallel = req.max_parallel;
+        let label = if bead_ids.is_empty() {
+            format!("Ready queue dispatched to Convoy ({parallel}× parallel).")
+        } else {
+            format!(
+                "Dispatched {} to Convoy ({parallel}× parallel).",
+                bead_ids.join(", ")
+            )
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { backend::beads_convoy_dispatch(&app, req, bead_ids) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(view) => {
+                        this.beads_hub.dag_waves = view.waves.clone();
+                        this.beads_hub.convoy_run = Some(view);
+                        this.sync_beads_elapsed_ticker(cx);
+                        this.refresh_beads_hub(cx);
+                        this.beads_notify(label, false, cx);
+                    }
+                    Err(err) => this.beads_notify(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn convoy_request(&self, convoy_id: Option<String>) -> backend::ConvoyStartRequest {
@@ -632,40 +747,52 @@ impl Workspace {
         let Some(app) = self.app_handle() else {
             return;
         };
-        let req = self.convoy_request(convoy_id);
+        let req = self.convoy_request(convoy_id.clone());
         let triad_on = req.triad_routing.unwrap_or(false);
-        match backend::beads_convoy_start(&app, req) {
-            Ok(view) => {
-                self.beads_hub.dag_waves = view.waves.clone();
-                self.beads_hub.convoy_run = Some(view);
-                self.sync_beads_elapsed_ticker(cx);
-                let route_label = if triad_on {
-                    format!(
-                        "Triad ({} → {} + {})",
-                        self.beads_hub.policy.config.orchestrator_provider,
-                        self.beads_hub.policy.config.workhorse_provider,
-                        self.beads_hub.policy.config.specialist_provider,
-                    )
-                } else {
-                    self.beads_hub.convoy_provider.to_owned()
-                };
-                self.beads_notify(
-                    format!(
-                        "Autonomous Convoy Runner started ({route_label} × {}, worktrees: {}).",
-                        self.beads_hub.convoy_parallel,
-                        if self.beads_hub.convoy_isolate_worktrees {
-                            "ON"
-                        } else {
-                            "OFF"
-                        }
-                    ),
-                    false,
-                    cx,
-                );
+        let parallel = self.beads_hub.convoy_parallel;
+        let isolate = self.beads_hub.convoy_isolate_worktrees;
+        let route_label = if triad_on {
+            format!(
+                "Triad ({} → {} + {})",
+                self.beads_hub.policy.config.orchestrator_provider,
+                self.beads_hub.policy.config.workhorse_provider,
+                self.beads_hub.policy.config.specialist_provider,
+            )
+        } else {
+            self.beads_hub.convoy_provider.to_owned()
+        };
+        let use_dispatch = convoy_id.is_none();
+        let task = cx.background_executor().spawn(async move {
+            if use_dispatch {
+                backend::beads_convoy_dispatch(&app, req, Vec::new())
+            } else {
+                backend::beads_convoy_start(&app, req)
             }
-            Err(err) => self.beads_notify(err, true, cx),
-        }
-        cx.notify();
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(view) => {
+                        this.beads_hub.dag_waves = view.waves.clone();
+                        this.beads_hub.convoy_run = Some(view);
+                        this.sync_beads_elapsed_ticker(cx);
+                        this.refresh_beads_hub(cx);
+                        this.beads_notify(
+                            format!(
+                                "Autonomous Convoy Runner active ({route_label} × {parallel}, worktrees: {}).",
+                                if isolate { "ON" } else { "OFF" }
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => this.beads_notify(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Canonical Gas Town / Beads agent identity for the active conversation
@@ -2434,6 +2561,15 @@ impl Workspace {
                                 .flex_wrap()
                                 .gap_1p5()
                                 .child(
+                                    HudButton::new("chat-beads-mol-swarm", "+ Parallel Swarm")
+                                        .accent(primary)
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.beads_pour_builtin("parallel-swarm", cx);
+                                        }))
+                                        .build(),
+                                )
+                                .child(
                                     HudButton::new("chat-beads-mol-feat", "+ Feature Delivery")
                                         .accent(primary)
                                         .compact()
@@ -2669,6 +2805,15 @@ impl Workspace {
                         })),
                 )
             })
+            .child(
+                Button::new("beads-mol-swarm")
+                    .ghost()
+                    .xsmall()
+                    .label("+ Swarm Mol")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.beads_pour_builtin("parallel-swarm", cx);
+                    })),
+            )
             .child(
                 Button::new("beads-mol-feat")
                     .ghost()
@@ -3047,11 +3192,26 @@ impl Workspace {
                                     })
                                     .child(div().flex_1())
                                     .when(!is_closed, |d| {
+                                        let id_convoy = id_run.clone();
                                         d.child(
+                                            Button::new(SharedString::from(format!(
+                                                "bead-dispatch-{idx}"
+                                            )))
+                                            .primary()
+                                            .xsmall()
+                                            .label("Dispatch")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dispatch_beads_to_convoy(
+                                                    vec![id_convoy.clone()],
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
                                             Button::new(SharedString::from(format!(
                                                 "bead-run-{idx}"
                                             )))
-                                            .primary()
+                                            .ghost()
                                             .xsmall()
                                             .label("Work")
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -3391,9 +3551,7 @@ impl Workspace {
                             .xsmall()
                             .label(format!("{sel_par}× Parallel"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.beads_hub.convoy_parallel =
-                                    (this.beads_hub.convoy_parallel % 4) + 1;
-                                cx.notify();
+                                this.cycle_convoy_parallel(cx);
                             })),
                     )
                     .child(

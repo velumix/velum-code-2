@@ -136,6 +136,8 @@ pub struct DiffPanel {
     notice: Option<(String, bool)>,
     error: Option<String>,
     refresh_generation: u64,
+    refresh_in_flight: bool,
+    refresh_pending: bool,
 }
 
 impl DiffPanel {
@@ -176,6 +178,8 @@ impl DiffPanel {
             notice: None,
             error: None,
             refresh_generation: 0,
+            refresh_in_flight: false,
+            refresh_pending: false,
         };
         this.state
             .update(cx, |s, cx| s.set_mode(DiffMode::Split, cx));
@@ -199,6 +203,12 @@ impl DiffPanel {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_in_flight {
+            self.refresh_pending = true;
+            return;
+        }
+        self.refresh_in_flight = true;
+        self.refresh_pending = false;
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         let gen = self.refresh_generation;
         let workspace = self.workspace.clone();
@@ -207,52 +217,53 @@ impl DiffPanel {
         self.error = None;
         cx.notify();
 
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(load_git_state(&workspace, scope));
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_git_state(&workspace, scope) });
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.refresh_generation != gen {
-                    return;
-                }
-                this.loading = false;
-                match result {
-                    Ok(loaded) => {
-                        this.status_entries = loaded.status;
-                        this.all_files = loaded.files;
-                        this.raw_file_diffs = loaded.raw_file_diffs;
-                        this.commits = loaded.commits;
-                        this.worktrees = loaded.worktrees;
-                        this.confirm_revert_hunk = None;
-                        this.confirm_remove_worktree = None;
-                        if let Some(selected) = &this.selected_file {
-                            if !this.all_files.iter().any(|f| f.path() == selected) {
-                                this.selected_file = None;
-                                this.selected_hunk = 0;
+                this.refresh_in_flight = false;
+                if this.refresh_generation == gen {
+                    this.loading = false;
+                    match result {
+                        Ok(loaded) => {
+                            this.status_entries = loaded.status;
+                            this.all_files = loaded.files;
+                            this.raw_file_diffs = loaded.raw_file_diffs;
+                            this.commits = loaded.commits;
+                            this.worktrees = loaded.worktrees;
+                            this.confirm_revert_hunk = None;
+                            this.confirm_remove_worktree = None;
+                            if let Some(selected) = &this.selected_file {
+                                if !this.all_files.iter().any(|f| f.path() == selected) {
+                                    this.selected_file = None;
+                                    this.selected_hunk = 0;
+                                }
+                            }
+                            this.error = None;
+                            if this.left_tab == LeftTab::Changes {
+                                this.apply_filter(cx);
                             }
                         }
-                        this.error = None;
-                        if this.left_tab == LeftTab::Changes {
-                            this.apply_filter(cx);
+                        Err(err) => {
+                            this.all_files.clear();
+                            this.raw_file_diffs.clear();
+                            this.status_entries.clear();
+                            this.commits.clear();
+                            this.worktrees.clear();
+                            this.selected_file = None;
+                            this.selected_commit = None;
+                            this.state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                            this.error = Some(err);
                         }
                     }
-                    Err(err) => {
-                        this.all_files.clear();
-                        this.raw_file_diffs.clear();
-                        this.status_entries.clear();
-                        this.commits.clear();
-                        this.worktrees.clear();
-                        this.selected_file = None;
-                        this.selected_commit = None;
-                        this.state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                        this.error = Some(err);
-                    }
+                    cx.notify();
                 }
-                cx.notify();
+                if this.refresh_pending {
+                    this.refresh_pending = false;
+                    this.refresh(cx);
+                }
             });
         })
         .detach();

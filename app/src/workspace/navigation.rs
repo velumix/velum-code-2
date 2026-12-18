@@ -1027,17 +1027,21 @@ impl Workspace {
     }
 
     pub(crate) fn refresh_file_index(&mut self, cx: &mut Context<Self>) {
+        if self.file_index_in_flight {
+            self.file_index_dirty = true;
+            return;
+        }
+        self.file_index_in_flight = true;
+        self.file_index_dirty = false;
         let root = PathBuf::from(self.workspace_path());
         self.quick_open_loading = true;
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(explorer::index_workspace_files(&root));
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { explorer::index_workspace_files(&root) });
         cx.spawn(async move |this, cx| {
-            let Ok(files) = rx.await else {
-                return;
-            };
+            let files = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.file_index_in_flight = false;
                 let count = files.len();
                 this.workspace_files = files;
                 this.quick_open_loading = false;
@@ -1049,6 +1053,10 @@ impl Workspace {
                 this.bootstrap
                     .complete_stage(crate::bootstrap::BootStage::Workspace, ws_detail);
                 cx.notify();
+                if this.file_index_dirty {
+                    this.file_index_dirty = false;
+                    this.refresh_file_index(cx);
+                }
             });
         })
         .detach();

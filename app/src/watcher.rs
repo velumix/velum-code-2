@@ -121,7 +121,8 @@ pub fn should_ignore_event_path(path: &Path) -> bool {
             }
             if matches!(
                 name,
-                "target"
+                ".beads"
+                    | "target"
                     | "node_modules"
                     | "dist"
                     | ".next"

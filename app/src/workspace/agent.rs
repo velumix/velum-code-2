@@ -2526,9 +2526,14 @@ impl Workspace {
 
     /// Resolves the active workspace's git branch for the title bar.
     pub(crate) fn load_branch(&mut self, cx: &mut Context<Self>) {
+        if self.branch_load_in_flight {
+            self.branch_load_dirty = true;
+            return;
+        }
+        self.branch_load_in_flight = true;
+        self.branch_load_dirty = false;
         let workspace = self.workspace_path();
-        let (branch_tx, branch_rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
+        let task = cx.background_executor().spawn(async move {
             let mut cmd = std::process::Command::new("git");
             cmd.args([
                 "--no-optional-locks",
@@ -2543,19 +2548,16 @@ impl Workspace {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000);
             }
-            let branch = cmd
-                .output()
+            cmd.output()
                 .ok()
                 .filter(|out| out.status.success())
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-                .unwrap_or_default();
-            let _ = branch_tx.send(branch);
+                .unwrap_or_default()
         });
         cx.spawn(async move |this, cx| {
-            let Ok(branch) = branch_rx.await else {
-                return;
-            };
+            let branch = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.branch_load_in_flight = false;
                 this.branch = branch;
                 if !this.quick_open_loading && !this.branch.is_empty() {
                     let count = this.workspace_files.len();
@@ -2568,6 +2570,10 @@ impl Workspace {
                         .complete_stage(crate::bootstrap::BootStage::Workspace, detail);
                 }
                 cx.notify();
+                if this.branch_load_dirty {
+                    this.branch_load_dirty = false;
+                    this.load_branch(cx);
+                }
             });
         })
         .detach();
