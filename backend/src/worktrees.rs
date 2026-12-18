@@ -29,9 +29,13 @@ pub struct GitWorktree {
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    // Git for Windows cannot create files under `\\?\` verbatim paths (it fails
+    // with "could not create leading directories ... Invalid argument"), and
+    // `std::fs::canonicalize` produces exactly those paths.
+    let workspace = strip_verbatim_prefix(workspace.to_path_buf());
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.quotePath=false", "--no-optional-locks", "-C"])
-        .arg(workspace)
+        .arg(&workspace)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -145,7 +149,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));
@@ -270,6 +274,8 @@ pub fn add_worktree(
     create_branch: bool,
 ) -> Result<GitWorktree, String> {
     let branch = validate_branch_name(branch)?;
+    let target_buf = strip_verbatim_prefix(target_path.to_path_buf());
+    let target_path = target_buf.as_path();
     let path_str = validate_target_path(target_path)?;
     let base = base_ref
         .map(str::trim)
@@ -320,6 +326,8 @@ pub fn add_worktree(
 /// Removes a linked git worktree cleanly (refuses removing the main worktree
 /// or any path not registered as a linked worktree of `workspace`).
 pub fn remove_worktree(workspace: &Path, target_path: &Path, force: bool) -> Result<(), String> {
+    let target_buf = strip_verbatim_prefix(target_path.to_path_buf());
+    let target_path = target_buf.as_path();
     validate_target_path(target_path)?;
     let list = list_worktrees(workspace)?;
     let target_key = normalize_compare_key(target_path);
@@ -351,6 +359,105 @@ pub fn remove_worktree(workspace: &Path, target_path: &Path, force: bool) -> Res
 /// Prunes stale worktree administrative files (`git worktree prune`).
 pub fn prune_worktrees(workspace: &Path) -> Result<String, String> {
     run_git(workspace, &["worktree", "prune", "-v"])
+}
+
+/// Returns `true` when a local branch `refs/heads/<branch>` exists.
+pub fn branch_exists(workspace: &Path, branch: &str) -> bool {
+    validate_branch_name(branch).is_ok()
+        && run_git(
+            workspace,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_ok()
+}
+
+/// Number of commits reachable from `branch` but not from `base`.
+pub fn commits_ahead(workspace: &Path, base: &str, branch: &str) -> Option<usize> {
+    validate_base_ref(base).ok()?;
+    validate_base_ref(branch).ok()?;
+    run_git(
+        workspace,
+        &["rev-list", "--count", &format!("{base}..{branch}")],
+    )
+    .ok()?
+    .trim()
+    .parse()
+    .ok()
+}
+
+/// Force-moves an unchecked-out local branch to `base` (used to recycle empty
+/// branches left behind by failed worktree attempts).
+pub fn reset_branch(workspace: &Path, branch: &str, base: &str) -> Result<(), String> {
+    let branch = validate_branch_name(branch)?;
+    let base = validate_base_ref(base)?;
+    run_git(workspace, &["branch", "-f", &branch, base]).map(|_| ())
+}
+
+/// Stages and commits every change inside `worktree`. Returns the new commit
+/// sha, or `None` when there was nothing to commit.
+pub fn commit_all(worktree: &Path, message: &str) -> Result<Option<String>, String> {
+    run_git(worktree, &["add", "-A"])?;
+    if run_git(worktree, &["diff", "--cached", "--quiet"]).is_ok() {
+        return Ok(None);
+    }
+    let commit = run_git(worktree, &["commit", "-q", "-m", message]).or_else(|err| {
+        if err.contains("tell me who you are") || err.contains("user.email") {
+            run_git(
+                worktree,
+                &[
+                    "-c",
+                    "user.name=Velum Convoy",
+                    "-c",
+                    "user.email=convoy@velum.local",
+                    "commit",
+                    "-q",
+                    "-m",
+                    message,
+                ],
+            )
+        } else {
+            Err(err)
+        }
+    });
+    commit?;
+    Ok(run_git(worktree, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned()))
+}
+
+/// Merges `branch` into the worktree's current branch. On conflict the merge
+/// is aborted so the worktree is left clean, and the error is returned.
+pub fn merge_branch(worktree: &Path, branch: &str) -> Result<(), String> {
+    let branch = validate_branch_name(branch)?;
+    let merged = run_git(worktree, &["merge", "--no-edit", "-q", &branch]).or_else(|err| {
+        if err.contains("tell me who you are") || err.contains("user.email") {
+            run_git(
+                worktree,
+                &[
+                    "-c",
+                    "user.name=Velum Convoy",
+                    "-c",
+                    "user.email=convoy@velum.local",
+                    "merge",
+                    "--no-edit",
+                    "-q",
+                    &branch,
+                ],
+            )
+        } else {
+            Err(err)
+        }
+    });
+    if let Err(err) = merged {
+        let _ = run_git(worktree, &["merge", "--abort"]);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Resolves a linked git worktree back to the main repository root directory so
@@ -527,6 +634,85 @@ mod tests {
         remove_worktree(&repo, &wt_dir, true).unwrap();
         assert_eq!(list_worktrees(&repo).unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn init_repo(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "velum-wt-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]).unwrap();
+        run_git(&repo, &["config", "user.email", "test@velum.local"]).unwrap();
+        run_git(&repo, &["config", "user.name", "Velum Test"]).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]).unwrap();
+        run_git(&repo, &["commit", "-m", "init"]).unwrap();
+        (root, repo)
+    }
+
+    /// Regression: canonicalized `\\?\C:\...` workspaces made every convoy
+    /// worktree fail on Windows, which forced convoys into serial mode.
+    #[cfg(windows)]
+    #[test]
+    fn adds_worktree_from_verbatim_canonical_paths() {
+        let (root, repo) = init_repo("verbatim");
+        let canon = std::fs::canonicalize(&repo).unwrap();
+        assert!(canon.to_string_lossy().starts_with(r"\\?\"));
+        let wt_dir = suggest_worktree_path(&canon, "vb-1");
+        assert!(wt_dir.to_string_lossy().starts_with(r"\\?\"));
+        add_worktree(&canon, &wt_dir, "velum/bead-vb-1", None, true).unwrap();
+        assert!(wt_dir.join("README.md").is_file());
+        remove_worktree(&canon, &wt_dir, true).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commits_stacks_and_merges_branches() {
+        let (root, repo) = init_repo("stack");
+        let a = suggest_worktree_path(&repo, "a");
+        let b = suggest_worktree_path(&repo, "b");
+        add_worktree(&repo, &a, "velum/bead-a", None, true).unwrap();
+        add_worktree(&repo, &b, "velum/bead-b", None, true).unwrap();
+        assert_eq!(commit_all(&a, "noop").unwrap(), None);
+        std::fs::write(a.join("a.txt"), "a\n").unwrap();
+        std::fs::write(b.join("b.txt"), "b\n").unwrap();
+        assert!(commit_all(&a, "a").unwrap().is_some());
+        assert!(commit_all(&b, "b").unwrap().is_some());
+        assert!(branch_exists(&repo, "velum/bead-a"));
+        assert!(!branch_exists(&repo, "velum/bead-missing"));
+        assert_eq!(commits_ahead(&repo, "main", "velum/bead-a"), Some(1));
+
+        // A dependent worktree stacked on `a` and merged with `b` sees both.
+        let c = suggest_worktree_path(&repo, "c");
+        add_worktree(&repo, &c, "velum/bead-c", Some("velum/bead-a"), true).unwrap();
+        merge_branch(&c, "velum/bead-b").unwrap();
+        assert!(c.join("a.txt").is_file() && c.join("b.txt").is_file());
+
+        // Conflicting merges abort cleanly instead of leaving markers behind.
+        std::fs::write(a.join("README.md"), "from a\n").unwrap();
+        commit_all(&a, "a2").unwrap();
+        std::fs::write(c.join("README.md"), "from c\n").unwrap();
+        commit_all(&c, "c").unwrap();
+        assert!(merge_branch(&c, "velum/bead-a").is_err());
+        // `core.autocrlf` may restore CRLF endings; content must be c's, with no markers.
+        let restored = std::fs::read_to_string(c.join("README.md")).unwrap();
+        assert_eq!(restored.replace("\r\n", "\n"), "from c\n");
+        assert!(run_git(&c, &["status", "--porcelain"])
+            .unwrap()
+            .trim()
+            .is_empty());
+
+        // Empty leftover branches can be recycled onto a new base.
+        run_git(&repo, &["branch", "velum/bead-stale", "main"]).unwrap();
+        reset_branch(&repo, "velum/bead-stale", "velum/bead-a").unwrap();
+        assert_eq!(
+            commits_ahead(&repo, "velum/bead-a", "velum/bead-stale"),
+            Some(0)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

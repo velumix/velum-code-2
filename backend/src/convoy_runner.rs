@@ -1,9 +1,10 @@
 //! Autonomous Velum Beads Convoy Runner — multi-agent DAG execution over
 //! isolated git worktrees.
 //!
-//! Schedules ready dependency-free Beads tasks across up to 4 concurrent
+//! Schedules ready dependency-free Beads tasks across up to 8 concurrent
 //! provider workers, optionally provisioning an isolated git worktree per bead
-//! (`.beads/worktrees/<bead_id>` on `velum/bead-<bead_id>`), pinning Gas Town
+//! (`.beads/worktrees/<bead_id>` on `velum/bead-<bead_id>`, stacked on the
+//! committed branches of its `Blocks` predecessors), pinning Gas Town
 //! hooks with real branch/worktree paths, streaming live telemetry over
 //! `beads-convoy-changed`, and unlocking downstream waves as predecessors close.
 
@@ -25,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_PARALLEL_WORKERS: usize = 8;
-const DEFAULT_PARALLEL_WORKERS: usize = 4;
+pub const DEFAULT_PARALLEL_WORKERS: usize = 4;
 const CONVOY_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 mod dispatch;
 pub use dispatch::enqueue;
@@ -416,6 +417,49 @@ pub fn dag_waves_for_workspace_with_app(
     Ok(compute_dag_waves_with_policy(&all, convoy_id, &cfg))
 }
 
+/// Summarizes how much of the configured worker parallelism a convoy's
+/// dependency graph can actually use, with actionable warnings for planners.
+pub fn parallelism_report(
+    waves: &[DagWaveView],
+    max_parallel: usize,
+    isolate_worktrees: bool,
+) -> serde_json::Value {
+    let per_wave: Vec<usize> = waves
+        .iter()
+        .map(|w| w.nodes.iter().filter(|n| n.status != "closed").count())
+        .filter(|n| *n > 0)
+        .collect();
+    let pending: usize = per_wave.iter().sum();
+    let widest = per_wave.iter().copied().max().unwrap_or(0);
+    let depth = per_wave.len();
+    let mut warnings: Vec<String> = Vec::new();
+    if !isolate_worktrees && max_parallel <= 1 && pending > 1 {
+        warnings.push(
+            "Shared-workspace serial mode: only one worker runs at a time. Worktree isolation works on Windows now, so restart with isolate_worktrees=true and max_parallel 4-8; blocked_by already enforces ordering."
+                .into(),
+        );
+    }
+    if pending >= 3 && widest <= 1 {
+        warnings.push(format!(
+            "Serial chain: {pending} pending tasks but at most 1 can run at a time, so {} of {max_parallel} worker slots will sit idle. Keep blocked_by for true data/file dependencies only: after a contract/discovery task, fan out independent tasks (data, server, client, tests) in parallel and join them in one verify task.",
+            max_parallel.saturating_sub(1)
+        ));
+    } else if pending > widest && widest * 2 <= max_parallel && widest > 0 {
+        warnings.push(format!(
+            "The widest wave has {widest} tasks, so at least {} of {max_parallel} worker slots stay idle. Split large tasks or drop non-essential blocked_by edges to use them.",
+            max_parallel - widest
+        ));
+    }
+    serde_json::json!({
+        "pending_tasks": pending,
+        "widest_wave": widest,
+        "critical_path": depth,
+        "max_parallel": max_parallel,
+        "isolate_worktrees": isolate_worktrees,
+        "warnings": warnings,
+    })
+}
+
 fn clean_workspace_path(path: &str) -> String {
     let mut normalized = path.trim().replace('\\', "/");
     if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
@@ -687,7 +731,9 @@ fn start_with_extra(
     req: ConvoyStartRequest,
     extra_bead_ids: Vec<String>,
 ) -> Result<ConvoyRunView, String> {
-    let ws = PathBuf::from(req.workspace.trim());
+    // MCP tool scopes are canonicalized (`\\?\C:\...`); git cannot create
+    // worktrees under verbatim paths, so normalize once for the whole run.
+    let ws = worktrees::strip_verbatim_prefix(PathBuf::from(req.workspace.trim()));
     if !ws.is_dir() {
         return Err("Workspace folder does not exist.".into());
     }
@@ -1279,27 +1325,101 @@ fn run_scheduler_loop(
     }
 }
 
-fn provision_worker_worktree(
-    root_ws: &Path,
-    bead_id: &str,
-) -> Result<(PathBuf, String, String), String> {
-    let branch = format!("velum/bead-{bead_id}");
-    let wt_path = worktrees::suggest_worktree_path(root_ws, bead_id);
-    if wt_path.join(".git").is_file() {
-        let wt_str = wt_path.to_string_lossy().into_owned();
-        return Ok((wt_path, branch, wt_str));
-    }
-    let res = worktrees::add_worktree(root_ws, &wt_path, &branch, None, true)
-        .or_else(|_| worktrees::add_worktree(root_ws, &wt_path, &branch, None, false));
-    match res {
-        Ok(_) => {
-            let wt_str = wt_path.to_string_lossy().into_owned();
-            Ok((wt_path, branch, wt_str))
+fn bead_branch(bead_id: &str) -> String {
+    format!("velum/bead-{bead_id}")
+}
+
+struct ProvisionedWorktree {
+    path: PathBuf,
+    branch: String,
+    /// Predecessor bead branches whose commits are already in this worktree.
+    stacked_on: Vec<String>,
+    /// Predecessor branches that could not be merged automatically.
+    conflicts: Vec<String>,
+}
+
+impl ProvisionedWorktree {
+    fn prompt_note(&self) -> Option<String> {
+        if self.stacked_on.is_empty() && self.conflicts.is_empty() {
+            return None;
         }
-        Err(e) => Err(format!(
-            "Could not isolate {bead_id}: {e}. Check Git or toggle Worktrees OFF."
-        )),
+        let mut note = String::new();
+        if !self.stacked_on.is_empty() {
+            note.push_str(&format!(
+                "\n\nYour isolated worktree already contains the committed work of predecessor branches: {}. Build on it directly; do not re-implement it.",
+                self.stacked_on.join(", ")
+            ));
+        }
+        if !self.conflicts.is_empty() {
+            note.push_str(&format!(
+                "\nThese predecessor branches conflicted and were NOT merged: {}. Inspect them with git and integrate only what your task needs.",
+                self.conflicts.join(", ")
+            ));
+        }
+        Some(note)
     }
+}
+
+/// Branches of `Blocks` predecessors that carry committed work not yet in `HEAD`.
+fn predecessor_branches(root_ws: &Path, bead: &Bead) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dep in bead.deps.iter().filter(|d| d.kind == DepKind::Blocks) {
+        let branch = bead_branch(&dep.target_id);
+        if out.contains(&branch) || !worktrees::branch_exists(root_ws, &branch) {
+            continue;
+        }
+        if worktrees::commits_ahead(root_ws, "HEAD", &branch).unwrap_or(0) > 0 {
+            out.push(branch);
+        }
+    }
+    out
+}
+
+/// Creates (or reuses) the isolated worktree for `bead`, stacked on the
+/// committed branches of its predecessors so dependent beads see prior work.
+fn provision_worker_worktree(root_ws: &Path, bead: &Bead) -> Result<ProvisionedWorktree, String> {
+    let branch = bead_branch(&bead.id);
+    let wt_path = worktrees::suggest_worktree_path(root_ws, &bead.id);
+    let preds = predecessor_branches(root_ws, bead);
+    if !wt_path.join(".git").is_file() {
+        let _ = worktrees::prune_worktrees(root_ws);
+        let base = preds.first().map(String::as_str);
+        let created = if worktrees::branch_exists(root_ws, &branch) {
+            // Recycle empty branches left behind by earlier failed attempts so
+            // they start from the current base instead of a stale commit.
+            let base_ref = base.unwrap_or("HEAD");
+            if worktrees::commits_ahead(root_ws, base_ref, &branch) == Some(0) {
+                let _ = worktrees::reset_branch(root_ws, &branch, base_ref);
+            }
+            worktrees::add_worktree(root_ws, &wt_path, &branch, None, false)
+        } else {
+            worktrees::add_worktree(root_ws, &wt_path, &branch, base, true)
+        };
+        created.map_err(|e| {
+            format!(
+                "Could not isolate {}: {e}. Check Git or toggle Worktrees OFF.",
+                bead.id
+            )
+        })?;
+    }
+    let mut stacked_on = Vec::new();
+    let mut conflicts = Vec::new();
+    for pred in preds {
+        if worktrees::commits_ahead(&wt_path, "HEAD", &pred).unwrap_or(0) == 0 {
+            stacked_on.push(pred);
+            continue;
+        }
+        match worktrees::merge_branch(&wt_path, &pred) {
+            Ok(()) => stacked_on.push(pred),
+            Err(_) => conflicts.push(pred),
+        }
+    }
+    Ok(ProvisionedWorktree {
+        path: wt_path,
+        branch,
+        stacked_on,
+        conflicts,
+    })
 }
 
 fn finish_run(
@@ -1351,9 +1471,14 @@ fn run_convoy_worker(
     let is_escalated = escalation_ctx.is_some();
     let is_chat = dispatch::is_chat(&bead);
     let is_peer = dispatch::is_peer(&bead);
+    let mut stack_note: Option<String> = None;
     let exec_ws = if need_worktree {
-        match provision_worker_worktree(&root_ws, &bead.id) {
-            Ok((wt_path, branch, wt_str)) => {
+        match provision_worker_worktree(&root_ws, &bead) {
+            Ok(provisioned) => {
+                stack_note = provisioned.prompt_note();
+                let wt_path = provisioned.path;
+                let branch = provisioned.branch;
+                let wt_str = wt_path.to_string_lossy().into_owned();
                 let _ = beads::pin_hook(
                     &root_ws,
                     &agent_id,
@@ -1465,6 +1590,14 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
     }
 
     dispatch::prepare(&root_ws, &bead, &mut prompt_text);
+    if let Some(note) = stack_note.as_deref() {
+        prompt_text.push_str(note);
+    }
+    if need_worktree {
+        prompt_text.push_str(
+            "\nYou are working in an isolated git worktree. Leave your finished changes in it; the convoy commits them to your bead branch automatically so dependent tasks build on your work.",
+        );
+    }
     if is_chat {
         if let Ok(map) = runs.lock() {
             if let Some(rt) = map.get(&key) {
@@ -1751,6 +1884,25 @@ Complete this bead cleanly, verify with tests/checks where appropriate, and prov
         Ok(out) => (true, Some(out.summary.clone()), None, Some(out)),
         Err(error) => (false, None, Some(error), None),
     };
+
+    // Commit isolated work BEFORE closing the bead: closing unblocks dependents,
+    // whose worktrees are stacked on this branch.
+    if ok && need_worktree && !is_chat && !is_peer {
+        let title: String = bead.title.chars().take(72).collect();
+        let message = format!("convoy({}): {title}", bead.id);
+        let note = match worktrees::commit_all(&exec_ws, &message) {
+            Ok(Some(sha)) => format!(
+                "Convoy committed worktree changes to {} at {sha}.",
+                bead_branch(&bead.id)
+            ),
+            Ok(None) => format!(
+                "Convoy found no uncommitted changes in {}.",
+                bead_branch(&bead.id)
+            ),
+            Err(e) => format!("Convoy could not auto-commit worktree changes: {e}"),
+        };
+        let _ = beads::add_note(&root_ws, &bead.id, &note);
+    }
 
     let (ok, escalated) = complete_worker(
         &app,
@@ -2492,5 +2644,93 @@ mod tests {
         // Unscoped includes vb-other in wave 1.
         let all = compute_dag_waves(&beads, None);
         assert_eq!(all[0].nodes.len(), 2);
+    }
+
+    #[test]
+    fn parallelism_report_flags_serial_chains_and_serial_shared_mode() {
+        let chain = vec![
+            sample_bead("vb-1", BeadKind::Task, None, &[]),
+            sample_bead("vb-2", BeadKind::Task, None, &["vb-1"]),
+            sample_bead("vb-3", BeadKind::Task, None, &["vb-2"]),
+            sample_bead("vb-4", BeadKind::Task, None, &["vb-3"]),
+        ];
+        let report = parallelism_report(&compute_dag_waves(&chain, None), 4, true);
+        assert_eq!(report["widest_wave"], 1);
+        assert_eq!(report["critical_path"], 4);
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(warnings[0].as_str().unwrap().starts_with("Serial chain"));
+
+        let serial_shared = parallelism_report(&compute_dag_waves(&chain, None), 1, false);
+        assert!(serial_shared["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Shared-workspace serial mode"));
+
+        // Contract -> 3 parallel streams -> verify uses the slots: no warnings.
+        let fan_out = vec![
+            sample_bead("vb-1", BeadKind::Task, None, &[]),
+            sample_bead("vb-2", BeadKind::Task, None, &["vb-1"]),
+            sample_bead("vb-3", BeadKind::Task, None, &["vb-1"]),
+            sample_bead("vb-4", BeadKind::Task, None, &["vb-1"]),
+            sample_bead("vb-5", BeadKind::Task, None, &["vb-2", "vb-3", "vb-4"]),
+        ];
+        let report = parallelism_report(&compute_dag_waves(&fan_out, None), 4, true);
+        assert_eq!(report["widest_wave"], 3);
+        assert!(report["warnings"].as_array().unwrap().is_empty());
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[test]
+    fn dependent_worktrees_stack_on_predecessor_commits() {
+        let root = std::env::temp_dir().join(format!(
+            "velum-convoy-stack-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@velum.local"]);
+        git(&repo, &["config", "user.name", "Velum Test"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        // MCP scopes hand the runner canonical (`\\?\` on Windows) paths; the
+        // runner must cope with them end to end.
+        let ws = std::fs::canonicalize(&repo).unwrap();
+
+        let a = sample_bead("vb-a", BeadKind::Task, None, &[]);
+        let b = sample_bead("vb-b", BeadKind::Task, None, &[]);
+        let wt_a = provision_worker_worktree(&ws, &a).unwrap();
+        let wt_b = provision_worker_worktree(&ws, &b).unwrap();
+        assert!(wt_a.stacked_on.is_empty());
+        std::fs::write(wt_a.path.join("a.txt"), "a\n").unwrap();
+        std::fs::write(wt_b.path.join("b.txt"), "b\n").unwrap();
+        assert!(worktrees::commit_all(&wt_a.path, "a").unwrap().is_some());
+        assert!(worktrees::commit_all(&wt_b.path, "b").unwrap().is_some());
+
+        // Fan-in task depends on both and sees both predecessors' work.
+        let c = sample_bead("vb-c", BeadKind::Task, None, &["vb-a", "vb-b"]);
+        let wt_c = provision_worker_worktree(&ws, &c).unwrap();
+        assert!(wt_c.path.join("a.txt").is_file() && wt_c.path.join("b.txt").is_file());
+        assert_eq!(wt_c.stacked_on, vec!["velum/bead-vb-a", "velum/bead-vb-b"]);
+        assert!(wt_c.conflicts.is_empty());
+        assert!(wt_c.prompt_note().unwrap().contains("velum/bead-vb-a"));
+
+        // An empty branch left by an earlier failed attempt is recycled onto
+        // the predecessor instead of starting from a stale commit.
+        git(&repo, &["branch", "velum/bead-vb-d", "main"]);
+        let d = sample_bead("vb-d", BeadKind::Task, None, &["vb-a"]);
+        let wt_d = provision_worker_worktree(&ws, &d).unwrap();
+        assert!(wt_d.path.join("a.txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

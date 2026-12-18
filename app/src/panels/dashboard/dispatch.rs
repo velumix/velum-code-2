@@ -236,6 +236,40 @@ fn transcript<'a>(messages: &[&'a Value], mail: &'a [Value]) -> Vec<Post<'a>> {
     posts
 }
 
+/// Explains why worker slots are idle while a convoy is running, so a serial
+/// dependency chain or a serial run configuration is visible at a glance.
+fn idle_slot_reason(run: &backend::ConvoyRunView) -> Option<String> {
+    if run.status != "running" {
+        return None;
+    }
+    let idle = run.max_parallel.saturating_sub(run.active_count);
+    if idle == 0 {
+        return None;
+    }
+    let nodes: Vec<_> = run.waves.iter().flat_map(|w| &w.nodes).collect();
+    let closed = |id: &String| nodes.iter().any(|p| &p.id == id && p.status == "closed");
+    let open: Vec<_> = nodes.iter().filter(|n| n.status == "open").collect();
+    let waiting = open
+        .iter()
+        .filter(|n| !n.blockers.iter().all(closed))
+        .count();
+    let ready = open.len() - waiting;
+    if waiting == 0 || ready > 0 {
+        return None;
+    }
+    let mut reason = format!(
+        "{idle} of {} slots idle: {waiting} task{} waiting on dependencies.",
+        run.max_parallel,
+        if waiting == 1 { "" } else { "s" }
+    );
+    if !run.isolate_worktrees && run.max_parallel <= 1 {
+        reason.push_str(" Serial shared-workspace mode; turn Worktrees ON to run in parallel.");
+    } else {
+        reason.push_str(" Plan has a serial chain; fan out independent tasks to use them.");
+    }
+    Some(reason)
+}
+
 impl Workspace {
     pub(super) fn dispatch_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let hub = &self.beads_hub;
@@ -320,6 +354,9 @@ impl Workspace {
                 summary.push_str(&format!("   ·   {} escalated", r.escalated_count));
             }
             roster = roster.child(div().text_xs().text_color(tint).child(summary));
+            if let Some(reason) = idle_slot_reason(r) {
+                roster = roster.child(div().text_xs().text_color(c::yellow()).child(reason));
+            }
             let mut workers = r.workers.iter().rev().collect::<Vec<_>>();
             workers.sort_by_key(|w| w.status != "running");
             for (idx, w) in workers.into_iter().take(12).enumerate() {

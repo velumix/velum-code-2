@@ -704,11 +704,11 @@ fn all_definitions(scope: &Scope, current: &Permissions) -> Vec<Value> {
         // Velum Beads (native Rust Gas Town + Beads git-backed work graph, GUPP hooks & durable memory)
         define("beads_prime","Get a compact session-start briefing from Velum Beads (.beads/beads.jsonl): active Gas Town GUPP hook (if any), unread agent mail, top ready dependency-free tasks, active convoys/molecules, and durable project memories.",json!({"agent":string}),vec![],true),
         define("beads_ready","Query the Velum Beads dependency graph: `ready` (open tasks with zero unresolved blockers), `list` (filtered by status/kind/query), `search` (SQLite FTS5 BM25 search), or `show` (full detail + blockers + child rollup for one `id`).",json!({"action":{"enum":["ready","list","search","show"]},"id":string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"query":string,"limit":{"type":"integer","minimum":1,"maximum":100}}),vec![],true),
-        define("beads_manage","Mutate the pure-Rust Git-backed Velum Beads work graph: `init`, `create`, `update`, `assign`, `reopen`, `dep_add`, `dep_rm`, `claim`, `release`, `handoff`, `note`, `close` (or `burn: true` for ephemeral wisps), `convoy_create`, `pour_molecule` (`feature-delivery` | `bugfix-triage` | `3d-asset-forge`), `sync` (reconcile JSONL merge duplicates + rebuild SQLite FTS5), `install_git_hooks`, or `compact`. Pass `assignee` (e.g. `antigravity`, `codex`, `muse`) on `create`, `update`, or `assign` to pin a Triad provider, or `action=\"handoff\"` with `id`, `to`, and `note` to transfer ownership + lineage atomically.",json!({"action":{"enum":["init","create","update","assign","reopen","dep_add","dep_rm","claim","release","handoff","note","close","convoy_create","pour_molecule","sync","install_git_hooks","compact"]},"id":string,"target_id":string,"title":string,"description":code_string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"dep_kind":{"enum":["blocks","parent_child","related","discovered_from"]},"priority":{"type":"integer","minimum":0,"maximum":4},"parent_id":string,"assignee":string,"from":string,"to":string,"role":string,"reason":string,"pin_target":boolean,"send_mail":boolean,"handoff_note":code_string,"labels":{"type":"array","items":string},"blocked_by":{"type":"array","items":string},"bead_ids":{"type":"array","items":string},"agent":string,"note":code_string,"summary":code_string,"burn":boolean,"template":string,"prefix":string,"update_agents_md":boolean}),vec!["action"],false),
+        define("beads_manage","Mutate the pure-Rust Git-backed Velum Beads work graph: `init`, `create`, `update`, `assign`, `reopen`, `dep_add`, `dep_rm`, `claim`, `release`, `handoff`, `note`, `close` (or `burn: true` for ephemeral wisps), `convoy_create`, `pour_molecule` (`feature-delivery` | `bugfix-triage` | `3d-asset-forge`), `sync` (reconcile JSONL merge duplicates + rebuild SQLite FTS5), `install_git_hooks`, or `compact`. Pass `assignee` (e.g. `antigravity`, `codex`, `muse`) on `create`, `update`, or `assign` to pin a Triad provider, or `action=\"handoff\"` with `id`, `to`, and `note` to transfer ownership + lineage atomically. Plan for parallel convoys: only add `blocked_by` for a true data/file dependency; tasks with disjoint file ownership should share no edges so they run concurrently, then join them in a single verify task.",json!({"action":{"enum":["init","create","update","assign","reopen","dep_add","dep_rm","claim","release","handoff","note","close","convoy_create","pour_molecule","sync","install_git_hooks","compact"]},"id":string,"target_id":string,"title":string,"description":code_string,"status":{"enum":["open","in_progress","blocked","closed"]},"kind":{"enum":["task","bug","feature","epic","convoy","molecule","wisp"]},"dep_kind":{"enum":["blocks","parent_child","related","discovered_from"]},"priority":{"type":"integer","minimum":0,"maximum":4},"parent_id":string,"assignee":string,"from":string,"to":string,"role":string,"reason":string,"pin_target":boolean,"send_mail":boolean,"handoff_note":code_string,"labels":{"type":"array","items":string},"blocked_by":{"type":"array","items":string},"bead_ids":{"type":"array","items":string},"agent":string,"note":code_string,"summary":code_string,"burn":boolean,"template":string,"prefix":string,"update_agents_md":boolean}),vec!["action"],false),
         define("beads_hook","Manage Gas Town GUPP agent hooks (`pin`, `check`, `clear`, `list`): pin an active bead + branch/worktree/handoff note to an agent identity so restarted or compacted agents resume seamlessly.",json!({"action":{"enum":["pin","check","clear","list"]},"agent":string,"bead_id":string,"role":string,"branch":string,"worktree":string,"handoff_note":code_string}),vec!["action"],false),
         define("beads_memory","Store, recall, or forget durable Git-tracked project architecture facts in `.beads/memory.jsonl` (`remember`, `recall` by exact `key` and/or `query`, `forget`).",json!({"action":{"enum":["remember","recall","forget"]},"key":string,"fact":code_string,"tags":{"type":"array","items":string},"query":string}),vec!["action"],false),
         define("beads_mail","Gas Town asynchronous agent-to-agent mail & persistent agent roster (`send`, `read`, `ack`, `register_agent`, `list_agents`).",json!({"action":{"enum":["send","read","ack","register_agent","list_agents"]},"from":string,"to":string,"subject":string,"body":code_string,"bead_id":string,"mail_id":string,"agent":string,"role":string,"unread_only":boolean}),vec!["action"],false),
-        define("beads_convoy","Orchestrate autonomous multi-provider Beads Convoys over topological DAG waves (`start`, `status`, `pause`, `resume`, `stop`, `waves`, `policy`). With `triad_routing: true` (default), routes standard beads to Workhorse (`antigravity`) and asset/hard/architecture/P0 beads to Specialist (`codex`) with automatic failure escalation.",json!({"action":{"enum":["start","status","pause","resume","stop","waves","policy"]},"convoy_id":string,"provider":string,"triad_routing":boolean,"max_parallel":{"type":"integer","minimum":1,"maximum":4},"isolate_worktrees":boolean,"auto_close":boolean}),vec!["action"],false),
+        define("beads_convoy","Orchestrate autonomous multi-provider Beads Convoys over topological DAG waves (`start`, `dispatch` (adopt specific `bead_ids`, or the whole ready queue, into the running convoy), `set_parallel`, `status`, `pause`, `resume`, `stop`, `waves`, `policy`). With `triad_routing: true` (default), routes standard beads to Workhorse (`antigravity`) and asset/hard/architecture/P0 beads to Specialist (`codex`) with automatic failure escalation. Keep `isolate_worktrees: true` (default): each bead gets its own git worktree stacked on the committed branches of its `blocked_by` predecessors, so dependent tasks see prior work and parallel tasks never collide. Ordering is enforced by `blocked_by`, so use `max_parallel` 4-8 and never 1 to serialize work. `start`/`dispatch` return a `parallelism` report; act on its warnings.",json!({"action":{"enum":["start","dispatch","set_parallel","status","pause","resume","stop","waves","policy"]},"convoy_id":string,"bead_ids":{"type":"array","items":string},"provider":string,"triad_routing":boolean,"max_parallel":{"type":"integer","minimum":1,"maximum":8},"isolate_worktrees":boolean,"auto_close":boolean}),vec!["action"],false),
         // Velum-native Gojo Roblox Studio bridge tools (pure Rust, no external processes)
         define("gojo_doctor","Check Velum Gojo Roblox Studio health: RobloxStudioBeta.exe, the auto-installed VelumGojo plugin, the native Rust bridge port, connected Studios, and local place.json.",json!({}),vec![],true),
         define("gojo_list_studios","List all Roblox Studio sessions connected to the Velum Gojo native bridge plugin.",json!({}),vec![],true),
@@ -1059,7 +1059,7 @@ fn call(
 ) -> Result<Value, String> {
     let string = |key: &str| args[key].as_str().unwrap_or("");
     let strict_gated = matches!(name, "delete_file" | "delegate_task" | "run_swarm")
-        || (name == "beads_convoy" && string("action") == "start");
+        || (name == "beads_convoy" && matches!(string("action"), "start" | "dispatch"));
     if strict_gated {
         crate::beads_policy::enforce_strict_tool_gate(
             &inner.app,
@@ -1602,6 +1602,18 @@ fn call(
             let ws_str = scope.workspace.display().to_string();
             match string("action") {
                 "start" | "dispatch" => {
+                    let isolate = args["isolate_worktrees"].as_bool().unwrap_or(true);
+                    let requested = args["max_parallel"]
+                        .as_u64()
+                        .map(|n| n as usize)
+                        .unwrap_or(crate::convoy_runner::DEFAULT_PARALLEL_WORKERS);
+                    // `blocked_by` already orders work and isolated worktrees cannot
+                    // collide, so a low cap here would only leave workers idle.
+                    let max_parallel = if isolate {
+                        requested.max(crate::convoy_runner::DEFAULT_PARALLEL_WORKERS)
+                    } else {
+                        requested
+                    };
                     let req = crate::convoy_runner::ConvoyStartRequest {
                         workspace: ws_str,
                         convoy_id: args["convoy_id"]
@@ -1610,8 +1622,8 @@ fn call(
                             .map(str::to_string),
                         provider: string("provider").to_string(),
                         options: Default::default(),
-                        max_parallel: args["max_parallel"].as_u64().unwrap_or(4) as usize,
-                        isolate_worktrees: args["isolate_worktrees"].as_bool().unwrap_or(true),
+                        max_parallel,
+                        isolate_worktrees: isolate,
                         auto_close: args["auto_close"].as_bool().unwrap_or(true),
                         triad_routing: Some(args["triad_routing"].as_bool().unwrap_or(true)),
                     };
@@ -1628,7 +1640,14 @@ fn call(
                     } else {
                         crate::convoy_runner::start(&inner.app, req)?
                     };
-                    serde_json::to_value(view).map_err(|e| e.to_string())
+                    let report = crate::convoy_runner::parallelism_report(
+                        &view.waves,
+                        view.max_parallel,
+                        view.isolate_worktrees,
+                    );
+                    let mut value = serde_json::to_value(view).map_err(|e| e.to_string())?;
+                    value["parallelism"] = report;
+                    Ok(value)
                 }
                 "set_parallel" => {
                     let max_par = args["max_parallel"].as_u64().unwrap_or(4) as usize;
