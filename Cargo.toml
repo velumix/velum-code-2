@@ -14,6 +14,13 @@ members = [
 ]
 default-members = ["app"]
 
+[profile.dev]
+# Parallel codegen across cores (20 logical here); default is only 16
+# units, which starves big crates like app/backend. Incremental stays
+# on (the default) so edited crates reuse prior codegen.
+codegen-units = 256
+incremental = true
+
 [profile.release]
 debug = false
 

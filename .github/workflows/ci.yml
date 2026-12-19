@@ -64,6 +64,14 @@ jobs:
 
       - name: Cache Cargo dependencies and target
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v2-ci"
+          # Retain vendored GPUI + workspace crates too; the default
+          # excludes local path crates and recompiles them every run.
+          # Mirrors release.yml.
+          cache-all-crates: true
+          # A lint/test failure must not discard successful compilation.
+          cache-on-failure: true
 
       - name: Check formatting (workspace)
         shell: pwsh

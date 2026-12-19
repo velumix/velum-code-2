@@ -1,3 +1,9 @@
 [alias]
 xtask = "run --package xtask --"
 test-sys = "run --package xtask -- test"
+
+# rust-lld instead of MSVC link.exe: linking the ~188MB debug exe
+# dominates incremental builds on Windows. Override per-shell with
+# RUSTFLAGS="-C linker=link.exe" if lld-link ever misbehaves.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
